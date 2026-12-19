@@ -52,6 +52,8 @@ use crate::engine::{
     DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
     UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
+use crate::key_records::{KeyRecord, KeyRecords, SealedRecords};
+use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
     CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
@@ -176,6 +178,17 @@ pub trait Platform: Send + Sync {
     fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError>;
     /// 封印した鍵のファイルを書く（置き換える）。
     fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError>;
+    /// 預かった鍵の記録のファイルを読む。無ければ `None`。
+    fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+        Ok(None)
+    }
+    /// 預かった鍵の記録のファイルを書く（置き換える）。
+    fn save_key_records(&self, _records: &SealedRecords) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
     /// ポリシーの MAC のファイルを読む。無ければ `None`。
     fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError>;
     /// ポリシーの MAC のファイルを書く（置き換える）。
@@ -196,6 +209,25 @@ pub trait Platform: Send + Sync {
             ErrorCode::Unsupported,
             "サービスモードが必要です",
         ))
+    }
+
+    /// ペアリングのやり直しの番号を読む。無ければ空（すべて最初の番号）。読めなければエラー
+    /// （最初の番号とみなさない）。
+    fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
+        Ok(PairingNumbers::default())
+    }
+
+    /// ペアリングのやり直しの番号を書く（置き換える）。
+    fn save_pairing_numbers(&self, _numbers: &PairingNumbers) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
+    /// `scope`（origin とアカウント ID の組）のペアリングの `slot` を、ファイルから列挙する。
+    fn list_web_pairing_slots(&self, _scope: &str) -> Result<Vec<String>, PlatformError> {
+        Ok(Vec::new())
     }
 
     /// 署名を確かめたポリシーの本文と版番号を書く（サービスモードの `set_policy`）。版番号を先に書く。
@@ -237,6 +269,9 @@ struct Signed {
     webui_pairing: Mutex<local_transfer::WebuiPairing>,
     /// `pair_commit` で rB を返した回数（10 分に 5 回まで）。ロックでは消さない（#277）。
     pair_commits: Mutex<local_transfer::PairCommitLimit>,
+    /// やり直しの番号のファイルの、読み込みから保存までを直列化する（失われた更新と、
+    /// 一時ファイル名の衝突を防ぐ。#277 のレビュー P2）。ほかのロックを持ったまま取ってよい。
+    pairing_numbers_lock: Mutex<()>,
     /// 今のポリシーの版番号（`policy.version`）。`set_policy` は、確かめてから適用するまでこれを押さえる。
     /// `core` を持ったまま取らない（`set_policy` はこれを持ったまま `core` を取る）。
     policy_version: Mutex<u64>,
@@ -397,6 +432,7 @@ impl<P: Platform> Service<P> {
             local_transfers: Mutex::default(),
             webui_pairing: Mutex::default(),
             pair_commits: Mutex::default(),
+            pairing_numbers_lock: Mutex::default(),
             policy_version: Mutex::new(policy_version),
             policy_present: std::sync::atomic::AtomicBool::new(policy_present),
         }));
@@ -1068,6 +1104,7 @@ impl<P: Platform> Service<P> {
         };
         let unlocked = self.core().unlock(self.now(), epoch, material);
         if unlocked.is_ok() {
+            self.prune_web_key_records();
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
                 // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
@@ -1202,12 +1239,64 @@ impl<P: Platform> Service<P> {
         if let Some(r) = refuse(&core) {
             return r;
         }
-        let wrapped =
-            match core.wrap_for_extension(self.now(), generation, recipient, request_nonce, vaults)
-            {
-                Ok(w) => w,
-                Err(e) => return engine_err(id, &e),
+        // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。記録のファイルがあるのに
+        // 読めないときは、`:v:` を含めて 1 つも渡さない（`:c:` の記録の有無を確かめられないため）
+        let records_unreadable = || {
+            Response::err(
+                id,
+                ErrorCode::Internal,
+                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+            )
+        };
+        let records = match self.platform.load_key_records() {
+            Ok(None) => KeyRecords::default(),
+            Ok(Some(sealed)) => {
+                let unlock_key = match self.platform.obtain_unlock_key() {
+                    Ok(unlock_key) => unlock_key,
+                    Err(_) => return records_unreadable(),
+                };
+                match sealed.open(&unlock_key) {
+                    Ok(records) => records,
+                    Err(_) => return records_unreadable(),
+                }
+            }
+            Err(_) => return records_unreadable(),
+        };
+        // 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）。
+        // ペアリングをやり直すと番号が上がるので、前のペアリングの記録は無いものとして扱う
+        let is_current_pairing = |record: &KeyRecord| -> bool {
+            let Ok(scope) =
+                serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
+            else {
+                return false;
             };
+            let slot = format!("{scope}-{}", record.account_tag);
+            let (Ok(Some(pairing)), Ok(numbers)) = (
+                self.platform.load_web_pairing(&slot),
+                self.platform.load_pairing_numbers(),
+            ) else {
+                return false;
+            };
+            numbers.is_current(&scope, &slot)
+                && pairing
+                    .service_id(&record.origin, &record.account_id)
+                    .ok()
+                    .as_deref()
+                    == Some(record.pairing_id.as_str())
+                && numbers.current(&scope) == record.pairing_number
+        };
+        let wrapped = match core.wrap_for_extension_with_records(
+            self.now(),
+            generation,
+            recipient,
+            request_nonce,
+            vaults,
+            &records,
+            is_current_pairing,
+        ) {
+            Ok(w) => w,
+            Err(e) => return engine_err(id, &e),
+        };
         Response::ok(
             id,
             json!({
@@ -1597,7 +1686,13 @@ impl<P: Platform> Service<P> {
                     None => continue,
                 },
                 Err(e) => return engine_err(id, &e),
-                Ok(plan) => self.forget_unlocked(id, &req, plan, proof),
+                Ok(plan) => {
+                    let result = self.forget_unlocked(id, &req, plan, proof);
+                    if matches!(&result, Ok((_, false, _))) {
+                        self.prune_web_key_records();
+                    }
+                    result
+                }
             };
             return match outcome {
                 Ok((f, was_locked, via)) => Response::ok(
@@ -1895,6 +1990,10 @@ impl<P: Platform> Service<P> {
         ctx: CallerContext,
         proof: Option<&ApprovalProof>,
     ) -> Response {
+        // WebUI から預けた Vault の鍵（key_id に :w: が入る）は、store_key では預からない（ADR 0014 の 9-1）
+        if key_id.contains(":w:") {
+            return bad(id, "WebUI-deposited keys cannot be stored with store_key");
+        }
         let key = match decode_secret(material.expose())
             .filter(|m| m.len() == VAULT_KEY_LEN)
             .and_then(|m| SymmetricKey::from_slice(&m).ok())
@@ -2255,10 +2354,21 @@ mod tests {
         prompts: Vec<PromptText>,
         unlock_calls: usize,
         sealed: Option<SealedFile>,
+        key_records: Option<SealedRecords>,
+        pairing_numbers: PairingNumbers,
+        fail_numbers_load: bool,
+        fail_numbers_save: bool,
+        fail_pairing_save: bool,
+        /// `save_web_pairing`・`save_pairing_numbers` が成功した順（`"pairing"`・`"numbers"`）。
+        pair_log: Vec<&'static str>,
         policy_mac: Option<Vec<u8>>,
         saves: usize,
         fail_save: bool,
         fail_load: bool,
+        fail_records_save: bool,
+        fail_records_load: bool,
+        /// 保存に成功した順（`"keys"`・`"records"`）。
+        save_log: Vec<&'static str>,
         on_unlock: Option<Hook>,
         on_approve: Option<Hook>,
         /// `save_policy` で書いた版番号と本文。
@@ -2407,6 +2517,26 @@ mod tests {
             }
             st.sealed = Some(file.clone());
             st.saves += 1;
+            st.save_log.push("keys");
+            Ok(())
+        }
+        fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+            let st = self.st();
+            if st.fail_records_load {
+                return Err(PlatformError::new(
+                    ErrorCode::Internal,
+                    "key-records.json: broken",
+                ));
+            }
+            Ok(st.key_records.clone())
+        }
+        fn save_key_records(&self, records: &SealedRecords) -> Result<(), PlatformError> {
+            let mut st = self.st();
+            if st.fail_records_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.key_records = Some(records.clone());
+            st.save_log.push("records");
             Ok(())
         }
         fn load_web_pairing(
@@ -2423,11 +2553,45 @@ mod tests {
             slot: &str,
             key: &serk_core::local_transfer::PairingKey,
         ) -> Result<(), PlatformError> {
-            self.st().web_pairs.insert(
+            let mut st = self.st();
+            if st.fail_pairing_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.web_pairs.insert(
                 slot.to_owned(),
                 serk_core::local_transfer::PairingKey::from_slice(key.as_bytes()).unwrap(),
             );
+            st.pair_log.push("pairing");
             Ok(())
+        }
+
+        fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
+            let st = self.st();
+            if st.fail_numbers_load {
+                return Err(PlatformError::new(ErrorCode::Internal, "numbers: broken"));
+            }
+            Ok(st.pairing_numbers.clone())
+        }
+
+        fn save_pairing_numbers(&self, numbers: &PairingNumbers) -> Result<(), PlatformError> {
+            let mut st = self.st();
+            if st.fail_numbers_save {
+                return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+            }
+            st.pairing_numbers = numbers.clone();
+            st.pair_log.push("numbers");
+            Ok(())
+        }
+
+        fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {
+            let prefix = format!("{scope}-");
+            Ok(self
+                .st()
+                .web_pairs
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect())
         }
 
         fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
@@ -2896,6 +3060,21 @@ mod tests {
             r#"{{"v":1,"cmd":"decrypt","key_id":"none","item_id":"i","revision":1,"envelope":"{env}"}}"#
         );
         assert_eq!(code(&f.call(&line)), "not_found");
+    }
+
+    #[test]
+    fn store_key_rejects_web_deposited_key_id() {
+        // ADR 0014 の 9-5 の 2
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        let web = "acc:w:30c1c98baa933200a56a97112e6e23a5";
+        assert_eq!(code(&f.store(web, "dev", false)), "bad_request");
+        assert_eq!(code(&f.store(web, "dev", true)), "bad_request");
+        assert!(f.prompts().is_empty());
+        assert_eq!(
+            f.store("acc:v:30c1c98baa933200a56a97112e6e23a5", "dev", false)["ok"],
+            true
+        );
     }
 
     #[test]
@@ -3957,6 +4136,252 @@ mod tests {
                 .keys
                 .contains_key(&key_id)
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // WebUI から預けた鍵の記録（#271。ADR 0020 の「記録の守り方」「保存の順」「記録を消す時」）
+    // ---------------------------------------------------------------------
+
+    const DEP_TAG: &str = "a1a2a3a4a5a6";
+
+    /// WebUI とのペアリングを済ませ、ペアリングの鍵とアカウント ID を返す（`unlock` はしない）。
+    fn web_pair(f: &Signed) -> (serk_core::local_transfer::PairingKey, String) {
+        use serk_core::local_transfer::PairingKey;
+        let account_id = URL_SAFE_NO_PAD.encode([1; 16]);
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": account_id, "transfer_account_tag": DEP_TAG,
+            "material": B64.encode(pairing.as_bytes()),
+        })
+        .to_string();
+        assert_eq!(f.approved(&pair, key(), CHOICE_ONCE)["ok"], true);
+        (pairing, account_id)
+    }
+
+    /// 預託を承認まで進め、`local_transfer_commit` の応答を返す。
+    #[allow(clippy::too_many_arguments)]
+    fn web_deposit(
+        f: &Signed,
+        pairing: &serk_core::local_transfer::PairingKey,
+        account_id: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        key_bytes: u8,
+    ) -> Value {
+        use serk_core::local_transfer::{Offer, Scope, Subject};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let scope = Scope {
+            origin: PAIR_ORIGIN.to_owned(),
+            account_id: account_id.to_owned(),
+            account_key_id: "a1".repeat(16),
+            subject: Subject::VaultKey {
+                vault_id: vault.into(),
+                generation,
+                key_epoch,
+            },
+        };
+        let begin = json!({
+            "v": 2, "cmd": "local_vault_deposit_begin", "transfer_scope": scope,
+            "transfer_account_tag": DEP_TAG,
+        });
+        let offered = f.send(&begin.to_string());
+        let offer: Offer = serde_json::from_value(offered["result"]["offer"].clone()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reply = offer
+            .respond(pairing, &scope, now, &[key_bytes; 32])
+            .unwrap();
+        let finish =
+            json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply}).to_string();
+        assert_eq!(
+            f.approved(&finish, key(), CHOICE_ONCE)["result"]["approved"],
+            true
+        );
+        f.send(
+            &json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": reply.request_id})
+                .to_string(),
+        )
+    }
+
+    fn open_records(f: &Signed) -> crate::key_records::KeyRecords {
+        let sealed = f.mock.st().key_records.clone().unwrap();
+        sealed.open(&f.mock.luk).unwrap()
+    }
+
+    fn deposit_key_id(vault: &str, generation: i64, key_epoch: i64) -> String {
+        serk_core::local_transfer::web_vault_key_id(DEP_TAG, vault, generation, key_epoch)
+    }
+
+    #[test]
+    fn web_deposit_saves_a_record_before_the_key() {
+        // ADR 0020 の「記録の中身」「保存の順」
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 3, 4, 42);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let key_id = deposit_key_id("dev", 3, 4);
+        let records = open_records(&f);
+        assert_eq!(records.records.len(), 1);
+        let r = &records.records[&key_id];
+        assert_eq!(r.origin, PAIR_ORIGIN);
+        assert_eq!(r.account_id, account_id);
+        assert_eq!(r.account_tag, DEP_TAG);
+        assert_eq!(r.vault_id, "dev");
+        assert_eq!((r.generation, r.key_epoch), (3, 4));
+        assert_eq!(r.route, crate::key_records::RecordRoute::WebDeposit);
+        assert!(r.verify_mac(&f.mock.luk, &key_id, &[42; 32]));
+        assert!(!r.verify_mac(&f.mock.luk, &key_id, &[43; 32]));
+        let log = f.mock.st().save_log.clone();
+        let rec = log.iter().position(|s| *s == "records").unwrap();
+        let keys = log.iter().position(|s| *s == "keys").unwrap();
+        assert!(rec < keys, "{log:?}");
+    }
+
+    #[test]
+    fn web_deposit_stores_no_key_when_the_record_cannot_be_saved() {
+        // ADR 0020 の「保存の順」（記録が先。保存できなければ鍵を預からない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_records_save = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().sealed.is_none());
+        assert!(f.mock.st().save_log.is_empty());
+    }
+
+    #[test]
+    fn web_deposit_leaves_only_the_record_when_the_key_cannot_be_saved() {
+        // ADR 0020 の「保存の順」（鍵の保存に失敗しても、記録だけが残る。鍵が無いので拡張へは渡らない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_save = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().sealed.is_none());
+        assert_eq!(open_records(&f).records.len(), 1);
+    }
+
+    #[test]
+    fn web_deposit_does_not_overwrite_records_it_cannot_read() {
+        // ADR 0020 の 41（読めない記録を、空のもので上書きしない）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        f.mock.st().fail_records_load = true;
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert!(f.mock.st().key_records.is_none());
+        assert!(f.mock.st().sealed.is_none());
+        f.mock.st().fail_records_load = false;
+        // 別のアンロック鍵で封印した記録
+        let other = crate::sealed::generate_unlock_key().unwrap();
+        let foreign = crate::key_records::KeyRecords::default()
+            .seal(&other)
+            .unwrap();
+        f.mock.st().key_records = Some(foreign.clone());
+        let v = web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        assert_ne!(v["ok"], true, "{v}");
+        assert_eq!(f.mock.st().key_records, Some(foreign));
+        assert!(f.mock.st().sealed.is_none());
+    }
+
+    #[test]
+    fn web_deposit_keeps_the_records_of_other_vaults() {
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        assert_eq!(
+            web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42)["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            web_deposit(&f, &pairing, &account_id, "dev2", 1, 1, 43)["result"]["stored"],
+            true
+        );
+        let records = open_records(&f);
+        assert!(records.records.contains_key(&deposit_key_id("dev", 1, 1)));
+        assert!(records.records.contains_key(&deposit_key_id("dev2", 1, 1)));
+    }
+
+    #[test]
+    fn store_key_does_not_write_records() {
+        let f = Signed::new();
+        f.unlock();
+        let line = STORE_PROD.replace("prod", "dev");
+        assert_eq!(f.send(&line)["ok"], true);
+        assert!(f.mock.st().key_records.is_none());
+        assert_eq!(f.mock.st().save_log, ["keys"]);
+    }
+
+    #[test]
+    fn forgetting_a_web_deposited_key_removes_its_record() {
+        // ADR 0020 の「記録を消す時」（解錠中の削除）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        web_deposit(&f, &pairing, &account_id, "dev2", 1, 1, 43);
+        let id = deposit_key_id("dev", 1, 1);
+        let v = f.send(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [id]}).to_string());
+        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        let records = open_records(&f);
+        assert!(!records.records.contains_key(&id));
+        assert!(records.records.contains_key(&deposit_key_id("dev2", 1, 1)));
+    }
+
+    #[test]
+    fn a_record_whose_key_was_forgotten_while_locked_is_removed_at_unlock() {
+        // ADR 0020 の「記録を消す時」（ロック中の削除では消せないので、次の解錠で消す）
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        let id = deposit_key_id("dev", 1, 1);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [id]}).to_string());
+        assert_eq!(v["result"]["was_locked"], true, "{v}");
+        assert_eq!(open_records(&f).records.len(), 1);
+        let saves = f.mock.st().save_log.len();
+        f.unlock();
+        assert!(open_records(&f).records.is_empty());
+        assert_eq!(f.mock.st().save_log.len(), saves + 1);
+        // 消すものが無ければ、書かない
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.unlock();
+        assert_eq!(f.mock.st().save_log.len(), saves + 1);
+    }
+
+    #[test]
+    fn a_record_of_a_key_that_could_not_be_restored_is_kept() {
+        // 復元できなかった鍵がある key_id の記録は消さない
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        let id = deposit_key_id("dev", 1, 1);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.mock
+            .st()
+            .sealed
+            .as_mut()
+            .unwrap()
+            .keys
+            .get_mut(&id)
+            .unwrap()
+            .ciphertext = B64.encode([0u8; 48]);
+        f.unlock();
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["unrestored_keys"],
+            1
+        );
+        assert!(open_records(&f).records.contains_key(&id));
     }
 
     const STORE_PROD: &str = r#"{"v":2,"cmd":"store_key","key_id":"p","vault_id":"prod","material":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","persist":true,"grant_secs":300}"#;
@@ -5702,6 +6127,64 @@ mod tests {
         assert_eq!(code(&v), "bad_request", "{v}");
     }
 
+    /// WebUI から預けた `:w:` の鍵は、記録と今のペアリングが合うときだけ渡す（ADR 0014 の 9-1）。
+    #[test]
+    fn extension_unlock_returns_web_deposited_key_when_record_and_pairing_match() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let (pairing, account_id) = web_pair(&f);
+        let deposit = web_deposit(&f, &pairing, &account_id, "web", 1, 2, 9);
+        assert_eq!(deposit["result"]["stored"], true, "{deposit}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        let wrapped = v["result"]["vaults"][0]["wrapped"].as_str().unwrap();
+        assert_eq!(open_web(&r, wrapped), WEB_KEY);
+    }
+
+    /// ペアリングをやり直したら、前のペアリングで預けた `:w:` の鍵は渡さない（ADR 0020 の
+    /// 「ペアリングをやり直したとき」）。
+    #[test]
+    fn extension_unlock_refuses_web_deposited_key_after_pairing_replace() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_POLICY);
+        let (pairing, account_id) = web_pair(&f);
+        let deposit = web_deposit(&f, &pairing, &account_id, "web", 1, 2, 9);
+        assert_eq!(deposit["result"]["stored"], true, "{deposit}");
+        // 同じ識別子のまま、別の鍵でペアリングをやり直す（やり直しの番号が上がる）
+        let replacement = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(DEP_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+    }
+
+    /// 記録のファイルがあるのに読めないときは、`:v:` の鍵も含めて 1 つも渡さない（ADR 0014 の 9-1）。
+    #[test]
+    fn extension_unlock_refuses_all_keys_when_records_cannot_be_read() {
+        let f = ext_service();
+        f.mock.st().fail_records_load = true;
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(code(&v), "internal", "{v}");
+        assert!(v["result"].is_null(), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("預けた鍵の記録を読めません"),
+            "{v}"
+        );
+    }
+
     #[test]
     fn policy_summary_lists_every_extension_vault() {
         let f = Signed::new();
@@ -6383,5 +6866,357 @@ mod tests {
             let line = line.replace(r#""v":2"#, r#""v":1"#);
             assert_eq!(code(&f.call(&line)), "unsupported", "{line}");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // ペアリングのやり直しの番号と `--replace`（ADR 0020）
+    // ---------------------------------------------------------------------
+
+    use crate::key_records::FIRST_PAIRING_NUMBER;
+    use serk_core::local_transfer::PairingKey;
+
+    /// 今の `local_pair`（コードを打つ形）の 1 行。
+    fn local_pair_line(tag: &str, pairing: &PairingKey, replace: bool) -> String {
+        json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": PAIR_ORIGIN,
+            "transfer_account_id": PAIR_ACCOUNT, "transfer_account_tag": tag,
+            "material": B64.encode(pairing.as_bytes()),
+            "replace_web_pairing": replace,
+        })
+        .to_string()
+    }
+
+    /// やり直しの番号の組の名前（origin とアカウント ID の組）。
+    fn pair_scope(origin: &str, account_id: &str) -> String {
+        serk_core::local_transfer::pairing_slot(origin, account_id).unwrap()
+    }
+
+    /// やり直しで無効になる、別の識別子のタグ（12 桁の小文字の 16 進数）。
+    const OTHER_TAG: &str = "ffffffffffff";
+
+    #[test]
+    fn pairing_replace_bumps_number_and_invalidates_other_tags() {
+        let f = Signed::new();
+        let (_, account_id) = web_pair(&f);
+        let other = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &other, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let scope = pair_scope(PAIR_ORIGIN, &account_id);
+        let replacement = PairingKey::generate().unwrap();
+        let logged = f.mock.st().pair_log.len();
+        let v = f.approved(
+            &local_pair_line(DEP_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        {
+            let st = f.mock.st();
+            assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+            // 番号を上げて保存してから、ペアリングの鍵を保存する（途中で止まっても古い鍵は使えない）
+            let log = &st.pair_log[logged..];
+            let numbers = log.iter().position(|s| *s == "numbers").unwrap();
+            let pairing = log.iter().position(|s| *s == "pairing").unwrap();
+            assert!(numbers < pairing, "{log:?}");
+        }
+        // 番号の違うペアリングは無いものとして扱うので、replace なしで始められる
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, &account_id, OTHER_TAG, false));
+        assert_eq!(v["ok"], true, "{v}");
+        // 新しく預けた記録には、上げた番号が入る
+        f.unlock();
+        let v = web_deposit(&f, &replacement, &account_id, "dev", 1, 1, 42);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let records = open_records(&f);
+        assert_eq!(
+            records.records[&deposit_key_id("dev", 1, 1)].pairing_number,
+            FIRST_PAIRING_NUMBER + 1
+        );
+    }
+
+    #[test]
+    fn pairing_replace_via_pair_reveal_shows_other_count_and_bumps_number() {
+        let f = Signed::new();
+        let pairing = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &pairing, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let other = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &other, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        let request = request_of(&challenge);
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(
+            body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
+            "{body}"
+        );
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["paired"], true, "{v}");
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        let st = f.mock.st();
+        assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+        assert!(
+            !st.pairing_numbers
+                .is_current(&scope, &format!("{scope}-{OTHER_TAG}"))
+        );
+    }
+
+    #[test]
+    fn pairing_replace_works_while_locked_and_advances_generation_when_unlocked() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // ロック中でも、番号を上げて登録し直せる（アンロック鍵で封印しない）
+        let second = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &second, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.unlock();
+        let now = *f.now.lock().unwrap();
+        let before = {
+            let mut core = f.svc.core();
+            core.generation(now).unwrap()
+        };
+        let third = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(&local_pair_line(PAIR_TAG, &third, true), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let after = {
+            let mut core = f.svc.core();
+            core.generation(now).unwrap()
+        };
+        // 解錠中なら、やり直しで世代が進む（拡張に渡した鍵を無効にする）
+        assert!(after > before, "generation {before} -> {after}");
+    }
+
+    #[test]
+    fn pairing_replace_failing_after_number_bump_keeps_old_pair_invalid() {
+        let f = Signed::new();
+        let original = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &original, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.mock.st().fail_pairing_save = true;
+        let replacement = PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(PAIR_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_ne!(v["ok"], true, "{v}");
+        f.mock.st().fail_pairing_save = false;
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        let slot = format!("{scope}-{PAIR_TAG}");
+        {
+            let st = f.mock.st();
+            assert_eq!(st.pairing_numbers.registered(&slot), FIRST_PAIRING_NUMBER);
+            assert_eq!(st.pairing_numbers.current(&scope), FIRST_PAIRING_NUMBER + 1);
+        }
+        // 番号を上げたままなので、元のペアリングは無いものとして扱われる
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
+        assert_eq!(v["ok"], true, "{v}");
+    }
+
+    #[test]
+    fn pairing_fails_when_numbers_file_cannot_be_read() {
+        let f = Signed::new();
+        let pairing = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &pairing, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        f.mock.st().fail_numbers_load = true;
+        // 読めない番号のファイルを、最初の番号とみなさない（承認の要求も出さない）
+        let other = PairingKey::generate().unwrap();
+        let v = f.send(&local_pair_line(PAIR_TAG, &other, false));
+        assert_ne!(v["ok"], true, "{v}");
+        let v = f.send(&pair_begin_line(PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false));
+        assert_ne!(v["ok"], true, "{v}");
+    }
+
+    #[test]
+    fn pairing_replace_prompt_for_local_pair_shows_other_count() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let second = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(OTHER_TAG, &second, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let replacement = PairingKey::generate().unwrap();
+        let challenge = f.challenge(&local_pair_line(PAIR_TAG, &replacement, true));
+        let request = request_of(&challenge);
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(
+            body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn pairing_approved_before_replace_is_refused_after_replace() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // 別タグの非 replace で、承認のチャレンジと署名だけ先に取る（確定はしない）
+        let candidate = PairingKey::generate().unwrap();
+        let line = local_pair_line(OTHER_TAG, &candidate, false);
+        let challenge = f.challenge(&line);
+        // 確定の前に、別の経路で --replace が完了する
+        let replacement = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &replacement, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // 承認の時点の番号と今の番号が違うので、元の署名では確定できない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+    }
+
+    #[test]
+    fn pairing_reveal_approval_is_dropped_by_replace() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        let replacement = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &replacement, true),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        // --replace が同じアカウントの保留の要求を捨てたので、元の署名は使えない
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "not_found", "{v}");
+    }
+
+    #[test]
+    fn pairing_registration_refuses_a_number_changed_after_the_approval() {
+        let f = Signed::new();
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, false);
+        let line = p.reveal_line(PAIR_ORIGIN);
+        let challenge = f.challenge(&line);
+        // 承認のあと、確定の前に番号が変わった（別の接続の --replace と同じ）
+        let scope = pair_scope(PAIR_ORIGIN, PAIR_ACCOUNT);
+        {
+            let mut st = f.mock.st();
+            st.pairing_numbers.bump(&scope);
+        }
+        let v = f.send(&with_proof(&line, &challenge, key(), CHOICE_ONCE));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("やり直しの番号が変わりました"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn pairing_non_replace_prompt_shows_other_pairings_notice() {
+        let f = Signed::new();
+        let first = PairingKey::generate().unwrap();
+        assert_eq!(
+            f.approved(
+                &local_pair_line(PAIR_TAG, &first, false),
+                key(),
+                CHOICE_ONCE
+            )["ok"],
+            true
+        );
+        let notice = "このアカウントには、ほかの登録があります（ほか 1 件）";
+        // コードを打つ形の承認画面
+        let second = PairingKey::generate().unwrap();
+        let challenge = f.challenge(&local_pair_line(OTHER_TAG, &second, false));
+        let body = request_of(&challenge)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(body.ends_with(notice), "{body}");
+        // ブラウザの要求（pair_reveal）の承認画面
+        let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
+        let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
+        let body = request_of(&challenge)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(body.ends_with(notice), "{body}");
     }
 }

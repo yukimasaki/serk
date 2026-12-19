@@ -13,12 +13,14 @@ use zeroize::Zeroizing;
 
 use super::{dpapi, svcdir};
 use crate::engine::PromptText;
+use crate::key_records::SealedRecords;
+use crate::pairing_numbers::PairingNumbers;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::{
-    POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
-    encode_policy_version, encode_service_unlock_key,
+    KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
+    decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
 };
 use serk_core::creator::CreatorRegistryPin;
 use serk_core::local_transfer::Scope;
@@ -121,6 +123,11 @@ fn creator_setup_file(account: &CreatorServiceAccount) -> Result<String, Platfor
     Ok(format!("create-vault-{:x}.json", Sha256::digest(identity)))
 }
 
+/// ペアリングのやり直しの番号のファイル（DPAPI。ペアリングの鍵と同じ守り方。名前は `web-pairing-` で
+/// 始まるので、`is_secret_file` の対象になる）。
+const PAIRING_NUMBERS_FILE: &str = "web-pairing-numbers.dpapi";
+const PAIRING_NUMBERS_ENTROPY: &[u8] = b"serk-win-agent/v1/web-pairing-numbers";
+
 impl Platform for ServicePlatform {
     fn load_creator_setup(
         &self,
@@ -175,7 +182,7 @@ impl Platform for ServicePlatform {
             PlatformError::new(
                 ErrorCode::UnlockKeyUnavailable,
                 format!(
-                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
+                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
                 ),
             )
         };
@@ -246,6 +253,22 @@ impl Platform for ServicePlatform {
         self.write(SEALED_FILE, &file.to_json())
     }
 
+    fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
+        match self.read(KEY_RECORDS_FILE)? {
+            Some(bytes) => SealedRecords::from_json(&bytes)
+                .map(Some)
+                .map_err(|e| internal(format!("{KEY_RECORDS_FILE}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn save_key_records(&self, records: &SealedRecords) -> Result<(), PlatformError> {
+        let bytes = records
+            .to_json()
+            .map_err(|e| internal(format!("{KEY_RECORDS_FILE}: {e}")))?;
+        self.write(KEY_RECORDS_FILE, &bytes)
+    }
+
     fn load_web_pairing(
         &self,
         slot: &str,
@@ -266,6 +289,44 @@ impl Platform for ServicePlatform {
     ) -> Result<(), PlatformError> {
         let blob = dpapi::protect(key.as_bytes(), Some(slot.as_bytes())).map_err(internal)?;
         self.write(&format!("web-pairing-{slot}.dpapi"), &blob)
+    }
+
+    fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
+        let Some(blob) = self.read(PAIRING_NUMBERS_FILE)? else {
+            return Ok(PairingNumbers::default());
+        };
+        let plain = dpapi::unprotect(&blob, Some(PAIRING_NUMBERS_ENTROPY)).map_err(internal)?;
+        PairingNumbers::from_json(&plain)
+            .map_err(|e| internal(format!("{PAIRING_NUMBERS_FILE}: {e}")))
+    }
+
+    fn save_pairing_numbers(&self, numbers: &PairingNumbers) -> Result<(), PlatformError> {
+        let plain = Zeroizing::new(
+            numbers
+                .to_json()
+                .map_err(|e| internal(format!("{PAIRING_NUMBERS_FILE}: {e}")))?,
+        );
+        let blob =
+            dpapi::protect(plain.as_slice(), Some(PAIRING_NUMBERS_ENTROPY)).map_err(internal)?;
+        self.write(PAIRING_NUMBERS_FILE, &blob)
+    }
+
+    fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {
+        let prefix = format!("web-pairing-{scope}-");
+        let mut slots = Vec::new();
+        for entry in std::fs::read_dir(&self.dir).map_err(|e| internal(e.to_string()))? {
+            let entry = entry.map_err(|e| internal(e.to_string()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(rest) = name.strip_prefix("web-pairing-") {
+                if name.starts_with(&prefix) {
+                    if let Some(slot) = rest.strip_suffix(".dpapi") {
+                        slots.push(slot.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(slots)
     }
 
     /// サービスモードはポリシーの MAC を使わない。

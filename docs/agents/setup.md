@@ -165,6 +165,8 @@ Vault の鍵を WebUI から預ける前に、WebUI と Windows サービスを�
 4. 利用者が Windows の承認の画面で［登録］を押し、Windows Hello に応じます。WebUI に「登録しました。」と出れば終わりです。CLI も登録を確かめて終わります
 
 - コードが合わない、または［同じコードがない］のときは、登録を中止します。利用者に、Windows の承認の画面で［拒否］を押してもらいます。先に［登録］を押していたときは、Windows の側だけが登録済みになっています。エージェントが `serk agent pair-web --replace` を流してやり直します
+- `--replace` でやり直すと、同じアカウント（origin とアカウント ID の組）でそれまでに登録したすべてのブラウザのペアリングが無効になり、やり直しの番号が進みます。WebUI から預けていた Vault の鍵（`:w:`）を拡張機能で使い続けるには、WebUI から預け直し、Vault 作成用の受取先を登録し直します
+- 常駐サービスは、WebUI から預けた鍵の記録（`key-records.json`）とペアリングのやり直しの番号（`web-pairing-numbers.dpapi`）を `%ProgramData%\serk\agent\<SID>\` に保存します。移行や再インストールの際はこのフォルダを退避します（前の版のサービスに戻すと、やり直し番号や記録を見ない動作に戻ります）
 - Chrome 拡張を使えないときだけ、`serk agent pair-web --manual` を使います。WebUI の `?pair-local=` の画面でコードを作り、CLI に打ち込む今までの形です
 - エージェントが `serk agent pair-web --json` で流すと、最後に `{"paired":true}` だけが標準出力に出ます（URL と案内は標準エラー）
 

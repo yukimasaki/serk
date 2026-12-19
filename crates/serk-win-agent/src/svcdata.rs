@@ -7,6 +7,7 @@
 //!       enrollment.json              SID と、承認の鍵の公開鍵（SubjectPublicKeyInfo の DER を base64）
 //!       unlock-key.dpapi             マジック SERKLUK2 ＋ DPAPI の出力（サービスのアカウント、エントロピーなし）
 //!       keys.json                    user モードと同じ形式（アンロック鍵で封印した鍵）
+//!       key-records.json             預かった鍵の記録（アンロック鍵で封印。`keys.json` とは分ける）
 //!       policy.json                  user モードと同じ形式。`set_policy` で署名を確かめてから書く
 //!       policy.version               policy.json の版番号（10 進の数字と改行）。無ければ 0
 //! ```
@@ -28,6 +29,8 @@ pub const AGENT_DIR: &str = "agent";
 pub const ENROLLMENT_FILE: &str = "enrollment.json";
 pub const UNLOCK_KEY_FILE: &str = "unlock-key.dpapi";
 pub const SEALED_FILE: &str = "keys.json";
+/// 預かった鍵の記録（ADR 0020 の「記録の守り方」）。アンロック鍵で封印し、`keys.json` とは分ける。
+pub const KEY_RECORDS_FILE: &str = "key-records.json";
 pub const POLICY_FILE: &str = "policy.json";
 /// `policy.json` の版番号（ADR 0011 の 4）。`set_policy` は今の版より大きい版番号だけを受け付ける。
 ///
@@ -129,6 +132,7 @@ pub const READ_LIKE: u32 = 0x0000_0001 | 0x1000_0000 | 0x8000_0000;
 pub fn is_secret_file(name: &str) -> bool {
     name == UNLOCK_KEY_FILE
         || name == SEALED_FILE
+        || name == KEY_RECORDS_FILE
         || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
             && name.ends_with(".dpapi"))
 }
@@ -502,6 +506,7 @@ mod tests {
     fn secret_files_refuse_reading_by_others() {
         assert!(is_secret_file(UNLOCK_KEY_FILE));
         assert!(is_secret_file(SEALED_FILE));
+        assert!(is_secret_file(KEY_RECORDS_FILE));
         assert!(!is_secret_file(ENROLLMENT_FILE));
         assert!(!is_secret_file(POLICY_FILE));
         assert_eq!(check_secret(&good(), SVC), Ok(()));

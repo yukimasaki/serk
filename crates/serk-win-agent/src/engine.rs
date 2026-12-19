@@ -24,9 +24,11 @@ use serk_core::{Envelope, Plaintext, SymmetricKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::key_records::{KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac};
 use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
-    DeclaredCaller, KeySelector, Operation, RecordKind, is_hidden_char, is_valid_id,
+    DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind, is_hidden_char,
+    is_valid_id,
 };
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
@@ -527,6 +529,15 @@ impl AgentCore {
         Ok(timeout)
     }
 
+    /// 解錠中なら、解錠の世代を進める（世代を結んだ承認と、拡張に渡した鍵を無効にする）。
+    pub fn advance_generation(&mut self) {
+        let next = self.next_generation;
+        if let Some(s) = self.session.as_mut() {
+            s.generation = next;
+            self.next_generation += 1;
+        }
+    }
+
     fn discard(&mut self) -> bool {
         match self.session.take() {
             Some(mut s) => {
@@ -788,6 +799,59 @@ impl AgentCore {
         Ok(())
     }
 
+    /// 鍵の記録を足した、封印済みの記録を作る（ADR 0020 の「保存の順」。保存は呼び出し側が、鍵より先に行う）。
+    ///
+    /// `current` が開けなければエラーを返し、空のもので上書きしない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn records_with(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        mut record: KeyRecord,
+        key: &SymmetricKey,
+        current: Option<&SealedRecords>,
+    ) -> Result<SealedRecords, EngineError> {
+        use base64::Engine as _;
+        let session = self.session_for(now, generation)?;
+        let mut records = match current {
+            Some(sealed) => sealed.open(&session.unlock_key)?,
+            None => KeyRecords::default(),
+        };
+        record.mac = base64::engine::general_purpose::STANDARD.encode(record_mac(
+            &session.unlock_key,
+            key_id,
+            &record.vault_id,
+            key.as_bytes(),
+        ));
+        records.records.insert(key_id.to_string(), record);
+        Ok(records.seal(&session.unlock_key)?)
+    }
+
+    /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
+    ///
+    /// 復元できなかった鍵（`unrestored`）がある `key_id` の記録は残す。`current` が開けなければエラー
+    /// （呼び出し側は、書き換えずに諦める）。
+    pub fn records_without_orphans(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        current: &SealedRecords,
+    ) -> Result<Option<SealedRecords>, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let mut records = current.open(&session.unlock_key)?;
+        let before = records.records.len();
+        records.records.retain(|id, r| {
+            r.route != RecordRoute::WebDeposit
+                || session.keys.contains_key(id)
+                || session.unrestored.contains_key(id)
+        });
+        if records.records.len() == before {
+            return Ok(None);
+        }
+        Ok(Some(records.seal(&session.unlock_key)?))
+    }
+
     fn key_in(
         &mut self,
         now: Instant,
@@ -830,6 +894,52 @@ impl AgentCore {
                     .filter(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
                     .map(|(_, k)| k);
                 let (Some(k), None) = (found.next(), found.next()) else {
+                    return Ok(None);
+                };
+                serk_core::transfer::wrap_for_recipient(
+                    recipient,
+                    &k.key,
+                    &serk_core::transfer::TransferBinding {
+                        vault_id: &v.vault_id,
+                        generation: v.generation,
+                        key_epoch: v.key_epoch,
+                        request_nonce,
+                    },
+                )
+                .map(Some)
+                .map_err(|_| EngineError::Crypto)
+            })
+            .collect()
+    }
+
+    /// ブラウザ拡張に渡す Vault の鍵を、種別の記録を使って選び、受取先の公開鍵で包む
+    /// （ADR 0014 の 9-1。承認は済んでいること）。
+    ///
+    /// 鍵の選び方は [`select_extension_key`]。選ばれなかった Vault は `None`。
+    /// 解錠の世代が `generation` と違えば `SessionChanged`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn wrap_for_extension_with_records(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        recipient: &[u8; 32],
+        request_nonce: &str,
+        vaults: &[ExtensionVaultRef],
+        records: &KeyRecords,
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<Vec<Option<String>>, EngineError> {
+        let session = self.session_for(now, generation)?;
+        vaults
+            .iter()
+            .map(|v| {
+                let Some(k) = select_extension_key(
+                    &session.keys,
+                    &session.unrestored,
+                    &session.unlock_key,
+                    records,
+                    v,
+                    &is_current_pairing,
+                ) else {
                     return Ok(None);
                 };
                 serk_core::transfer::wrap_for_recipient(
@@ -1360,6 +1470,162 @@ pub fn extension_key_suffix(vault_id: &str, generation: u64, key_epoch: u64) -> 
         .finalize();
     let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!(":v:{hex}")
+}
+
+/// 拡張に渡す鍵の種別（`key_id` の `:v:` / `:w:` / `:c:`。ADR 0014 の 9-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtensionKeyKind {
+    /// CLI が `store_key` で預けた、対称ラップの Vault の鍵。
+    Vault,
+    /// WebUI から預けた、対称ラップの Vault の鍵。
+    Web,
+    /// Windows Hello で作った、公開鍵ラップの Vault の鍵（ADR 0020）。
+    Creator,
+}
+
+/// `key_id` の種別。`hex` は Vault の ID・作成世代・鍵の世代から作った末尾（[`extension_key_suffix`]）。
+///
+/// `key_id` は `<アカウントの識別子>:<種別>:<hex>`。種別が `v`・`w`・`c` 以外か、`hex` が違えば `None`
+/// （端末鍵の `<識別子>:local` などもここで外れる）。
+fn extension_key_kind(id: &str, hex: &str) -> Option<ExtensionKeyKind> {
+    let (prefix, tail) = id.rsplit_once(':')?;
+    if tail != hex {
+        return None;
+    }
+    let (_, kind) = prefix.rsplit_once(':')?;
+    match kind {
+        "v" => Some(ExtensionKeyKind::Vault),
+        "w" => Some(ExtensionKeyKind::Web),
+        "c" => Some(ExtensionKeyKind::Creator),
+        _ => None,
+    }
+}
+
+/// `key_id` の先頭のアカウントの識別子。
+fn extension_key_account_tag(id: &str) -> Option<&str> {
+    id.split_once(':').map(|(tag, _)| tag)
+}
+
+/// 一定時間でバイト列を比べる。長さが違えば `false`（比べる鍵はどちらも固定長）。
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+/// 今のペアリングと記録を照合するための値（ADR 0020 の「ペアリングをやり直したとき」）。
+///
+/// `service.rs` は、DPAPI の `PairingNumbers` と `load_current_pairing` で読んだ今のペアリングから
+/// 作り、[`select_extension_key`] に渡す。
+#[derive(Debug, Clone, Copy)]
+pub struct CurrentPairingCheck<'a> {
+    /// 今のペアリングの ID。
+    pub pairing_id: &'a str,
+    /// 今のペアリングのやり直しの番号。
+    pub pairing_number: u64,
+}
+
+impl CurrentPairingCheck<'_> {
+    /// 記録が今のペアリングで作られたものか。違うペアリングの記録は、無いものとして扱う。
+    pub fn is_current(&self, record: &KeyRecord) -> bool {
+        record.pairing_id == self.pairing_id && record.pairing_number == self.pairing_number
+    }
+}
+
+/// 拡張に渡す Vault の鍵を選ぶ（ADR 0014 の 9-1）。
+///
+/// 1. `target` の Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の `key_id` を探す
+/// 2. 復元できなかった鍵（`unrestored`）が 1 つでもあれば `None`（値を比べられない）
+/// 3. `:c:` の鍵か、`:c:` の記録があれば `None`（値が同じでも、`:v:`・`:w:` の形では渡さない）
+/// 4. `:v:` と `:w:` の候補は、アカウントの識別子がそろい、鍵の値がすべて同じときだけ渡す。
+///    `:v:` があればそれを返す。`:w:` だけなら、記録の MAC・中身・今のペアリングのすべてが
+///    合うときだけ返す
+///
+/// `is_current_pairing` は、記録が今のペアリングで作られたものかを返す
+/// （[`CurrentPairingCheck::is_current`] など）。
+pub fn select_extension_key<'a>(
+    keys: &'a BTreeMap<String, StoredKey>,
+    unrestored: &BTreeMap<String, SealedEntry>,
+    unlock_key: &UnlockKey,
+    records: &KeyRecords,
+    target: &ExtensionVaultRef,
+    is_current_pairing: impl Fn(&KeyRecord) -> bool,
+) -> Option<&'a StoredKey> {
+    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+
+    // 復元できなかった鍵がある Vault は、値を比べられないので渡さない（`:c:` の鍵も同じ扱い）。
+    if unrestored.iter().any(|(id, entry)| {
+        entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
+    }) {
+        return None;
+    }
+
+    // 公開鍵ラップの Vault の鍵は、`:v:`・`:w:` の形では渡さない。
+    if keys.iter().any(|(id, key)| {
+        key.vault_id == target.vault_id
+            && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+    }) {
+        return None;
+    }
+    // `:c:` の記録は、鍵を消しても残す（同じ Vault・世代に記録があるあいだは渡さない）。
+    // 記録の経路（route）では絞らない。`:c:` の記録はどの経路でも安全側に倒す。
+    if records.records.iter().any(|(id, record)| {
+        extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+            && record.vault_id == target.vault_id
+            && record.generation == target.generation
+            && record.key_epoch == target.key_epoch
+    }) {
+        return None;
+    }
+
+    let candidates: Vec<(&String, ExtensionKeyKind, &StoredKey)> = keys
+        .iter()
+        .filter(|(_, key)| key.vault_id == target.vault_id)
+        .filter_map(|(id, key)| {
+            let kind = extension_key_kind(id, hex)?;
+            matches!(kind, ExtensionKeyKind::Vault | ExtensionKeyKind::Web)
+                .then_some((id, kind, key))
+        })
+        .collect();
+    let (first_id, _, first_key) = candidates.first()?;
+
+    // アカウントの識別子が違う候補が混ざっていたら、値が同じでも渡さない。
+    let account_tag = extension_key_account_tag(first_id)?;
+    if candidates
+        .iter()
+        .any(|(id, _, _)| extension_key_account_tag(id) != Some(account_tag))
+    {
+        return None;
+    }
+    // 鍵の値は一定時間で比べる。記録の無い `:w:` も含める（値を違えれば渡さない）。
+    if candidates
+        .iter()
+        .any(|(_, _, key)| !ct_eq_bytes(key.key.as_bytes(), first_key.key.as_bytes()))
+    {
+        return None;
+    }
+
+    if let Some((_, _, key)) = candidates
+        .iter()
+        .find(|(_, kind, _)| *kind == ExtensionKeyKind::Vault)
+    {
+        return Some(key);
+    }
+
+    // `:w:` だけなら、すべての候補に、今のペアリングで作られた正しい記録が要る。
+    for (id, _, key) in &candidates {
+        let record = records.records.get(*id)?;
+        if record.vault_id != target.vault_id
+            || record.generation != target.generation
+            || record.key_epoch != target.key_epoch
+            || record.route != RecordRoute::WebDeposit
+            || !record.verify_mac(unlock_key, id, key.key.as_bytes())
+            || !is_current_pairing(record)
+        {
+            return None;
+        }
+    }
+    candidates.first().map(|(_, _, key)| *key)
 }
 
 /// サービスモードで、時間付きの許可を許した高機密の Vault（`require_prompt_every_time` と
@@ -2401,6 +2667,345 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wraps, vec![None]);
+    }
+
+    fn ext_target(vault: &str, generation: u64, key_epoch: u64) -> ExtensionVaultRef {
+        ExtensionVaultRef {
+            vault_id: vault.into(),
+            generation,
+            key_epoch,
+        }
+    }
+
+    /// 同じ Vault・世代の `:v:`・`:w:`・`:c:` の `key_id`（アカウントの識別子は `tag`）。
+    fn ext_ids(
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        tag: &str,
+    ) -> (String, String, String) {
+        let hex = extension_key_suffix(vault, generation, key_epoch)
+            .strip_prefix(":v:")
+            .unwrap()
+            .to_string();
+        (
+            format!("{tag}:v:{hex}"),
+            format!("{tag}:w:{hex}"),
+            format!("{tag}:c:{hex}"),
+        )
+    }
+
+    fn stored(vault: &str, b: u8) -> StoredKey {
+        StoredKey {
+            vault_id: vault.into(),
+            key: vkey(b),
+            persist: false,
+        }
+    }
+
+    fn sealed_entry(vault: &str) -> SealedEntry {
+        SealedEntry {
+            vault_id: vault.into(),
+            nonce: String::new(),
+            ciphertext: String::new(),
+        }
+    }
+
+    fn web_record(
+        unlock_key: &UnlockKey,
+        key_id: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        key: &SymmetricKey,
+    ) -> KeyRecord {
+        use base64::Engine as _;
+        KeyRecord {
+            origin: "https://example.com".into(),
+            account_id: "acct".into(),
+            account_tag: extension_key_account_tag(key_id).unwrap().into(),
+            vault_id: vault.into(),
+            generation,
+            key_epoch,
+            route: RecordRoute::WebDeposit,
+            pairing_id: "pair-1".into(),
+            pairing_number: 1,
+            mac: base64::engine::general_purpose::STANDARD.encode(record_mac(
+                unlock_key,
+                key_id,
+                vault,
+                key.as_bytes(),
+            )),
+        }
+    }
+
+    fn with_record(id: &str, record: KeyRecord) -> KeyRecords {
+        let mut records = KeyRecords::default();
+        records.records.insert(id.into(), record);
+        records
+    }
+
+    /// テスト用の 1 発の選択（記録のペアリングの判定は `current`）。
+    fn select(
+        keys: &BTreeMap<String, StoredKey>,
+        unrestored: &BTreeMap<String, SealedEntry>,
+        unlock_key: &UnlockKey,
+        records: &KeyRecords,
+        target: &ExtensionVaultRef,
+        current: bool,
+    ) -> Option<u8> {
+        select_extension_key(keys, unrestored, unlock_key, records, target, |_| current)
+            .map(|k| k.key.as_bytes()[0])
+    }
+
+    #[test]
+    fn extension_selects_the_vault_key() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, _, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn extension_selects_a_web_key_with_a_current_record() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let key = vkey(1);
+        let records = with_record(&w_id, web_record(&unlock, &w_id, "vault-a", 1, 2, &key));
+        let mut keys = BTreeMap::new();
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn extension_rejects_a_web_key_without_a_record() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_a_web_key_from_an_old_pairing() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let key = vkey(1);
+        let records = with_record(&w_id, web_record(&unlock, &w_id, "vault-a", 1, 2, &key));
+        let mut keys = BTreeMap::new();
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, &target, false),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_a_web_key_with_a_bad_mac() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        // 記録は別の鍵の値で作る（MAC が合わない）
+        let records = with_record(&w_id, web_record(&unlock, &w_id, "vault-a", 1, 2, &vkey(2)));
+        let mut keys = BTreeMap::new();
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_accepts_a_vault_key_next_to_a_recordless_web_key() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn extension_rejects_vault_and_web_keys_with_different_values() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        keys.insert(w_id, stored("vault-a", 2));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_candidates_with_different_account_tags() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, _, _) = ext_ids("vault-a", 1, 2, "acc-1");
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc-2");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        keys.insert(w_id, stored("vault-a", 1));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_creator_keys_even_with_the_same_value() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, _, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        keys.insert(c_id, stored("vault-a", 1));
+        assert_eq!(
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_creator_records() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, _, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        // 鍵は消えても `:c:` の記録は残る（MAC は使わないので空でよい）
+        let mut record = web_record(&unlock, &c_id, "vault-a", 1, 2, &vkey(1));
+        record.mac = String::new();
+        let records = with_record(&c_id, record);
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_rejects_a_vault_with_an_unrestored_key() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (v_id, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut keys = BTreeMap::new();
+        keys.insert(v_id, stored("vault-a", 1));
+        let mut unrestored = BTreeMap::new();
+        unrestored.insert(w_id, sealed_entry("vault-a"));
+        assert_eq!(
+            select(
+                &keys,
+                &unrestored,
+                &unlock,
+                &KeyRecords::default(),
+                &target,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wrap_for_extension_with_records_wraps_the_selected_key() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        core.unlock(now, 0, material(false)).unwrap();
+        let generation = core.generation(now).unwrap();
+        let suffix = extension_key_suffix("dev", 1, 2);
+        core.store_key(
+            now,
+            generation,
+            &format!("acc{suffix}"),
+            "dev",
+            vkey(7),
+            false,
+            &mut no_save,
+        )
+        .unwrap();
+        let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
+        let refs = [ext_target("dev", 1, 2)];
+        let wraps = core
+            .wrap_for_extension_with_records(
+                now,
+                generation,
+                &recipient.public_key(),
+                "fixture-nonce",
+                &refs,
+                &KeyRecords::default(),
+                |_| false,
+            )
+            .unwrap();
+        let binding = serk_core::transfer::TransferBinding {
+            vault_id: "dev",
+            generation: 1,
+            key_epoch: 2,
+            request_nonce: "fixture-nonce",
+        };
+        let opened =
+            serk_core::transfer::unwrap(&recipient, wraps[0].as_ref().unwrap(), &binding).unwrap();
+        assert_eq!(opened.as_bytes(), vkey(7).as_bytes());
     }
 
     #[test]

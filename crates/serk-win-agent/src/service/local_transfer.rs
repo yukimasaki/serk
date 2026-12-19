@@ -9,9 +9,10 @@ use serk_core::webui_pairing::{PAIRING_LIFETIME_MS, ServicePairing, Verified};
 use zeroize::Zeroizing;
 
 use super::{
-    ApprovalProof, ConfirmText, ErrorCode, Platform, Response, Service, Subject, SymmetricKey, bad,
-    decode_secret, engine_err, lock_ignoring_poison, platform_err,
+    ApprovalProof, ConfirmText, ErrorCode, Platform, PlatformError, Response, Service, Subject,
+    SymmetricKey, bad, decode_secret, engine_err, lock_ignoring_poison, platform_err,
 };
+use crate::key_records::{KeyRecord, RecordRoute};
 use crate::protocol::SecretString;
 use crate::sealed::SealedFile;
 
@@ -32,6 +33,10 @@ struct ApprovedDeposit {
     generation: u64,
     lock_epoch: u64,
     expires_at_ms: u64,
+    /// 応答の認証に使ったペアリングの ID（`ServicePairing` の `service_id`）。
+    pairing_id: String,
+    /// 応答の認証に使ったペアリングの、やり直しの番号。
+    pairing_number: u64,
     plaintext: Zeroizing<Vec<u8>>,
 }
 
@@ -61,8 +66,15 @@ struct Transfer {
 #[derive(Default)]
 pub(super) struct WebuiPairing {
     pending: Option<PendingPairing>,
-    /// 登録できた要求の ID と、控えを残す期限。CLI の `local_pair_status` が `paired` を返すため。
-    completed: HashMap<String, Instant>,
+    /// 登録できた要求の控え。CLI の `local_pair_status` が `paired` を返すためと、`--replace` のあとに
+    /// 同じアカウントの控えを捨てるために、要求の ID ごとに origin とアカウント ID も持つ。
+    completed: HashMap<String, CompletedPairing>,
+}
+
+struct CompletedPairing {
+    origin: String,
+    account_id: String,
+    expires: Instant,
 }
 
 struct PendingPairing {
@@ -85,6 +97,9 @@ enum PairState {
         browser_public: [u8; 32],
         browser_random: Zeroizing<[u8; 32]>,
         verified: Verified,
+        /// 承認の要求を作った時点のやり直しの番号。確定時に番号が変わっていれば登録しない
+        /// （承認と登録を同じ番号に結び付ける。レビュー P2）。
+        expected_number: u64,
     },
 }
 
@@ -102,7 +117,20 @@ impl WebuiPairing {
         {
             self.pending = None;
         }
-        self.completed.retain(|_, expires| *expires > now);
+        self.completed.retain(|_, c| c.expires > now);
+    }
+
+    /// 同じ origin とアカウント ID の、待ちの要求と登録できた要求の控えを捨てる（`--replace` のあと）。
+    pub(super) fn discard_account(&mut self, origin: &str, account_id: &str) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.origin == origin && p.account_id == account_id)
+        {
+            self.pending = None;
+        }
+        self.completed
+            .retain(|_, c| c.origin != origin || c.account_id != account_id);
     }
 }
 
@@ -139,6 +167,12 @@ pub(super) fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// やり直しの番号の組の名前（origin とアカウント ID の組）。
+fn number_scope(origin: &str, account_id: &str) -> Result<String, PlatformError> {
+    serk_core::local_transfer::pairing_slot(origin, account_id)
+        .map_err(|_| PlatformError::new(ErrorCode::BadRequest, "invalid pairing scope"))
+}
+
 fn pairing_slot(origin: &str, account_id: &str, tag: &str) -> serk_core::Result<String> {
     let scope = serk_core::local_transfer::pairing_slot(origin, account_id)?;
     Ok(format!("{scope}-{tag}"))
@@ -173,14 +207,43 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// `--replace` のときの接続解除の案内。同じアカウントの別の識別子の登録も解除されることを示す。
+fn replace_notice(other_pairings: usize) -> String {
+    if other_pairings > 0 {
+        format!("登録済みのブラウザ（ほか {other_pairings} 件）との接続をすべて解除します")
+    } else {
+        "登録済みのブラウザとの接続を解除します".to_owned()
+    }
+}
+
+/// 承認の画面に添える、同じアカウントのほかの登録の案内（ADR 0020）。`--replace` なら、それらも解除する。
+fn other_pairings_notice(replace: bool, other_pairings: usize) -> Option<String> {
+    if replace {
+        Some(replace_notice(other_pairings))
+    } else if other_pairings > 0 {
+        Some(format!(
+            "このアカウントには、ほかの登録があります（ほか {other_pairings} 件）"
+        ))
+    } else {
+        None
+    }
+}
+
 /// 承認の画面の文面（#277）。コードは 3 桁ずつに分け、拒否のボタンの語は承認ヘルパーと同じ［拒否］。
-fn pair_prompt(code: &str, origin: &str, account_id: &str, replace: bool) -> ConfirmText {
+fn pair_prompt(
+    code: &str,
+    origin: &str,
+    account_id: &str,
+    replace: bool,
+    other_pairings: usize,
+) -> ConfirmText {
     let mut body = format!(
         "確認コード\n{}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{origin}\n\nアカウント ID\n{account_id}",
         formatted_code(code)
     );
-    if replace {
-        body.push_str("\n\n登録済みのブラウザとの接続を解除します");
+    if let Some(notice) = other_pairings_notice(replace, other_pairings) {
+        body.push_str("\n\n");
+        body.push_str(&notice);
     }
     ConfirmText {
         heading: if replace {
@@ -195,16 +258,22 @@ fn pair_prompt(code: &str, origin: &str, account_id: &str, replace: bool) -> Con
     }
 }
 
-/// 承認の対象。T・保存先・replace を結び付け、今の `local_pair`（pair_webui・replace_webui_pair）と
-/// 種類の名前を分ける（#277）。
-fn pair_subject(slot: &str, request_id: &str, replace: bool, transcript: &[u8]) -> Subject {
+/// 承認の対象。T・保存先・replace・承認時点のやり直しの番号を結び付け、今の `local_pair`
+/// （pair_webui・replace_webui_pair）と種類の名前を分ける（#277）。
+fn pair_subject(
+    slot: &str,
+    request_id: &str,
+    replace: bool,
+    transcript: &[u8],
+    expected_number: u64,
+) -> Subject {
     let kind = if replace {
         "replace_webui_pair_confirm"
     } else {
         "pair_webui_confirm"
     };
     let binding = format!(
-        "{slot}:{request_id}:{}:{}",
+        "{slot}:{request_id}:{}:{}:n{expected_number}",
         u8::from(replace),
         hex(transcript)
     );
@@ -212,6 +281,113 @@ fn pair_subject(slot: &str, request_id: &str, replace: bool, transcript: &[u8]) 
 }
 
 impl<P: Platform> Service<P> {
+    /// 今の番号で登録されたペアリングと、その番号を返す（ADR 0020）。番号が違うペアリングは、無いものとして
+    /// 扱う。番号のファイルが読めなければエラー（最初の番号とみなさない）。ペアリングを読む所はすべてここを通す。
+    fn load_current_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        slot: &str,
+    ) -> Result<Option<(PairingKey, u64)>, PlatformError> {
+        let Some(key) = self.platform.load_web_pairing(slot)? else {
+            return Ok(None);
+        };
+        let numbers = self.platform.load_pairing_numbers()?;
+        let scope = number_scope(origin, account_id)?;
+        Ok(numbers
+            .is_current(&scope, slot)
+            .then(|| (key, numbers.current(&scope))))
+    }
+
+    /// 今のやり直しの番号（origin とアカウント ID の組）。承認の要求と、確定時の照合に使う。
+    fn current_pairing_number(&self, origin: &str, account_id: &str) -> Result<u64, PlatformError> {
+        let scope = number_scope(origin, account_id)?;
+        Ok(self.platform.load_pairing_numbers()?.current(&scope))
+    }
+
+    /// ペアリングを登録する。`replace` なら、番号を上げて保存 → 鍵を保存 → 新しい番号の控えを保存、の順
+    /// （途中で止まっても、上げた番号より古いペアリングは使えない）。
+    ///
+    /// 番号のファイルの読み込みから保存までは `pairing_numbers_lock` で直列化する（失われた更新と、
+    /// 一時ファイル名の衝突を防ぐ）。承認の時点の番号（`expected_number`）と読み直した番号が違えば、
+    /// 登録しない（承認のあいだに別の接続が `--replace` した場合。レビュー P2）。
+    fn register_pairing(
+        &self,
+        origin: &str,
+        account_id: &str,
+        slot: &str,
+        key: &PairingKey,
+        replace: bool,
+        expected_number: u64,
+    ) -> Result<(), PlatformError> {
+        let Some(signed) = self.signed() else {
+            return Err(PlatformError::new(
+                ErrorCode::Unsupported,
+                "サービスモードが必要です",
+            ));
+        };
+        let _numbers_lock = lock_ignoring_poison(&signed.pairing_numbers_lock);
+        let scope = number_scope(origin, account_id)?;
+        let mut numbers = self.platform.load_pairing_numbers()?;
+        if numbers.current(&scope) != expected_number {
+            return Err(PlatformError::new(
+                ErrorCode::BadRequest,
+                "やり直しの番号が変わりました。最初からやり直してください",
+            ));
+        }
+        if replace {
+            if numbers.bump(&scope).is_none() {
+                return Err(PlatformError::new(
+                    ErrorCode::Internal,
+                    "やり直しの番号が上限です",
+                ));
+            }
+            self.platform.save_pairing_numbers(&numbers)?;
+        }
+        self.platform.save_web_pairing(slot, key)?;
+        numbers.register(&scope, slot);
+        self.platform.save_pairing_numbers(&numbers)
+    }
+
+    /// 同じアカウントの、ほかの識別子のペアリングで、今の番号で登録されているものの数。
+    fn other_pairings(&self, origin: &str, account_id: &str, slot: &str) -> usize {
+        let Ok(scope) = number_scope(origin, account_id) else {
+            return 0;
+        };
+        let (Ok(slots), Ok(numbers)) = (
+            self.platform.list_web_pairing_slots(&scope),
+            self.platform.load_pairing_numbers(),
+        ) else {
+            return 0;
+        };
+        slots
+            .iter()
+            .filter(|s| s.as_str() != slot && numbers.is_current(&scope, s))
+            .count()
+    }
+
+    /// `--replace` のあと：同じ origin とアカウント ID の、待ちの要求と登録できた要求の控え、預託を捨て、
+    /// 解錠の世代を進める（鍵を受け取った拡張が、世代の変化でロックされる）。
+    ///
+    /// 呼び出し元は `webui_pairing` → `local_transfers` の順にロックを持つ（逆順を作らない）。
+    fn after_pairing_replaced(
+        &self,
+        pairing: &mut WebuiPairing,
+        transfers: &mut LocalTransfers,
+        origin: &str,
+        account_id: &str,
+    ) {
+        pairing.discard_account(origin, account_id);
+        transfers
+            .approved_vaults
+            .retain(|_, t| t.scope.origin != origin || t.scope.account_id != account_id);
+        transfers.pending.retain(|_, t| {
+            let scope = &t.pending.offer().request.scope;
+            scope.origin != origin || scope.account_id != account_id
+        });
+        self.core().advance_generation();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn local_pair(
         &self,
@@ -237,6 +413,17 @@ impl<P: Platform> Service<P> {
         let Ok(service_id) = pairing.service_id(origin, account_id) else {
             return bad(id, "invalid pairing key");
         };
+        // 承認の要求と確定時の照合に、承認の時点のやり直しの番号を結び付ける（レビュー P2）。
+        let expected_number = match self.current_pairing_number(origin, account_id) {
+            Ok(number) => number,
+            Err(err) => return platform_err(id, err),
+        };
+        let other_pairings = self.other_pairings(origin, account_id, &slot);
+        let mut body = format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}");
+        if let Some(notice) = other_pairings_notice(replace, other_pairings) {
+            body.push_str("\n\n");
+            body.push_str(&notice);
+        }
         let prompt = ConfirmText {
             heading: if replace {
                 "WebUI の登録を更新しますか"
@@ -244,13 +431,7 @@ impl<P: Platform> Service<P> {
                 "WebUI をこの端末に登録しますか"
             }
             .into(),
-            body: if replace {
-                format!(
-                    "サーバ\n{origin}\n\nアカウント ID\n{account_id}\n\n登録済みのブラウザとの接続を解除します"
-                )
-            } else {
-                format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}")
-            },
+            body,
             approve_label: if replace { "更新" } else { "登録" }.into(),
             timed_label: None,
         };
@@ -264,7 +445,7 @@ impl<P: Platform> Service<P> {
                 } else {
                     "pair_webui"
                 },
-                format!("{slot}:{service_id}").as_bytes(),
+                format!("{slot}:{service_id}:n{expected_number}").as_bytes(),
             ),
             &prompt,
             None,
@@ -274,6 +455,8 @@ impl<P: Platform> Service<P> {
         ) {
             return response;
         }
+        // ロック順は webui_pairing → local_transfers（pair_reveal と同じ）。
+        let mut pairing_state = lock_ignoring_poison(&signed.webui_pairing);
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         if self.core().lock_epoch() != epoch {
             return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
@@ -281,8 +464,10 @@ impl<P: Platform> Service<P> {
         let Ok(receipt) = pairing.receipt(origin, account_id) else {
             return bad(id, "invalid pairing scope");
         };
-        match self.platform.load_web_pairing(&slot) {
-            Ok(Some(current)) if current.verify_receipt(origin, account_id, &receipt).is_ok() => {
+        match self.load_current_pairing(origin, account_id, &slot) {
+            Ok(Some((current, _)))
+                if current.verify_receipt(origin, account_id, &receipt).is_ok() =>
+            {
                 if replace {
                     return bad(
                         id,
@@ -292,20 +477,36 @@ impl<P: Platform> Service<P> {
             }
             Ok(Some(_)) if !replace => return bad(id, "WebUI のペアリングは登録済みです"),
             Ok(_) => {
-                if let Err(err) = self.platform.save_web_pairing(&slot, &pairing) {
+                if let Err(err) = self.register_pairing(
+                    origin,
+                    account_id,
+                    &slot,
+                    &pairing,
+                    replace,
+                    expected_number,
+                ) {
                     return platform_err(id, err);
                 }
-                transfers.approved_vaults.retain(|_, transfer| {
-                    transfer.scope.origin != origin
-                        || transfer.scope.account_id != account_id
-                        || transfer.tag != account_tag
-                });
-                transfers.pending.retain(|_, transfer| {
-                    let scope = &transfer.pending.offer().request.scope;
-                    scope.origin != origin
-                        || scope.account_id != account_id
-                        || transfer.account_tag != account_tag
-                });
+                if replace {
+                    self.after_pairing_replaced(
+                        &mut pairing_state,
+                        &mut transfers,
+                        origin,
+                        account_id,
+                    );
+                } else {
+                    transfers.approved_vaults.retain(|_, transfer| {
+                        transfer.scope.origin != origin
+                            || transfer.scope.account_id != account_id
+                            || transfer.tag != account_tag
+                    });
+                    transfers.pending.retain(|_, transfer| {
+                        let scope = &transfer.pending.offer().request.scope;
+                        scope.origin != origin
+                            || scope.account_id != account_id
+                            || transfer.account_tag != account_tag
+                    });
+                }
             }
             Err(err) => return platform_err(id, err),
         }
@@ -329,7 +530,7 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid pairing scope");
         };
         // 登録済みで replace が無ければ、承認の画面に進む前に断る（今の local_pair と同じ規則）。
-        match self.platform.load_web_pairing(&slot) {
+        match self.load_current_pairing(origin, account_id, &slot) {
             Ok(Some(_)) if !replace => {
                 return bad(id, "WebUI のペアリングは登録済みです");
             }
@@ -456,6 +657,14 @@ impl<P: Platform> Service<P> {
             }
             match proof {
                 None => {
+                    let expected_number =
+                        match self.current_pairing_number(&pending.origin, &pending.account_id) {
+                            Ok(number) => number,
+                            Err(err) => {
+                                state.pending = Some(pending);
+                                return platform_err(id, err);
+                            }
+                        };
                     let PairState::Begun(pairing) = pending.state else {
                         state.pending = Some(pending);
                         return bad(id, "承認の要求は 1 回だけです");
@@ -464,22 +673,27 @@ impl<P: Platform> Service<P> {
                         // C と合わない・期限切れ。秘密は捨てる（ドロップでゼロ化される）
                         return bad(id, "ペアリングの確認値が合いません");
                     };
+                    let other =
+                        self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
                     let prompt = pair_prompt(
                         verified.code(),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
+                        other,
                     );
                     let subject = pair_subject(
                         &pending.slot,
                         &pending.request_id,
                         pending.replace,
                         verified.transcript(),
+                        expected_number,
                     );
                     pending.state = PairState::AwaitingApproval {
                         browser_public: public,
                         browser_random: random,
                         verified,
+                        expected_number,
                     };
                     state.pending = Some(pending);
                     (prompt, subject)
@@ -489,6 +703,7 @@ impl<P: Platform> Service<P> {
                         browser_public,
                         browser_random,
                         verified,
+                        expected_number,
                     } = &pending.state
                     else {
                         state.pending = Some(pending);
@@ -497,17 +712,22 @@ impl<P: Platform> Service<P> {
                     if *browser_public != public || **browser_random != *random {
                         return bad(id, "ペアリングの確認値が合いません");
                     }
+                    let other =
+                        self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
                     let prompt = pair_prompt(
                         verified.code(),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
+                        other,
                     );
+                    // 承認の要求と同じ番号で対象を作る（承認の検証と確定時の照合を一致させる）
                     let subject = pair_subject(
                         &pending.slot,
                         &pending.request_id,
                         pending.replace,
                         verified.transcript(),
+                        *expected_number,
                     );
                     state.pending = Some(pending);
                     (prompt, subject)
@@ -547,7 +767,12 @@ impl<P: Platform> Service<P> {
         let Some(pending) = state.pending.take() else {
             return pair_not_found(id);
         };
-        let PairState::AwaitingApproval { verified, .. } = pending.state else {
+        let PairState::AwaitingApproval {
+            verified,
+            expected_number,
+            ..
+        } = pending.state
+        else {
             state.pending = Some(pending);
             return bad(id, "invalid pairing state");
         };
@@ -560,54 +785,70 @@ impl<P: Platform> Service<P> {
         else {
             return bad(id, "invalid pairing scope");
         };
-        match self.platform.load_web_pairing(&pending.slot) {
-            Ok(Some(current))
-                if current
-                    .verify_receipt(&pending.origin, &pending.account_id, &receipt)
-                    .is_ok() =>
-            {
-                if pending.replace {
-                    return bad(
-                        id,
-                        "登録済みの鍵です。登録を確認するには replace を外してください",
-                    );
-                }
-                state.completed.insert(
-                    pending.request_id.clone(),
-                    now + Duration::from_millis(PAIRING_LIFETIME_MS),
-                );
-            }
-            Ok(Some(_)) if !pending.replace => {
-                return bad(id, "WebUI のペアリングは登録済みです");
-            }
-            Ok(_) => {
-                if let Err(err) = self
-                    .platform
-                    .save_web_pairing(&pending.slot, verified.pairing_key())
+        let replaced =
+            match self.load_current_pairing(&pending.origin, &pending.account_id, &pending.slot) {
+                Ok(Some((current, _)))
+                    if current
+                        .verify_receipt(&pending.origin, &pending.account_id, &receipt)
+                        .is_ok() =>
                 {
-                    return platform_err(id, err);
+                    if pending.replace {
+                        return bad(
+                            id,
+                            "登録済みの鍵です。登録を確認するには replace を外してください",
+                        );
+                    }
+                    false
                 }
-                state.completed.insert(
-                    pending.request_id.clone(),
-                    now + Duration::from_millis(PAIRING_LIFETIME_MS),
-                );
-            }
-            Err(err) => return platform_err(id, err),
-        }
-        drop(state);
-        // 今の local_pair と同じく、そのアカウントの古い保留と承認済みの預け入れを捨てる
+                Ok(Some(_)) if !pending.replace => {
+                    return bad(id, "WebUI のペアリングは登録済みです");
+                }
+                Ok(_) => {
+                    if let Err(err) = self.register_pairing(
+                        &pending.origin,
+                        &pending.account_id,
+                        &pending.slot,
+                        verified.pairing_key(),
+                        pending.replace,
+                        expected_number,
+                    ) {
+                        return platform_err(id, err);
+                    }
+                    pending.replace
+                }
+                Err(err) => return platform_err(id, err),
+            };
+        // 今の local_pair と同じく、そのアカウントの古い保留と承認済みの預け入れを捨てる。
+        // ロック順は webui_pairing → local_transfers（local_pair と同じ）。
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
-        transfers.approved_vaults.retain(|_, transfer| {
-            transfer.scope.origin != pending.origin
-                || transfer.scope.account_id != pending.account_id
-                || transfer.tag != pending.account_tag
-        });
-        transfers.pending.retain(|_, transfer| {
-            let scope = &transfer.pending.offer().request.scope;
-            scope.origin != pending.origin
-                || scope.account_id != pending.account_id
-                || transfer.account_tag != pending.account_tag
-        });
+        if replaced {
+            self.after_pairing_replaced(
+                &mut state,
+                &mut transfers,
+                &pending.origin,
+                &pending.account_id,
+            );
+        } else {
+            transfers.approved_vaults.retain(|_, transfer| {
+                transfer.scope.origin != pending.origin
+                    || transfer.scope.account_id != pending.account_id
+                    || transfer.tag != pending.account_tag
+            });
+            transfers.pending.retain(|_, transfer| {
+                let scope = &transfer.pending.offer().request.scope;
+                scope.origin != pending.origin
+                    || scope.account_id != pending.account_id
+                    || transfer.account_tag != pending.account_tag
+            });
+        }
+        state.completed.insert(
+            pending.request_id.clone(),
+            CompletedPairing {
+                origin: pending.origin.clone(),
+                account_id: pending.account_id.clone(),
+                expires: now + Duration::from_millis(PAIRING_LIFETIME_MS),
+            },
+        );
         Response::ok(id, serde_json::json!({"paired": true, "receipt": receipt}))
     }
 
@@ -720,8 +961,8 @@ impl<P: Platform> Service<P> {
         {
             return bad(id, "too many transfer requests");
         }
-        let pairing = match self.platform.load_web_pairing(&slot) {
-            Ok(Some(key)) => key,
+        let pairing = match self.load_current_pairing(&scope.origin, &scope.account_id, &slot) {
+            Ok(Some((key, _))) => key,
             Ok(None) => {
                 return Response::err(
                     id,
@@ -814,8 +1055,12 @@ impl<P: Platform> Service<P> {
         ) else {
             return bad(id, "invalid pairing scope");
         };
-        let pairing = match self.platform.load_web_pairing(&slot) {
-            Ok(Some(key)) => key,
+        let (pairing, pairing_number) = match self.load_current_pairing(
+            &request.scope.origin,
+            &request.scope.account_id,
+            &slot,
+        ) {
+            Ok(Some(found)) => found,
             Ok(None) => return Response::err(id, ErrorCode::NotFound, "WebUI の登録がありません"),
             Err(e) => return platform_err(id, e),
         };
@@ -882,6 +1127,9 @@ impl<P: Platform> Service<P> {
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
         if matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+            let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
+                return bad(id, "invalid pairing scope");
+            };
             transfers.approved_vaults.insert(
                 reply.request_id.clone(),
                 ApprovedDeposit {
@@ -890,6 +1138,8 @@ impl<P: Platform> Service<P> {
                     generation: transfer.generation,
                     lock_epoch: transfer.lock_epoch,
                     expires_at_ms: expiry,
+                    pairing_id,
+                    pairing_number,
                     plaintext,
                 },
             );
@@ -958,16 +1208,39 @@ impl<P: Platform> Service<P> {
             &transfer.scope,
             &transfer.tag,
             transfer.generation,
+            &transfer.pairing_id,
+            transfer.pairing_number,
             &transfer.plaintext,
         )
     }
 
+    /// 鍵が無くなった `:w:` の記録を消す（解錠したときと、解錠中の削除のあと。ADR 0020 の「記録を消す時」）。
+    ///
+    /// ロック中の削除ではアンロック鍵が無く記録を書き換えられないので、次の解錠で消す。消すものがあるときだけ
+    /// 書く。失敗しても、解錠も削除も失敗にしない（記録が残っても、鍵が無ければ拡張へは渡らない）。
+    pub(super) fn prune_web_key_records(&self) {
+        let mut core = self.core();
+        let now = self.now();
+        let Ok(generation) = core.generation(now) else {
+            return;
+        };
+        let Ok(Some(current)) = self.platform.load_key_records() else {
+            return;
+        };
+        if let Ok(Some(pruned)) = core.records_without_orphans(now, generation, &current) {
+            let _ = self.platform.save_key_records(&pruned);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn store_approved_vault_deposit(
         &self,
         id: Option<u64>,
         scope: &Scope,
         account_tag: &str,
         session_generation: u64,
+        pairing_id: &str,
+        pairing_number: u64,
         plaintext: &[u8],
     ) -> Response {
         let TransferSubject::VaultKey {
@@ -991,9 +1264,43 @@ impl<P: Platform> Service<P> {
             *generation as i64,
             *key_epoch as i64,
         );
+        let record = KeyRecord {
+            origin: scope.origin.clone(),
+            account_id: scope.account_id.clone(),
+            account_tag: account_tag.to_owned(),
+            vault_id: vault_id.clone(),
+            generation: *generation,
+            key_epoch: *key_epoch,
+            route: RecordRoute::WebDeposit,
+            pairing_id: pairing_id.to_owned(),
+            pairing_number,
+            mac: String::new(),
+        };
+        // 記録のファイルを読む → 記録を足して保存 → 鍵を保存、を同じロックの中で続ける
+        // （2 つの預託が同時に来ても、片方の記録が消えないように）。保存の順は、記録が先、鍵があと
+        let mut core = self.core();
+        let current = match self.platform.load_key_records() {
+            Ok(current) => current,
+            Err(e) => return platform_err(id, e),
+        };
+        let now = self.now();
+        let sealed = match core.records_with(
+            now,
+            session_generation,
+            &key_id,
+            record,
+            &key,
+            current.as_ref(),
+        ) {
+            Ok(sealed) => sealed,
+            Err(e) => return engine_err(id, &e),
+        };
+        if let Err(e) = self.platform.save_key_records(&sealed) {
+            return platform_err(id, e);
+        }
         let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|e| e.message);
-        match self.core().store_key(
-            self.now(),
+        match core.store_key(
+            now,
             session_generation,
             &key_id,
             vault_id,

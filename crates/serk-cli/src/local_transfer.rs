@@ -94,6 +94,11 @@ pub(crate) fn pair_web_automatic(
         }
         session::pause(Duration::from_secs(1));
     }
+    if replace {
+        eprintln!(
+            "登録をやり直しました。拡張機能で使い続けるには、対象の Vault の鍵を WebUI から預け直し、Vault 作成用の受取先を登録し直してください。"
+        );
+    }
     Ok(if json {
         r#"{"paired":true}"#
     } else {
@@ -122,6 +127,11 @@ fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     pairing.verify_receipt(&origin, id, &receipt)?;
     println!("WebUI に次の登録確認コードを入力してください。");
     println!("{receipt}");
+    if replace {
+        eprintln!(
+            "登録をやり直しました。拡張機能で使い続けるには、対象の Vault の鍵を WebUI から預け直し、Vault 作成用の受取先を登録し直してください。"
+        );
+    }
     Ok(())
 }
 
