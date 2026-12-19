@@ -901,6 +901,7 @@ fn owned_rows(table: &str) -> Option<&'static str> {
         | "vaults"
         | "account_encryption_keys"
         | "creator_registries"
+        | "creator_signer_meta"
         | "items"
         | "tombstones"
         | "master_kdf_staged_vaults"
@@ -943,6 +944,8 @@ async fn seed_every_table(pool: &SqlitePool, email: &str, base: i64) {
     let statements = [
         "INSERT INTO creator_registries (user_id, account_key_id, version, registry_json)
          VALUES (?1, 'a', 1, '{}')",
+        "INSERT INTO creator_signer_meta (user_id, signer_id, device_name, registered_at, revoked_at)
+         VALUES (?1, '0123456789abcdef0123456789abcdef', 'test', 0, NULL)",
         "INSERT INTO account_encryption_keys
             (user_id, account_key_id, key_id, generation, public_key, wrapped_private_key, public_key_mac)
          VALUES (?1, 'a', '0123456789abcdef0123456789abcdef', 1, 'p', 'w', 'm')",

@@ -222,6 +222,8 @@ pub enum AccountCommand {
         #[arg(long)]
         force: bool,
     },
+    /// 登録済みの署名鍵を、端末の名前・日時・Vault の数と一緒に一覧する
+    ListVaultCreators(JsonArgs),
     /// Account Key を作り直す
     RotateKey {
         /// 途中の作り直しを取りやめる
@@ -711,6 +713,9 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
             "account revoke-creator-key".to_owned()
         }
+        Command::Account(AccountCommand::ListVaultCreators(_)) => {
+            "account list-vault-creators".to_owned()
+        }
         Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
@@ -753,6 +758,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id, force }) => {
             account::revoke_creator(&ctx, &signer_id, force)?
+        }
+        Command::Account(AccountCommand::ListVaultCreators(a)) => {
+            account::list_creator_keys(&ctx, a.json)?
         }
         Command::Account(AccountCommand::RotateKey { abort }) => account::rotate_key(&ctx, abort)?,
         Command::Login {

@@ -273,6 +273,66 @@ fn unknown_signer_lists_the_registered_keys() {
     p.assert_not_revoked();
 }
 
+/// 一覧のコマンドは、登録した端末の名前・日時と、その鍵で作った Vault の数を返す（#281）。
+#[test]
+fn list_vault_creators_shows_device_time_and_vault_count() {
+    let Some(p) = Public::new() else { return };
+    let rows = account::creator_signer_rows(&p.ctx(&[])).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].signer_id, p.creator.signer_id());
+    // テストのログインは端末の名前を「test」で登録している。
+    assert_eq!(rows[0].device_name, "test");
+    assert!(rows[0].registered_at.is_some());
+    assert!(!rows[0].revoked);
+    assert!(rows[0].revoked_at.is_none());
+    assert_eq!(rows[0].vault_count, 1);
+
+    // 失効すると状態と失効日時が変わる。
+    p.revoke(&[PASSWORD], false).unwrap_err();
+    items::vault_rotate_key(&p.ctx(&[PASSWORD]), "public", false).unwrap();
+    p.revoke(&[PASSWORD], false).unwrap();
+    let rows = account::creator_signer_rows(&p.ctx(&[])).unwrap();
+    assert!(rows[0].revoked);
+    assert!(rows[0].revoked_at.is_some());
+}
+
+/// 確認値があるのにサーバの一覧が消えている（最も極端な巻き戻し）ときは、照合を飛ばさずに止まる
+/// （#281 のレビュー R1）。
+#[test]
+fn list_vault_creators_stops_when_the_registry_is_gone() {
+    let Some(p) = Public::new() else { return };
+    p.f.server.db().exec("DELETE FROM creator_registries");
+    let err = account::creator_signer_rows(&p.ctx(&[]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("署名鍵一覧がサーバにありません"), "{err}");
+}
+
+/// 端末の名前はサーバの応答なので、制御文字（タブを含む）を落として 1 行に収める（レビュー R7）。
+#[test]
+fn signer_line_drops_control_characters_in_the_device_name() {
+    let signer = crate::api::CreatorSignerInfo {
+        signer_id: "a".repeat(32),
+        service_id: "b".repeat(32),
+        public_key: "c".repeat(43),
+        revoked: false,
+        device_name: "evil\tname\u{1b}[2J".to_owned(),
+        registered_at: None,
+        revoked_at: None,
+        vault_count: 0,
+    };
+    assert_eq!(
+        account::signer_line(&signer),
+        format!("{}\tevilname[2J\t不明\t有効\tVault 0 件", "a".repeat(32))
+    );
+    // 制御文字だけの名前は「不明」。
+    let blank = crate::api::CreatorSignerInfo {
+        device_name: " \t\u{7}".to_owned(),
+        ..signer
+    };
+    assert!(account::signer_line(&blank).contains("\t不明\t"));
+}
+
 /// 案内のとおりにローテーションすると対称ラップに移り、失効のあとも中身を読める。
 #[test]
 fn rotated_vault_stays_readable_after_revocation() {
