@@ -27,7 +27,7 @@
 //! | セキュアメモ | 種類 `secret_bundle`。本文はメモ |
 //! | SSH 鍵 | 種類 `ssh_key`。`private_key`（ssh_key、OpenSSH の形式）・`public_key`・`fingerprint`・`key_type`（text） |
 //! | データベース・サーバー | 種類 `secret_bundle` |
-//! | クレジットカード | 取り込まない（1Password のクレジットカードの取り込みは未対応。serk のカードの種類は WebUI と Bitwarden の取り込みで作れる） |
+//! | クレジットカード | 種類 `card`。`cardholder`・`brand`・`exp_month`・`exp_year`（text）・`number`・`security_code`（hidden）。有効期限（`monthYear`）は年と月に分ける |
 //! | ほかの種類（個人情報など） | 取り込まない（serk に種類が無い） |
 //! | セクション | セクション（名前は参照に使える形にする） |
 //! | フィールド | 秘密（concealed）は hidden、ワンタイムパスワードは totp、SSH 鍵は ssh_key、ほかは text |
@@ -97,6 +97,7 @@ fn lenient_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error>
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Category {
     Login,
+    CreditCard,
     Password,
     ApiCredential,
     SecureNote,
@@ -111,6 +112,7 @@ enum Category {
 /// `op` での名前、1PUX の categoryUuid、種類。
 const CATEGORIES: &[(&str, &str, Category)] = &[
     ("LOGIN", "001", Category::Login),
+    ("CREDIT_CARD", "002", Category::CreditCard),
     ("SECURE_NOTE", "003", Category::SecureNote),
     ("PASSWORD", "005", Category::Password),
     ("DATABASE", "102", Category::Database),
@@ -121,7 +123,6 @@ const CATEGORIES: &[(&str, &str, Category)] = &[
 
 /// serk に種類が無いもの（`op` での名前、1PUX の categoryUuid、1Password の画面での呼び方）。
 const UNSUPPORTED: &[(&str, &str, &str)] = &[
-    ("CREDIT_CARD", "002", "クレジットカード"),
     ("IDENTITY", "004", "個人情報"),
     ("DOCUMENT", "006", "ドキュメント"),
     ("SOFTWARE_LICENSE", "100", "ソフトウェアライセンス"),
@@ -161,6 +162,7 @@ impl Category {
     fn kind(self) -> Option<&'static str> {
         Some(match self {
             Self::Login => KIND_LOGIN,
+            Self::CreditCard => "card",
             Self::ApiCredential => "api_credential",
             Self::SshKey => "ssh_key",
             Self::Password | Self::SecureNote | Self::Database | Self::Server => "secret_bundle",
@@ -181,6 +183,14 @@ impl Category {
     fn reserved(self) -> &'static [&'static str] {
         match self {
             Self::Login => &["username", "password", "url"],
+            Self::CreditCard => &[
+                "cardholder",
+                "brand",
+                "number",
+                "exp_month",
+                "exp_year",
+                "security_code",
+            ],
             Self::Password => &["password"],
             Self::SshKey => &["private_key", "public_key", "fingerprint", "key_type"],
             _ => &[],
@@ -289,13 +299,7 @@ fn plan_item(item: OpItem, folder: usize, plan: &mut Plan) {
         return;
     }
     let Some(kind) = category.kind() else {
-        // serk はカードの種類を持てる（WebUI と Bitwarden の取り込み）。1Password のカードは
-        // まだ取り込まないので、種類そのものが無いと言わない（利用者が元の保管庫を消してよいか
-        // 誤らないように）。
         let reason = match category.unsupported() {
-            Some(("CREDIT_CARD", _)) => {
-                "1Password のクレジットカードの取り込みは未対応です".to_owned()
-            }
             Some((_, label)) if category != Category::Unknown => {
                 format!("{label}は serk のアイテムの種類にありません")
             }
@@ -690,7 +694,7 @@ struct CliHead {
 }
 
 #[derive(Deserialize)]
-struct CliItem {
+struct CliItem<'a> {
     #[serde(default, deserialize_with = "opt_secret")]
     title: Option<Secret>,
     #[serde(default, deserialize_with = "opt_secret")]
@@ -699,8 +703,8 @@ struct CliItem {
     tags: Option<C<Vec<S>>>,
     #[serde(default)]
     urls: Option<C<Vec<C<CliUrl>>>>,
-    #[serde(default)]
-    fields: Option<C<Vec<C<CliField>>>>,
+    #[serde(default, borrow)]
+    fields: Option<C<Vec<C<CliField<'a>>>>>,
     #[serde(default)]
     files: Option<C<Vec<IgnoredAny>>>,
 }
@@ -712,7 +716,7 @@ struct CliUrl {
 }
 
 #[derive(Deserialize)]
-struct CliField {
+struct CliField<'a> {
     #[serde(default, deserialize_with = "opt_secret")]
     id: Option<Secret>,
     #[serde(rename = "type", default, deserialize_with = "opt_secret")]
@@ -721,8 +725,10 @@ struct CliField {
     purpose: Option<Secret>,
     #[serde(default, deserialize_with = "opt_secret")]
     label: Option<Secret>,
-    #[serde(default, deserialize_with = "lenient_secret")]
-    value: Option<Secret>,
+    // 値は MONTH_YEAR のときだけ整数で来ることがあるので、生の JSON のまま受け取り、
+    // 種類を見てから読む（cli_value）。
+    #[serde(default, borrow)]
+    value: Option<&'a RawValue>,
     #[serde(default, deserialize_with = "opt_secret")]
     reference: Option<Secret>,
     #[serde(default)]
@@ -757,7 +763,7 @@ fn non_empty(v: Option<Secret>) -> Option<Secret> {
 ///
 /// `default_match` は、URL ごとの照合方式を持たない `op` の URL を、ドメインで照合するか
 /// （利用者が 1Password の既定の照合方式を変えていないと確かめたときだけ）。
-fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
+fn from_cli<'a>(item: CliItem<'a>, default_match: DefaultMatch) -> OpItem {
     let category = item
         .category
         .as_deref()
@@ -788,9 +794,28 @@ fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
     for C(f) in item.fields.map(|C(f)| f).unwrap_or_default() {
         let kind = f.kind.as_deref().map_or("", |k| k.as_str());
         let purpose = f.purpose.as_deref().map_or("", |p| p.as_str());
+        let id = f.id.as_deref().map_or("", |i| i.as_str());
         let label = f.label.clone().or_else(|| f.id.clone()).unwrap_or_default();
+        let value = cli_value(f.value, kind);
         if purpose == "NOTES" {
-            out.notes = non_empty(f.value);
+            out.notes = non_empty(value);
+            continue;
+        }
+        let card = (category == Category::CreditCard)
+            .then(|| card_slot_op(id, kind))
+            .flatten();
+        // カードの有効期限は、月と年の欄に分ける。
+        if card == Some(CardSlot::Expiry) {
+            if let Some(v) = value {
+                let section = f.section.and_then(|C(s)| non_empty(s.label));
+                push_month_year(
+                    &mut out,
+                    &v,
+                    &label,
+                    f.reference.into_iter().collect(),
+                    section,
+                );
+            }
             continue;
         }
         // SSH 鍵は OpenSSH の形式を選ぶ（`value` は PKCS #8 のことがある）。
@@ -815,10 +840,10 @@ fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
             Some(r) => vec![r],
             None => Vec::new(),
         };
-        let Some(value) = openssh.or_else(|| non_empty(f.value)) else {
+        let Some(value) = openssh.or_else(|| non_empty(value)) else {
             continue;
         };
-        let field_type = match kind {
+        let mut field_type = match kind {
             "CONCEALED" | "CREDIT_CARD_NUMBER" => FieldType::Hidden,
             "OTP" => FieldType::Totp,
             "SSHKEY" => FieldType::SshKey,
@@ -833,11 +858,15 @@ fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
             _ if value.contains('\n') => FieldType::Multiline,
             _ => FieldType::Text,
         };
+        // カードの番号とセキュリティコードは、値の型が text でも hidden にする。
+        if card.is_some_and(CardSlot::secret) {
+            field_type = FieldType::Hidden;
+        }
         let section = f.section.and_then(|C(s)| non_empty(s.label));
-        let id = f.id.as_deref().map_or("", |i| i.as_str());
         let fixed = match (purpose, category) {
             ("USERNAME", _) => Some("username"),
             ("PASSWORD", _) => Some("password"),
+            (_, Category::CreditCard) => card.map(CardSlot::name),
             (_, Category::SshKey) if section.is_none() => {
                 ["private_key", "public_key", "fingerprint", "key_type"]
                     .into_iter()
@@ -856,6 +885,156 @@ fn from_cli(item: CliItem, default_match: DefaultMatch) -> OpItem {
         });
     }
     out
+}
+
+/// `op` のフィールドの値を読む。文字列はゼロ化する型へ展開する。`MONTH_YEAR` は整数でも来るので、
+/// そのときだけ整数も読む（ほかの種類の整数の値は、今までどおり読まない）。
+fn cli_value(raw: Option<&RawValue>, kind: &str) -> Option<Secret> {
+    let raw = raw?;
+    if raw.get().starts_with('"') {
+        return serk_core::json::secret_zeroizing_string(raw).ok();
+    }
+    if kind == "MONTH_YEAR"
+        && !raw.get().is_empty()
+        && raw.get().bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(Zeroizing::new(raw.get().to_owned()));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// カード
+
+/// カードの既定の欄（1Password の欄を、serk のカードの欄に対応させる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardSlot {
+    Cardholder,
+    Brand,
+    Number,
+    /// 有効期限。月と年の 2 つの欄にする。
+    Expiry,
+    SecurityCode,
+}
+
+impl CardSlot {
+    /// serk の欄の名前（有効期限は月と年に分けるので、ここでは使わない）。
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cardholder => "cardholder",
+            Self::Brand => "brand",
+            Self::Number => "number",
+            Self::Expiry => "expiry",
+            Self::SecurityCode => "security_code",
+        }
+    }
+
+    /// 値の型に関わらず hidden にする欄（カード番号とセキュリティコード）。
+    fn secret(self) -> bool {
+        matches!(self, Self::Number | Self::SecurityCode)
+    }
+}
+
+/// `op` のカードの欄を、serk のカードの欄に割り当てる。id を先に見て、id が無いときだけ型で見る。
+fn card_slot_op(id: &str, kind: &str) -> Option<CardSlot> {
+    match id {
+        "cardholder" | "ccname" => Some(CardSlot::Cardholder),
+        "type" => Some(CardSlot::Brand),
+        "ccnum" => Some(CardSlot::Number),
+        "cvv" => Some(CardSlot::SecurityCode),
+        "expiry" => Some(CardSlot::Expiry),
+        "" => match kind {
+            "CREDIT_CARD_NUMBER" => Some(CardSlot::Number),
+            "CREDIT_CARD_TYPE" => Some(CardSlot::Brand),
+            "MONTH_YEAR" => Some(CardSlot::Expiry),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 1PUX のカードの欄を、serk のカードの欄に割り当てる。id を先に見て、id が無いときだけ値の形で見る。
+fn card_slot_pux(id: &str, v: &PuxValue) -> Option<CardSlot> {
+    match id {
+        "cardholder" | "ccname" => Some(CardSlot::Cardholder),
+        "type" => Some(CardSlot::Brand),
+        "ccnum" => Some(CardSlot::Number),
+        "cvv" => Some(CardSlot::SecurityCode),
+        "expiry" => Some(CardSlot::Expiry),
+        "" if v.credit_card_number.is_some() => Some(CardSlot::Number),
+        "" if v.credit_card_type.is_some() => Some(CardSlot::Brand),
+        "" if v.month_year.is_some() => Some(CardSlot::Expiry),
+        _ => None,
+    }
+}
+
+/// 1Password の有効期限（`monthYear`）を年と月に分ける。`202904`・`2029/04`・`04/2029` を読む。
+///
+/// 月が 1〜12 でないときは分けない（値を変えない）。
+fn parse_month_year(value: &str) -> Option<(i64, u32)> {
+    let value = value.trim();
+    if let Some((a, b)) = value.split_once('/') {
+        let (a, b): (i64, i64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+        // 4 桁のほうを年にする（`YYYY/MM` と `MM/YYYY` の両方）。
+        return if a >= 1000 {
+            split_month_year(a * 100 + b)
+        } else if b >= 1000 {
+            split_month_year(b * 100 + a)
+        } else {
+            None
+        };
+    }
+    split_month_year(value.parse().ok()?)
+}
+
+/// `YYYYMM` を (年, 月) に分ける。月が 1〜12 でなければ `None`。
+fn split_month_year(ym: i64) -> Option<(i64, u32)> {
+    let (year, month) = (ym / 100, ym % 100);
+    (year > 0 && (1..=12).contains(&month)).then_some((year, month as u32))
+}
+
+/// 有効期限を月と年の欄に分けて足す（`from_cli` と `from_pux` で使う）。
+///
+/// 分けられない値は、値を変えずに元の欄の名前で 1 つの欄にして、注意を出す。参照は、
+/// 分けたときは両方の欄に付ける（1 つの元の欄が 2 つになるので、対応表では曖昧として外れる）。
+fn push_month_year(
+    out: &mut OpItem,
+    value: &str,
+    label: &str,
+    references: Vec<Secret>,
+    section: Option<Secret>,
+) {
+    if value.is_empty() {
+        return;
+    }
+    let Some((year, month)) = parse_month_year(value) else {
+        out.warnings
+            .push("有効期限を年と月に分けられないので、1 つの欄として取り込みました".to_owned());
+        out.fields.push(OpField {
+            section,
+            label: Zeroizing::new(label.to_owned()),
+            fixed: None,
+            value: Zeroizing::new(value.to_owned()),
+            field_type: FieldType::Text,
+            references,
+            ref_dropped: None,
+        });
+        return;
+    };
+    for (name, value) in [
+        ("exp_month", format!("{month:02}")),
+        ("exp_year", format!("{year:04}")),
+    ] {
+        out.fields.push(OpField {
+            section: None,
+            label: Zeroizing::new(name.to_owned()),
+            fixed: Some(name),
+            value: Zeroizing::new(value),
+            field_type: FieldType::Text,
+            references: references.to_vec(),
+            ref_dropped: None,
+        });
+    }
 }
 
 /// OpenSSH の形式を指す参照にする（`?ssh-format=openssh`）。
@@ -1362,11 +1541,15 @@ fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
     for C(section) in details.sections.map(|C(s)| s).unwrap_or_default() {
         let section_title = non_empty(section.title);
         for C(f) in section.fields.map(|C(f)| f).unwrap_or_default() {
+            let id = f.id.as_deref().map_or("", |i| i.as_str());
             let label = non_empty(f.title)
                 .or_else(|| f.id.clone())
                 .unwrap_or_default();
             let Some(C(v)) = f.value else { continue };
             let field_ref = reference(section_title.as_deref().map(|s| s.as_str()), &label);
+            let card = (category == Category::CreditCard)
+                .then(|| card_slot_pux(id, &v))
+                .flatten();
             let push = |out: &mut OpItem,
                         value: Secret,
                         field_type: FieldType,
@@ -1440,6 +1623,43 @@ fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
                 }
                 continue;
             }
+            // カードの有効期限は、月と年の欄に分ける。
+            if card == Some(CardSlot::Expiry) {
+                if let Some(ym) = v.month_year {
+                    match split_month_year(ym) {
+                        Some((year, month)) => {
+                            push(
+                                &mut out,
+                                Zeroizing::new(format!("{month:02}")),
+                                FieldType::Text,
+                                Some("exp_month"),
+                                field_ref.clone(),
+                            );
+                            push(
+                                &mut out,
+                                Zeroizing::new(format!("{year:04}")),
+                                FieldType::Text,
+                                Some("exp_year"),
+                                field_ref,
+                            );
+                        }
+                        None => {
+                            push(
+                                &mut out,
+                                Zeroizing::new(ym.to_string()),
+                                FieldType::Text,
+                                None,
+                                field_ref,
+                            );
+                            out.warnings.push(
+                                "有効期限を年と月に分けられないので、1 つの欄として取り込みました"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
             let plain = |v: Option<Secret>| {
                 v.map(|v| {
                     let t = if v.contains('\n') {
@@ -1478,7 +1698,21 @@ fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
                     })
                 });
             match found {
-                Some((value, field_type)) => push(&mut out, value, field_type, None, field_ref),
+                Some((value, field_type)) => {
+                    // カードの番号とセキュリティコードは、値の型が text でも hidden にする。
+                    let field_type = if card.is_some_and(CardSlot::secret) {
+                        FieldType::Hidden
+                    } else {
+                        field_type
+                    };
+                    push(
+                        &mut out,
+                        value,
+                        field_type,
+                        card.map(CardSlot::name),
+                        field_ref,
+                    )
+                }
                 None if v.file.is_some() => {
                     out.warnings
                         .push("添付ファイルは取り込んでいません".to_owned());
@@ -2080,7 +2314,6 @@ pub(crate) mod fake {
         put(
             "item list --vault vp1 --format json",
             r#"[{"id":"i-login","title":"Example Site","category":"LOGIN","vault":{"id":"vp1","name":"Private"}},
-                {"id":"i-card","title":"My Card","category":"CREDIT_CARD"},
                 {"id":"i-ssh","title":"deploy key","category":"SSH_KEY"},
                 {"id":"i-broken","title":"Broken","category":"PASSWORD"}]"#,
         );
@@ -2088,7 +2321,8 @@ pub(crate) mod fake {
             "item list --vault vw1 --format json",
             r#"[{"id":"i-api","title":"Example API","category":"API_CREDENTIAL"},
                 {"id":"i-db","title":"Main DB","category":"DATABASE"},
-                {"id":"i-note","title":"Example Site","category":"SECURE_NOTE"}]"#,
+                {"id":"i-note","title":"Example Site","category":"SECURE_NOTE"},
+                {"id":"i-card","title":"My Card","category":"CREDIT_CARD"}]"#,
         );
         put(
             "item get i-login --vault vp1 --format json",
@@ -2139,6 +2373,19 @@ pub(crate) mod fake {
             r#"{"id":"i-note","title":"Example Site","category":"SECURE_NOTE","fields":[
                   {"id":"notesPlain","type":"STRING","purpose":"NOTES","label":"notesPlain","value":"work note"}]}"#,
         );
+        put(
+            "item get i-card --vault vw1 --format json",
+            r#"{"id":"i-card","title":"My Card","category":"CREDIT_CARD","tags":["bank"],
+                "fields":[
+                  {"id":"cardholder","type":"STRING","label":"cardholder name","value":"Alice Example","reference":"op://Work/My Card/cardholder name"},
+                  {"id":"type","type":"MENU","label":"type","value":"visa","reference":"op://Work/My Card/type"},
+                  {"id":"ccnum","type":"CREDIT_CARD_NUMBER","label":"number","value":"4111111111111111","reference":"op://Work/My Card/number"},
+                  {"id":"cvv","type":"CONCEALED","label":"verification number","value":"123","reference":"op://Work/My Card/verification number"},
+                  {"id":"expiry","type":"MONTH_YEAR","label":"expiry date","value":202904,"reference":"op://Work/My Card/expiry date"},
+                  {"id":"validFrom","type":"MONTH_YEAR","label":"valid from","value":202001,"reference":"op://Work/My Card/valid from"},
+                  {"id":"pin","type":"CONCEALED","label":"PIN","value":"9999"}
+                ]}"#,
+        );
         op.outputs.insert(
             "item get i-broken --vault vp1 --format json".to_owned(),
             Err(1),
@@ -2170,7 +2417,13 @@ pub(crate) mod fake {
               "urls":[{"label":"","url":"https://example.com/login","mode":"default"},{"label":"","url":"https://b.example.com/only","mode":"exact"}],
               "tags":["web"]}},
            {"uuid":"a2","state":"archived","categoryUuid":"005","details":{"password":"dummy-old"},"overview":{"title":"Old"}},
-           {"uuid":"a3","state":"active","categoryUuid":"002","details":{"sections":[{"fields":[{"title":"number","value":{"creditCardNumber":"4111111111111111"}}]}]},"overview":{"title":"My Card"}},
+           {"uuid":"a3","state":"active","categoryUuid":"002","details":{"sections":[{"fields":[
+               {"title":"cardholder name","id":"cardholder","value":{"string":"Alice Example"}},
+               {"title":"type","id":"type","value":{"creditCardType":"discover"}},
+               {"title":"number","id":"ccnum","value":{"creditCardNumber":"4111111111111111"}},
+               {"title":"verification number","id":"cvv","value":{"concealed":"1312"}},
+               {"title":"expiry date","id":"expiry","value":{"monthYear":209912}},
+               {"title":"valid from","id":"validFrom","value":{"monthYear":200101}}]}]},"overview":{"title":"My Card"}},
            {"uuid":"a4","state":"active","categoryUuid":"114","details":{"sections":[{"title":"","fields":[
                {"title":"private key","id":"private_key","value":{"sshKey":{"privateKey":"-----BEGIN PRIVATE KEY-----\ndummy\n-----END PRIVATE KEY-----\n",
                  "metadata":{"privateKey":"-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----\n","publicKey":"ssh-ed25519 AAAA dummy","fingerprint":"SHA256:dummy","keyType":"ed25519"}}}}]}]},
@@ -2351,16 +2604,16 @@ mod tests {
         let (value, summary) = list(&Source::Op(&op)).unwrap();
         assert_eq!(summary.len(), 2);
         assert_eq!(summary[0].name, "Private");
-        assert_eq!(summary[0].items, 4);
+        assert_eq!(summary[0].items, 3);
         assert_eq!(summary[0].importable, 3);
-        assert_eq!(
-            summary[0].unsupported,
-            [("CREDIT_CARD", "クレジットカード", 1)]
-        );
+        assert!(summary[0].unsupported.is_empty());
         assert_eq!(summary[0].archived, None);
+        // カードも取り込める種類になった。
+        assert_eq!(summary[1].items, 4);
+        assert_eq!(summary[1].importable, 4);
+        assert!(summary[1].unsupported.is_empty());
         assert_eq!(value["source"], "op");
         assert_eq!(value["vaults"][1]["name"], "Work");
-        assert_eq!(value["vaults"][0]["unsupported"][0]["count"], 1);
         // 一覧では、アイテムの中身を読まない。
         assert!(op.calls.borrow().iter().all(|c| !c.starts_with("item get")));
         let text = value.to_string();
@@ -2381,8 +2634,8 @@ mod tests {
         for v in &mut vaults {
             op_fill(&op, v, false, DefaultMatch::Other);
         }
-        // クレジットカードは中身を読まない。
-        assert!(!op.calls.borrow().iter().any(|c| c.contains("i-card")));
+        // クレジットカードも中身を読む。
+        assert!(op.calls.borrow().iter().any(|c| c.contains("i-card")));
         let mut plan2 = plan_of(vaults);
         plan.items.append(&mut plan2.items);
         plan.skipped.append(&mut plan2.skipped);
@@ -2401,7 +2654,8 @@ mod tests {
                 "deploy-key",
                 "Example-API",
                 "Main-DB",
-                "Example-Site-2"
+                "Example-Site-2",
+                "My-Card"
             ]
         );
 
@@ -2460,24 +2714,41 @@ mod tests {
         assert_eq!(plan.items[3].payload.kind, "secret_bundle");
         assert_eq!(plan.items[4].payload.notes, "work note");
 
+        // カードは、serk のカードの欄に取り込む。番号とセキュリティコードは hidden。
+        let card_plan = &plan.items[5];
+        let card = &card_plan.payload;
+        assert_eq!(card.kind, "card");
+        assert_eq!(card.tags, ["bank"]);
+        assert_eq!(get(card, "cardholder").value, "Alice Example");
+        assert_eq!(get(card, "brand").value, "visa");
+        assert_eq!(get(card, "number").value, "4111111111111111");
+        assert_eq!(get(card, "number").field_type, FieldType::Hidden);
+        assert_eq!(get(card, "security_code").field_type, FieldType::Hidden);
+        assert_eq!(get(card, "exp_month").value, "04");
+        assert_eq!(get(card, "exp_year").value, "2029");
+        // 有効期限でない monthYear（valid from）は、今までどおり 1 つの text の欄にする。
+        assert_eq!(get(card, "valid-from").value, "202001");
+        assert_eq!(get(card, "PIN").field_type, FieldType::Hidden);
+        // 1 つの元の欄を 2 つに分けた参照は、両方の欄に付ける（対応表では曖昧として外れる）。
+        let card_refs: Vec<(&str, &str)> = card_plan
+            .refs
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        for field in ["exp_month", "exp_year"] {
+            assert!(
+                card_refs.contains(&("op://Work/My Card/expiry date", field)),
+                "{card_refs:?}"
+            );
+        }
+        assert!(card_refs.contains(&("op://Work/My Card/number", "number")));
+
         let skipped: Vec<(&str, &str)> = plan
             .skipped
             .iter()
             .map(|n| (n.name.as_str(), n.reason.as_str()))
             .collect();
-        // カードは serk に種類があるので、「種類にありません」ではなく「未対応」と出す。
-        assert!(
-            skipped.iter().any(|(n, r)| *n == "My Card"
-                && r.contains("クレジットカード")
-                && r.contains("未対応")),
-            "{skipped:?}"
-        );
-        assert!(
-            !skipped
-                .iter()
-                .any(|(_, r)| r.contains("クレジットカード") && r.contains("種類にありません")),
-            "{skipped:?}"
-        );
+        assert!(!skipped.iter().any(|(n, _)| *n == "My Card"), "{skipped:?}");
         assert!(
             skipped
                 .iter()
@@ -2592,12 +2863,9 @@ mod tests {
         assert_eq!(summary[0].name, "Personal");
         assert_eq!(summary[0].id, "pv1");
         assert_eq!(summary[0].items, 5);
-        assert_eq!(summary[0].importable, 3);
+        assert_eq!(summary[0].importable, 4);
         assert_eq!(summary[0].archived, Some(1));
-        assert_eq!(
-            summary[0].unsupported,
-            [("CREDIT_CARD", "クレジットカード", 1)]
-        );
+        assert!(summary[0].unsupported.is_empty());
         assert_eq!(summary[1].name, "Shared");
 
         let mut plan = plan_of(vaults);
@@ -2607,7 +2875,16 @@ mod tests {
             .iter()
             .map(|i| i.payload.title.as_str())
             .collect();
-        assert_eq!(titles, ["Example-Site", "deploy-key", "Wi-Fi-pass", "Note"]);
+        assert_eq!(
+            titles,
+            [
+                "Example-Site",
+                "My-Card",
+                "deploy-key",
+                "Wi-Fi-pass",
+                "Note"
+            ]
+        );
         let login = &plan.items[0].payload;
         assert_eq!(get(login, "username").value, "alice@example.com");
         assert_eq!(get(login, "password").field_type, FieldType::Hidden);
@@ -2639,7 +2916,20 @@ mod tests {
             "{refs:?}"
         );
 
-        let ssh = &plan.items[1].payload;
+        // カードは、serk のカードの欄に取り込む。番号とセキュリティコードは hidden。
+        let card = &plan.items[1].payload;
+        assert_eq!(card.kind, "card");
+        assert_eq!(get(card, "cardholder").value, "Alice Example");
+        assert_eq!(get(card, "brand").value, "discover");
+        assert_eq!(get(card, "number").value, "4111111111111111");
+        assert_eq!(get(card, "number").field_type, FieldType::Hidden);
+        assert_eq!(get(card, "security_code").field_type, FieldType::Hidden);
+        assert_eq!(get(card, "exp_month").value, "12");
+        assert_eq!(get(card, "exp_year").value, "2099");
+        // 有効期限でない monthYear（valid from）は、今までどおり 1 つの text の欄にする。
+        assert_eq!(get(card, "valid-from").value, "2001-01");
+
+        let ssh = &plan.items[2].payload;
         assert!(
             get(ssh, "private_key")
                 .value
@@ -2647,31 +2937,18 @@ mod tests {
         );
         assert_eq!(get(ssh, "public_key").value, "ssh-ed25519 AAAA dummy");
         assert_eq!(
-            get(&plan.items[2].payload, "password").value,
+            get(&plan.items[3].payload, "password").value,
             "dummy-pass-5"
         );
-        assert_eq!(plan.items[3].payload.notes, "shared note");
+        assert_eq!(plan.items[4].payload.notes, "shared note");
         assert_eq!(
-            plan.folders[plan.items[3].folder.unwrap()].as_str(),
+            plan.folders[plan.items[4].folder.unwrap()].as_str(),
             "Shared"
         );
 
         let skipped: Vec<&str> = plan.skipped.iter().map(|n| n.reason.as_str()).collect();
         assert!(
             skipped.iter().any(|r| r.contains("アーカイブ")),
-            "{skipped:?}"
-        );
-        // カードは serk に種類があるので、「種類にありません」ではなく「未対応」と出す。
-        assert!(
-            skipped
-                .iter()
-                .any(|r| r.contains("クレジットカード") && r.contains("未対応")),
-            "{skipped:?}"
-        );
-        assert!(
-            !skipped
-                .iter()
-                .any(|r| r.contains("クレジットカード") && r.contains("種類にありません")),
             "{skipped:?}"
         );
         let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
@@ -2689,6 +2966,78 @@ mod tests {
             !shown.contains("4111") && !shown.contains("dummy"),
             "{shown}"
         );
+    }
+
+    /// #297：カードの有効期限（`monthYear`）は、月と年の欄に分ける。分けられない値は、値を変えずに
+    /// 1 つの欄にする。番号は hidden で、値は理由や注意に出ない。
+    #[test]
+    fn card_expiry_is_split_or_kept() {
+        let cli = |json: &str| {
+            let mut plan = plan_of(Vec::new());
+            plan_item(
+                from_cli(serde_json::from_str(json).unwrap(), DefaultMatch::Other),
+                0,
+                &mut plan,
+            );
+            plan
+        };
+        let pux = |json: &str| plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+
+        // 分けられる値（`op` の整数と文字列、1PUX の monthYear）。
+        for plan in [
+            cli(
+                r#"{"title":"Card","category":"CREDIT_CARD","fields":[{"id":"expiry","type":"MONTH_YEAR","label":"expiry date","value":202904}]}"#,
+            ),
+            cli(
+                r#"{"title":"Card","category":"CREDIT_CARD","fields":[{"id":"expiry","type":"MONTH_YEAR","label":"expiry date","value":"2029/04"}]}"#,
+            ),
+            pux(
+                r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[{"categoryUuid":"002","details":{"sections":[{"fields":[{"title":"expiry date","id":"expiry","value":{"monthYear":202904}}]}]},"overview":{"title":"Card"}}]}]}]}"#,
+            ),
+        ] {
+            let p = &plan.items[0].payload;
+            assert_eq!(p.kind, "card");
+            assert_eq!(get(p, "exp_month").value, "04");
+            assert_eq!(get(p, "exp_year").value, "2029");
+            assert!(crate::store::find_field(p, "expiry-date").is_none());
+            assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        }
+
+        // 月が 13 などの値は、分けずに元の値のまま 1 つの欄にして、注意を出す（値は出さない）。
+        for plan in [
+            cli(
+                r#"{"title":"Card","category":"CREDIT_CARD","fields":[{"id":"expiry","type":"MONTH_YEAR","label":"expiry date","value":202913}]}"#,
+            ),
+            pux(
+                r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[{"categoryUuid":"002","details":{"sections":[{"fields":[{"title":"expiry date","id":"expiry","value":{"monthYear":202913}}]}]},"overview":{"title":"Card"}}]}]}]}"#,
+            ),
+        ] {
+            let p = &plan.items[0].payload;
+            assert_eq!(get(p, "expiry-date").value, "202913");
+            assert!(crate::store::find_field(p, "exp_month").is_none());
+            assert!(plan.warnings.iter().any(|w| w.reason.contains("有効期限")));
+            let shown = format!("{:?}{:?}", plan.skipped, plan.warnings);
+            assert!(!shown.contains("2029"), "{shown}");
+        }
+
+        // 有効期限が無ければ、月と年の欄は作らない。番号は hidden で、値は理由や注意に出ない。
+        let plan = cli(
+            r#"{"title":"Card","category":"CREDIT_CARD","fields":[{"id":"ccnum","type":"CREDIT_CARD_NUMBER","label":"number","value":"4111111111111111"}]}"#,
+        );
+        let p = &plan.items[0].payload;
+        assert!(crate::store::find_field(p, "exp_month").is_none());
+        assert!(crate::store::find_field(p, "exp_year").is_none());
+        assert_eq!(get(p, "number").field_type, FieldType::Hidden);
+        let shown = format!("{:?}{:?}", plan.skipped, plan.warnings);
+        assert!(!shown.contains("4111"), "{shown}");
+
+        // 有効期限の形。
+        assert_eq!(parse_month_year("202904"), Some((2029, 4)));
+        assert_eq!(parse_month_year("2029/04"), Some((2029, 4)));
+        assert_eq!(parse_month_year("04/2029"), Some((2029, 4)));
+        assert_eq!(parse_month_year("202913"), None);
+        assert_eq!(parse_month_year("abc"), None);
+        assert_eq!(parse_month_year(""), None);
     }
 
     #[test]
