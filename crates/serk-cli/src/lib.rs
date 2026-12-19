@@ -33,6 +33,7 @@ pub mod session;
 pub mod state;
 pub mod store;
 pub mod sync;
+mod transfer;
 pub mod uri;
 mod vault_creation;
 
@@ -270,6 +271,44 @@ pub enum VaultCommand {
         /// 途中で止まったローテーションを取りやめる。
         #[arg(long)]
         abort: bool,
+    },
+    /// ある Vault のアイテムを、まとめて別の Vault へコピーする。
+    ///
+    /// 元の Vault は変えない。アイテムは元と同じ ID で作るので、流し直すと移し済みのものは飛ばす
+    /// （途中で止まっても続きから）。
+    CopyItems {
+        /// コピー元の Vault の ID か名前。
+        from: String,
+        /// コピー先の Vault の ID か名前。
+        to: String,
+        /// 書き込まずに、することを表示する。
+        #[arg(long)]
+        dry_run: bool,
+        /// ゴミ箱のアイテムも移す（移行先のゴミ箱に入れる）。
+        #[arg(long)]
+        include_trash: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
+    },
+    /// ある Vault のアイテムを、まとめて別の Vault へ移す（コピーしてから元をゴミ箱へ）。
+    ///
+    /// 移行先にあることを確かめられたアイテムだけ、元のアイテムをゴミ箱へ移す
+    /// （完全削除はしない。移せなかったものは元に残る）。途中で止まっても、流し直せば続きから移す。
+    MoveItems {
+        /// 移す元の Vault の ID か名前。
+        from: String,
+        /// 移す先の Vault の ID か名前。
+        to: String,
+        /// 書き込まずに、することを表示する。
+        #[arg(long)]
+        dry_run: bool,
+        /// ゴミ箱のアイテムも移す（移行先のゴミ箱に入れる。元の Vault のゴミ箱には残る）。
+        #[arg(long)]
+        include_trash: bool,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -623,6 +662,12 @@ fn describe(cmd: &Command) -> String {
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
             format!("vault rotate-key {vault}")
         }
+        Command::Vault(VaultCommand::CopyItems { from, to, .. }) => {
+            format!("vault copy-items {from} {to}")
+        }
+        Command::Vault(VaultCommand::MoveItems { from, to, .. }) => {
+            format!("vault move-items {from} {to}")
+        }
         Command::Item(c) => match c {
             ItemCommand::Get { target, .. } => format!("item get {}", target.item),
             ItemCommand::List { .. } => "item list".to_owned(),
@@ -770,6 +815,44 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Vault(VaultCommand::RotateKey { vault, abort }) => {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }
+        Command::Vault(VaultCommand::CopyItems {
+            from,
+            to,
+            dry_run,
+            include_trash,
+            json,
+        }) => {
+            let summary = transfer::vault_transfer(
+                &ctx,
+                &from,
+                &to,
+                transfer::TransferOptions {
+                    dry_run,
+                    include_trash,
+                },
+                false,
+            )?;
+            print_transfer(summary, json)?;
+        }
+        Command::Vault(VaultCommand::MoveItems {
+            from,
+            to,
+            dry_run,
+            include_trash,
+            json,
+        }) => {
+            let summary = transfer::vault_transfer(
+                &ctx,
+                &from,
+                &to,
+                transfer::TransferOptions {
+                    dry_run,
+                    include_trash,
+                },
+                true,
+            )?;
+            print_transfer(summary, json)?;
+        }
         Command::Item(c) => item(&ctx, c)?,
         Command::Import(ImportCommand::Env {
             file,
@@ -877,6 +960,20 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Purge(a) => session::purge(&ctx, a.yes)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// 移行の結果を出し、止まった原因か移せなかった件数をエラーにする。
+fn print_transfer(summary: transfer::TransferSummary, json: bool) -> anyhow::Result<()> {
+    let failed = summary.failed.len();
+    summary.print(json);
+    if let Some(e) = summary.failure {
+        return Err(e);
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} 件を移せませんでした。流し直すと、移したものは飛ばして残りを移します"
+    );
+    Ok(())
 }
 
 fn item(ctx: &Ctx, c: ItemCommand) -> anyhow::Result<()> {
