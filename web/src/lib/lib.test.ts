@@ -94,4 +94,10 @@ describe("検索", () => {
     expect(matches(index, "hunter2")).toBe(false);
     expect(index).not.toContain("hunter2");
   });
+
+  it("種類の表示名でも見つかる（一覧を種類で絞り込める）", () => {
+    const card = { ...emptyPayload(), kind: "card", title: "T" };
+    expect(matches(searchableText(card), "カード")).toBe(true);
+    expect(matches(searchableText(card), "ログイン")).toBe(false);
+  });
 });

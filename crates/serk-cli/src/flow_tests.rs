@@ -2965,6 +2965,7 @@ fn bitwarden_import_creates_items_once() {
         [
             "Example-Site",
             "Example-Site-2",
+            "My-Card",
             "Note",
             "Strict",
             "deploy-key"
@@ -2982,6 +2983,17 @@ fn bitwarden_import_creates_items_once() {
     assert_eq!(site.field("", "password").unwrap().value, "dummy-pass-1");
     let code = items::otp_code(site, None, 59).unwrap();
     assert_eq!(code.code().len(), 6);
+    // カードも取り込み、番号とセキュリティコードは hidden で保存する。
+    let card = &first.iter().find(|(_, p)| p.title == "My-Card").unwrap().1;
+    assert_eq!(card.kind, "card");
+    assert_eq!(
+        card.field("", "number").unwrap().field_type,
+        serk_core::FieldType::Hidden
+    );
+    assert_eq!(
+        card.field("", "security_code").unwrap().field_type,
+        serk_core::FieldType::Hidden
+    );
 
     // 2 回目は何も作らない。
     crate::import::bitwarden(

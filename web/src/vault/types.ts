@@ -64,6 +64,7 @@ export const FIELD_TYPES: { value: FieldType; label: string }[] = [
 
 export const ITEM_KINDS: { value: string; label: string }[] = [
   { value: "login", label: "ログイン" },
+  { value: "card", label: "カード" },
   { value: "secret_bundle", label: "シークレット" },
   { value: "api_credential", label: "API 認証情報" },
   { value: "ssh_key", label: "SSH 鍵" },
@@ -99,9 +100,31 @@ function loginSections(): Section[] {
   ];
 }
 
+/**
+ * カードの種類の既定のフィールド。番号とセキュリティコードは hidden（詳細で伏せ字にし、
+ * ［表示］と［コピー］を出す）。有効期限は月と年を分けて持つ（取り込みの値を変えないため）。
+ */
+function cardSections(): Section[] {
+  return [
+    {
+      name: "",
+      fields: [
+        { name: "cardholder", value: "", type: "text", protected: false },
+        { name: "brand", value: "", type: "text", protected: false },
+        { name: "number", value: "", type: "hidden", protected: false },
+        { name: "exp_month", value: "", type: "text", protected: false },
+        { name: "exp_year", value: "", type: "text", protected: false },
+        { name: "security_code", value: "", type: "hidden", protected: false },
+      ],
+    },
+  ];
+}
+
 /** 種類を切り替えたときの、まだ何も入力していないフィールドの並び。 */
 export function sectionsForKind(kind: string): Section[] {
-  return kind === "login" ? loginSections() : emptyPayload().sections;
+  if (kind === "login") return loginSections();
+  if (kind === "card") return cardSections();
+  return emptyPayload().sections;
 }
 
 /** フィールドの並びが、その種類の既定のまま（名前・型・値を 1 つも変えていない）か。種類を切り替えて並びを差し替えてよいかの判定に使う。 */

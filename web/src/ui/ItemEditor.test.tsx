@@ -67,6 +67,28 @@ describe("ItemEditor の「ログイン」の種類", () => {
   });
 });
 
+describe("ItemEditor の「カード」の種類", () => {
+  it("選ぶと、名義人・ブランド・番号・有効期限・セキュリティコードのフィールドが出て、番号とコードは伏せる", () => {
+    renderEditor(vi.fn());
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "card" } });
+    const names = Array.from({ length: 6 }, (_, i) => screen.getByLabelText(`フィールド ${i + 1} の名前`));
+    expect(names.map((el) => (el as HTMLInputElement).value)).toEqual([
+      "cardholder",
+      "brand",
+      "number",
+      "exp_month",
+      "exp_year",
+      "security_code",
+    ]);
+    expect(screen.getByLabelText("フィールド 3 の種類")).toHaveValue("hidden");
+    expect(screen.getByLabelText("フィールド 6 の種類")).toHaveValue("hidden");
+    // 番号とセキュリティコードの値の欄は、入力中も伏せる。
+    expect(screen.getByLabelText("フィールド 3 の値")).toHaveAttribute("type", "password");
+    expect(screen.getByLabelText("フィールド 6 の値")).toHaveAttribute("type", "password");
+    expect(screen.getByLabelText("フィールド 1 の値")).toHaveAttribute("type", "text");
+  });
+});
+
 describe("ItemEditor の必須と任意（#94）", () => {
   it("必須の欄に「必須」を出し、任意のセクション名は枠の無い小さな欄にする", () => {
     renderEditor(vi.fn());

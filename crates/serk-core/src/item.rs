@@ -530,6 +530,40 @@ mod tests {
         );
     }
 
+    /// カードの種類は新しい欄を作らず、`kind` と hidden のフィールドで表す（暗号化しても同じ形で戻る）。
+    #[test]
+    fn card_payload_round_trips() {
+        let mut item = ItemPayload::new("card", "Example Card");
+        item.sections.push(Section {
+            name: String::new(),
+            fields: vec![
+                Field {
+                    name: "number".into(),
+                    value: "4111111111111111".into(),
+                    field_type: FieldType::Hidden,
+                    protected: false,
+                    extra: Default::default(),
+                },
+                Field {
+                    name: "security_code".into(),
+                    value: "123".into(),
+                    field_type: FieldType::Hidden,
+                    protected: false,
+                    extra: Default::default(),
+                },
+            ],
+            extra: Default::default(),
+        });
+        let env = encrypt_item(&vault_key(), "v1", "c1", 1, &item).unwrap();
+        let back = decrypt_item(&vault_key(), "v1", "c1", 1, &env).unwrap();
+        assert_eq!(back, item);
+        assert_eq!(back.kind, "card");
+        assert_eq!(
+            back.field("", "number").unwrap().field_type,
+            FieldType::Hidden
+        );
+    }
+
     #[test]
     fn json_shape_uses_type_key_and_defaults() {
         let json = r#"{"schema_version":1,"kind":"secure_note","title":"t",
