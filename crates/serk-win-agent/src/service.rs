@@ -1177,6 +1177,7 @@ impl<P: Platform> Service<P> {
         v2_vault_ids: &[String],
         proof: Option<&ApprovalProof>,
     ) -> Response {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let refuse = |core: &AgentCore| -> Option<Response> {
             let allowed = core.config().extension_vaults();
             vaults
@@ -1351,6 +1352,7 @@ impl<P: Platform> Service<P> {
                 &records,
                 registry_version,
                 &registry_digest,
+                is_current_pairing,
             ) {
                 Ok(Some(wrapped)) => {
                     item["wrapped"] = json!(wrapped.wrapped);
@@ -1361,9 +1363,9 @@ impl<P: Platform> Service<P> {
                     item["recipient_key_epoch"] = json!(wrapped.creator.recipient_key_epoch);
                     item["signing_key_id"] = json!(wrapped.creator.signing_key_id);
                     item["wrapped_key_sha256"] =
-                        json!(B64.encode(wrapped.creator.wrapped_key_sha256));
+                        json!(URL_SAFE_NO_PAD.encode(wrapped.creator.wrapped_key_sha256));
                     item["registry_version"] = json!(registry_version);
-                    item["registry_digest"] = json!(B64.encode(registry_digest));
+                    item["registry_digest"] = json!(URL_SAFE_NO_PAD.encode(registry_digest));
                 }
                 Ok(None) => item["wrapped"] = Value::Null,
                 Err(e) => return engine_err(id, &e),
@@ -1386,7 +1388,9 @@ impl<P: Platform> Service<P> {
     /// 控え（[`CreatorRegistryPin`]）から読む（ADR 0014 の 9-2）。
     ///
     /// 控えの所在は、解錠中に残っている `:c:` の鍵の記録の origin・アカウント ID・Account Key の ID で
-    /// 決まる。控えが無い・読めないときは `None`（呼び出し側は形 2 で包まず、`wrapped` を `null` にする）。
+    /// 決まる。控えが無い・読めないときと、記録の一覧の版・ダイジェストが控えと一致しないときは
+    /// `None`（呼び出し側は形 2 で包まず、`wrapped` を `null` にする。ADR 0020 の「失効と、一覧の版の
+    /// 巻き戻し」）。
     fn creator_registry(
         &self,
         core: &mut AgentCore,
@@ -1432,6 +1436,10 @@ impl<P: Platform> Service<P> {
             .ok()
             .flatten()?;
         let digest: [u8; 32] = URL_SAFE_NO_PAD.decode(&pin.digest).ok()?.try_into().ok()?;
+        // 記録の一覧の版・ダイジェストが控えと違えば、失効を反映していないかもしれない記録として渡さない
+        if creator.registry_version != pin.version || creator.registry_digest != digest {
+            return None;
+        }
         Some((pin.version, digest))
     }
 
@@ -6348,14 +6356,22 @@ mod tests {
             v = f.approved(&line, key(), CHOICE_ONCE);
         }
         assert_eq!(v["ok"], true, "{v}");
+        // 今のペアリング（記録の pairing_id・pairing_number と合わせる）
+        let scope = pair_scope(CREATOR_ORIGIN, CREATOR_ACCOUNT);
+        let pairing = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let pairing_id = pairing.service_id(CREATOR_ORIGIN, CREATOR_ACCOUNT).unwrap();
+        f.mock
+            .st()
+            .web_pairs
+            .insert(format!("{scope}-acc"), pairing);
         let creator = crate::key_records::CreatorMetadata {
             account_key_id: CREATOR_ACCOUNT_KEY.into(),
             recipient_key_id: "recipient-1".into(),
             recipient_key_epoch: 4,
             signing_key_id: "signing-key-1".into(),
             wrapped_key_sha256: [7u8; 32],
-            registry_version: 9,
-            registry_digest: [8u8; 32],
+            registry_version: REGISTRY_VERSION,
+            registry_digest: REGISTRY_DIGEST,
             state: crate::key_records::CreatorState::Verified,
         };
         let record = crate::key_records::KeyRecord {
@@ -6366,8 +6382,8 @@ mod tests {
             generation: 1,
             key_epoch: 2,
             route: crate::key_records::RecordRoute::CreatorVerified,
-            pairing_id: "pair-1".into(),
-            pairing_number: 1,
+            pairing_id,
+            pairing_number: FIRST_PAIRING_NUMBER,
             mac: b64(&crate::key_records::record_mac(
                 &f.mock.luk,
                 &key_id,
@@ -6422,9 +6438,22 @@ mod tests {
         assert_eq!(item["recipient_key_id"], "recipient-1", "{v}");
         assert_eq!(item["recipient_key_epoch"], 4, "{v}");
         assert_eq!(item["signing_key_id"], "signing-key-1", "{v}");
-        assert_eq!(item["wrapped_key_sha256"], b64(&[7u8; 32]), "{v}");
+        assert_eq!(item["wrapped_key_sha256"], b64url(&[7u8; 32]), "{v}");
         assert_eq!(item["registry_version"], REGISTRY_VERSION, "{v}");
-        assert_eq!(item["registry_digest"], b64(&REGISTRY_DIGEST), "{v}");
+        assert_eq!(item["registry_digest"], b64url(&REGISTRY_DIGEST), "{v}");
+        // 応答の値は URL_SAFE_NO_PAD。拡張はバイトに戻して控えと比べる
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(item["wrapped_key_sha256"].as_str().unwrap())
+                .unwrap(),
+            [7u8; 32]
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(item["registry_digest"].as_str().unwrap())
+                .unwrap(),
+            REGISTRY_DIGEST
+        );
         let binding = TransferBindingV2 {
             vault_id: "web",
             generation: 1,
@@ -6444,6 +6473,37 @@ mod tests {
             .unwrap_v2(item["wrapped"].as_str().unwrap(), &binding)
             .unwrap();
         assert_eq!(opened.as_bytes(), &CREATOR_KEY);
+
+        // 控えの版が記録と違えば渡さない（失効を反映していないかもしれない記録）
+        let f = creator_ext_service();
+        f.mock.st().checkpoints.values_mut().for_each(|pin| {
+            pin.version += 1;
+        });
+        let v = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+
+        // 控えのダイジェストが記録と違っても渡さない
+        let f = creator_ext_service();
+        f.mock.st().checkpoints.values_mut().for_each(|pin| {
+            pin.digest = URL_SAFE_NO_PAD.encode([10u8; 32]);
+        });
+        let v = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
+
+        // ペアリングをやり直したら（`--replace`）、前のペアリングの `:c:` は渡さない
+        let f = creator_ext_service();
+        let replacement = serk_core::local_transfer::PairingKey::generate().unwrap();
+        let v = f.approved(
+            &local_pair_line(DEP_TAG, &replacement, true),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert_eq!(v["ok"], true, "{v}");
+        let v = f.approved(&line, key(), CHOICE_ONCE);
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
 
         // `:v:` の鍵を形 2 で求めても渡さない（形 1 に切り替えない）
         let g = ext_service();

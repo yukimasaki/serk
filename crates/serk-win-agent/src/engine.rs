@@ -968,7 +968,10 @@ impl AgentCore {
     ///
     /// 鍵と記録は [`select_creator_extension_key`] で選ぶ。選ばれなければ `None`。
     /// `registry_version`・`registry_digest` は、常駐サービスが最後に確認した署名の鍵の
-    /// 一覧の版とダイジェストで、AAD（[`serk_core::transfer::TransferBindingV2`]）に入れる。
+    /// 一覧の版とダイジェストで、記録の値と照合したうえで AAD
+    /// （[`serk_core::transfer::TransferBindingV2`]）に入れる。
+    /// `is_current_pairing` は、記録が今のペアリングで作られたものかを返す
+    /// （[`CurrentPairingCheck::is_current`] など）。
     /// 解錠の世代が `generation` と違えば `SessionChanged`。
     #[allow(clippy::too_many_arguments)]
     pub fn wrap_creator_for_extension(
@@ -981,6 +984,7 @@ impl AgentCore {
         records: &KeyRecords,
         registry_version: u64,
         registry_digest: &[u8; 32],
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
     ) -> Result<Option<WrappedCreatorVault>, EngineError> {
         let session = self.session_for(now, generation)?;
         let Some(selected) = select_creator_extension_key(
@@ -989,6 +993,9 @@ impl AgentCore {
             &session.unlock_key,
             records,
             target,
+            registry_version,
+            registry_digest,
+            is_current_pairing,
         ) else {
             return Ok(None);
         };
@@ -1712,12 +1719,20 @@ pub struct SelectedCreatorKey<'a> {
 /// 5. 記録の Vault の ID・作成世代・鍵の世代が `target` と同じであること
 /// 6. 記録の origin・アカウント ID と、作成者の Account Key・受取先の鍵・署名の鍵の ID が
 ///    空でないこと（形 2 の AAD に入れる値）
+/// 7. 記録の一覧の版・ダイジェストが、確かめたときの控え（`registry_version`・`registry_digest`）
+///    と同じであること（ADR 0020 の「失効と、一覧の版の巻き戻し」）
+/// 8. 記録が今のペアリングで作られたこと（`is_current_pairing`。ADR 0020 の
+///    「ペアリングをやり直したとき」）
+#[allow(clippy::too_many_arguments)]
 pub fn select_creator_extension_key<'a>(
     keys: &'a BTreeMap<String, StoredKey>,
     unrestored: &BTreeMap<String, SealedEntry>,
     unlock_key: &UnlockKey,
     records: &'a KeyRecords,
     target: &ExtensionVaultRef,
+    registry_version: u64,
+    registry_digest: &[u8; 32],
+    is_current_pairing: impl Fn(&KeyRecord) -> bool,
 ) -> Option<SelectedCreatorKey<'a>> {
     let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
     let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
@@ -1769,6 +1784,16 @@ pub fn select_creator_extension_key<'a>(
         || creator.recipient_key_id.is_empty()
         || creator.signing_key_id.is_empty()
     {
+        return None;
+    }
+
+    // 7. 一覧の版・ダイジェストが、記録を確かめたときの控えと同じか（巻き戻しを渡さない）。
+    if creator.registry_version != registry_version || creator.registry_digest != *registry_digest {
+        return None;
+    }
+
+    // 8. 記録が今のペアリングで作られたものか（やり直す前のペアリングの記録は渡さない）。
+    if !is_current_pairing(record) {
         return None;
     }
 
@@ -3247,7 +3272,7 @@ mod tests {
             ),
         );
         let recipient = serk_core::transfer::TransferSecret::generate().unwrap();
-        let registry_digest = [3u8; 32];
+        let registry_digest = [8u8; 32];
         let wrapped = core
             .wrap_creator_for_extension(
                 now,
@@ -3256,8 +3281,9 @@ mod tests {
                 "fixture-nonce",
                 &ext_target("dev", 1, 2),
                 &records,
-                11,
+                9,
                 &registry_digest,
+                |_| true,
             )
             .unwrap()
             .unwrap();
@@ -3275,7 +3301,7 @@ mod tests {
             recipient_key_epoch: 4,
             signing_key_id: "signing-key-1",
             wrapped_key_sha256: &[7u8; 32],
-            registry_version: 11,
+            registry_version: 9,
             registry_digest: &registry_digest,
         };
         let opened = recipient.unwrap_v2(&wrapped.wrapped, &binding).unwrap();
@@ -3303,8 +3329,17 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(c_id.clone(), stored("vault-a", 1));
         let select = |records: &KeyRecords| {
-            select_creator_extension_key(&keys, &BTreeMap::new(), &unlock, records, &target)
-                .map(|s| s.key_id.to_string())
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .map(|s| s.key_id.to_string())
         };
 
         // 記録なし
@@ -3395,15 +3430,33 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(c1.clone(), stored("vault-a", 1));
         assert!(
-            select_creator_extension_key(&keys, &BTreeMap::new(), &unlock, &records, &target)
-                .is_some()
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_some()
         );
 
         // 別のアカウントの識別子の `:c:` がもう 1 つ
         keys.insert(c2.clone(), stored("vault-a", 1));
         assert!(
-            select_creator_extension_key(&keys, &BTreeMap::new(), &unlock, &records, &target)
-                .is_none()
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_none()
         );
 
         // 復元できなかった鍵がある
@@ -3411,8 +3464,61 @@ mod tests {
         let mut unrestored = BTreeMap::new();
         unrestored.insert(c2, sealed_entry("vault-a"));
         assert!(
-            select_creator_extension_key(&keys, &unrestored, &unlock, &records, &target).is_none()
+            select_creator_extension_key(
+                &keys,
+                &unrestored,
+                &unlock,
+                &records,
+                &target,
+                9,
+                &[8u8; 32],
+                |_| true,
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn creator_rejects_registry_mismatch_and_old_pairing() {
+        let unlock = generate_unlock_key().unwrap();
+        let target = ext_target("vault-a", 1, 2);
+        let (_, _, c_id) = ext_ids("vault-a", 1, 2, "acc");
+        let records = with_record(
+            &c_id,
+            creator_record(
+                &unlock,
+                &c_id,
+                "vault-a",
+                1,
+                2,
+                &vkey(1),
+                RecordRoute::CreatorVerified,
+                Some(creator_meta(CreatorState::Verified)),
+            ),
+        );
+        let mut keys = BTreeMap::new();
+        keys.insert(c_id.clone(), stored("vault-a", 1));
+        let select = |version: u64, digest: [u8; 32], current: bool| {
+            select_creator_extension_key(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                &target,
+                version,
+                &digest,
+                |_| current,
+            )
+            .map(|s| s.key_id.to_string())
+        };
+        // 対照：控えと記録が一致し、今のペアリングなら選ばれる
+        assert_eq!(select(9, [8u8; 32], true), Some(c_id.clone()));
+        // 一覧の版が違う
+        assert_eq!(select(10, [8u8; 32], true), None);
+        // 一覧のダイジェストが違う
+        assert_eq!(select(9, [9u8; 32], true), None);
+        // 今のペアリングの記録ではない（`--replace` のあと）
+        assert_eq!(select(9, [8u8; 32], false), None);
     }
 
     #[test]
