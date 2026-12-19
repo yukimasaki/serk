@@ -184,14 +184,30 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// `--replace` のときの接続解除の案内。同じアカウントの別の識別子の登録も解除されることを示す。
+fn replace_notice(other_pairings: usize) -> String {
+    if other_pairings > 0 {
+        format!("登録済みのブラウザ（ほか {other_pairings} 件）との接続をすべて解除します")
+    } else {
+        "登録済みのブラウザとの接続を解除します".to_owned()
+    }
+}
+
 /// 承認の画面の文面（#277）。コードは 3 桁ずつに分け、拒否のボタンの語は承認ヘルパーと同じ［拒否］。
-fn pair_prompt(code: &str, origin: &str, account_id: &str, replace: bool) -> ConfirmText {
+fn pair_prompt(
+    code: &str,
+    origin: &str,
+    account_id: &str,
+    replace: bool,
+    other_pairings: usize,
+) -> ConfirmText {
     let mut body = format!(
         "確認コード\n{}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{origin}\n\nアカウント ID\n{account_id}",
         formatted_code(code)
     );
     if replace {
-        body.push_str("\n\n登録済みのブラウザとの接続を解除します");
+        body.push_str("\n\n");
+        body.push_str(&replace_notice(other_pairings));
     }
     ConfirmText {
         heading: if replace {
@@ -335,9 +351,8 @@ impl<P: Platform> Service<P> {
             }
             .into(),
             body: if replace {
-                format!(
-                    "サーバ\n{origin}\n\nアカウント ID\n{account_id}\n\n登録済みのブラウザとの接続を解除します"
-                )
+                let notice = replace_notice(self.other_pairings(origin, account_id, &slot));
+                format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}\n\n{notice}")
             } else {
                 format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}")
             },
@@ -562,11 +577,17 @@ impl<P: Platform> Service<P> {
                         // C と合わない・期限切れ。秘密は捨てる（ドロップでゼロ化される）
                         return bad(id, "ペアリングの確認値が合いません");
                     };
+                    let other = if pending.replace {
+                        self.other_pairings(&pending.origin, &pending.account_id, &pending.slot)
+                    } else {
+                        0
+                    };
                     let prompt = pair_prompt(
                         verified.code(),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
+                        other,
                     );
                     let subject = pair_subject(
                         &pending.slot,
@@ -595,11 +616,17 @@ impl<P: Platform> Service<P> {
                     if *browser_public != public || **browser_random != *random {
                         return bad(id, "ペアリングの確認値が合いません");
                     }
+                    let other = if pending.replace {
+                        self.other_pairings(&pending.origin, &pending.account_id, &pending.slot)
+                    } else {
+                        0
+                    };
                     let prompt = pair_prompt(
                         verified.code(),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
+                        other,
                     );
                     let subject = pair_subject(
                         &pending.slot,
@@ -1096,6 +1123,7 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_approved_vault_deposit(
         &self,
         id: Option<u64>,
