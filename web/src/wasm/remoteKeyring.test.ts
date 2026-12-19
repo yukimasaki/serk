@@ -141,6 +141,41 @@ describe("KeyringClient", () => {
     }
   });
 
+  it("ペアリングの状態は Worker の中だけに置き、B が URL と違えば値を返さない", async () => {
+    const client = new KeyringClient(inProcessTransport());
+    const keyring = await client.derive(utf8("pw"), generate_secret_key(), KDF, new Uint8Array(16));
+    const accountKeyId = await keyring.createAccountKey();
+    await keyring.commitAccountKey(accountKeyId);
+    const { publicKey } = generateKeyPairSync("x25519");
+    const service = publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+    const origin = "https://example.com";
+    const accountId = Buffer.alloc(16, 17).toString("base64url");
+    const requestId = Buffer.alloc(16, 23).toString("base64url");
+    const reply = (servicePublic: Buffer) => JSON.stringify({
+      service_public: servicePublic.toString("base64url"),
+      service_random: Buffer.alloc(32, 5).toString("base64url"),
+      account_tag: "0123456789ab",
+      replace: false,
+      expires_at_ms: Date.now() + 60_000,
+    });
+
+    const pairing = await client.webuiPairing(requestId, origin, accountId, new Uint8Array(service), false);
+    expect(await pairing.commit()).toHaveLength(32);
+    const response = await pairing.respond(keyring, reply(Buffer.from(service)));
+    expect(response.code).toMatch(/^[0-9]{6}$/);
+    // K は Account Key で封じた文字列にだけ入り、平文では返らない
+    expect(response.sealed).not.toBe("");
+    expect(response.browser_public).toHaveLength(32);
+    expect(response.browser_random).toHaveLength(32);
+    // 状態は使い切る（同じ要求で 2 回目は応じられない）
+    await expect(pairing.respond(keyring, reply(Buffer.from(service)))).rejects.toThrow();
+
+    // サービスの公開鍵が URL で受け取った値と違えば断る
+    const other = await client.webuiPairing(requestId, origin, accountId, new Uint8Array(service), false);
+    await expect(other.respond(keyring, reply(Buffer.alloc(32, 9)))).rejects.toThrow();
+    keyring.free();
+  });
+
   it("Worker を使える環境では、鍵束を Worker の中に置く", async () => {
     vi.stubGlobal("Worker", FakeWorker);
     const client = keyringClient();

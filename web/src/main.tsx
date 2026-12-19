@@ -1,8 +1,9 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
-import { CREATOR_CHECKPOINT_PATH } from "./lib/creatorCheckpointTransfer";
+import { CREATOR_CHECKPOINT_PATH, checkpointFragment, clearFragment } from "./lib/creatorCheckpointTransfer";
 import { CreatorCheckpointSetup } from "./ui/CreatorCheckpointSetup";
+import { WebuiPairingSetup } from "./ui/WebuiPairingSetup";
 import { FORGOT_PASSWORD_PATH } from "./lib/forgotPassword";
 import { LOGIN_APPROVAL_PATH, takeCodeFromFragment } from "./lib/loginApproval";
 import { LoginApproval } from "./ui/LoginApproval";
@@ -21,16 +22,16 @@ const cli = new URLSearchParams(window.location.search).get("flow") === "cli";
 
 const forgot = window.location.pathname === FORGOT_PASSWORD_PATH;
 const checkpoint = window.location.pathname === CREATOR_CHECKPOINT_PATH;
-const checkpointParams = new URLSearchParams(window.location.hash.slice(1));
-const checkpointRequestId = checkpoint ? checkpointParams.get("request") : null;
-const creatorRegistration = checkpoint && checkpointParams.get("register") === "1";
-if (checkpoint && window.location.hash) {
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
-}
+// 確認値の登録とペアリング（#277）は `#` の後ろで指定する。読んだらすぐ URL から消す
+// （形が違うペアリングの指定では、新しい形を始めない）。
+const fragment = checkpoint ? checkpointFragment(window.location.hash) : null;
+if (checkpoint) clearFragment();
 
 createRoot(root).render(
   <StrictMode>
     {approval ? <LoginApproval initialCode={initialCode} cli={cli} /> :
-      checkpoint ? <CreatorCheckpointSetup requestId={checkpointRequestId} registration={creatorRegistration} /> : <App forgot={forgot} />}
+      checkpoint ? (fragment?.pair
+        ? <WebuiPairingSetup {...fragment.pair} />
+        : <CreatorCheckpointSetup requestId={fragment?.requestId ?? null} registration={fragment?.registration ?? false} />) : <App forgot={forgot} />}
   </StrictMode>,
 );

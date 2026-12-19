@@ -127,7 +127,7 @@ serk login --approval --server https://serk.example.com --email dev@example.com
 
 - CLI が、WebUI の承認の URL・端末名・コードを出して待ちます。利用者に、URL をブラウザで開いてもらい、端末名とコードが CLI の表示と同じことを確かめて、パスキーで承認してもらいます（ログインしていない WebUI でも承認できます）
 - 承認にはパスキーが要ります。無ければ、先に WebUI の設定のパスキーの節で登録してもらうか、パスワードでの `serk login` に切り替えます
-- WebUI と Windows サービスがまだペアリングしていないときは、初回だけ、利用者の端末で `serk agent pair-web` を流してもらいます。WebUI にログインして［ペアリングコードを生成］し、CLI に貼り付けて Windows Hello で承認し、CLI が出す登録確認コードを WebUI の［登録を保存］に入れます。ペアリングコードの入力には端末が要ります。Vault の鍵の預託と、Vault 作成用の公開鍵の登録は、このペアリングのあとに行えます
+- WebUI と Windows サービスがまだペアリングしていないときは、初回だけ [6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl) を行います。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認します。Vault の鍵の預託と、Vault 作成用の公開鍵の登録は、このペアリングのあとに行えます
 - そのあと、エージェントが `serk unlock` を流します。Windows Hello の承認だけで解錠されます
 - 預けるよう案内された Vault は、`serk vault list --json` の ID を使って 1 つずつ預けてもらい、もう一度 `serk unlock` を流します
 
@@ -155,7 +155,20 @@ serk login --server https://serk.example.com --email dev@example.com --no-agent
 - マスターパスワードと Secret Key を聞かれます。解錠は 15 分で切れるので、切れたら利用者に `serk unlock` を端末で流してもらいます
 - `このメールアドレスは登録済みです` で止まったら、`serk register` の代わりに `serk login`（引数は同じ）を頼みます
 
-### 6-c. 確かめる
+### 6-c. Windows サービスと WebUI をペアリングする（Windows Hello を使う WSL）
+
+Vault の鍵を WebUI から預ける前に、WebUI と Windows サービスをペアリングします（#277）。Chrome 拡張を入れた同じ端末で行います。
+
+1. エージェントが `serk agent pair-web` を流します（登録を更新するときは `--replace`）。端末の入力は要りません
+2. Windows のブラウザで WebUI の「Windows サービスの登録」の画面が開きます。ロック中なら、利用者にパスキーで解錠してもらいます
+3. 利用者が［登録を開始］を押すと、Windows の承認の画面に 6 桁の確認コードが出ます。同じコードを、WebUI の 3 つの候補から選んでもらいます
+4. 利用者が Windows の承認の画面で［登録］を押し、Windows Hello に応じます。WebUI に「登録しました。」と出れば終わりです。CLI も登録を確かめて終わります
+
+- コードが合わない、または［同じコードがない］のときは、登録を中止します。利用者に、Windows の承認の画面で［拒否］を押してもらいます。先に［登録］を押していたときは、Windows の側だけが登録済みになっています。エージェントが `serk agent pair-web --replace` を流してやり直します
+- Chrome 拡張を使えないときだけ、`serk agent pair-web --manual` を使います。WebUI の `?pair-local=` の画面でコードを作り、CLI に打ち込む今までの形です
+- エージェントが `serk agent pair-web --json` で流すと、最後に `{"paired":true}` だけが標準出力に出ます（URL と案内は標準エラー）
+
+### 6-d. 確かめる
 
 ```sh
 serk status --json   # "logged_in":true で、"server" と "email" が決めた値と同じこと
@@ -217,7 +230,7 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | `このサーバでは承認ログインを利用できません` | サーバがパスキーの承認に対応していない（`SERK_PUBLIC_URL` が未設定など）。パスワードでの `serk login` を利用者の端末で流してもらう |
 | 承認の画面でパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、版 2 でない、Account Key の作り直しが途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者の端末で流してもらう |
 | `エージェントに接続できません` | 常駐エージェントが入っていない・動いていない。5 を済ませる |
-| `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。利用者の端末で `serk agent pair-web` を流してもらう（ペアリングコードの入力に端末が要る。[#277](https://github.com/yukimasaki/serk/issues/277)） |
+| `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。パスワードで預けるなら、利用者の端末で `serk unlock --rekey` |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
 | `この Vault の操作は WebUI で行ってください` | 承認ログインのセッションで、マスターパスワードが要る操作（Vault の作成・編集・鍵のローテーションなど）を CLI で流した。WebUI で行う |
@@ -225,4 +238,11 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | `ロックされています。serk unlock を実行してください` | 解錠が切れた。WSL の常駐エージェントはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者の端末で `serk unlock` を流してもらう |
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
 | `このサーバはアカウントの登録を受け付けていません` | サーバが登録を閉じている。サーバの管理者に頼む |
+| `Windows の serk を更新してください` | Windows のサービス（serk-win-agent.exe）がペアリングの新しい形を知らない版。利用者に `serk-setup-<版>.exe` で入れ直してもらう |
+| `ペアリングが中止されたか、期限が切れました。もう一度実行してください` | WebUI で取りやめたか、要求の期限（5 分）が切れた。もう一度 `serk agent pair-web` を流す |
+| WebUI に `Chrome 拡張をインストールしてください` | Chrome 拡張が無い（またはこのページからつながらない）。入れてもらう |
+| WebUI に `Chrome 拡張を更新してください` | Chrome 拡張が古い。更新してもらう |
+| WebUI に `このサーバを Chrome 拡張に登録してください` | 拡張がこのサーバの origin の権限を持っていない。Chrome 拡張でこのサーバにログインする（ログインのときに許可を求められる） |
+| `WebUI のペアリングは登録済みです` | もう登録済み。`serk agent pair-web --replace` で更新する |
+| `ペアリングの試行が多すぎます` | `pair_commit` の回数の上限（10 分に 5 回）。10 分ほど待ってからやり直す |
 | サーバに届かない | `curl -fsS <URL>/api/v1/health` で確かめる。http の URL は、ループバックのときしか使えない |

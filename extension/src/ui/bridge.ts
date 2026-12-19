@@ -7,6 +7,8 @@ import { hostPermission } from "../core/serverUrl";
 
 export type Bridge = {
   send(req: Request): Promise<Response>;
+  /** サーバの origin へのアクセスが許可済みか（求めない）。 */
+  hasHost(origin: string): Promise<boolean>;
   /** サーバの origin へのアクセスを求める（ボタンを押したときに呼ぶ）。許可されたら `true`。 */
   requestHost(origin: string): Promise<boolean>;
   /** 候補を出すタブ（最後に使った通常のウィンドウの、選ばれているタブ）。無ければ `null`。 */
@@ -20,6 +22,9 @@ export const chromeBridge: Bridge = {
     const res = (await chrome.runtime.sendMessage(req)) as Response | undefined;
     if (!res) throw new Error("拡張と通信できません。");
     return res;
+  },
+  async hasHost(origin) {
+    return chrome.permissions.contains({ origins: [hostPermission(origin)] });
   },
   async requestHost(origin) {
     const origins = [hostPermission(origin)];
