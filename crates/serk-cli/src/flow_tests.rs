@@ -3198,7 +3198,7 @@ fn onepassword_import_maps_vaults() {
     assert_eq!(report.groups[0].outcome.created, 2);
     // 読めなかったアイテム（Broken）は数えて、終了コードで知らせる。
     assert_eq!(report.groups[0].unread, 1);
-    assert_eq!(report.groups[1].outcome.created, 3);
+    assert_eq!(report.groups[1].outcome.created, 4);
     let p = decrypt(&personal);
     let titles: Vec<&str> = p.iter().map(|i| i.title.as_str()).collect();
     assert_eq!(titles, ["Example-Site", "deploy-key"]);
@@ -3213,7 +3213,10 @@ fn onepassword_import_maps_vaults() {
     );
     let w = decrypt(&work);
     let titles: Vec<&str> = w.iter().map(|i| i.title.as_str()).collect();
-    assert_eq!(titles, ["Example-API", "Example-Site", "Main-DB"]);
+    assert_eq!(
+        titles,
+        ["Example-API", "Example-Site", "Main-DB", "My-Card"]
+    );
     assert_eq!(w[1].kind, "secret_bundle");
 
     let table = std::fs::read_to_string(&refs).unwrap();
@@ -3227,6 +3230,14 @@ fn onepassword_import_maps_vaults() {
         table.contains("op://Work/Example API/credential\tserk://work/Example-API/credential\n"),
         "{table}"
     );
+    // カードの有効期限は 1 つの元の欄から 2 つの欄に分かれる。1 つの参照が 2 つを指すので、
+    // 対応表からは外れる（どちらか一方に決めない）。
+    assert_eq!(report.ref_ambiguous, 2);
+    assert!(
+        table.contains("op://Work/My Card/number\tserk://work/My-Card/number\n"),
+        "{table}"
+    );
+    assert!(!table.contains("op://Work/My Card/expiry date"), "{table}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3260,7 +3271,7 @@ fn onepassword_import_maps_vaults() {
     assert_eq!(report.groups[0].outcome.created, 0);
     assert_eq!(report.groups[1].outcome.created, 0);
     assert_eq!(decrypt(&personal).len(), 2);
-    assert_eq!(decrypt(&work).len(), 3);
+    assert_eq!(decrypt(&work).len(), 4);
     let json = crate::import::onepassword::report_json(&report, None).to_string();
     assert!(json.contains("同じタイトル"), "{json}");
     assert!(!json.contains("dummy"), "{json}");
@@ -3287,7 +3298,7 @@ fn onepassword_import_maps_vaults() {
         assert!(format!("{err:#}").contains(expect), "{err:#}");
     }
     assert_eq!(std::fs::read(&refs).unwrap(), original);
-    assert_eq!(decrypt(&work).len(), 3);
+    assert_eq!(decrypt(&work).len(), 4);
 
     // 同じ Vault を名前と ID で指しても 1 つにまとめる。取り込まなかったアイテムは対応表に載せない。
     let again = f.dir.path().join("refs-2.tsv");
