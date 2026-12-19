@@ -48,6 +48,31 @@ describe("FieldRow の秘密の値", () => {
   });
 });
 
+describe("FieldRow のカード", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("カード番号とセキュリティコードは伏せ字で出し、［表示］で文字にし、伏せたままコピーできる", async () => {
+    const copy = vi.spyOn(clipboardGuard, "copy").mockResolvedValue(undefined);
+    const inAttributes = (root: Element, value: string) =>
+      [root, ...root.querySelectorAll("*")].some((el) => [...el.attributes].some((a) => a.value.includes(value)));
+    const { container } = render(
+      <FieldRow field={{ name: "number", value: "4111111111111111", type: "hidden", protected: false }} />,
+    );
+    expect(screen.getByText("••••••••")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("4111");
+    expect(inAttributes(container, "4111")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "numberを表示" }));
+    expect(screen.getByText("4111111111111111")).toBeInTheDocument();
+    expect(inAttributes(container, "4111")).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "numberをコピー" }));
+    });
+    expect(copy).toHaveBeenCalledWith("4111111111111111", expect.any(Number));
+  });
+});
+
 describe("FieldRow のワンタイムパスワード", () => {
   // RFC 6238 の付録 B の SHA-1 のセットアップキー（ASCII の 12345678901234567890 を Base32 にしたもの）
   const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

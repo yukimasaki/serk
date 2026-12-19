@@ -10,8 +10,9 @@
 //! |---|---|
 //! | ログイン（type 1） | 種類 `login`。`username`（text）・`password`（hidden）・`url`・`url-2`…（url）・`otp`（totp） |
 //! | セキュアメモ（type 2） | 種類 `secret_bundle`。本文はメモ |
+//! | カード（type 3） | 種類 `card`。`cardholder`・`brand`・`exp_month`・`exp_year`（text）・`number`・`security_code`（hidden） |
+//! | ID（type 4） | 取り込まない（serk に種類が無い） |
 //! | SSH 鍵（type 5） | 種類 `ssh_key`。`private_key`（ssh_key）・`public_key`・`fingerprint`（text） |
-//! | カード（type 3）・ID（type 4） | 取り込まない（serk に種類が無い） |
 //! | カスタムフィールド | text・hidden はそのまま、boolean は text（`true`・`false`）。linked は値が無いので取り込まない |
 //! | メモ | メモ |
 //! | フォルダ | タグ（フォルダの名前） |
@@ -140,6 +141,8 @@ struct BwItem {
     #[serde(default)]
     login: Option<C<Login>>,
     #[serde(default)]
+    card: Option<C<Card>>,
+    #[serde(default)]
     ssh_key: Option<C<SshKey>>,
 }
 
@@ -176,6 +179,24 @@ struct BwField {
     value: Option<Secret>,
     #[serde(rename = "type", default)]
     kind: Option<C<u8>>,
+}
+
+/// カードの欄（Bitwarden の `card`）。番号とセキュリティコードは秘密の値。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Card {
+    #[serde(default, deserialize_with = "opt_secret")]
+    cardholder_name: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    brand: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    number: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    exp_month: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    exp_year: Option<Secret>,
+    #[serde(default, deserialize_with = "opt_secret")]
+    code: Option<Secret>,
 }
 
 #[derive(Deserialize)]
@@ -368,11 +389,18 @@ pub(crate) fn plan(json: &[u8], default_match: DefaultMatch) -> anyhow::Result<P
                 &["username", "password", "url", "otp"],
             ),
             2 => ("secret_bundle", Vec::new(), &[]),
-            3 => {
-                out.skipped
-                    .push(skip("カードは serk のアイテムの種類にありません"));
-                continue;
-            }
+            3 => (
+                "card",
+                card_fields(&item),
+                &[
+                    "cardholder",
+                    "brand",
+                    "number",
+                    "exp_month",
+                    "exp_year",
+                    "security_code",
+                ],
+            ),
             4 => {
                 out.skipped
                     .push(skip("ID は serk のアイテムの種類にありません"));
@@ -537,6 +565,28 @@ fn login_fields(
             name: Zeroizing::new(name.to_owned()),
             reason: "パスキーは取り込んでいません".to_owned(),
         });
+    }
+    fields
+}
+
+/// カードの欄を serk のフィールドにする。カード番号とセキュリティコードは hidden（WebUI で伏せ字）。
+/// 空の欄は作らない。有効期限は月と年を別の欄にして、値を変えない（`exp_month`・`exp_year`）。
+fn card_fields(item: &BwItem) -> Vec<Field> {
+    let mut fields = Vec::new();
+    let Some(C(card)) = &item.card else {
+        return fields;
+    };
+    for (name, value, field_type) in [
+        ("cardholder", &card.cardholder_name, FieldType::Text),
+        ("brand", &card.brand, FieldType::Text),
+        ("number", &card.number, FieldType::Hidden),
+        ("exp_month", &card.exp_month, FieldType::Text),
+        ("exp_year", &card.exp_year, FieldType::Text),
+        ("security_code", &card.code, FieldType::Hidden),
+    ] {
+        if let Some(v) = non_empty(value) {
+            fields.push(field(name, v, field_type));
+        }
     }
     fields
 }
@@ -1140,7 +1190,9 @@ pub(crate) const SAMPLE: &str = r#"{
            "fido2Credentials": []},
          "collectionIds": null, "passwordHistory": [{"lastUsedDate": "2020-01-01T00:00:00.000Z", "password": "old-dummy"}]},
         {"id": "2", "type": 2, "name": "Note", "notes": "secret \"note\" あ", "secureNote": {"type": 0}, "folderId": null},
-        {"id": "3", "type": 3, "name": "My Card", "card": {"number": "4111111111111111"}},
+        {"id": "3", "type": 3, "name": "My Card", "notes": "card memo",
+         "card": {"cardholderName": "Alice Example", "brand": "Visa", "number": "4111111111111111",
+                  "expMonth": "1", "expYear": "2030", "code": "123"}},
         {"id": "4", "type": 4, "name": "Me", "identity": {"firstName": "Taro"}},
         {"id": "5", "type": 5, "name": "deploy key", "sshKey": {"privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\ndummy\n-----END OPENSSH PRIVATE KEY-----", "publicKey": "ssh-ed25519 AAAA dummy", "keyFingerprint": "SHA256:dummy"}},
         {"id": "6", "type": 1, "name": "Example Site", "login": {"username": "bob", "password": "dummy-pass-2", "totp": "steam://ABCDEF", "uris": null, "fido2Credentials": [{"credentialId": "x"}]}},
@@ -1174,12 +1226,13 @@ mod tests {
             [
                 "Example-Site",
                 "Note",
+                "My-Card",
                 "deploy-key",
                 "Example-Site-2",
                 "Strict"
             ]
         );
-        assert_eq!(renamed.len(), 3);
+        assert_eq!(renamed.len(), 4);
         assert!(
             renamed
                 .iter()
@@ -1217,18 +1270,30 @@ mod tests {
         assert_eq!(note.notes, "secret \"note\" あ");
         assert!(note.sections.is_empty());
 
-        let ssh = &plan.items[2].payload;
+        // カードは取り込み、番号とセキュリティコードは hidden にする。
+        let card = &plan.items[2].payload;
+        assert_eq!(card.kind, "card");
+        assert_eq!(card.notes, "card memo");
+        assert_eq!(get(card, "cardholder").value, "Alice Example");
+        assert_eq!(get(card, "cardholder").field_type, FieldType::Text);
+        assert_eq!(get(card, "brand").value, "Visa");
+        assert_eq!(get(card, "number").field_type, FieldType::Hidden);
+        assert_eq!(get(card, "exp_month").value, "1");
+        assert_eq!(get(card, "exp_year").value, "2030");
+        assert_eq!(get(card, "security_code").field_type, FieldType::Hidden);
+
+        let ssh = &plan.items[3].payload;
         assert_eq!(ssh.kind, "ssh_key");
         assert_eq!(get(ssh, "private_key").field_type, FieldType::SshKey);
         assert_eq!(get(ssh, "public_key").value, "ssh-ed25519 AAAA dummy");
 
-        let second = &plan.items[3].payload;
+        let second = &plan.items[4].payload;
         assert_eq!(get(second, "otp").field_type, FieldType::Hidden);
         assert!(second.field("", "url").is_none());
 
         // ドメインより狭い照合方式の URL は、候補に使わない text にする。ログインのパスワードが
         // 無くても、カスタムフィールドに password の名前を渡さない。
-        let strict = &plan.items[4].payload;
+        let strict = &plan.items[5].payload;
         assert_eq!(get(strict, "url").field_type, FieldType::Url);
         assert_eq!(get(strict, "url-2").field_type, FieldType::Text);
         assert_eq!(get(strict, "url-3").field_type, FieldType::Text);
@@ -1236,16 +1301,79 @@ mod tests {
         assert_eq!(get(strict, "password-2").value, "not-the-login");
 
         let skipped: Vec<&str> = plan.skipped.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(skipped, ["My Card", "Me", "Future"]);
-        assert!(plan.skipped[0].reason.contains("カード"));
-        assert!(plan.skipped[2].reason.contains("type 9"));
+        assert_eq!(skipped, ["Me", "Future"]);
+        assert!(plan.skipped[1].reason.contains("type 9"));
         let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[2].contains("照合方式"));
         assert!(warnings[0].contains("otp"));
         assert!(warnings[1].contains("パスキー"));
-        // カードの値は読まない（理由にも出ない）。
-        assert!(!format!("{:?}", plan.skipped).contains("4111"));
+        // カードの値は、取り込めなかった理由や注意に出ない。
+        assert!(!format!("{:?}{:?}", plan.skipped, plan.warnings).contains("4111"));
+    }
+
+    /// カードは値のある欄だけを作り、番号とセキュリティコードは hidden にする。カスタムフィールドの
+    /// 名前が既定の欄と重なれば番号を付ける。秘密の値は Debug に出ない。
+    #[test]
+    fn cards_keep_values_and_mark_secrets() {
+        let json = r#"{"encrypted": false, "items": [
+          {"type": 3, "name": "Full",
+           "card": {"cardholderName": "Alice", "brand": "Visa", "number": "4111111111111111",
+                    "expMonth": "12", "expYear": "2030", "code": "321"}},
+          {"type": 3, "name": "Partial", "card": {"number": "", "code": "999", "expMonth": null}},
+          {"type": 3, "name": "Custom", "card": {"number": "4111111111111111"},
+           "fields": [{"name": "number", "value": "not-the-card", "type": 0}]},
+          {"type": 3, "name": "No card", "notes": "just a note"}
+        ]}"#;
+        let mut plan = plan(json.as_bytes(), DefaultMatch::Domain).unwrap();
+        assign_titles(&mut plan.items);
+
+        let full = &plan.items[0].payload;
+        assert_eq!(full.kind, "card");
+        let names: Vec<&str> = full.sections[0]
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "cardholder",
+                "brand",
+                "number",
+                "exp_month",
+                "exp_year",
+                "security_code"
+            ]
+        );
+        assert_eq!(get(full, "number").field_type, FieldType::Hidden);
+        assert_eq!(get(full, "security_code").field_type, FieldType::Hidden);
+
+        // 空の欄は作らない。
+        let partial = &plan.items[1].payload;
+        let names: Vec<&str> = partial.sections[0]
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, ["security_code"]);
+
+        // カスタムフィールドは既定の欄と重ならない名前になる。
+        let custom = &plan.items[2].payload;
+        assert_eq!(get(custom, "number").value, "4111111111111111");
+        assert_eq!(get(custom, "number").field_type, FieldType::Hidden);
+        assert_eq!(get(custom, "number-2").value, "not-the-card");
+        assert_eq!(get(custom, "number-2").field_type, FieldType::Text);
+
+        // カードの欄が無くても、メモだけのアイテムは作る。
+        let plain = &plan.items[3].payload;
+        assert_eq!(plain.notes, "just a note");
+        assert!(plain.sections.is_empty());
+
+        // 秘密の値は Debug に出ない（ItemPayload の Debug は値を出さない）。
+        let shown = format!("{:?} {:?}", full, plan.warnings);
+        assert!(!shown.contains("4111"), "{shown}");
+        assert!(!shown.contains("321"), "{shown}");
     }
 
     #[test]
@@ -1317,6 +1445,9 @@ mod tests {
             r#"{"items": ["SECRET\nVALUE"]}"#,
             r#"{"items": [{"type": 1, "login": "SECRET\nVALUE"}]}"#,
             r#"{"items": [{"type": 1, "login": {"uris": ["SECRET\nVALUE"]}}]}"#,
+            r#"{"items": [{"type": 3, "card": "SECRET\nVALUE"}]}"#,
+            r#"{"items": [{"type": 3, "card": {"number": ["SECRET\nVALUE"]}}]}"#,
+            r#"{"items": [{"type": 3, "card": {"expMonth": {"v": "SECRET\nVALUE"}}}]}"#,
             r#"{"items": [{"type": 1, "fields": [{"type": "SECRET\nVALUE"}]}]}"#,
             r#"{"items": [{"type": 1, "reprompt": "SECRET\nVALUE"}]}"#,
         ] {

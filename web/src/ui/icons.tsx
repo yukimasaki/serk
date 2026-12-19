@@ -132,6 +132,13 @@ export function KindIcon({ kind, ...p }: P & { kind: string | undefined }) {
           <path d="M3.5 12h17M12 3.5c2.4 2.4 3.5 5.3 3.5 8.5s-1.1 6.1-3.5 8.5c-2.4-2.4-3.5-5.3-3.5-8.5s1.1-6.1 3.5-8.5z" />
         </Icon>
       );
+    case "card":
+      return (
+        <Icon {...p}>
+          <rect x="2.5" y="5" width="19" height="14" rx="2" />
+          <path d="M2.5 10h19M6 15h4" />
+        </Icon>
+      );
     case "api_credential":
       return (
         <Icon {...p}>
