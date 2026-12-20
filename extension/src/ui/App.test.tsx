@@ -438,6 +438,32 @@ describe("App", () => {
       await waitFor(() => expect(b.sent.filter((r) => r.type === "candidates")).toHaveLength(2));
       expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
     });
+
+    it("ワンタイムパスワードのアイテムは、コードと残り秒数を出し、区切りなしの値をコピーする", async () => {
+      const writeText = vi.fn(async () => undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const withTotp = { ...item, hasTotp: true };
+      const b = bridge((req) =>
+        req.type === "getTotp"
+          ? { ok: true, view: unlocked({ items: [withTotp] }), totp: { code: "94287082", remaining: 23, period: 30 } }
+          : { ok: true, view: unlocked({ items: [withTotp] }) },
+      );
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "ワンタイムパスワードを表示" }));
+      expect(await screen.findByText("9428 7082")).toBeInTheDocument();
+      expect(screen.getByText(/2[23]秒/)).toBeInTheDocument();
+      expect(b.sent).toContainEqual({ type: "getTotp", vaultId: "v1", itemId: "i1" });
+      fireEvent.click(screen.getByRole("button", { name: "ワンタイムパスワードをコピー" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("94287082"));
+    });
+
+    it("ワンタイムパスワードの無いアイテムの表示は変えない", async () => {
+      const b = bridge(() => ({ ok: true, view: unlocked() }));
+      render(<App bridge={b} />);
+      expect(await screen.findByText("Example")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "ワンタイムパスワードを表示" })).toBeNull();
+      expect(b.sent.every((r) => r.type !== "getTotp")).toBe(true);
+    });
   });
 
   it("常駐エージェントの承認を待つあいだ、受取先の指紋を出す（#135）", async () => {

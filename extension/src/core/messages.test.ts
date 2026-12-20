@@ -35,6 +35,10 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "agentPasskeyPoll", pendingId: "p" })).toBeNull();
     expect(parseRequest({ type: "agentPasskeyPoll", pendingId: 1, pollSecret: "s" })).toBeNull();
     expect(parseRequest({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: 1 })).toBeNull();
+    expect(parseRequest({ type: "getTotp" })).toBeNull();
+    expect(parseRequest({ type: "getTotp", vaultId: "v" })).toBeNull();
+    expect(parseRequest({ type: "getTotp", vaultId: 1, itemId: "i" })).toBeNull();
+    expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: 1 })).toBeNull();
   });
 
   it("要求の形を保つ（余計なフィールドは落とす）", () => {
@@ -49,6 +53,8 @@ describe("parseRequest", () => {
       .toEqual({ type: "agentPasskeyPoll", pendingId: "p", pollSecret: "s" });
     expect(parseRequest({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: "s" }))
       .toEqual({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: "s" });
+    expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: "i", extra: 1 }))
+      .toEqual({ type: "getTotp", vaultId: "v", itemId: "i" });
   });
 });
 

@@ -4,7 +4,8 @@
  * service worker は、拡張のページ（ポップアップ）からのメッセージだけを受け付ける。ページの
  * JavaScript や content script からのメッセージは、この経路では受けない。
  * 応答には鍵も、アイテムの値（パスワードなど）も入れない。値は、選ばれた候補のドキュメントの
- * content script にだけ渡す（`core/autofill`）。
+ * content script にだけ渡す（`core/autofill`）。例外はワンタイムパスワードのコード（`getTotp`）で、
+ * ポップアップに表示するために返す。コードを作る元のセットアップキーは返さない。
  */
 
 export type LoginRequest = {
@@ -47,6 +48,11 @@ export type Request =
   /** 選んだ候補の値を入れる（アイテムの設定によって、送る）。 */
   | { type: "fill"; candidateId: string }
   | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean }
+  /**
+   * アイテムのワンタイムパスワードの今のコード。コードは service worker で作り、セットアップキーは
+   * ポップアップに渡さない。
+   */
+  | { type: "getTotp"; vaultId: string; itemId: string }
   /** 常駐エージェントの範囲で、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。 */
   | { type: "agentPasskeyStart"; serverUrl: string; email: string; extensionId: string }
   /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
@@ -76,6 +82,8 @@ export type ItemView = {
   fillOnly: boolean;
   /** 「ホストが一致したときだけ」候補にする。 */
   hostOnly: boolean;
+  /** ワンタイムパスワードのフィールドがある（`getTotp` でコードを求められる）。 */
+  hasTotp?: boolean;
 };
 
 /** タブの候補（ログイン情報）。値は入れない。 */
@@ -173,6 +181,11 @@ export type Response =
       };
       /** 承認の問い合わせの結果（`agentPasskeyPoll` の応答）。`expired` は期限切れ・拒否・取り消し。 */
       agentPasskeyPollStatus?: "pending" | "issued" | "expired";
+      /**
+       * ワンタイムパスワードの今のコード（`getTotp` の応答）。`remaining` は次に替わるまでの秒数、
+       * `period` はコードが替わる間隔（秒）。セットアップキーは入れない。
+       */
+      totp?: { code: string; remaining: number; period: number };
     }
   | { ok: false; error: string; view: View };
 
@@ -238,6 +251,9 @@ export function parseRequest(value: unknown): Request | null {
     case "setItemOptions":
       if (!str(r.vaultId) || !str(r.itemId) || typeof r.fillOnly !== "boolean" || typeof r.hostOnly !== "boolean") return null;
       return { type: "setItemOptions", vaultId: r.vaultId as string, itemId: r.itemId as string, fillOnly: r.fillOnly, hostOnly: r.hostOnly };
+    case "getTotp":
+      if (!str(r.vaultId) || !str(r.itemId)) return null;
+      return { type: "getTotp", vaultId: r.vaultId as string, itemId: r.itemId as string };
     case "agentPasskeyStart":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.extensionId)) return null;
       return {
