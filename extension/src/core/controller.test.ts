@@ -18,6 +18,7 @@ import {
   AGENT_UPDATE_REQUIRED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
+  AGENT_APPROVAL_NOT_STARTED,
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
   Controller,
@@ -38,7 +39,7 @@ import {
   revokedNotice,
 } from "./controller";
 import type { Request, Response } from "./messages";
-import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
+import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_APPROVAL, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
@@ -1565,6 +1566,159 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(flipped.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(flipped.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
+  });
+
+  /** 承認の API（extension-approvals）のふり。`respond` が返した応答を、その要求だけに使う。 */
+  function approvalApi(): {
+    calls: { path: string; body: Record<string, unknown> }[];
+    respond: (fn: (path: string, body: Record<string, unknown>) => globalThis.Response | null) => void;
+  } {
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    let respond: (path: string, body: Record<string, unknown>) => globalThis.Response | null = () => null;
+    const real = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const path = new URL(input, "http://localhost").pathname.replace(/^\/api\/v1/, "");
+        if (!path.startsWith("/auth/extension-approvals/")) return real(input, init);
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        calls.push({ path, body });
+        const res = respond(path, body);
+        if (!res) throw new Error(`unexpected ${path}`);
+        return res;
+      }),
+    );
+    return {
+      calls,
+      respond: (fn) => {
+        respond = fn;
+      },
+    };
+  }
+
+  const json = (status: number, value: unknown): globalThis.Response =>
+    new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+
+  const STARTED = {
+    pending_login_id: "pending-1",
+    poll_secret: "poll-secret-1",
+    user_code: "ABCD-EFGH",
+    device_name: "Chrome 拡張",
+    verification_uri: `${BASE}/login/approve`,
+    verification_uri_complete: `${BASE}/login/approve`,
+    expires_at: 1_000_000,
+    interval: 5,
+  };
+
+  const issued = (vaultIds: string[]) => ({
+    session_id: "ext-session",
+    token_type: "Bearer",
+    access_token: "access-issued",
+    access_expires_at: 2_000_000,
+    refresh_token: "refresh-issued",
+    refresh_expires_at: 3_000_000,
+    account_id: server.user(EMAIL).accountId,
+    email: EMAIL,
+    vault_ids: vaultIds,
+    missing_vault_ids: [],
+    recovery_used_at: null,
+    recovery_used_device: null,
+  });
+
+  it("パスキーの承認でログインを始め、承認されたら kdf を持たないアカウントを保存する（ADR 0014 の 9-4）", async () => {
+    const agent = agentFor([loginVault().id, secretVault().id]);
+    const approval = approvalApi();
+    let polls = 0;
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") {
+        polls += 1;
+        return polls === 1 ? json(202, { status: "pending" }) : json(200, issued([loginVault().id, secretVault().id]));
+      }
+      return null;
+    });
+    const c = new Controller(platform);
+    const started = await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    expect(started.user_code).toBe("ABCD-EFGH");
+    expect(agent.connected).toBe(true);
+    expect(approval.calls[0]).toEqual({
+      path: "/auth/extension-approvals/start",
+      body: {
+        email: EMAIL,
+        device_name: "Chrome 拡張",
+        extension_id: "test-extension",
+        vault_ids: [loginVault().id, secretVault().id],
+      },
+    });
+    expect(await c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).toBe("pending");
+    expect(await c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).toBe("issued");
+    const { account } = stored();
+    expect(account.kdf).toBeNull();
+    expect(account.secretKey).toBeNull();
+    expect(account.agent).toBe(true);
+    expect(account.agentScope).toEqual([loginVault().id, secretVault().id]);
+    expect(account.vaultIds).toEqual([loginVault().id, secretVault().id]);
+    expect(account.accountId).toBe(server.user(EMAIL).accountId);
+    expect(account.email).toBe(EMAIL);
+    expect(account.masterKdf).toBeNull();
+    expect(account.refreshToken).toBe("refresh-issued");
+    // ログインのあとはロックの状態で、解錠には Windows Hello の承認が別に要る
+    expect(c.view().status).toBe("locked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+    const unlock = await call(c, { type: "unlock", password: PASSWORD, secretKey: seeded.secretKey });
+    expect(unlock.ok).toBe(false);
+    if (!unlock.ok) expect(unlock.error).toBe(AGENT_HELLO_ONLY);
+  });
+
+  it("承認でのログインでも、同じアカウントの第 2 段の控えは残す", async () => {
+    const masterKdf = { memory_kib: 65536, iterations: 3, parallelism: 1, salt: "AAAAAAAAAAAAAAAAAAAAAA" };
+    await platform.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: BASE,
+        email: EMAIL,
+        kdf: { memory_kib: 64, iterations: 1, parallelism: 1, salt: "AAAAAAAAAAAAAAAAAAAAAA" },
+        masterKdf,
+        secretKey: null,
+        refreshToken: null,
+        sessionId: null,
+        vaultIds: [loginVault().id],
+        accountId: server.user(EMAIL).accountId,
+      },
+    });
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") return json(200, issued([loginVault().id]));
+      return null;
+    });
+    const c = new Controller(platform);
+    await c.start();
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    expect(await c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).toBe("issued");
+    expect(stored().account.masterKdf).toEqual(masterKdf);
+    expect(stored().account.kdf).toBeNull();
+  });
+
+  it("取り消すとサーバの要求を消し、service worker が起き直しても待ちを続けられる", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/cancel") return new Response(null, { status: 204 });
+      return null;
+    });
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    // service worker が止まり、起き直した（session の控えから続ける）
+    const c2 = new Controller(platform);
+    await c2.cancelAgentPasskeyLogin("pending-1", "poll-secret-1");
+    expect(approval.calls.at(-1)).toEqual({
+      path: "/auth/extension-approvals/cancel",
+      body: { pending_login_id: "pending-1", poll_secret: "poll-secret-1" },
+    });
+    await expect(c2.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).rejects.toThrow(AGENT_APPROVAL_NOT_STARTED);
   });
 });
 
