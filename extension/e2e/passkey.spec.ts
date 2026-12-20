@@ -95,7 +95,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       const opened = context.waitForEvent("page");
-      await popup.getByRole("button", { name: "ログイン" }).click();
+      await popup.getByRole("button", { name: "ログイン", exact: true }).click();
       const tab = await opened;
       await expect(popup.getByTestId("approval-code")).toHaveText(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
       await expect(popup.getByRole("status")).toHaveText("承認を待っています…");
@@ -131,11 +131,11 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       const secretKey = popup.getByLabel("Secret Key", { exact: true });
       if (await secretKey.isVisible()) await secretKey.fill(seeded.secretKey);
       const opened = context.waitForEvent("page");
-      await popup.getByRole("button", { name: "ログイン" }).click();
+      await popup.getByRole("button", { name: "ログイン", exact: true }).click();
       await (await opened).close();
       await expect(popup.getByTestId("approval-code")).toBeVisible();
       await popup.getByRole("button", { name: "キャンセル" }).click();
-      await expect(popup.getByRole("button", { name: "ログイン" })).toBeVisible();
+      await expect(popup.getByRole("button", { name: "ログイン", exact: true })).toBeVisible();
     });
   } finally {
     await browser?.context.close();

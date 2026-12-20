@@ -82,7 +82,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
 
     // service worker が保存場所を絞り終えるのを待つ（ポップアップを 1 回開く）。
     const first = await openPopup(context, extensionId);
-    await expect(first.getByRole("button", { name: "ログイン" })).toBeVisible();
+    await expect(first.getByRole("button", { name: "ログイン", exact: true })).toBeVisible();
     await first.close();
     // content script を先に走らせ、変更の知らせを待たせておく。
     const page = await context.newPage();
@@ -95,7 +95,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByLabel("メールアドレス").fill(EMAIL);
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
-      await popup.getByRole("button", { name: "ログイン" }).click();
+      await popup.getByRole("button", { name: "ログイン", exact: true }).click();
       await expect(popup.getByText("拡張で使う Vault")).toBeVisible();
       await expect(popup.getByText(/ログイン情報の Vault だけを選択/)).toBeVisible();
       await expect(popup.getByLabel("本番の API キー")).toBeVisible();
@@ -202,7 +202,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByRole("button", { name: "ロックを解除" }).click();
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
       await popup.getByRole("button", { name: "ログアウト" }).click();
-      await expect(popup.getByRole("button", { name: "ログイン" })).toBeVisible();
+      await expect(popup.getByRole("button", { name: "ログイン", exact: true })).toBeVisible();
     });
   } finally {
     await browser?.context.close().catch(() => undefined);
