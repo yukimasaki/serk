@@ -33,6 +33,7 @@ import {
   ROLLBACK,
   SELECTING_TIMEOUT_MS,
   SESSION_EXPIRED,
+  TOTP_NOT_FOUND,
   VAULT_KEY_REWRAP,
   WRONG_PASSWORD,
   recoveryNotice,
@@ -924,6 +925,63 @@ describe("候補と入力（ADR 0014 の 4）", () => {
     expect(await call(c, { type: "setItemOptions", vaultId: loginVault().id, itemId: "nope", fillOnly: true, hostOnly: true })).toMatchObject({ ok: false });
     await call(c, { type: "logout" });
     expect(platform.local.read("itemOptions")).toBeUndefined();
+  });
+});
+
+describe("ワンタイムパスワード（#273）", () => {
+  // RFC 6238 の例のセットアップキー（"12345678901234567890" の Base32）。59 秒の時点で 6 桁は 287082。
+  const SETUP_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+  /** ログイン情報の Vault のアイテムに、TOTP のフィールドを足す（別の端末で更新し、ID を返す）。 */
+  async function addTotp(): Promise<string> {
+    const itemId = loginVault().items[0]!.id;
+    const payload = loginPayload("Example", "alice", "site-password-1");
+    payload.sections[0]!.fields.push({ name: "otp", value: SETUP_KEY, type: "totp", protected: true });
+    await seeded.other.updateItem(loginVault().id, itemId, payload);
+    return itemId;
+  }
+
+  it("TOTP のフィールドのあるアイテムは hasTotp になり、今のコード・残り秒数・間隔を返す（セットアップキーは返さない）", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = await addTotp();
+    // RFC 6238 の例の時刻（59 秒）。次のコードまでの残りは 1 秒。
+    platform.clock.now = 59_000;
+    const synced = await call(c, { type: "sync" });
+    expect(synced.view.items.find((i) => i.id === itemId)!.hasTotp).toBe(true);
+
+    const res = await call(c, { type: "getTotp", vaultId: loginVault().id, itemId });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.totp).toEqual({ code: "287082", remaining: 1, period: 30 });
+    // コードだけを返し、セットアップキーは応答に入れない。
+    expect(JSON.stringify(res)).not.toContain("GEZDGNBV");
+  });
+
+  it("TOTP のフィールドの無いアイテムは hasTotp が付かず、getTotp でエラーになる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = loginVault().items[0]!.id;
+    const items = (await call(c, { type: "sync" })).view.items;
+    expect(items.find((i) => i.id === itemId)!.hasTotp).toBeUndefined();
+
+    const res = await call(c, { type: "getTotp", vaultId: loginVault().id, itemId });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error).toBe(TOTP_NOT_FOUND);
+  });
+
+  it("無いアイテムと、ロック中の getTotp は断る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const itemId = await addTotp();
+    await call(c, { type: "sync" });
+    expect(await call(c, { type: "getTotp", vaultId: loginVault().id, itemId: "missing" })).toMatchObject({ ok: false });
+    await call(c, { type: "lock" });
+    const locked = await call(c, { type: "getTotp", vaultId: loginVault().id, itemId });
+    expect(locked.ok).toBe(false);
+    if (locked.ok) return;
+    expect(locked.error).toBe("ロックされています。");
   });
 });
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import type { AgentPasskeyPending, LoginRequest, MatchView, Request, Response, View } from "../core/messages";
+import type { AgentPasskeyPending, ItemView, LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -218,6 +218,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           view={view}
           busy={busy}
           send={send}
+          sendFull={sendFull}
           onReselect={() => setReselect(true)}
           onUnlockAgent={() => void unlockAgent()}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
@@ -777,6 +778,7 @@ function Unlocked(props: {
   view: View;
   busy: boolean;
   send: (req: Request) => Promise<boolean>;
+  sendFull: (req: Request) => Promise<Response | null>;
   onUnlockAgent: () => void;
   onReselect: () => void;
   onOptions: (req: Extract<Request, { type: "setItemOptions" }>) => void;
@@ -832,6 +834,7 @@ function Unlocked(props: {
                 </label>
               </span>
             )}
+            {i.hasTotp && <TotpRow item={i} send={props.sendFull} />}
           </li>
         ))}
       </ul>
@@ -872,6 +875,95 @@ function Unlocked(props: {
 
 /** 高機密の Vault を拡張で使うと選んだときの注意（#142。ADR 0014 の 2（選べるまま）・5（拡張の中の鍵））。 */
 const SENSITIVE_WARNING = "拡張が乗っ取られると、この Vault のアイテムも読まれます";
+
+/** コードの区切り（6 桁は 3・3、8 桁は 4・4）。コピーする値には区切りを入れない（`@web/lib/totp` の groupCode と同じ）。 */
+function groupCode(code: string): string {
+  const half = Math.floor(code.length / 2);
+  return `${code.slice(0, half)} ${code.slice(half)}`;
+}
+
+/**
+ * アイテム行のワンタイムパスワード：［表示］で今のコードと残り秒数を出し、［コピー］で区切りなしのコードを
+ * クリップボードに入れる。コードは service worker（`getTotp`）が作り、セットアップキーはポップアップに
+ * 渡らない。表示しているあいだは 1 秒ごとに数え、0 秒になったら次のコードを取る（消えたらタイマーを消す）。
+ */
+function TotpRow(props: { item: ItemView; send: (req: Request) => Promise<Response | null> }) {
+  const { item, send } = props;
+  const [totp, setTotp] = useState<{ code: string; remaining: number; period: number } | null>(null);
+  const [left, setLeft] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  // 取得が重ならないようにする（0 秒のあと、応答が返る前に次の取得を始めない）。
+  const loading = useRef(false);
+
+  const load = useCallback(async () => {
+    if (loading.current) return;
+    loading.current = true;
+    try {
+      const res = await send({ type: "getTotp", vaultId: item.vaultId, itemId: item.id });
+      if (res?.ok && res.totp) {
+        setTotp(res.totp);
+        setLeft(res.totp.remaining);
+        setError(null);
+        setCopied(false);
+      } else {
+        setTotp(null);
+        setError(res && !res.ok ? res.error : "ワンタイムパスワードを取得できませんでした。");
+      }
+    } finally {
+      loading.current = false;
+    }
+  }, [send, item.vaultId, item.id]);
+
+  useEffect(() => {
+    if (!totp) return;
+    if (left <= 0) {
+      void load();
+      return;
+    }
+    const timer = setTimeout(() => setLeft((n) => n - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [totp, left, load]);
+
+  const copy = async () => {
+    if (!totp) return;
+    try {
+      await navigator.clipboard.writeText(totp.code);
+      setCopied(true);
+    } catch {
+      setError("コピーできませんでした。");
+    }
+  };
+
+  return (
+    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-gray-700">
+      <button
+        type="button"
+        className={subtle}
+        aria-expanded={totp !== null}
+        onClick={() => (totp ? setTotp(null) : void load())}
+      >
+        {totp ? "ワンタイムパスワードを隠す" : "ワンタイムパスワードを表示"}
+      </button>
+      {totp && (
+        <>
+          <span className="font-mono text-sm tabular-nums">{groupCode(totp.code)}</span>
+          <span className="text-gray-600" aria-hidden="true">
+            {left}秒
+          </span>
+          <button type="button" className={subtle} aria-label="ワンタイムパスワードをコピー" onClick={() => void copy()}>
+            {copied ? "コピーしました" : "コピー"}
+          </button>
+        </>
+      )}
+      {error && (
+        <span className="text-red-800" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /**
  * 高機密の Vault の印（#125）。WebUI と承認の画面（#133）と同じ琥珀の色（`sensitive` のトークン、#93）。

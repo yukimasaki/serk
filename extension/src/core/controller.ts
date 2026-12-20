@@ -34,6 +34,7 @@ import {
   type SyncPage,
 } from "@web/api/client";
 import { fromBase64Url, readJsonAndWipe, toBase64Url, utf8 } from "@web/lib/encoding";
+import { totpCode } from "@web/lib/totp";
 import { linkableUrl } from "@web/lib/url";
 import { atLeast, costChecks } from "@web/vault/kdfPolicy";
 import {
@@ -54,7 +55,7 @@ import {
 } from "@web/vault/kdfState";
 import { trackAccountKeys } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
-import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "@web/vault/types";
+import { isSensitiveVault, type Field, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
 import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
 import { creatorPinPrefix, parseCreatorPin, sameCreatorPin } from "@web/wasm/creatorPin";
@@ -214,6 +215,8 @@ export const VAULT_MISSING = "選んだ Vault が見つかりません。";
 export const UNDECRYPTABLE = "復号できないアイテムがあります。";
 export const NO_VAULT = "開ける Vault がありません。";
 export const ITEM_NOT_FOUND = "アイテムが見つかりません。";
+/** `getTotp` の対象のアイテムに、ワンタイムパスワードのフィールドが無い。 */
+export const TOTP_NOT_FOUND = "ワンタイムパスワードが登録されていません。";
 export const LOCKED_AGENT = "常駐エージェントがロックされたため、ロックしました。";
 export const AGENT_DISCONNECTED = "常駐エージェントとの接続が切れたため、ロックしました。";
 export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。ログインし直してください。";
@@ -345,6 +348,16 @@ class Cancelled extends Error {
 
 function itemKey(vaultId: string, itemId: string): string {
   return `${vaultId}/${itemId}`;
+}
+
+/** アイテムのワンタイムパスワードのフィールド（WebUI の詳細と同じく、型が `totp` の最初のフィールド）。 */
+function totpField(payload: ItemPayload): Field | null {
+  for (const section of payload.sections) {
+    for (const field of section.fields) {
+      if (field.type === "totp") return field;
+    }
+  }
+  return null;
 }
 
 /** 利用者に出す文にする。秘密の値やサーバ・WASM の内部の文は出さない。 */
@@ -676,6 +689,17 @@ export class Controller {
         case "setItemOptions":
           await this.setItemOptions(req.vaultId, req.itemId, { fillOnly: req.fillOnly, hostOnly: req.hostOnly });
           break;
+        case "getTotp": {
+          if (!this.keyring) throw new UserError("ロックされています。");
+          const item = this.items.get(itemKey(req.vaultId, req.itemId));
+          if (!item || item.trashed || !this.keyring.has_vault(item.vaultId)) throw new UserError(ITEM_NOT_FOUND);
+          const field = totpField(item.payload);
+          if (!field) throw new UserError(TOTP_NOT_FOUND);
+          const totp = totpCode(field.value, this.platform.now());
+          // 読めなかった理由の文は serk-core の固定の文だけで、セットアップキーを含まない。
+          if (!totp.ok) throw new UserError(totp.reason);
+          return { ok: true, view: this.view(), totp: { code: totp.code, remaining: totp.remaining, period: totp.period } };
+        }
         case "agentPasskeyStart": {
           const started = await this.enqueue(() => this.startAgentPasskeyLogin(req.serverUrl, req.email, req.extensionId));
           return {
@@ -1327,7 +1351,14 @@ export class Controller {
       if (item.trashed) continue;
       counts.set(item.vaultId, (counts.get(item.vaultId) ?? 0) + 1);
       const options = this.optionsOf(item.vaultId, item.id);
-      items.push({ vaultId: item.vaultId, id: item.id, title: item.payload.title, kind: item.payload.kind, ...options });
+      items.push({
+        vaultId: item.vaultId,
+        id: item.id,
+        title: item.payload.title,
+        kind: item.payload.kind,
+        ...options,
+        ...(totpField(item.payload) ? { hasTotp: true } : {}),
+      });
     }
     items.sort((a, b) => a.title.localeCompare(b.title, "ja"));
     const vaults: VaultView[] =
