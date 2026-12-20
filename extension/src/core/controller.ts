@@ -673,6 +673,38 @@ export class Controller {
         case "setItemOptions":
           await this.setItemOptions(req.vaultId, req.itemId, { fillOnly: req.fillOnly, hostOnly: req.hostOnly });
           break;
+        case "agentPasskeyStart": {
+          const started = await this.enqueue(() => this.startAgentPasskeyLogin(req.serverUrl, req.email, req.extensionId));
+          return {
+            ok: true,
+            view: this.view(),
+            agentPasskeyStarted: {
+              pendingLoginId: started.pending_login_id,
+              pollSecret: started.poll_secret,
+              userCode: started.user_code,
+              verificationUri: started.verification_uri,
+              verificationUriComplete: started.verification_uri_complete,
+              expiresAt: started.expires_at,
+              interval: started.interval,
+            },
+          };
+        }
+        case "agentPasskeyPoll": {
+          let status: "pending" | "issued";
+          try {
+            status = await this.enqueue(() => this.pollAgentPasskeyLogin(req.pendingId, req.pollSecret));
+          } catch (err) {
+            // 期限切れ・拒否・取り消し（410）なら、待つのをやめたことを返す。
+            if (err instanceof ApiError && err.status === 410) {
+              return { ok: true, view: this.view(), agentPasskeyPollStatus: "expired" };
+            }
+            throw err;
+          }
+          return { ok: true, view: this.view(), agentPasskeyPollStatus: status };
+        }
+        case "agentPasskeyCancel":
+          await this.enqueue(() => this.cancelAgentPasskeyLogin(req.pendingId, req.pollSecret));
+          return { ok: true, view: this.view() };
       }
       return { ok: true, view: this.view() };
     } catch (err) {

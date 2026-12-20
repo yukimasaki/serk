@@ -1753,6 +1753,61 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(paths).toContain("/api/v1/account/creator-keys/checkpoint");
     expect(paths).not.toContain("/api/v1/account/master-kdf");
   });
+
+  it("handle 経由で、承認ログインの開始・問い合わせ（pending → issued）・取り消し・期限切れが通る", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    let polls = 0;
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") {
+        polls += 1;
+        return polls === 1 ? json(202, { status: "pending" }) : json(200, issued([loginVault().id]));
+      }
+      if (path === "/auth/extension-approvals/cancel") return new Response(null, { status: 204 });
+      return null;
+    });
+    const c = new Controller(platform);
+    const started = await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email: EMAIL, extensionId: "test-extension" });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+    expect(started.agentPasskeyStarted).toEqual({
+      pendingLoginId: "pending-1",
+      pollSecret: "poll-secret-1",
+      userCode: "ABCD-EFGH",
+      verificationUri: `${BASE}/login/approve`,
+      verificationUriComplete: `${BASE}/login/approve`,
+      expiresAt: 1_000_000,
+      interval: 5,
+    });
+
+    const pending = await call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
+    expect(pending.ok).toBe(true);
+    if (pending.ok) expect(pending.agentPasskeyPollStatus).toBe("pending");
+    const issuedRes = await call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
+    expect(issuedRes.ok).toBe(true);
+    if (issuedRes.ok) expect(issuedRes.agentPasskeyPollStatus).toBe("issued");
+
+    // もう一度始めてから取り消す（サーバの要求を消し、待ちの控えも消す）。
+    expect((await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email: EMAIL, extensionId: "test-extension" })).ok).toBe(true);
+    const cancelled = await call(c, { type: "agentPasskeyCancel", pendingId: "pending-1", pollSecret: "poll-secret-1" });
+    expect(cancelled.ok).toBe(true);
+    expect(approval.calls.at(-1)).toEqual({
+      path: "/auth/extension-approvals/cancel",
+      body: { pending_login_id: "pending-1", poll_secret: "poll-secret-1" },
+    });
+
+    // 410（期限切れ・拒否・取り消し）は、エラーではなく expired で返す。
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") return json(410, { error: "login_expired" });
+      return null;
+    });
+    expect((await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email: EMAIL, extensionId: "test-extension" })).ok).toBe(true);
+    const expired = await call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
+    expect(expired.ok).toBe(true);
+    if (expired.ok) expect(expired.agentPasskeyPollStatus).toBe("expired");
+  });
 });
 
 describe("2 段階認証（ADR 0015 の 3-2）", () => {
