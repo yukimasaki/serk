@@ -207,6 +207,74 @@ describe("App", () => {
     await waitFor(() => expect(b.sent.some((r) => r.type === "cancelApproval")).toBe(true));
   });
 
+  describe("パスキー承認ログイン", () => {
+    const started = {
+      pendingLoginId: "pending-1",
+      pollSecret: "poll-secret-1",
+      userCode: "ABCD-EFGH",
+      verificationUri: "https://serk.example.com/login/approve?flow=extension",
+      verificationUriComplete: "https://serk.example.com/login/approve?flow=extension#code=ABCD-EFGH",
+      expiresAt: 1_800_000_000_000,
+      interval: 1,
+    };
+    const openPasskey = async (b: Bridge) => {
+      render(<App bridge={b} />);
+      fireEvent.change(await screen.findByLabelText("サーバの URL"), { target: { value: "https://serk.example.com" } });
+      fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: "user@example.com" } });
+      fireEvent.click(screen.getByRole("button", { name: "パスキーでログイン" }));
+      return screen.findByTestId("passkey-code");
+    };
+
+    it("パスキーでログインを押すと、承認を始めて確認コードを出す", async () => {
+      const b = bridge((req) => (req.type === "agentPasskeyStart" ? { ok: true, view: view({}), agentPasskeyStarted: started } : { ok: true, view: view({}) }));
+      expect(await openPasskey(b)).toHaveTextContent("ABCD-EFGH");
+      expect(b.sent).toContainEqual({
+        type: "agentPasskeyStart",
+        serverUrl: "https://serk.example.com",
+        email: "user@example.com",
+        extensionId: "serk-extension",
+      });
+      expect(screen.getByRole("link", { name: "承認画面を開く" })).toHaveAttribute("href", started.verificationUri);
+    });
+
+    it("キャンセルで承認の待ちを取り消し、ログインの画面に戻る", async () => {
+      const b = bridge((req) => (req.type === "agentPasskeyStart" ? { ok: true, view: view({}), agentPasskeyStarted: started } : { ok: true, view: view({}) }));
+      await openPasskey(b);
+      fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "agentPasskeyCancel", pendingId: "pending-1", pollSecret: "poll-secret-1" }));
+      expect(screen.queryByTestId("passkey-code")).toBeNull();
+      expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
+    });
+
+    it("承認されたら、待ちの画面を閉じて最新の状態にする", async () => {
+      const locked = view({ status: "locked", email: "user@example.com" });
+      const b = bridge((req) =>
+        req.type === "agentPasskeyStart"
+          ? { ok: true, view: view({}), agentPasskeyStarted: started }
+          : req.type === "agentPasskeyPoll"
+            ? { ok: true, view: locked, agentPasskeyPollStatus: "issued" }
+            : { ok: true, view: view({}) },
+      );
+      await openPasskey(b);
+      expect(await screen.findByRole("button", { name: "ロックを解除" }, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.queryByTestId("passkey-code")).toBeNull();
+    });
+
+    it("期限が切れたら、待ちをやめてエラーを出す", async () => {
+      const b = bridge((req) =>
+        req.type === "agentPasskeyStart"
+          ? { ok: true, view: view({}), agentPasskeyStarted: started }
+          : req.type === "agentPasskeyPoll"
+            ? { ok: true, view: view({}), agentPasskeyPollStatus: "expired" }
+            : { ok: true, view: view({}) },
+      );
+      await openPasskey(b);
+      expect(await screen.findByText("期限が切れました", {}, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.queryByTestId("passkey-code")).toBeNull();
+      expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
+    });
+  });
+
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
     const b = bridge((req) =>
       req.type === "select"
