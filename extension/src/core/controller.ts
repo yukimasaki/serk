@@ -563,7 +563,10 @@ export class Controller {
         const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
         api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
       }
-      await api.masterKdf();
+      // 承認で発行したセッション（agent かつ kdf が無い）は GET /account/master-kdf を 403 で断られる
+      // （ADR 0014 の 9-4）。範囲に関係なく通る確認値の取得で、セッションが生きているかを確かめる。
+      if (account.agent === true && account.kdf === null) await api.creatorCheckpoint();
+      else await api.masterKdf();
     })
       .catch(() => undefined)
       .finally(() => {
@@ -1139,11 +1142,12 @@ export class Controller {
     this.notices = [];
     this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
     await this.endAgentApproval();
-    // 前の拡張用のセッションは、新しいセッションを保存してから失効させる（同じアカウントでも残さない）
+    // 前の拡張用のセッションは、新しいセッションを保存してから失効させる（同じアカウントでも残さない）。
+    // 失効の手順で失敗しても、発行された新しいセッションは失わない。
+    await this.saveAccount();
     if (prev?.refreshToken) {
       await this.discardSession(prev.serverUrl, prevApi, { accessToken: "", refreshToken: prev.refreshToken }, true, false);
     }
-    await this.saveAccount();
   }
 
   /**

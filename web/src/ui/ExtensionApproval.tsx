@@ -62,6 +62,7 @@ export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiC
             spellCheck={false}
             placeholder="XXXX-XXXX"
             className="font-mono"
+            supportingText="自分の手元の拡張に出ているコードだけを入力する。人から送られたコードを入力しない。"
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
@@ -120,8 +121,12 @@ export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiC
       <div className="flex flex-col gap-4" role="group" aria-labelledby={titleId}>
         <FormTitle id={titleId}>{scopeChange ? "拡張の範囲を変更" : "拡張のログインを承認"}</FormTitle>
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
-          <dt className="text-on-surface-variant">端末名（申告）</dt>
+          <dt className="text-on-surface-variant">{scopeChange ? "端末名" : "端末名（申告）"}</dt>
           <dd className="min-w-0 break-words">{normalizeDeviceName(found.device_name)}</dd>
+          {scopeChange && found.session_created_at !== undefined && <>
+            <dt className="text-on-surface-variant">ログイン日時</dt>
+            <dd>{formatTime(found.session_created_at)}</dd>
+          </>}
           <dt className="text-on-surface-variant">拡張 ID（申告）</dt>
           <dd className="min-w-0 break-all font-mono">{found.extension_id}</dd>
           <dt className="text-on-surface-variant">要求日時</dt>
@@ -139,6 +144,7 @@ export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiC
         </dl>
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <div className="mt-2 flex flex-col gap-3">
+          <p className="text-body-medium text-on-surface-variant">この拡張は、上の Vault の暗号文を取得できます。</p>
           <Button className="w-full" disabled={busy} onClick={approve}>
             {busy ? "承認中…" : "承認"}
           </Button>

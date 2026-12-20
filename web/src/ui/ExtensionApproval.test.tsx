@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type ApiClient, type ExtensionApprovalLookup } from "../api/client";
+import { formatTime } from "../lib/format";
 import type { CredentialBody } from "../lib/webauthn";
 import { ExtensionApproval } from "./ExtensionApproval";
 
@@ -59,6 +60,8 @@ describe("ExtensionApproval", () => {
     const api = fakeApi();
     open(api);
     expect(screen.getByLabelText("コード")).toHaveValue("ABCD-EFGH");
+    // コードは、自分の手元の拡張から読む
+    expect(screen.getByText("自分の手元の拡張に出ているコードだけを入力する。人から送られたコードを入力しない。")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "確認" }));
     expect(await screen.findByRole("heading", { name: "拡張のログインを承認" })).toBeInTheDocument();
     expect(api.extensionApprovalLookup).toHaveBeenCalledWith("ABCD-EFGH");
@@ -66,6 +69,8 @@ describe("ExtensionApproval", () => {
     expect(screen.getByText("abcdefghijklmnopqrstuvwxyzabcdef")).toBeInTheDocument();
     expect(screen.getByText("vlt_personal")).toBeInTheDocument();
     expect(screen.getByText("vlt_work")).toBeInTheDocument();
+    // 承認すると、この拡張が上の Vault の暗号文を取得できることを出す
+    expect(screen.getByText("この拡張は、上の Vault の暗号文を取得できます。")).toBeInTheDocument();
   });
 
   it("承認でパスキーを確かめ、extensionApprovalApprove を呼ぶ", async () => {
@@ -92,12 +97,14 @@ describe("ExtensionApproval", () => {
 
   it("範囲の変更では、現在の範囲と変更後の範囲の両方を出す", async () => {
     const api = fakeApi();
+    const sessionCreatedAt = Date.UTC(2026, 11, 1, 9, 30);
     api.extensionApprovalLookup.mockResolvedValueOnce({
       ...lookup,
       kind: "scope_change",
       vault_ids: ["vlt_new"],
       current_vault_ids: ["vlt_old"],
       missing_vault_ids: ["vlt_missing"],
+      session_created_at: sessionCreatedAt,
     });
     open(api);
     fireEvent.click(screen.getByRole("button", { name: "確認" }));
@@ -106,5 +113,10 @@ describe("ExtensionApproval", () => {
     expect(screen.getByText("vlt_old")).toBeInTheDocument();
     expect(screen.getByText("vlt_new")).toBeInTheDocument();
     expect(screen.getByText("vlt_missing")).toBeInTheDocument();
+    // 端末名は既存のセッションから来るので「申告」にせず、ログイン日時も出す
+    expect(screen.getByText("端末名")).toBeInTheDocument();
+    expect(screen.queryByText("端末名（申告）")).not.toBeInTheDocument();
+    expect(screen.getByText("ログイン日時")).toBeInTheDocument();
+    expect(screen.getByText(formatTime(sessionCreatedAt))).toBeInTheDocument();
   });
 });

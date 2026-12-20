@@ -1720,6 +1720,39 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     });
     await expect(c2.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).rejects.toThrow(AGENT_APPROVAL_NOT_STARTED);
   });
+
+  it("承認の待ちが 410（期限切れ・拒否・取り消し）になったら、待ちの控えを消す", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") return json(410, { error: "login_expired" });
+      return null;
+    });
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeDefined();
+    await expect(c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).rejects.toThrow();
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+  });
+
+  it("承認で発行したセッションの確認は、master-kdf ではなく範囲の外でも通る確認値で行う（ADR 0014 の 9-4）", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") return json(200, issued([loginVault().id]));
+      return null;
+    });
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    expect(await c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).toBe("issued");
+    server.requests.length = 0;
+    expect((await call(c, { type: "getState" })).ok).toBe(true);
+    const paths = server.requests.map((r) => r.path);
+    expect(paths).toContain("/api/v1/account/creator-keys/checkpoint");
+    expect(paths).not.toContain("/api/v1/account/master-kdf");
+  });
 });
 
 describe("2 段階認証（ADR 0015 の 3-2）", () => {
