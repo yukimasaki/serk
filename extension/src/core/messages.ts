@@ -98,6 +98,21 @@ export type CandidateView = {
   selected: boolean;
 };
 
+/**
+ * パスキー承認ログインの待ち（ADR 0014 の 9-4）。ポップアップを閉じても、開き直したら確認コードの表示と
+ * 問い合わせを再開できるようにする（`chrome.storage.session` の控えからの復元。期限が切れていれば無い）。
+ */
+export type AgentPasskeyPending = {
+  pendingLoginId: string;
+  pollSecret: string;
+  userCode: string;
+  /** 承認の画面の URL（サーバの origin の承認の画面として確かめたもの。空ならリンクを出さない）。 */
+  verificationUri: string;
+  expiresAt: number;
+  /** 問い合わせの間隔（秒）。 */
+  interval: number;
+};
+
 export type View = {
   status: Status;
   /**
@@ -134,6 +149,8 @@ export type View = {
    * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
    */
   accountChanged: { email: string; previousId: string } | null;
+  /** 続けているパスキー承認ログインの待ち（期限内のものだけ）。 */
+  agentPasskeyPending?: AgentPasskeyPending;
 };
 
 export type Response =

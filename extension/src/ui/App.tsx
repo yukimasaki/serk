@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
+import type { AgentPasskeyPending, LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -380,15 +380,8 @@ function ApprovalWait(props: {
   );
 }
 
-/** パスキー承認ログインの待ち（`agentPasskeyStart` の応答）。 */
-type PasskeyPending = {
-  pendingId: string;
-  pollSecret: string;
-  userCode: string;
-  verificationUri: string;
-  /** 問い合わせる間隔（秒）。 */
-  interval: number;
-};
+/** パスキー承認ログインの待ち（`agentPasskeyStart` の応答と、開き直したときの `view.agentPasskeyPending`）。 */
+type PasskeyPending = AgentPasskeyPending;
 
 function LoginForm(props: {
   view: View;
@@ -408,8 +401,9 @@ function LoginForm(props: {
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [storeSecretKey, setStoreSecretKey] = useState(true);
-  // パスキー承認ログインの待ちと、始めている最中か。
-  const [passkey, setPasskey] = useState<PasskeyPending | null>(null);
+  // パスキー承認ログインの待ちと、始めている最中か。閉じたポップアップを開き直したら、
+  // service worker が控え（`view.agentPasskeyPending`）から戻した待ちを続ける。
+  const [passkey, setPasskey] = useState<PasskeyPending | null>(() => view.agentPasskeyPending ?? null);
   const [startingPasskey, setStartingPasskey] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   // 許可の状態は、それが分かった URL と一緒に持つ（URL を変えたら前の表示を使わない）。
@@ -469,10 +463,11 @@ function LoginForm(props: {
     const started = res.agentPasskeyStarted;
     if (!started) return;
     setPasskey({
-      pendingId: started.pendingLoginId,
+      pendingLoginId: started.pendingLoginId,
       pollSecret: started.pollSecret,
       userCode: started.userCode,
       verificationUri: started.verificationUri,
+      expiresAt: started.expiresAt,
       interval: started.interval,
     });
   };
@@ -485,7 +480,7 @@ function LoginForm(props: {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
       bridge
-        .send({ type: "agentPasskeyPoll", pendingId: passkey.pendingId, pollSecret: passkey.pollSecret })
+        .send({ type: "agentPasskeyPoll", pendingId: passkey.pendingLoginId, pollSecret: passkey.pollSecret })
         .then(
           (res) => {
             if (!active) return;
@@ -497,7 +492,7 @@ function LoginForm(props: {
               onView(res.view);
             } else if (res.agentPasskeyPollStatus === "expired") {
               setPasskey(null);
-              setPasskeyError("期限が切れました");
+              setPasskeyError("承認の期限が切れました。もう一度お試しください。");
             } else {
               timer = setTimeout(poll, Math.max(1, passkey.interval) * 1000);
             }
@@ -522,7 +517,7 @@ function LoginForm(props: {
     setPasskey(null);
     if (pending) {
       void bridge
-        .send({ type: "agentPasskeyCancel", pendingId: pending.pendingId, pollSecret: pending.pollSecret })
+        .send({ type: "agentPasskeyCancel", pendingId: pending.pendingLoginId, pollSecret: pending.pollSecret })
         .catch(() => undefined);
     }
   };
@@ -531,7 +526,7 @@ function LoginForm(props: {
     return (
       <section aria-labelledby="passkey-title">
         <h2 id="passkey-title" className="mb-2 text-sm font-semibold">
-          パスキーでログイン
+          パスキーの承認
         </h2>
         <p className="text-xs text-gray-600">承認の画面のコード</p>
         <p className="mb-2 font-mono text-lg" data-testid="passkey-code">
@@ -541,9 +536,11 @@ function LoginForm(props: {
           承認を待っています…
         </p>
         <div className="flex gap-2">
-          <a className={`${subtle} inline-block`} href={passkey.verificationUri} target="_blank" rel="noreferrer">
-            承認画面を開く
-          </a>
+          {passkey.verificationUri !== "" && (
+            <a className={`${subtle} inline-block`} href={passkey.verificationUri} target="_blank" rel="noreferrer">
+              承認の画面を開く
+            </a>
+          )}
           <button type="button" className={subtle} onClick={cancelPasskey}>
             キャンセル
           </button>

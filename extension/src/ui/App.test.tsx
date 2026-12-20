@@ -234,7 +234,7 @@ describe("App", () => {
         email: "user@example.com",
         extensionId: "serk-extension",
       });
-      expect(screen.getByRole("link", { name: "承認画面を開く" })).toHaveAttribute("href", started.verificationUri);
+      expect(screen.getByRole("link", { name: "承認の画面を開く" })).toHaveAttribute("href", started.verificationUri);
     });
 
     it("キャンセルで承認の待ちを取り消し、ログインの画面に戻る", async () => {
@@ -269,9 +269,55 @@ describe("App", () => {
             : { ok: true, view: view({}) },
       );
       await openPasskey(b);
-      expect(await screen.findByText("期限が切れました", {}, { timeout: 3000 })).toBeInTheDocument();
+      expect(await screen.findByText("承認の期限が切れました。もう一度お試しください。", {}, { timeout: 3000 })).toBeInTheDocument();
       expect(screen.queryByTestId("passkey-code")).toBeNull();
       expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
+    });
+
+    it("開き直しても、待っている承認の確認コードを出して問い合わせを再開する", async () => {
+      const b = bridge((req) =>
+        req.type === "agentPasskeyPoll"
+          ? { ok: true, view: view({}), agentPasskeyPollStatus: "pending" }
+          : {
+              ok: true,
+              view: view({
+                agentPasskeyPending: {
+                  pendingLoginId: "pending-1",
+                  pollSecret: "poll-secret-1",
+                  userCode: "ABCD-EFGH",
+                  verificationUri: "https://serk.example.com/login/approve",
+                  expiresAt: Date.now() + 60_000,
+                  interval: 1,
+                },
+              }),
+            },
+      );
+      render(<App bridge={b} />);
+      expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
+      expect(screen.getByRole("heading", { name: "パスキーの承認" })).toBeInTheDocument();
+      await waitFor(
+        () => expect(b.sent).toContainEqual({ type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" }),
+        { timeout: 3000 },
+      );
+    });
+
+    it("承認の画面の URL が空なら、リンクを出さない", async () => {
+      const b = bridge(() => ({
+        ok: true,
+        view: view({
+          agentPasskeyPending: {
+            pendingLoginId: "pending-1",
+            pollSecret: "poll-secret-1",
+            userCode: "ABCD-EFGH",
+            verificationUri: "",
+            expiresAt: Date.now() + 60_000,
+            interval: 25,
+          },
+        }),
+      }));
+      render(<App bridge={b} />);
+      expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
+      expect(screen.queryByRole("link", { name: "承認の画面を開く" })).toBeNull();
     });
   });
 

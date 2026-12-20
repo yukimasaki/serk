@@ -1606,7 +1606,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     device_name: "Chrome 拡張",
     verification_uri: `${BASE}/login/approve`,
     verification_uri_complete: `${BASE}/login/approve`,
-    expires_at: 1_000_000,
+    // 控えを読むときに期限切れと見なされないよう、実際の現在時刻から先にする。
+    expires_at: Date.now() + 60 * 60 * 1000,
     interval: 5,
   };
 
@@ -1736,6 +1737,74 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
   });
 
+  it("承認の画面でない verification_uri は空にして、ポップアップと控えに渡さない", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    for (const uri of ["javascript:alert(1)", "https://evil.example.com/login/approve"]) {
+      approval.respond((path) => (path === "/auth/extension-approvals/start" ? json(200, { ...STARTED, verification_uri: uri }) : null));
+      const c = new Controller(platform);
+      const started = await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+      expect(started.verification_uri).toBe("");
+      expect(c.view().agentPasskeyPending?.verificationUri).toBe("");
+      expect(platform.session.read(SESSION_AGENT_APPROVAL)).toMatchObject({ verificationUri: "" });
+    }
+  });
+
+  it("サーバの間隔は 1〜25 秒に丸め、控えにも丸めた値を置く", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    const c = new Controller(platform);
+    approval.respond((path) => (path === "/auth/extension-approvals/start" ? json(200, { ...STARTED, interval: 0 }) : null));
+    expect((await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension")).interval).toBe(1);
+    approval.respond((path) => (path === "/auth/extension-approvals/start" ? json(200, { ...STARTED, interval: 1000 }) : null));
+    expect((await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension")).interval).toBe(25);
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toMatchObject({ interval: 25 });
+  });
+
+  it("ポップアップを閉じて開き直しても、承認の待ちを控えから戻して続けられる", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    approval.respond((path) => (path === "/auth/extension-approvals/start" ? json(200, STARTED) : null));
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    // service worker が止まり、ポップアップを開き直して起き直した
+    const c2 = new Controller(platform);
+    await c2.start();
+    expect(c2.view().agentPasskeyPending).toEqual({
+      pendingLoginId: "pending-1",
+      pollSecret: "poll-secret-1",
+      userCode: "ABCD-EFGH",
+      verificationUri: `${BASE}/login/approve`,
+      expiresAt: STARTED.expires_at,
+      interval: 5,
+    });
+    // 取り消したら、控えも表示も消す
+    approval.respond((path) => (path === "/auth/extension-approvals/cancel" ? new Response(null, { status: 204 }) : null));
+    await c2.cancelAgentPasskeyLogin("pending-1", "poll-secret-1");
+    expect(c2.view().agentPasskeyPending).toBeUndefined();
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+  });
+
+  it("期限の切れた承認の待ちは、起き直しても使わずに捨てる", async () => {
+    await platform.session.set({
+      [SESSION_AGENT_APPROVAL]: {
+        serverUrl: BASE,
+        email: EMAIL,
+        scope: [],
+        pendingId: "pending-1",
+        pollSecret: "poll-secret-1",
+        userCode: "ABCD-EFGH",
+        verificationUri: "",
+        expiresAt: Date.now() - 1,
+        interval: 5,
+      },
+    });
+    const c = new Controller(platform);
+    await c.start();
+    expect(c.view().agentPasskeyPending).toBeUndefined();
+    expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+  });
+
   it("承認で発行したセッションの確認は、master-kdf ではなく範囲の外でも通る確認値で行う（ADR 0014 の 9-4）", async () => {
     agentFor([loginVault().id]);
     const approval = approvalApi();
@@ -1777,7 +1846,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       userCode: "ABCD-EFGH",
       verificationUri: `${BASE}/login/approve`,
       verificationUriComplete: `${BASE}/login/approve`,
-      expiresAt: 1_000_000,
+      expiresAt: STARTED.expires_at,
       interval: 5,
     });
 
