@@ -46,7 +46,13 @@ export type Request =
   | { type: "candidates"; tabId: number }
   /** 選んだ候補の値を入れる（アイテムの設定によって、送る）。 */
   | { type: "fill"; candidateId: string }
-  | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean };
+  | { type: "setItemOptions"; vaultId: string; itemId: string; fillOnly: boolean; hostOnly: boolean }
+  /** 常駐エージェントの範囲で、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。 */
+  | { type: "agentPasskeyStart"; serverUrl: string; email: string; extensionId: string }
+  /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
+  | { type: "agentPasskeyPoll"; pendingId: string; pollSecret: string }
+  /** 待っている承認を取り消す。 */
+  | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string };
 
 export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
@@ -92,6 +98,21 @@ export type CandidateView = {
   selected: boolean;
 };
 
+/**
+ * パスキー承認ログインの待ち（ADR 0014 の 9-4）。ポップアップを閉じても、開き直したら確認コードの表示と
+ * 問い合わせを再開できるようにする（`chrome.storage.session` の控えからの復元。期限が切れていれば無い）。
+ */
+export type AgentPasskeyPending = {
+  pendingLoginId: string;
+  pollSecret: string;
+  userCode: string;
+  /** 承認の画面の URL（サーバの origin の承認の画面として確かめたもの。空ならリンクを出さない）。 */
+  verificationUri: string;
+  expiresAt: number;
+  /** 問い合わせの間隔（秒）。 */
+  interval: number;
+};
+
 export type View = {
   status: Status;
   /**
@@ -128,10 +149,31 @@ export type View = {
    * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
    */
   accountChanged: { email: string; previousId: string } | null;
+  /** 続けているパスキー承認ログインの待ち（期限内のものだけ）。 */
+  agentPasskeyPending?: AgentPasskeyPending;
 };
 
 export type Response =
-  | { ok: true; view: View; message?: string; done?: boolean; acknowledgedRecoveryNotice?: boolean }
+  | {
+      ok: true;
+      view: View;
+      message?: string;
+      done?: boolean;
+      acknowledgedRecoveryNotice?: boolean;
+      /** 始めた承認の要求（`agentPasskeyStart` の応答）。 */
+      agentPasskeyStarted?: {
+        pendingLoginId: string;
+        pollSecret: string;
+        userCode: string;
+        verificationUri: string;
+        verificationUriComplete: string;
+        expiresAt: number;
+        /** ポーリングの間隔（秒）。 */
+        interval: number;
+      };
+      /** 承認の問い合わせの結果（`agentPasskeyPoll` の応答）。`expired` は期限切れ・拒否・取り消し。 */
+      agentPasskeyPollStatus?: "pending" | "issued" | "expired";
+    }
   | { ok: false; error: string; view: View };
 
 /** メッセージの送り手が、この拡張のページ（ポップアップ）か。 */
@@ -196,6 +238,18 @@ export function parseRequest(value: unknown): Request | null {
     case "setItemOptions":
       if (!str(r.vaultId) || !str(r.itemId) || typeof r.fillOnly !== "boolean" || typeof r.hostOnly !== "boolean") return null;
       return { type: "setItemOptions", vaultId: r.vaultId as string, itemId: r.itemId as string, fillOnly: r.fillOnly, hostOnly: r.hostOnly };
+    case "agentPasskeyStart":
+      if (!str(r.serverUrl) || !str(r.email) || !str(r.extensionId)) return null;
+      return {
+        type: "agentPasskeyStart",
+        serverUrl: r.serverUrl as string,
+        email: r.email as string,
+        extensionId: r.extensionId as string,
+      };
+    case "agentPasskeyPoll":
+    case "agentPasskeyCancel":
+      if (!str(r.pendingId) || !str(r.pollSecret)) return null;
+      return { type: r.type, pendingId: r.pendingId as string, pollSecret: r.pollSecret as string };
     default:
       return null;
   }

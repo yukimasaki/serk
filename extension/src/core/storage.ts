@@ -120,18 +120,50 @@ export const LOCAL_REVOCATIONS = "revocations";
 
 /**
  * 承認でのログイン（ADR 0014 の 9-4）で、まだポーリングしていない要求。service worker が止まっても
- * 続けられるように `chrome.storage.session` に置く。ポーリング用の秘密は置かない（呼び出し側が渡す）。
+ * 続けられるように `chrome.storage.session` に置く（ディスクには書かない）。ポップアップを閉じても、
+ * 開き直したときに確認コードの表示と問い合わせを再開できるよう、再開に要る項目も持つ。
  */
 export const SESSION_AGENT_APPROVAL = "agentApproval";
 
-export type StoredAgentApproval = { serverUrl: string; email: string; scope: string[] };
+export type StoredAgentApproval = {
+  serverUrl: string;
+  email: string;
+  scope: string[];
+  /** 承認の要求の ID（問い合わせと取り消しで送る）。 */
+  pendingId?: string;
+  /** 問い合わせと取り消しで送る秘密の値。 */
+  pollSecret?: string;
+  /** 承認の画面に出る確認コード。 */
+  userCode?: string;
+  /** 承認の画面の URL（サーバの origin の承認の画面として確かめたもの。通らなければ `""`）。 */
+  verificationUri?: string;
+  /** 承認の要求の期限（ミリ秒）。過ぎたものは使わない。 */
+  expiresAt?: number;
+  /** 問い合わせの間隔（秒。1〜25 に丸めたもの）。 */
+  interval?: number;
+};
 
 export function parseAgentApproval(value: unknown): StoredAgentApproval | null {
   if (!isObject(value)) return null;
   const { serverUrl, email, scope } = value;
   if (typeof serverUrl !== "string" || typeof email !== "string") return null;
   if (!Array.isArray(scope) || !scope.every((id) => typeof id === "string")) return null;
-  return { serverUrl, email, scope };
+  for (const key of ["pendingId", "pollSecret", "userCode", "verificationUri"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") return null;
+  }
+  for (const key of ["expiresAt", "interval"] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return null;
+  }
+  // 期限切れの要求は使わない（問い合わせても 410 になるだけ）。
+  if (typeof value.expiresAt === "number" && Date.now() >= value.expiresAt) return null;
+  const pending: StoredAgentApproval = { serverUrl, email, scope: [...scope] };
+  if (typeof value.pendingId === "string") pending.pendingId = value.pendingId;
+  if (typeof value.pollSecret === "string") pending.pollSecret = value.pollSecret;
+  if (typeof value.userCode === "string") pending.userCode = value.userCode;
+  if (typeof value.verificationUri === "string") pending.verificationUri = value.verificationUri;
+  if (typeof value.expiresAt === "number") pending.expiresAt = value.expiresAt;
+  if (typeof value.interval === "number") pending.interval = value.interval;
+  return pending;
 }
 
 /**

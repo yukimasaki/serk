@@ -71,7 +71,7 @@ import {
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
-import type { CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
+import type { AgentPasskeyPending, CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
@@ -495,12 +495,15 @@ export class Controller {
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
     }
-    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_APPROVAL]);
+    const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_APPROVAL, SESSION_AGENT_APPROVAL]);
     // 承認を待っているあいだに service worker が止まった。導出した鍵は持ち越せないので、取りやめたと知らせる。
     if (s[SESSION_APPROVAL] !== undefined) {
       await session.remove([SESSION_APPROVAL]);
       this.addNotice(APPROVAL_INTERRUPTED);
     }
+    // パスキー承認ログインの待ちを戻す（ポップアップを閉じても、開き直したら続けられる）。期限切れは捨てる。
+    this.agentApproval = parseAgentApproval(s[SESSION_AGENT_APPROVAL]);
+    if (s[SESSION_AGENT_APPROVAL] !== undefined && this.agentApproval === null) await session.remove([SESSION_AGENT_APPROVAL]);
     const unlock = parseUnlock(s[SESSION_UNLOCK]);
     const lastActiveAt = typeof s[SESSION_LAST_ACTIVE] === "number" ? s[SESSION_LAST_ACTIVE] : 0;
     const account = this.account;
@@ -673,6 +676,38 @@ export class Controller {
         case "setItemOptions":
           await this.setItemOptions(req.vaultId, req.itemId, { fillOnly: req.fillOnly, hostOnly: req.hostOnly });
           break;
+        case "agentPasskeyStart": {
+          const started = await this.enqueue(() => this.startAgentPasskeyLogin(req.serverUrl, req.email, req.extensionId));
+          return {
+            ok: true,
+            view: this.view(),
+            agentPasskeyStarted: {
+              pendingLoginId: started.pending_login_id,
+              pollSecret: started.poll_secret,
+              userCode: started.user_code,
+              verificationUri: started.verification_uri,
+              verificationUriComplete: started.verification_uri_complete,
+              expiresAt: started.expires_at,
+              interval: started.interval,
+            },
+          };
+        }
+        case "agentPasskeyPoll": {
+          let status: "pending" | "issued";
+          try {
+            status = await this.enqueue(() => this.pollAgentPasskeyLogin(req.pendingId, req.pollSecret));
+          } catch (err) {
+            // 期限切れ・拒否・取り消し（410）なら、待つのをやめたことを返す。
+            if (err instanceof ApiError && err.status === 410) {
+              return { ok: true, view: this.view(), agentPasskeyPollStatus: "expired" };
+            }
+            throw err;
+          }
+          return { ok: true, view: this.view(), agentPasskeyPollStatus: status };
+        }
+        case "agentPasskeyCancel":
+          await this.enqueue(() => this.cancelAgentPasskeyLogin(req.pendingId, req.pollSecret));
+          return { ok: true, view: this.view() };
       }
       return { ok: true, view: this.view() };
     } catch (err) {
@@ -1052,8 +1087,23 @@ export class Controller {
       extension_id: extensionId,
       vault_ids: [...status.extensionVaults],
     });
-    await this.saveAgentApproval({ serverUrl: url, email: address, scope: [...status.extensionVaults] });
-    return started;
+    // サーバが返した URL のうち、承認の画面（`isApprovalPage`）だけをポップアップに渡す。
+    const verificationUri = isApprovalPage(url, started.verification_uri) ? started.verification_uri : "";
+    const interval = Number.isFinite(started.interval)
+      ? Math.min(MAX_APPROVAL_INTERVAL_SECS, Math.max(1, started.interval))
+      : DEFAULT_APPROVAL_INTERVAL_SECS;
+    await this.saveAgentApproval({
+      serverUrl: url,
+      email: address,
+      scope: [...status.extensionVaults],
+      pendingId: started.pending_login_id,
+      pollSecret: started.poll_secret,
+      userCode: started.user_code,
+      verificationUri,
+      expiresAt: started.expires_at,
+      interval,
+    });
+    return { ...started, verification_uri: verificationUri, interval };
   }
 
   /**
@@ -1073,7 +1123,12 @@ export class Controller {
       throw err;
     }
     if (!("access_token" in result)) return "pending";
-    await this.finishAgentApproval(pending, result);
+    try {
+      await this.finishAgentApproval(pending, result);
+    } finally {
+      // 承認は済んだ（発行されたセッションは取り直せない）。続きで失敗しても、待ちの控えは残さない。
+      await this.endAgentApproval();
+    }
     return "issued";
   }
 
@@ -1314,6 +1369,23 @@ export class Controller {
       accountChanged: this.accountChanged
         ? { email: this.accountChanged.email, previousId: this.accountChanged.previousId }
         : null,
+      agentPasskeyPending: this.agentPasskeyPending(),
+    };
+  }
+
+  /** ポップアップを開き直したときに、パスキー承認ログインの待ちを再開するための状態（期限内のものだけ）。 */
+  private agentPasskeyPending(): AgentPasskeyPending | undefined {
+    const p = this.agentApproval;
+    if (!p || p.pendingId === undefined || p.pollSecret === undefined || p.userCode === undefined) return undefined;
+    if (p.expiresAt === undefined || p.interval === undefined) return undefined;
+    if (this.platform.now() >= p.expiresAt) return undefined;
+    return {
+      pendingLoginId: p.pendingId,
+      pollSecret: p.pollSecret,
+      userCode: p.userCode,
+      verificationUri: p.verificationUri ?? "",
+      expiresAt: p.expiresAt,
+      interval: p.interval,
     };
   }
 

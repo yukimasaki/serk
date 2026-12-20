@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import type { LoginRequest, MatchView, Request, Response, View } from "../core/messages";
+import type { AgentPasskeyPending, LoginRequest, MatchView, Request, Response, View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import type { Bridge } from "./bridge";
@@ -168,6 +168,7 @@ export function App({ bridge }: { bridge: Bridge }) {
         bridge={bridge}
         reselect={reselect || view.status === "signedOut"}
         onCancel={reselect ? () => setReselect(false) : null}
+        onView={setView}
         onSubmit={async (req) => {
           if (!(await bridge.requestHost(req.serverUrl))) {
             setError("サーバへのアクセスが許可されていません。");
@@ -379,20 +380,32 @@ function ApprovalWait(props: {
   );
 }
 
+/** パスキー承認ログインの待ち（`agentPasskeyStart` の応答と、開き直したときの `view.agentPasskeyPending`）。 */
+type PasskeyPending = AgentPasskeyPending;
+
 function LoginForm(props: {
   view: View;
   busy: boolean;
   bridge: Bridge;
   reselect: boolean;
   onCancel: (() => void) | null;
+  /** 承認が済んだときの、最新の状態（App の表示を差し替える）。 */
+  onView: (view: View) => void;
   onSubmit: (req: Extract<Request, { type: "login" }>) => Promise<void>;
 }) {
   const { view } = props;
+  // 待ちのあいだの問い合わせは、props 全体ではなく、この 2 つだけを見張る（どちらも変わらない）。
+  const { bridge, onView } = props;
   const [serverUrl, setServerUrl] = useState(view.serverUrl ?? "https://");
   const [email, setEmail] = useState(view.email ?? "");
   const [password, setPassword] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [storeSecretKey, setStoreSecretKey] = useState(true);
+  // パスキー承認ログインの待ちと、始めている最中か。閉じたポップアップを開き直したら、
+  // service worker が控え（`view.agentPasskeyPending`）から戻した待ちを続ける。
+  const [passkey, setPasskey] = useState<PasskeyPending | null>(() => view.agentPasskeyPending ?? null);
+  const [startingPasskey, setStartingPasskey] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
   // 許可の状態は、それが分かった URL と一緒に持つ（URL を変えたら前の表示を使わない）。
   const [host, setHost] = useState<{ origin: string; state: "granted" | "denied" } | null>(null);
   const origin = normalizeServerUrl(serverUrl);
@@ -425,6 +438,117 @@ function LoginForm(props: {
     setHost({ origin, state: granted ? "granted" : "denied" });
   };
 
+  // マスターパスワードも Secret Key もなしで、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。
+  const startPasskey = async () => {
+    if (!origin || startingPasskey) return;
+    setStartingPasskey(true);
+    setPasskeyError(null);
+    const res = await bridge
+      .send({
+        type: "agentPasskeyStart",
+        serverUrl: origin,
+        email,
+        extensionId: globalThis.chrome?.runtime?.id || "serk-extension",
+      })
+      .catch(() => null);
+    setStartingPasskey(false);
+    if (!res) {
+      setPasskeyError("拡張と通信できません。");
+      return;
+    }
+    if (!res.ok) {
+      setPasskeyError(res.error);
+      return;
+    }
+    const started = res.agentPasskeyStarted;
+    if (!started) return;
+    setPasskey({
+      pendingLoginId: started.pendingLoginId,
+      pollSecret: started.pollSecret,
+      userCode: started.userCode,
+      verificationUri: started.verificationUri,
+      expiresAt: started.expiresAt,
+      interval: started.interval,
+    });
+  };
+
+  // 待っているあいだ、承認されたか（issued）・期限が切れたか（expired）を問い合わせる。
+  // アンマウントしたらタイマーを必ず消す。
+  useEffect(() => {
+    if (!passkey) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
+      bridge
+        .send({ type: "agentPasskeyPoll", pendingId: passkey.pendingLoginId, pollSecret: passkey.pollSecret })
+        .then(
+          (res) => {
+            if (!active) return;
+            if (!res.ok) {
+              setPasskey(null);
+              setPasskeyError(res.error);
+            } else if (res.agentPasskeyPollStatus === "issued") {
+              setPasskey(null);
+              onView(res.view);
+            } else if (res.agentPasskeyPollStatus === "expired") {
+              setPasskey(null);
+              setPasskeyError("承認の期限が切れました。もう一度お試しください。");
+            } else {
+              timer = setTimeout(poll, Math.max(1, passkey.interval) * 1000);
+            }
+          },
+          () => {
+            if (!active) return;
+            setPasskey(null);
+            setPasskeyError("拡張と通信できません。");
+          },
+        );
+    };
+    timer = setTimeout(poll, Math.max(1, passkey.interval) * 1000);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [passkey, bridge, onView]);
+
+  // 待つのをやめ、サーバの要求も取り消す（送れなくても手元の待ちはやめる）。
+  const cancelPasskey = () => {
+    const pending = passkey;
+    setPasskey(null);
+    if (pending) {
+      void bridge
+        .send({ type: "agentPasskeyCancel", pendingId: pending.pendingLoginId, pollSecret: pending.pollSecret })
+        .catch(() => undefined);
+    }
+  };
+
+  if (passkey) {
+    return (
+      <section aria-labelledby="passkey-title">
+        <h2 id="passkey-title" className="mb-2 text-sm font-semibold">
+          パスキーの承認
+        </h2>
+        <p className="text-xs text-gray-600">承認の画面のコード</p>
+        <p className="mb-2 font-mono text-lg" data-testid="passkey-code">
+          {passkey.userCode}
+        </p>
+        <p className="mb-2 text-sm" role="status">
+          承認を待っています…
+        </p>
+        <div className="flex gap-2">
+          {passkey.verificationUri !== "" && (
+            <a className={`${subtle} inline-block`} href={passkey.verificationUri} target="_blank" rel="noreferrer">
+              承認の画面を開く
+            </a>
+          )}
+          <button type="button" className={subtle} onClick={cancelPasskey}>
+            キャンセル
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!origin) return;
@@ -444,6 +568,11 @@ function LoginForm(props: {
 
   return (
     <form onSubmit={submit} aria-label="ログイン">
+      {passkeyError && (
+        <p className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+          {passkeyError}
+        </p>
+      )}
       <Field label="サーバの URL">
         <input className={input} spellCheck={false} value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} autoComplete="url" required />
       </Field>
@@ -472,6 +601,14 @@ function LoginForm(props: {
       <div className="flex gap-2">
         <button className={button} type="submit" disabled={props.busy || !origin}>
           ログイン
+        </button>
+        <button
+          type="button"
+          className={subtle}
+          disabled={props.busy || startingPasskey || !origin || email.trim() === ""}
+          onClick={() => void startPasskey()}
+        >
+          パスキーでログイン
         </button>
         {props.onCancel && (
           <button type="button" className={subtle} onClick={props.onCancel}>

@@ -29,6 +29,12 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "unlock", password: 1, secretKey: null })).toBeNull();
     expect(parseRequest({ type: "login", serverUrl: "x", email: "e", password: "p", secretKey: null, storeSecretKey: "yes", reselect: true })).toBeNull();
     expect(parseRequest({ type: "setAutoLock", minutes: "15" })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyStart", serverUrl: "https://srk.example.com", email: "a@example.com" })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyStart", serverUrl: 1, email: "a@example.com", extensionId: "id" })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyStart", serverUrl: "https://srk.example.com", email: "a@example.com", extensionId: 1 })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyPoll", pendingId: "p" })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyPoll", pendingId: 1, pollSecret: "s" })).toBeNull();
+    expect(parseRequest({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: 1 })).toBeNull();
   });
 
   it("要求の形を保つ（余計なフィールドは落とす）", () => {
@@ -37,6 +43,12 @@ describe("parseRequest", () => {
       .toEqual({ type: "acknowledgeRecoveryNotice", id: "event" });
     expect(parseRequest({ type: "select", vaultIds: ["a"] })).toEqual({ type: "select", vaultIds: ["a"] });
     expect(parseRequest({ type: "unlock", password: "p", secretKey: null })).toEqual({ type: "unlock", password: "p", secretKey: null });
+    expect(parseRequest({ type: "agentPasskeyStart", serverUrl: "https://srk.example.com", email: "a@example.com", extensionId: "id", extra: 1 }))
+      .toEqual({ type: "agentPasskeyStart", serverUrl: "https://srk.example.com", email: "a@example.com", extensionId: "id" });
+    expect(parseRequest({ type: "agentPasskeyPoll", pendingId: "p", pollSecret: "s" }))
+      .toEqual({ type: "agentPasskeyPoll", pendingId: "p", pollSecret: "s" });
+    expect(parseRequest({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: "s" }))
+      .toEqual({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: "s" });
   });
 });
 

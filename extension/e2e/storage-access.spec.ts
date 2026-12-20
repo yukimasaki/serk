@@ -82,7 +82,7 @@ test("ブラウザを開き直したあと、service worker が起きる前で�
     await popup.getByLabel("メールアドレス").fill(EMAIL);
     await popup.getByLabel("マスターパスワード").fill(PASSWORD);
     await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
-    await popup.getByRole("button", { name: "ログイン" }).click();
+    await popup.getByRole("button", { name: "ログイン", exact: true }).click();
     await popup.getByLabel("ログイン情報").check();
     await popup.getByRole("button", { name: "保存" }).click();
     await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報");
