@@ -29,8 +29,12 @@ export type StoredAccount = {
   /** サーバの origin。 */
   serverUrl: string;
   email: string;
-  /** 鍵導出の第 1 段のパラメータ（ログインで受け取ったもの。ロックの解除ではサーバに聞き直さない）。 */
-  kdf: KdfParams;
+  /**
+   * 鍵導出の第 1 段のパラメータ（ログインで受け取ったもの。ロックの解除ではサーバに聞き直さない）。
+   * 常駐エージェントの承認によるログイン（ADR 0014 の 9-4）はマスターパスワードを使わないので `null`
+   * （`agent` が真のときだけ許す）。
+   */
+  kdf: KdfParams | null;
   /** 確かめた第 2 段のパラメータ（これより低いコストはロックの解除で受け付けない）。v1 なら `null`。 */
   masterKdf: MasterKdf | null;
   /** Secret Key（16 バイトを数の配列で）。利用者が「置かない」を選んだら `null`。 */
@@ -113,6 +117,22 @@ export function parseItemOptions(value: unknown): Map<string, ItemOptions> {
 }
 /** 失効させるセッション（失効の要求がまだ届いていないもの）。 */
 export const LOCAL_REVOCATIONS = "revocations";
+
+/**
+ * 承認でのログイン（ADR 0014 の 9-4）で、まだポーリングしていない要求。service worker が止まっても
+ * 続けられるように `chrome.storage.session` に置く。ポーリング用の秘密は置かない（呼び出し側が渡す）。
+ */
+export const SESSION_AGENT_APPROVAL = "agentApproval";
+
+export type StoredAgentApproval = { serverUrl: string; email: string; scope: string[] };
+
+export function parseAgentApproval(value: unknown): StoredAgentApproval | null {
+  if (!isObject(value)) return null;
+  const { serverUrl, email, scope } = value;
+  if (typeof serverUrl !== "string" || typeof email !== "string") return null;
+  if (!Array.isArray(scope) || !scope.every((id) => typeof id === "string")) return null;
+  return { serverUrl, email, scope };
+}
 
 /**
  * 失効させるセッション（拡張用のセッションだけ。普通のセッションのトークンはディスクに置かない。
@@ -218,13 +238,15 @@ function isByteArray(value: unknown, length: number): value is number[] {
 export function parseAccount(value: unknown): StoredAccount | null {
   if (!isObject(value)) return null;
   const a = value;
-  if (typeof a.serverUrl !== "string" || typeof a.email !== "string" || !isObject(a.kdf)) return null;
+  if (typeof a.serverUrl !== "string" || typeof a.email !== "string") return null;
+  if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
+  // つなぐ形（承認でのログイン）は鍵導出のパラメータを持たない。持たない（null）のを許すのは、つなぐ形だけ
+  if (a.kdf === null ? a.agent !== true : !isObject(a.kdf)) return null;
   if (a.secretKey !== null && !isByteArray(a.secretKey, 16)) return null;
   if (a.refreshToken !== null && typeof a.refreshToken !== "string") return null;
   if (a.sessionId !== null && typeof a.sessionId !== "string") return null;
   if (!Array.isArray(a.vaultIds) || !a.vaultIds.every((id) => typeof id === "string")) return null;
   if (a.masterKdf !== null && !isObject(a.masterKdf)) return null;
-  if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
   // つなぐ形では Secret Key を置かない。置いてあれば読まない（書き換えられた値を使わない）
   if (a.agent === true && a.secretKey !== null) return null;
   if (a.agentScope !== undefined && (!Array.isArray(a.agentScope) || !a.agentScope.every((id) => typeof id === "string"))) {

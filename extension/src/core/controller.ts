@@ -20,9 +20,11 @@ import {
   ApiClient,
   ApiError,
   type AccountEncryptionState,
-  type AccountInfo,
   type CreatorRegistry,
   type CreatorRegistryPin,
+  type ExtensionApprovalIssued,
+  type ExtensionApprovalPollResult,
+  type ExtensionApprovalStarted,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
@@ -79,6 +81,7 @@ import {
   LOCAL_REVOKED,
   LOCAL_SETTINGS,
   SESSION_ACCESS_TOKEN,
+  SESSION_AGENT_APPROVAL,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
   accountKnownKey,
@@ -87,6 +90,7 @@ import {
   knownKeyOf,
   recoveryNoticeKey,
   parseAccount,
+  parseAgentApproval,
   parseItemOptions,
   parseRecoveryNotice,
   parseRevocations,
@@ -97,6 +101,7 @@ import {
   type ItemOptions,
   type RestrictableArea,
   type StoredAccount,
+  type StoredAgentApproval,
   type StoredRecoveryNotice,
   type StoredSettings,
   type StoredUnlock,
@@ -194,8 +199,8 @@ function recoveryId(notice: AccountRecoveryNotice): string {
   return JSON.stringify([notice.key, notice.event.at]);
 }
 
-/** `GET /account` の `recovery_used_at`・`recovery_used_device`（WebUI と同じ確かめ）。 */
-function recoveryEventOf(info: AccountInfo | null): RecoveryEvent | undefined {
+/** `GET /account` や承認の応答の `recovery_used_at`・`recovery_used_device`（WebUI と同じ確かめ）。 */
+function recoveryEventOf(info: { recovery_used_at?: unknown; recovery_used_device?: unknown } | null): RecoveryEvent | undefined {
   const at = info?.recovery_used_at;
   if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > 8_640_000_000_000_000) return undefined;
   return { at, device: typeof info?.recovery_used_device === "string" ? info.recovery_used_device : null };
@@ -215,6 +220,10 @@ export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで�
 export const AGENT_UNAVAILABLE = "常駐エージェントに接続できません。Windows の serk のサービスが実行中か確認してください。";
 export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を実行してください。";
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
+/** 鍵導出のパラメータを持たないアカウント（承認でのログイン）は、マスターパスワードで解錠できない（ADR 0014 の 9-4）。 */
+export const PASSWORD_UNLOCK_UNAVAILABLE = "マスターパスワードではロックを解除できません。ログインし直してください。";
+/** 承認の待ちが無い（取り消したあと、または別の要求を始めたあと）。 */
+export const AGENT_APPROVAL_NOT_STARTED = "承認の待ちがありません。ログインを始め直してください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
@@ -412,6 +421,8 @@ export class Controller {
 
   private selecting: Selecting | null = null;
   private approving: Approving | null = null;
+  /** 承認でのログイン（ADR 0014 の 9-4）で、まだポーリングしていない要求（session にも置く）。 */
+  private agentApproval: StoredAgentApproval | null = null;
   private notices: string[] = [];
   private recovery: AccountRecoveryNotice | null = null;
   private recoveryRetry: Promise<void> | null = null;
@@ -552,7 +563,10 @@ export class Controller {
         const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
         api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
       }
-      await api.masterKdf();
+      // 承認で発行したセッション（agent かつ kdf が無い）は GET /account/master-kdf を 403 で断られる
+      // （ADR 0014 の 9-4）。範囲に関係なく通る確認値の取得で、セッションが生きているかを確かめる。
+      if (account.agent === true && account.kdf === null) await api.creatorCheckpoint();
+      else await api.masterKdf();
     })
       .catch(() => undefined)
       .finally(() => {
@@ -1013,6 +1027,127 @@ export class Controller {
       temp?.free();
     }
     await this.syncNow(this.epoch);
+  }
+
+  // ---- 承認でのログイン（ADR 0014 の 9-4） ----
+
+  /**
+   * 常駐エージェントのポリシーの範囲で、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。
+   * 返す確認コードを利用者に見せ、解錠済みの WebUI の承認の画面で入れてもらう。承認されたかは
+   * `pollAgentPasskeyLogin` で問い合わせる。
+   */
+  async startAgentPasskeyLogin(serverUrl: string, email: string, extensionId: string): Promise<ExtensionApprovalStarted> {
+    const url = normalizeServerUrl(serverUrl);
+    if (!url) throw new UserError("サーバの URL は https で入力してください（http は localhost だけです）。");
+    if (!(await this.platform.hasHostPermission(url))) throw new UserError("サーバへのアクセスが許可されていません。");
+    const address = email.trim();
+    if (address === "") throw new UserError("メールアドレスを入力してください。");
+    // つなぐ形のログインなので、常駐エージェントのポリシーの一覧を範囲の候補にする
+    const status = await this.agentForLogin();
+    if (!status) throw new UserError(AGENT_UNAVAILABLE);
+    const api = new ApiClient({ baseUrl: url, credentials: "omit" });
+    const started = await api.extensionApprovalStart({
+      email: address,
+      device_name: this.platform.deviceName,
+      extension_id: extensionId,
+      vault_ids: [...status.extensionVaults],
+    });
+    await this.saveAgentApproval({ serverUrl: url, email: address, scope: [...status.extensionVaults] });
+    return started;
+  }
+
+  /**
+   * 承認されたかを 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。承認されていたら、拡張用の
+   * セッションと範囲を保存してロックの状態にする（解錠には Windows Hello の承認が別に要る）。
+   */
+  async pollAgentPasskeyLogin(pendingId: string, pollSecret: string): Promise<"pending" | "issued"> {
+    const pending = await this.agentApprovalContext();
+    if (!pending) throw new UserError(AGENT_APPROVAL_NOT_STARTED);
+    const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
+    let result: ExtensionApprovalPollResult;
+    try {
+      result = await api.extensionApprovalPoll(pendingId, pollSecret);
+    } catch (err) {
+      // 期限切れ・拒否・取り消し（410）なら、待つのをやめる
+      if (err instanceof ApiError && err.status === 410) await this.endAgentApproval();
+      throw err;
+    }
+    if (!("access_token" in result)) return "pending";
+    await this.finishAgentApproval(pending, result);
+    return "issued";
+  }
+
+  /** 待っている承認を取り消す（サーバの要求を消す）。送れなくても、手元の待ちはやめる。 */
+  async cancelAgentPasskeyLogin(pendingId: string, pollSecret: string): Promise<void> {
+    const pending = await this.agentApprovalContext();
+    try {
+      if (pending) {
+        const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
+        await api.extensionApprovalCancel(pendingId, pollSecret);
+      }
+    } finally {
+      await this.endAgentApproval();
+    }
+  }
+
+  /** 承認の待ちを session に置く（service worker が止まっても続けられるように）。 */
+  private async saveAgentApproval(pending: StoredAgentApproval): Promise<void> {
+    this.agentApproval = pending;
+    await this.platform.session.set({ [SESSION_AGENT_APPROVAL]: pending });
+  }
+
+  private async agentApprovalContext(): Promise<StoredAgentApproval | null> {
+    if (this.agentApproval) return this.agentApproval;
+    const got = await this.platform.session.get([SESSION_AGENT_APPROVAL]);
+    this.agentApproval = parseAgentApproval(got[SESSION_AGENT_APPROVAL]);
+    return this.agentApproval;
+  }
+
+  private async endAgentApproval(): Promise<void> {
+    this.agentApproval = null;
+    await this.platform.session.remove([SESSION_AGENT_APPROVAL]).catch(() => undefined);
+  }
+
+  /**
+   * 承認されて発行されたセッションを保存する。アカウントは承認で決まったもの（メールアドレスは応答の
+   * 今の値）にし、鍵導出のパラメータと Secret Key は持たない（ADR 0014 の 9-4）。同じアカウントの
+   * 第 2 段の控えがあれば、コストの下限の確かめのために残す。
+   */
+  private async finishAgentApproval(pending: StoredAgentApproval, issued: ExtensionApprovalIssued): Promise<void> {
+    const prev = this.account;
+    const prevApi = this.api;
+    const same = sameAccount(prev, { serverUrl: pending.serverUrl, email: issued.email, accountId: issued.account_id });
+    const account: StoredAccount = {
+      serverUrl: pending.serverUrl,
+      email: issued.email,
+      kdf: null,
+      masterKdf: same?.masterKdf ?? null,
+      secretKey: null,
+      refreshToken: issued.refresh_token,
+      sessionId: issued.session_id,
+      vaultIds: [...issued.vault_ids],
+      agent: true,
+      agentScope: [...pending.scope],
+      accountId: issued.account_id,
+    };
+    const recovery = await this.loadRecoveryNotice(account, recoveryEventOf({
+      recovery_used_at: issued.recovery_used_at,
+      recovery_used_device: issued.recovery_used_device,
+    }));
+    const known = await this.knownOf(account);
+    this.epoch += 1;
+    this.resetUnlocked();
+    this.platform.clearLockSchedule();
+    await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
+    this.notices = [];
+    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
+    await this.endAgentApproval();
+    // 前の拡張用のセッションは、新しいセッションを保存してから失効させる（同じアカウントでも残さない）。
+    // 失効の手順で失敗しても、発行された新しいセッションは失わない。
+    await this.saveAccount();
+    if (prev?.refreshToken) {
+      await this.discardSession(prev.serverUrl, prevApi, { accessToken: "", refreshToken: prev.refreshToken }, true, false);
+    }
   }
 
   /**
@@ -1752,14 +1887,17 @@ export class Controller {
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
     // つなぐ形のロックの解除は Windows Hello だけで行う（鍵を保存場所に置かない形を崩さない。ADR 0014 の 2・5）
     if (account.agent) throw new UserError(AGENT_HELLO_ONLY);
+    // 承認でのログインは鍵導出のパラメータを持たない（パスワードで解錠できない。ADR 0014 の 9-4）
+    if (account.kdf === null) throw new UserError(PASSWORD_UNLOCK_UNAVAILABLE);
+    const kdf = account.kdf;
     if (password === "") throw new UserError("マスターパスワードを入力してください。");
     const secretKey = this.secretKeyFrom(secretKeyText, account);
     const epoch = this.epoch;
     let stage: KdfFirstStage | null = null;
     let temp: Keyring | null = null;
     try {
-      if (!costChecks().base(account.kdf)) throw new UserError(COST_OUT_OF_RANGE);
-      stage = deriveFirstStage(password, secretKey, account.kdf);
+      if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
+      stage = deriveFirstStage(password, secretKey, kdf);
       // ロックの解除では Auth Key を使わない（サーバに送らない）。
       stage.take_auth_key().fill(0);
       if (!api.signedIn) {
@@ -2501,7 +2639,7 @@ function wipeUnlock(unlock: StoredUnlock | null): void {
   for (const entry of Object.values(unlock.vaultKeys)) entry.key.fill(0);
 }
 
-function deriveFirstStage(password: string, secretKey: Uint8Array, kdf: StoredAccount["kdf"]): KdfFirstStage {
+function deriveFirstStage(password: string, secretKey: Uint8Array, kdf: KdfParams): KdfFirstStage {
   const passwordBytes = utf8(password);
   try {
     return KdfFirstStage.derive(passwordBytes, secretKey, kdf.memory_kib, kdf.iterations, kdf.parallelism, fromBase64Url(kdf.salt));

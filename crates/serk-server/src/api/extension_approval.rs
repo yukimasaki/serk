@@ -146,9 +146,15 @@ fn normalize_vault_ids(mut ids: Vec<String>) -> ApiResult<Vec<String>> {
 }
 
 /// 拡張の ID。Chrome の拡張の ID は `[a-p]` の 32 文字だが、要求する側の申告で、守りには
-/// 数えない（ADR 0014 の 9-4）ので、ID として使える文字だけを確かめる。
-fn validate_extension_id(id: &str) -> ApiResult<()> {
-    validate_id(id).map_err(|_| ApiError::BadRequest("invalid_extension_id"))
+/// 数えない（ADR 0014 の 9-4）ので、ID として使える文字だけを確かめる。あわせて、serk の拡張と
+/// して知っている ID（`allowed`）かを確かめる（ADR 0014 の 9-5 の 27。取り違えを早く断るためで、
+/// 守りには数えない）。
+fn validate_extension_id(id: &str, allowed: &[String]) -> ApiResult<()> {
+    validate_id(id).map_err(|_| ApiError::BadRequest("invalid_extension_id"))?;
+    if !allowed.iter().any(|a| a == id) {
+        return Err(ApiError::BadRequest("unknown_extension_id"));
+    }
+    Ok(())
 }
 
 /// アカウントにある Vault だけで範囲を組む。無い ID は別に返す（アカウントに無い ID を範囲に
@@ -403,7 +409,7 @@ pub async fn start(
     webauthn(&state)?;
     let expected_email_hash = token_hash(&normalize_email(&req.email)?);
     let device_name = normalize_device_name(&req.device_name);
-    validate_extension_id(&req.extension_id)?;
+    validate_extension_id(&req.extension_id, &state.settings.allowed_extension_ids)?;
     let requested = normalize_vault_ids(req.vault_ids)?;
     let entries: Vec<ScopeEntry> = requested
         .into_iter()
@@ -519,7 +525,7 @@ pub async fn scope_change(
         return Err(ApiError::Forbidden("out_of_scope"));
     }
     webauthn(&state)?;
-    validate_extension_id(&req.extension_id)?;
+    validate_extension_id(&req.extension_id, &state.settings.allowed_extension_ids)?;
     let requested = normalize_vault_ids(req.vault_ids)?;
 
     let mut tx = user.begin_write(&state).await?;
@@ -562,9 +568,10 @@ pub async fn scope_change(
         return Err(ApiError::BadRequest("empty_scope"));
     }
     // 1 つのセッションで同時に待てる要求は 1 件にする（まだトークンを渡していない古い要求を消す）。
+    // 発行済みかは issued_at で見る（issued_session_id はセッションを消すと NULL に戻るため）。
     sqlx::query(
         "DELETE FROM extension_approval_requests
-         WHERE source_session_id = ? AND issued_session_id IS NULL",
+         WHERE source_session_id = ? AND issued_at IS NULL",
     )
     .bind(&user.session_id)
     .execute(&mut *tx)
@@ -1233,7 +1240,8 @@ pub async fn poll(
 // 端末：取り消し（POST /auth/extension-approvals/cancel）
 // ---------------------------------------------------------------------------
 
-/// 端末が待っている要求を取り消す（204）。まだトークンを渡していない要求だけを消す。
+/// 端末が待っている要求を取り消す（204）。まだトークンを渡していない要求だけを消す
+/// （発行済みかは issued_at で見る。issued_session_id はセッションを消すと NULL に戻るため）。
 /// 見つからなければ 410 `login_expired`。
 pub async fn cancel(
     State(state): State<AppState>,
@@ -1241,7 +1249,7 @@ pub async fn cancel(
 ) -> ApiResult<StatusCode> {
     let result = sqlx::query(
         "DELETE FROM extension_approval_requests
-         WHERE id = ? AND poll_secret_hash = ? AND issued_session_id IS NULL",
+         WHERE id = ? AND poll_secret_hash = ? AND issued_at IS NULL",
     )
     .bind(&req.pending_login_id)
     .bind(token_hash(&req.poll_secret))
@@ -1257,7 +1265,7 @@ pub async fn cancel(
 mod tests {
     use super::*;
 
-    const EXTENSION_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+    const EXTENSION_ID: &str = crate::config::Settings::DEFAULT_EXTENSION_ID;
 
     fn source() -> ClientSource {
         ClientSource(Some("192.0.2.1".to_owned()))

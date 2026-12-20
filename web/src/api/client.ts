@@ -249,6 +249,94 @@ export type CliApprovalConfirmation = {
   confirmed_device_name: string;
 };
 
+/** 新しい拡張のログインを始める要求（`POST /auth/extension-approvals/start`。ADR 0014 の 9-4）。 */
+export type ExtensionApprovalStartRequest = {
+  email: string;
+  device_name: string;
+  extension_id: string;
+  vault_ids: string[];
+};
+
+/** 始めた承認の要求。範囲の変更の応答にも同じ欄が入る。 */
+export type ExtensionApprovalStarted = {
+  pending_login_id: string;
+  /** ポーリングと取り消しで送る秘密の値。 */
+  poll_secret: string;
+  user_code: string;
+  device_name: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  expires_at: number;
+  /** ポーリングの間隔（秒）。 */
+  interval: number;
+};
+
+/** 範囲の変更を始める要求（拡張用のセッションで呼ぶ）。 */
+export type ExtensionApprovalScopeChangeRequest = {
+  extension_id: string;
+  vault_ids: string[];
+};
+
+/** 範囲の変更を始めた（承認を求める）。 */
+export type ExtensionApprovalScopeChangeStarted = ExtensionApprovalStarted & {
+  status: "pending";
+  /** 承認の対象になる実際の範囲（アカウントにあり、作成世代を固定した Vault）。 */
+  vault_ids: string[];
+  /** 要求のうちアカウントに無かった ID。 */
+  missing_vault_ids: string[];
+};
+
+/** 範囲が変わらない（承認を求めない）。 */
+export type ExtensionApprovalScopeUnchanged = {
+  status: "unchanged";
+  vault_ids: string[];
+  missing_vault_ids: string[];
+};
+
+/** `POST /auth/extension-approvals/scope-change` の応答（`status` で分かれる）。 */
+export type ExtensionApprovalScopeChangeResponse =
+  | ExtensionApprovalScopeChangeStarted
+  | ExtensionApprovalScopeUnchanged;
+
+/** 承認の画面の照会（`POST /auth/extension-approvals/lookup`）の応答。 */
+export type ExtensionApprovalLookup = {
+  /** 承認と拒否に使う操作用のトークン。 */
+  approval_token: string;
+  /** `login`（新しい拡張のログイン）か `scope_change`（範囲の変更）。 */
+  kind: "login" | "scope_change";
+  device_name: string;
+  extension_id: string;
+  created_at: number;
+  expires_at: number;
+  /** 要求にあった Vault の ID。 */
+  vault_ids: string[];
+  /** アカウントに無かった ID（範囲の変更では要求のときに分かる）。 */
+  missing_vault_ids?: string[];
+  /** いまの範囲（範囲の変更のとき）。 */
+  current_vault_ids?: string[];
+  /** 要求元のセッションを作った時刻（範囲の変更のとき）。 */
+  session_created_at?: number;
+  options: ServerRequestOptions;
+};
+
+/** 承認されて発行された拡張用のセッション（`POST /auth/extension-approvals/poll` の 200）。 */
+export type ExtensionApprovalIssued = TokenResponse & {
+  account_id: string;
+  email: string;
+  /** 発行したセッションの範囲。 */
+  vault_ids: string[];
+  missing_vault_ids: string[];
+  recovery_used_at: number | null;
+  recovery_used_device: string | null;
+};
+
+/**
+ * ポーリングの結果。承認前は 202 の `{"status":"pending"}`、承認後は発行したセッション
+ * （`access_token` の有無で分ける）。間隔より早いと 429 `slow_down`、発行済みは 409
+ * `already_issued`、切れ・拒否・取り消しは 410 `login_expired` の `ApiError`。
+ */
+export type ExtensionApprovalPollResult = { status: "pending" } | ExtensionApprovalIssued;
+
 /** 今のトークン（`onTokens` に渡す）。 */
 /** `GET /account` の応答（ADR 0016 の 3-3）。 */
 export type CreatorRegistryPin = {
@@ -760,6 +848,63 @@ export class ApiClient {
   denyCli(approvalToken: string): Promise<void> {
     return this.request("POST", "/auth/cli-approval/deny", {
       body: { approval_token: approvalToken }, anonymous: true,
+    });
+  }
+
+  // ---- 拡張の承認（拡張のログインと範囲の変更、ADR 0014 の 9-4） ----
+
+  /** 新しい拡張のログインを始める（セッション無しで呼べる）。 */
+  extensionApprovalStart(req: ExtensionApprovalStartRequest): Promise<ExtensionApprovalStarted> {
+    return this.request("POST", "/auth/extension-approvals/start", { body: req, anonymous: true });
+  }
+
+  /** 拡張用のセッションの範囲の変更を始める（認証が要る）。 */
+  extensionApprovalScopeChange(
+    req: ExtensionApprovalScopeChangeRequest,
+  ): Promise<ExtensionApprovalScopeChangeResponse> {
+    return this.request("POST", "/auth/extension-approvals/scope-change", { body: req });
+  }
+
+  /** 承認の画面で、確認コードから要求を引く。 */
+  extensionApprovalLookup(userCode: string): Promise<ExtensionApprovalLookup> {
+    return this.request("POST", "/auth/extension-approvals/lookup", {
+      body: { user_code: userCode }, anonymous: true,
+    });
+  }
+
+  /** 確かめに失敗したあと、同じ操作用のトークンで要求のオプションを取り直す。 */
+  async extensionApprovalOptions(approvalToken: string): Promise<ServerRequestOptions> {
+    const res = await this.request<{ options: ServerRequestOptions }>("POST", "/auth/extension-approvals/options", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+    return res.options;
+  }
+
+  /** パスキーで承認する（204）。 */
+  extensionApprovalApprove(approvalToken: string, credential: CredentialBody): Promise<void> {
+    return this.request("POST", "/auth/extension-approvals/approve", {
+      body: { approval_token: approvalToken, credential }, anonymous: true,
+    });
+  }
+
+  /** 拒否する（204）。 */
+  extensionApprovalDeny(approvalToken: string): Promise<void> {
+    return this.request("POST", "/auth/extension-approvals/deny", {
+      body: { approval_token: approvalToken }, anonymous: true,
+    });
+  }
+
+  /** 承認されたかを 1 回問い合わせる（間隔より早いと 429 `slow_down` の `ApiError`）。 */
+  extensionApprovalPoll(pendingId: string, pollSecret: string): Promise<ExtensionApprovalPollResult> {
+    return this.request("POST", "/auth/extension-approvals/poll", {
+      body: { pending_login_id: pendingId, poll_secret: pollSecret }, anonymous: true,
+    });
+  }
+
+  /** 待っている要求を取り消す（204）。 */
+  extensionApprovalCancel(pendingId: string, pollSecret: string): Promise<void> {
+    return this.request("POST", "/auth/extension-approvals/cancel", {
+      body: { pending_login_id: pendingId, poll_secret: pollSecret }, anonymous: true,
     });
   }
 
