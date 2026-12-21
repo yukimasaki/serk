@@ -57,6 +57,18 @@ pub fn is_device_vault(vault_id: &str) -> bool {
     vault_id.starts_with(DEVICE_VAULT_PREFIX)
 }
 
+/// CLI の端末鍵の `key_id`（`<識別子>:local`）か。
+pub fn is_device_key_id(key_id: &str) -> bool {
+    key_id.ends_with(":local")
+}
+
+/// WebUI から預けた鍵（`:w:`）か、Windows Hello で作った鍵（`:c:`）の `key_id` か。
+///
+/// どちらも `store_key` では預けず、ロック中も承認なしでは消さない（ADR 0014、ADR 0020）。
+pub fn is_deposited_key_id(key_id: &str) -> bool {
+    key_id.contains(":w:") || key_id.contains(":c:")
+}
+
 /// 預かった Vault 鍵。
 pub struct StoredKey {
     pub vault_id: String,
@@ -371,7 +383,9 @@ pub enum EngineError {
     SessionChanged,
     #[error("鍵が見つかりません")]
     NotFound,
-    #[error("この key_id は別の Vault の鍵か、復元できなかった鍵として預かっています")]
+    #[error(
+        "この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か、復元できなかった鍵として預かっています"
+    )]
     KeyConflict,
     #[error(
         "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
@@ -413,6 +427,18 @@ pub struct Forgotten {
     pub removed: usize,
     /// そのうち、封印した鍵のファイル（`keys.json`）から消した数。
     pub removed_from_disk: usize,
+}
+
+/// 既に預かっている鍵と、預けようとしている鍵の関係（[`AgentCore::check_store_key`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreKeyCheck {
+    /// 同じ `key_id` の鍵は無い。
+    New,
+    /// 同じ `key_id` に、同じ Vault の、同じ鍵素材がある（冪等）。
+    /// `persisted` は、いまディスクに保存する設定で預かっているか。
+    Same { persisted: bool },
+    /// 同じ `key_id` に、別の Vault の鍵か、別の鍵素材の鍵か、復元できなかった鍵がある。
+    Conflict,
 }
 
 /// 状態の要約（`status` の応答）。
@@ -741,10 +767,52 @@ impl AgentCore {
         })
     }
 
+    /// 既にある `key_id` へ預けようとしている鍵を、定数時間の比較で確かめる
+    /// （[`AgentCore::store_key`] の前。承認を求める前に断るために使う）。
+    ///
+    /// ロック中は `New`（このあとの `store_key` が `Locked` を返す）。
+    pub fn check_store_key(
+        &mut self,
+        now: Instant,
+        key_id: &str,
+        vault_id: &str,
+        key: &SymmetricKey,
+    ) -> StoreKeyCheck {
+        if is_deposited_key_id(key_id) {
+            return StoreKeyCheck::Conflict;
+        }
+        let Some(session) = self.active(now) else {
+            return StoreKeyCheck::New;
+        };
+        if session.unrestored.contains_key(key_id) {
+            return StoreKeyCheck::Conflict;
+        }
+        match session.keys.get(key_id) {
+            None => StoreKeyCheck::New,
+            Some(old) => {
+                use subtle::ConstantTimeEq as _;
+                if old.vault_id == vault_id && bool::from(old.key.as_bytes().ct_eq(key.as_bytes()))
+                {
+                    StoreKeyCheck::Same {
+                        persisted: old.persist,
+                    }
+                } else {
+                    StoreKeyCheck::Conflict
+                }
+            }
+        }
+    }
+
     /// Vault 鍵を預かる（承認は済んでいること）。
     ///
     /// ディスクに保存している鍵の集まりが変わるなら、新しい集まりを封印して `save` に渡し、
     /// 保存に成功したときだけメモリの状態を変える（失敗したら何も変えない）。
+    ///
+    /// 同じ `key_id` に既に鍵があるときは、同じ Vault の、同じ鍵素材のときだけ通す
+    /// （素材は定数時間で比べる）。違えば `KeyConflict`。
+    ///
+    /// ディスクに保存した鍵（`persist: true`）を、`persist: false` で預け直すことはできない
+    /// （`KeyConflict`。ディスクから外したいときは、承認つきの `forget_keys` を使う）。
     #[allow(clippy::too_many_arguments)]
     pub fn store_key(
         &mut self,
@@ -760,12 +828,26 @@ impl AgentCore {
         if session.unrestored.contains_key(key_id) {
             return Err(EngineError::KeyConflict);
         }
-        let was_persisted = match session.keys.get(key_id) {
+        match session.keys.get(key_id) {
             Some(old) if old.vault_id != vault_id => return Err(EngineError::KeyConflict),
-            Some(old) => old.persist,
-            None => false,
-        };
-        if persist || was_persisted {
+            Some(old) => {
+                use subtle::ConstantTimeEq as _;
+                if !bool::from(old.key.as_bytes().ct_eq(key.as_bytes())) {
+                    return Err(EngineError::KeyConflict);
+                }
+                if old.persist == persist {
+                    // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
+                    return Ok(());
+                }
+                // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
+                // 消すのは承認の要る forget_keys の経路だけにする
+                if old.persist {
+                    return Err(EngineError::KeyConflict);
+                }
+            }
+            None => {}
+        }
+        if persist {
             let mut file = SealedFile::default();
             for (id, k) in session
                 .keys
@@ -777,12 +859,10 @@ impl AgentCore {
                     seal(&session.unlock_key, id, &k.vault_id, k.key.as_bytes())?,
                 );
             }
-            if persist {
-                file.keys.insert(
-                    key_id.to_string(),
-                    seal(&session.unlock_key, key_id, vault_id, key.as_bytes())?,
-                );
-            }
+            file.keys.insert(
+                key_id.to_string(),
+                seal(&session.unlock_key, key_id, vault_id, key.as_bytes())?,
+            );
             // 復元できなかった鍵は、消さずにそのまま書き戻す
             for (id, e) in &session.unrestored {
                 file.keys.entry(id.clone()).or_insert_with(|| e.clone());
@@ -2730,22 +2810,40 @@ mod tests {
             &[1u8; 32]
         );
 
-        // persist を外す書き込みが失敗したら、メモリの状態も変えない
+        // 保存済みの鍵を persist: false で預け直して、ディスクから黙って外させない
+        // （外したいときは forget_keys を使う）
+        assert_eq!(
+            core.store_key(now, g, "a", "dev", vkey(1), false, &mut no_save),
+            Err(EngineError::KeyConflict)
+        );
+        // 同じ設定での預け直しは冪等で、ディスクも書き換えない
+        assert_eq!(
+            core.store_key(now, g, "a", "dev", vkey(1), true, &mut no_save),
+            Ok(())
+        );
+
+        // メモリだけの鍵をディスクへ永続化する書き込みが失敗したら、メモリの状態も変えない
+        core.store_key(now, g, "b", "dev", vkey(2), false, &mut no_save)
+            .unwrap();
         let mut fail = |_: &SealedFile| Err("disk full".to_string());
         assert_eq!(
-            core.store_key(now, g, "a", "dev", vkey(2), false, &mut fail),
+            core.store_key(now, g, "b", "dev", vkey(2), true, &mut fail),
             Err(EngineError::Persist("disk full".into()))
         );
-        // 再試行では、もう一度書き込む（外したつもりの鍵が残らない）
+        // 再試行では、もう一度書き込む（昇格したつもりの鍵がディスクに無いまま残らない）
         let mut saved2: Vec<SealedFile> = Vec::new();
         let mut ok2 = |f: &SealedFile| {
             saved2.push(f.clone());
             Ok(())
         };
-        core.store_key(now, g, "a", "dev", vkey(2), false, &mut ok2)
+        core.store_key(now, g, "b", "dev", vkey(2), true, &mut ok2)
             .unwrap();
         assert_eq!(saved2.len(), 1);
-        assert!(saved2[0].keys.is_empty());
+        assert_eq!(
+            unseal(&luk, "b", &saved2[0].keys["b"]).unwrap().as_slice(),
+            &[2u8; 32]
+        );
+        assert!(saved2[0].keys.contains_key("a"));
     }
 
     #[test]

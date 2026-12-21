@@ -1164,6 +1164,15 @@ impl Link {
         self.typed(req)
     }
 
+    /// `key_ids` の鍵を、エージェントのメモリと保存ファイル（`keys.json`）から消させる。
+    /// 端末鍵（`<識別子>:local`）のように、前置きでは 1 つだけを狙えない鍵を消すのに使う。
+    /// 解錠中で高機密の Vault の鍵を含むときは、エージェントが承認を求める。
+    pub fn forget_key_ids(&mut self, key_ids: &[String]) -> Result<Forgotten, AgentError> {
+        let mut req = Req::new("forget_keys");
+        req.key_ids = Some(key_ids);
+        self.typed(req)
+    }
+
     /// 1 つのエンベロープを復号し、平文を返す。
     pub fn decrypt(
         &mut self,

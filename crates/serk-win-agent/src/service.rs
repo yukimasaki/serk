@@ -27,7 +27,7 @@
 mod local_transfer;
 mod vault_creation;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -50,7 +50,8 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
-    PromptText, StoredKey, UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
+    PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, extension_line, is_deposited_key_id,
+    is_device_key_id, is_device_vault, sanitize_for_prompt,
 };
 use crate::key_records::{KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -917,7 +918,10 @@ impl<P: Platform> Service<P> {
             Command::Shutdown if self.signed().is_some() => {
                 // サービスはほかの利用者のものでもあるので止めない。この利用者の状態だけをロックする
                 let was = self.core().lock();
+                // lock と同じく、作りかけの Vault の平文の鍵と、承認済みの預託の平文の鍵も消す
+                lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
+                    lock_ignoring_poison(&signed.local_transfers).clear();
                     lock_ignoring_poison(&signed.webui_pairing).clear_pending();
                 }
                 Response::ok(
@@ -2175,6 +2179,9 @@ impl<P: Platform> Service<P> {
     /// ロック中の削除：`keys.json` から対象を消す。メモリには鍵が無いので、承認は求めない
     /// （ファイルのエントリを消すだけで、鍵の中身は読まない）。
     ///
+    /// 承認が要る鍵（高機密 Vault・端末鍵・WebUI から預けた鍵・Windows Hello で作った鍵）は、
+    /// 承認を求められないロック中には消さない（解錠してから消してもらう）。
+    ///
     /// 解錠されていたら `None`（呼び出し側が解錠中の削除としてやり直す）。
     fn forget_locked(
         &self,
@@ -2191,8 +2198,38 @@ impl<P: Platform> Service<P> {
             Ok(None) => return Some(Ok(Forgotten::default())),
             Err(e) => return Some(Err(platform_err(id, e))),
         };
+        // ロック中は承認を求めないので、承認が要る鍵を無承認では消さない。保護する鍵は残し、
+        // 承認不要な通常の :v: の鍵だけを消す（消せる鍵が 1 つも無ければ、これまでどおり断る）
+        let (protected, matched) = {
+            let core = self.core();
+            let policy = core.config();
+            let mut protected = BTreeSet::new();
+            let mut matched = 0;
+            for (key_id, entry) in &file.keys {
+                if !selector.matches(key_id) {
+                    continue;
+                }
+                matched += 1;
+                if policy.vault(&entry.vault_id).require_prompt_every_time
+                    || is_device_vault(&entry.vault_id)
+                    || is_device_key_id(key_id)
+                    || is_deposited_key_id(key_id)
+                {
+                    protected.insert(key_id.clone());
+                }
+            }
+            (protected, matched)
+        };
+        if matched > 0 && protected.len() == matched {
+            return Some(Err(Response::err(
+                id,
+                ErrorCode::Locked,
+                "ロック中は高機密 Vault・端末鍵・預託鍵を削除できません。解錠してから削除してください",
+            )));
+        }
         let before = file.keys.len();
-        file.keys.retain(|key_id, _| !selector.matches(key_id));
+        file.keys
+            .retain(|key_id, _| !selector.matches(key_id) || protected.contains(key_id));
         let removed = before - file.keys.len();
         if removed > 0 {
             if let Err(e) = self.platform.save_sealed(&file) {
@@ -2363,6 +2400,10 @@ impl<P: Platform> Service<P> {
         if key_id.contains(":w:") {
             return bad(id, "WebUI-deposited keys cannot be stored with store_key");
         }
+        // Windows Hello で作った Vault の鍵（:c:）も、store_key では預からない（ADR 0020）
+        if key_id.contains(":c:") {
+            return bad(id, "creator keys cannot be stored with store_key");
+        }
         let key = match decode_secret(material.expose())
             .filter(|m| m.len() == VAULT_KEY_LEN)
             .and_then(|m| SymmetricKey::from_slice(&m).ok())
@@ -2376,6 +2417,33 @@ impl<P: Platform> Service<P> {
             }
         };
         drop(material);
+        // 既にある key_id への上書きは、同じ鍵素材のときだけ通す（違えば承認を求める前に断る）
+        match self
+            .core()
+            .check_store_key(self.now(), &key_id, &vault_id, &key)
+        {
+            StoreKeyCheck::Conflict => return engine_err(id, &EngineError::KeyConflict),
+            // 保存済みの鍵を persist: false で預け直して、黙ってディスクから外させない
+            // （外したいときは forget_keys を使う）
+            StoreKeyCheck::Same { persisted: true } if !persist => {
+                return engine_err(id, &EngineError::KeyConflict);
+            }
+            // 変えるものが無いので、そのまま成功を返す（冪等）
+            StoreKeyCheck::Same { persisted } if persisted == persist => {
+                return Response::ok(
+                    id,
+                    json!({
+                        "stored": true,
+                        "key_id": key_id,
+                        "vault_id": vault_id,
+                        "persisted": persist,
+                        "via": "session",
+                        "grant_expires_in_secs": null,
+                    }),
+                );
+            }
+            StoreKeyCheck::Same { .. } | StoreKeyCheck::New => {}
+        }
         let bind = Bind {
             persist: Some(persist),
             payload_sha256: self
@@ -3308,14 +3376,20 @@ mod tests {
     fn failed_save_can_be_retried() {
         let f = Fixture::new();
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
-        f.store("k", "dev", true);
+        f.store("k", "dev", false);
         f.mock.st().fail_save = true;
-        let v = f.store("k", "dev", false);
+        // メモリだけの鍵をディスクへ保存する（昇格の）書き込みが失敗したら、メモリの状態も変えない
+        let v = f.store("k", "dev", true);
         assert_eq!(code(&v), "internal");
-        f.mock.st().fail_save = false;
+        // まだメモリだけの鍵なので、同じ persist: false の預け直しは保存を伴わずに成功する
+        let saves = f.mock.st().saves;
         assert_eq!(f.store("k", "dev", false)["ok"], true);
-        assert_eq!(f.mock.st().saves, 2);
-        assert!(f.mock.st().sealed.as_ref().unwrap().keys.is_empty());
+        assert_eq!(f.mock.st().saves, saves);
+        // 保存できるようになったら、もう一度の預け直しでディスクにも保存する
+        f.mock.st().fail_save = false;
+        assert_eq!(f.store("k", "dev", true)["ok"], true);
+        assert_eq!(f.mock.st().saves, saves + 1);
+        assert!(f.mock.st().sealed.as_ref().unwrap().keys.contains_key("k"));
     }
 
     #[test]
@@ -3444,6 +3518,46 @@ mod tests {
             f.store("acc:v:30c1c98baa933200a56a97112e6e23a5", "dev", false)["ok"],
             true
         );
+    }
+
+    #[test]
+    fn store_key_rejects_creator_key_id_and_different_key_material_overwrite() {
+        let f = Fixture::new();
+        f.call(r#"{"v":1,"cmd":"unlock"}"#);
+        // Windows Hello で作った Vault の鍵（:c:）は預からない（ADR 0020）
+        let creator = "acc:c:30c1c98baa933200a56a97112e6e23a5";
+        assert_eq!(code(&f.store(creator, "dev", false)), "bad_request");
+        assert_eq!(code(&f.store(creator, "dev", true)), "bad_request");
+        assert!(f.prompts().is_empty());
+        // 同じ key_id に同じ鍵素材なら、冪等に成功する（書き込みもしない）
+        f.approve(APPROVE_ONCE);
+        assert_eq!(f.store("k", "prod", true)["ok"], true);
+        let saves = f.mock.st().saves;
+        let v = f.store("k", "prod", true);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(f.mock.st().saves, saves);
+        // 保存済みの鍵を persist: false で預け直して、ディスクから黙って外させない
+        // （承認を求める前に断る。外したいときは forget_keys を使う）
+        let prompts = f.prompts().len();
+        let v = f.store("k", "prod", false);
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(f.prompts().len(), prompts);
+        assert_eq!(f.mock.st().saves, saves);
+        // 異なる鍵素材での上書きは、承認を求める前に断る
+        let prompts = f.prompts().len();
+        let other = B64.encode([9u8; 32]);
+        let line = format!(
+            r#"{{"v":1,"cmd":"store_key","key_id":"k","vault_id":"prod","material":"{other}","persist":true}}"#
+        );
+        assert_eq!(code(&f.call(&line)), "bad_request");
+        assert_eq!(f.prompts().len(), prompts);
+        // 預かっていた鍵は元のまま
+        let decrypt = format!(
+            r#"{{"v":1,"cmd":"decrypt","key_id":"k","item_id":"i","revision":1,"envelope":"{}"}}"#,
+            f.envelope("prod", "i", b"x")
+        );
+        f.approve(APPROVE_ONCE);
+        assert_eq!(f.call(&decrypt)["ok"], true);
     }
 
     #[test]
@@ -3596,18 +3710,15 @@ mod tests {
         assert_eq!(f.mock.st().saves, 0);
         // 預けてからロックする
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
-        f.store("acc:local", "serk:acc", true);
         f.store("acc:v:1", "dev", true);
-        f.approve(APPROVE_ONCE);
-        f.store("acc:v:2", "prod", true);
         f.store("other:v:1", "dev", true);
         f.call(r#"{"v":1,"cmd":"lock"}"#);
         let prompts = f.prompts().len();
         let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
-        assert_eq!(v["result"]["forgotten"], 3);
-        assert_eq!(v["result"]["forgotten_from_disk"], 3);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(v["result"]["forgotten_from_disk"], 1);
         assert_eq!(v["result"]["via"], "locked");
-        // 高機密の Vault の鍵を含んでも、ロック中はダイアログを出さず、解錠もしない
+        // ロック中はダイアログを出さず、解錠もしない
         assert_eq!(f.prompts().len(), prompts);
         assert_eq!(f.mock.st().unlock_calls, 1);
         assert_eq!(sealed_ids(&f), vec!["other:v:1".to_string()]);
@@ -3619,6 +3730,65 @@ mod tests {
             "not_found"
         );
         assert_eq!(f.call(&decrypt_line(&f, "other:v:1", "dev"))["ok"], true);
+    }
+
+    #[test]
+    fn forget_locked_refuses_sensitive_device_web_and_creator_keys() {
+        let f = Fixture::new();
+        let mut file = SealedFile::default();
+        for (key_id, vault) in [
+            ("acc:v:1", "dev"),
+            ("acc:v:3", "dev"),
+            ("acc:v:2", "prod"),
+            ("acc:local", "serk:acc"),
+            ("acc:x:local", "dev"),
+            ("acc:w:0123456789abcdef", "dev"),
+            ("acc:c:0123456789abcdef", "dev"),
+        ] {
+            file.keys.insert(
+                key_id.to_string(),
+                seal(&f.mock.luk, key_id, vault, &[7u8; 32]).unwrap(),
+            );
+        }
+        f.mock.st().sealed = Some(file);
+        let saves = f.mock.st().saves;
+        // 高機密 Vault・端末鍵（Vault と key_id の両方の形）・:w:・:c: は、ロック中は承認なしで消せない
+        for key_id in [
+            "acc:v:2",
+            "acc:local",
+            "acc:x:local",
+            "acc:w:0123456789abcdef",
+            "acc:c:0123456789abcdef",
+        ] {
+            let v = f.call(&format!(
+                r#"{{"v":1,"cmd":"forget_keys","key_ids":["{key_id}"]}}"#
+            ));
+            assert_eq!(code(&v), "locked", "{key_id}: {v}");
+        }
+        // 保護する鍵だけをまとめて選んだときも、何も消さずに断る
+        let v = f.call(
+            r#"{"v":1,"cmd":"forget_keys","key_ids":["acc:v:2","acc:local","acc:w:0123456789abcdef"]}"#,
+        );
+        assert_eq!(code(&v), "locked");
+        assert_eq!(sealed_ids(&f).len(), 7);
+        assert_eq!(f.mock.st().saves, saves);
+        // 前置きで通常の :v: と保護する鍵が混ざったら、承認不要な :v: だけを消して成功する
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 2, "{v}");
+        assert_eq!(v["result"]["forgotten_from_disk"], 2);
+        assert_eq!(v["result"]["was_locked"], true);
+        assert_eq!(f.mock.st().saves, saves + 1);
+        let left = sealed_ids(&f);
+        for key_id in [
+            "acc:v:2",
+            "acc:local",
+            "acc:x:local",
+            "acc:w:0123456789abcdef",
+            "acc:c:0123456789abcdef",
+        ] {
+            assert!(left.contains(&key_id.to_string()), "{key_id}: {left:?}");
+        }
+        assert_eq!(left.len(), 5);
     }
 
     #[test]
@@ -3782,7 +3952,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_during_forget_approval_removes_only_approved_keys() {
+    fn lock_during_forget_approval_keeps_sensitive_keys() {
         let f = Fixture::new();
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
         f.approve(APPROVE_ONCE);
@@ -3798,21 +3968,26 @@ mod tests {
         }));
         f.approve(APPROVE_ONCE);
         let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
-        assert_eq!(v["result"]["was_locked"], true);
-        assert_eq!(v["result"]["forgotten"], 1);
-        assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
+        // 承認のあとでも、ロックを境に承認は無効。高機密 Vault の鍵はロック中に消さない
+        assert_eq!(code(&v), "locked");
+        assert_eq!(
+            sealed_ids(&f),
+            vec!["acc:v:2".to_string(), "acc:v:9".to_string()]
+        );
     }
 
     #[test]
     fn lock_during_forget_approval_still_removes_from_file() {
-        let f = Fixture::new();
+        // ポリシーが未承認なので、通常の Vault の鍵の削除も承認が要る
+        let f = Fixture::with_policy_mac(false);
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
         f.approve(APPROVE_ONCE);
-        f.store("acc:v:2", "prod", true);
+        f.store("acc:v:2", "dev", true);
         let svc = Arc::clone(&f.svc);
         f.mock.st().on_approve = Some(Box::new(move || svc.wipe()));
         f.approve(APPROVE_ONCE);
         let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        // 承認の要らない通常の Vault の鍵は、ロック中でもファイルから消す
         assert_eq!(v["result"]["forgotten"], 1);
         assert_eq!(v["result"]["was_locked"], true);
         assert!(sealed_ids(&f).is_empty());
@@ -4528,9 +4703,9 @@ mod tests {
         (pairing, account_id)
     }
 
-    /// 預託を承認まで進め、`local_transfer_commit` の応答を返す。
+    /// 預託を承認まで進め、`local_transfer_commit` の前に止める（承認済みの預託が残る）。
     #[allow(clippy::too_many_arguments)]
-    fn web_deposit(
+    fn web_deposit_approved(
         f: &Signed,
         pairing: &serk_core::local_transfer::PairingKey,
         account_id: &str,
@@ -4538,7 +4713,7 @@ mod tests {
         generation: u64,
         key_epoch: u64,
         key_bytes: u8,
-    ) -> Value {
+    ) -> String {
         use serk_core::local_transfer::{Offer, Scope, Subject};
         use std::time::{SystemTime, UNIX_EPOCH};
         let scope = Scope {
@@ -4570,8 +4745,25 @@ mod tests {
             f.approved(&finish, key(), CHOICE_ONCE)["result"]["approved"],
             true
         );
+        reply.request_id
+    }
+
+    /// 預託を承認まで進め、`local_transfer_commit` の応答を返す。
+    #[allow(clippy::too_many_arguments)]
+    fn web_deposit(
+        f: &Signed,
+        pairing: &serk_core::local_transfer::PairingKey,
+        account_id: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+        key_bytes: u8,
+    ) -> Value {
+        let request_id = web_deposit_approved(
+            f, pairing, account_id, vault, generation, key_epoch, key_bytes,
+        );
         f.send(
-            &json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": reply.request_id})
+            &json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": request_id})
                 .to_string(),
         )
     }
@@ -4609,6 +4801,23 @@ mod tests {
         let rec = log.iter().position(|s| *s == "records").unwrap();
         let keys = log.iter().position(|s| *s == "keys").unwrap();
         assert!(rec < keys, "{log:?}");
+    }
+
+    #[test]
+    fn service_shutdown_clears_approved_local_transfers() {
+        let f = Signed::new();
+        let (pairing, account_id) = web_pair(&f);
+        f.unlock();
+        // commit の前は、承認済みの預託（受け取った平文の鍵）が残っている
+        let request_id = web_deposit_approved(&f, &pairing, &account_id, "dev", 1, 1, 42);
+        // サービスモードの shutdown は止まらずにロックし、承認済みの預託の平文の鍵も消す
+        let v = f.send(r#"{"v":2,"cmd":"shutdown"}"#);
+        assert_eq!(v["result"]["shutting_down"], false);
+        assert_eq!(v["result"]["locked"], true);
+        let commit = json!({"v": 2, "cmd": "local_transfer_commit", "request_nonce": request_id})
+            .to_string();
+        // 消えていれば、承認済みの預託は無い（残っていれば、ロックで denied になる）
+        assert_eq!(code(&f.send(&commit)), "not_found");
     }
 
     #[test]
@@ -4706,17 +4915,20 @@ mod tests {
     }
 
     #[test]
-    fn a_record_whose_key_was_forgotten_while_locked_is_removed_at_unlock() {
-        // ADR 0020 の「記録を消す時」（ロック中の削除では消せないので、次の解錠で消す）
+    fn a_record_whose_key_was_lost_while_locked_is_removed_at_unlock() {
+        // ADR 0020 の「記録を消す時」（ロック中は記録を書き換えられないので、次の解錠で消す）
         let f = Signed::new();
         let (pairing, account_id) = web_pair(&f);
         f.unlock();
         web_deposit(&f, &pairing, &account_id, "dev", 1, 1, 42);
         let id = deposit_key_id("dev", 1, 1);
         f.send(r#"{"v":2,"cmd":"lock"}"#);
+        // :w: の鍵は、ロック中は承認なしで消せない
         let v = f.send(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [id]}).to_string());
-        assert_eq!(v["result"]["was_locked"], true, "{v}");
+        assert_eq!(code(&v), "locked", "{v}");
         assert_eq!(open_records(&f).records.len(), 1);
+        // 鍵がロック中に無くなったら（ファイルの破損など）、次の解錠で記録を消す
+        f.mock.st().sealed.as_mut().unwrap().keys.remove(&id);
         let saves = f.mock.st().save_log.len();
         f.unlock();
         assert!(open_records(&f).records.is_empty());
@@ -5520,9 +5732,19 @@ mod tests {
         let v = f.approved(forget, key(), CHOICE_ONCE);
         assert_eq!(v["result"]["forgotten"], 2, "{v}");
         assert_eq!(v["result"]["via"], "prompt");
-        // ロック中はファイルからだけ消す（承認なし。user モードと同じ）
+        // 承認不要な通常の Vault の鍵も預けておく
+        let store_dev = STORE_PROD
+            .replace(r#""key_id":"p""#, r#""key_id":"d""#)
+            .replace(r#""vault_id":"prod""#, r#""vault_id":"dev""#);
+        assert_eq!(f.send(&store_dev)["ok"], true);
         f.send(r#"{"v":2,"cmd":"lock"}"#);
+        // ロック中は、高機密 Vault の鍵を承認なしで消さない
         let v = f.send(r#"{"v":2,"cmd":"forget_keys","key_ids":["p"]}"#);
+        assert_eq!(code(&v), "locked");
+        // 封印した鍵のファイルには、p と d が残っている
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 2);
+        // 通常の Vault の鍵は、user モードと同じくロック中でもファイルから消す
+        let v = f.send(r#"{"v":2,"cmd":"forget_keys","key_ids":["d"]}"#);
         assert_eq!(v["result"]["was_locked"], true);
         assert_eq!(v["result"]["forgotten"], 1);
     }
@@ -6814,16 +7036,16 @@ mod tests {
                 .strip_prefix(":v:")
                 .unwrap()
         );
-        let line = json!({
-            "v": 2, "cmd": "store_key", "key_id": key_id, "vault_id": "web",
-            "material": b64(&CREATOR_KEY), "persist": true,
-        })
-        .to_string();
-        let mut v = f.send(&line);
-        if code(&v) == "approval_required" {
-            v = f.approved(&line, key(), CHOICE_ONCE);
-        }
-        assert_eq!(v["ok"], true, "{v}");
+        // :c: の鍵は store_key では預けないので、封印したファイルに直接置いて解錠し直す
+        let entry = seal(&f.mock.luk, &key_id, "web", &CREATOR_KEY).unwrap();
+        f.mock
+            .st()
+            .sealed
+            .get_or_insert_with(SealedFile::default)
+            .keys
+            .insert(key_id.clone(), entry);
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        f.unlock();
         // 今のペアリング（記録の pairing_id・pairing_number と合わせる）
         let scope = pair_scope(CREATOR_ORIGIN, CREATOR_ACCOUNT);
         let pairing = serk_core::local_transfer::PairingKey::generate().unwrap();
@@ -7137,14 +7359,24 @@ mod tests {
         let forget = r#"{"v":2,"cmd":"forget_keys","key_prefix":"p:"}"#;
         let c = f.challenge(forget);
         assert_eq!(f.approved(&store("p:2"), key(), CHOICE_ONCE)["ok"], true);
+        // 承認不要な通常の Vault の鍵も預けておく
+        let store_dev = STORE_PROD
+            .replace(r#""key_id":"p""#, r#""key_id":"d:1""#)
+            .replace(r#""vault_id":"prod""#, r#""vault_id":"dev""#);
+        assert_eq!(f.send(&store_dev)["ok"], true);
         f.send(r#"{"v":2,"cmd":"lock"}"#);
         // 署名つきの送り直しは、ロック中の削除（前置きで p:2 まで消す）に回さない
         let v = f.send(&with_proof(forget, &c, key(), CHOICE_ONCE));
         assert_eq!(code(&v), "locked", "{v}");
-        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 2);
-        // 署名の無いロック中の削除は、今までどおり承認なしで消す
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 3);
+        // 署名の無いロック中の削除も、高機密 Vault の鍵は消さない
         let v = f.send(forget);
-        assert_eq!(v["result"]["forgotten"], 2);
+        assert_eq!(code(&v), "locked");
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 3);
+        // 通常の Vault の鍵は、今までどおり承認なしで消す
+        let v = f.send(r#"{"v":2,"cmd":"forget_keys","key_prefix":"d:"}"#);
+        assert_eq!(v["result"]["forgotten"], 1);
+        assert_eq!(f.mock.st().sealed.as_ref().unwrap().keys.len(), 2);
     }
 
     #[test]
@@ -7225,8 +7457,13 @@ mod tests {
             f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
             2
         );
-        // 署名の無い要求は、今までどおり承認なしで消す
-        assert_eq!(f.send(forget)["result"]["forgotten"], 2);
+        // 署名の無い要求は、承認不要な通常の Vault の鍵だけを消す
+        let v = f.send(r#"{"v":2,"cmd":"forget_keys","key_ids":["p:dev2"]}"#);
+        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["key_count"],
+            1
+        );
     }
 
     #[test]

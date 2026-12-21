@@ -620,7 +620,7 @@ fn rand_hex() -> String {
 /// - `decrypt`：`pt-<item_id>` のファイル（base64）を平文として返す。無ければ `not_found`
 /// - `authorize`：`deny` のファイルがあれば `denied`
 /// - `encrypt`：エンベロープの代わりに `sealed` を返す
-/// - `forget_keys`：`key_prefix` をログに書き、その時点の `account.json` を `account-at-forget.json` に写し、
+/// - `forget_keys`：`key_prefix` か `key_ids` をログに書き、その時点の `account.json` を `account-at-forget.json` に写し、
 ///   2 件消したと返す。`old` のファイルがあれば、
 ///   古いエージェントと同じく `unknown command` で断る
 /// - `down` のファイルがあれば、何も読まずに終了コード 3（エージェントが動いていない）で終わる。
@@ -655,6 +655,7 @@ while IFS= read -r line; do
   cmd=$(printf '%s' "$line" | sed -n 's/^{{"v":[12],"id":[0-9]*,"cmd":"\([a-z_]*\)".*/\1/p')
   item=$(printf '%s' "$line" | sed -n 's/.*"item_id":"\([^"]*\)".*/\1/p')
   prefix=$(printf '%s' "$line" | sed -n 's/.*"key_prefix":"\([^"]*\)".*/\1/p')
+  ids=$(printf '%s' "$line" | sed -n 's/.*"key_ids":\["\([^"]*\)".*/\1/p')
   # 要求に入っている項目の名前（値は見ない）。
   keys=$(printf '%s' "$line" | grep -o '"[a-z_]*":' | tr -d '":' | sort -u | tr '\n' ' ')
   allowed_only() {{
@@ -666,9 +667,10 @@ while IFS= read -r line; do
   has_key() {{
     case " $keys " in *" $1 "*) return 0 ;; *) return 1 ;; esac
   }}
-  echo "$cmd $item$prefix" >> '{d}/log'
+  echo "$cmd $item$prefix$ids" >> '{d}/log'
   key=$(printf '%s' "$line" | sed -n 's/.*"key_id":"\([^"]*\)".*/\1/p')
   [ -n "$key" ] && echo "$cmd $key" >> '{d}/keylog'
+  [ -n "$ids" ] && echo "$cmd $ids" >> '{d}/keylog'
   echo "$mode $cmd $key" >> '{d}/modelog'
   # ロックのあとの解錠だけを断る（Windows Hello の承認を取りやめた、の代わり）
   [ "$cmd" = lock ] && [ -f '{d}/deny-after-lock' ] && printf denied > "{d}/err-$mode-unlock"
