@@ -156,76 +156,166 @@ const SESSION_REVOCATION_NOTICE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// 定期処理を 1 回流す：保持期限を過ぎたゴミ箱のアイテムの完全削除、保持期間を過ぎた
 /// 差分同期の削除記録の削除、アカウントごとの上限を超えた削除記録の整理、期限切れの継続トークンの削除、期限切れのセッション・使用済みリフレッシュトークンの記録の削除。
+///
+/// 手順は 1 つずつ実行する。1 つ失敗しても [tracing::error!] で記録して後ろの手順を続け
+/// （1 つの掃除の失敗で、セッションの掃除などが止まらないように）、最後にまとめてエラーを返す。
 pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
+    let mut failed = 0usize;
     if let Some(retention) = state.settings.trash_retention {
-        let purged = api::items::purge_expired_trash(
-            &state.pool,
-            retention,
-            state.settings.account_item_limit,
+        let purged = maintenance_step(
+            "ゴミ箱の掃除",
+            api::items::purge_expired_trash(
+                &state.pool,
+                retention,
+                state.settings.account_item_limit,
+            ),
+            &mut failed,
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("ゴミ箱の掃除に失敗しました"))?;
-        if purged > 0 {
+        .await;
+        if let Some(purged) = purged
+            && purged > 0
+        {
             tracing::info!(purged, "保持期限を過ぎたゴミ箱のアイテムを完全削除しました");
         }
     }
     if let Some(retention) = state.settings.tombstone_retention {
-        let purged = api::sync::purge_expired_tombstones(&state.pool, retention)
-            .await
-            .map_err(|_| anyhow::anyhow!("削除記録の掃除に失敗しました"))?;
-        if purged > 0 {
+        let purged = maintenance_step(
+            "削除記録の掃除",
+            api::sync::purge_expired_tombstones(&state.pool, retention),
+            &mut failed,
+        )
+        .await;
+        if let Some(purged) = purged
+            && purged > 0
+        {
             tracing::info!(purged, "保持期間を過ぎた差分同期の削除記録を消しました");
         }
     }
-    let capped = api::quota::cap_all_tombstones(&state.pool, state.settings.account_item_limit)
-        .await
-        .map_err(|_| anyhow::anyhow!("削除記録の整理に失敗しました"))?;
-    if capped > 0 {
+    let capped = maintenance_step(
+        "削除記録の整理",
+        api::quota::cap_all_tombstones(&state.pool, state.settings.account_item_limit),
+        &mut failed,
+    )
+    .await;
+    if let Some(capped) = capped
+        && capped > 0
+    {
         tracing::info!(
             capped,
             "削除記録が上限を超えたアカウントの、古い削除記録を消しました"
         );
     }
-    api::sync::purge_sync_bookkeeping(&state.pool).await?;
-    api::account::purge_stale_staged_vaults(&state.pool).await?;
-    api::recovery::purge_expired(state)
-        .await
-        .map_err(|_| anyhow::anyhow!("期限切れの復旧データの掃除に失敗しました"))?;
+    maintenance_step(
+        "継続トークンの掃除",
+        api::sync::purge_sync_bookkeeping(&state.pool),
+        &mut failed,
+    )
+    .await;
+    maintenance_step(
+        "一時保存の Vault の掃除",
+        api::account::purge_stale_staged_vaults(&state.pool),
+        &mut failed,
+    )
+    .await;
+    maintenance_step(
+        "期限切れの復旧データの掃除",
+        api::recovery::purge_expired(state),
+        &mut failed,
+    )
+    .await;
     // 層の足りない検証子（目標を上げたあとに、層を知らない旧い版のプロセスが登録したもの）に、
     // 層を重ねる。登録・ログインと同じ同時実行の枠を取って計算する（ADR 0012 の 2-1）。
     // 旧い検証子を DB ファイルから消す作り直しは、次の起動で行う。
-    let layered =
-        db::apply_verifier_layers(&state.pool, &state.verifier_layers, Some(&state.kdf_slots))
-            .await?;
+    let layered = maintenance_step(
+        "検証子の層の適用",
+        db::apply_verifier_layers(&state.pool, &state.verifier_layers, Some(&state.kdf_slots)),
+        &mut failed,
+    )
+    .await
+    .unwrap_or(0);
     // 旧い値が WAL に残っているかもしれないとき（印があるか、いま層を重ねたとき）だけ、1 回だけ
     // 切り詰める（ADR 0012 の 8 節）。
-    db::checkpoint_if_pending(
-        &state.pool,
-        "定期処理",
-        db::CheckpointMode::Running,
-        layered > 0,
+    maintenance_step(
+        "WAL の切り詰め",
+        db::checkpoint_if_pending(
+            &state.pool,
+            "定期処理",
+            db::CheckpointMode::Running,
+            layered > 0,
+        ),
+        &mut failed,
     )
-    .await?;
-    api::passkeys::purge_expired_challenges(&state.pool).await?;
-    api::login::purge_expired(&state.pool).await?;
-    api::invites::purge(&state.pool, state.settings.invite_retention).await?;
+    .await;
+    maintenance_step(
+        "期限切れのパスキーの challenge の掃除",
+        api::passkeys::purge_expired_challenges(&state.pool),
+        &mut failed,
+    )
+    .await;
+    maintenance_step(
+        "期限切れのログインの試みの掃除",
+        api::login::purge_expired(&state.pool),
+        &mut failed,
+    )
+    .await;
+    maintenance_step(
+        "期限切れの招待の掃除",
+        api::invites::purge(&state.pool, state.settings.invite_retention),
+        &mut failed,
+    )
+    .await;
     let now = db::now_ms();
-    sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
-        .bind(now)
-        .execute(&state.pool)
-        .await?;
-    sqlx::query(
-        "DELETE FROM sessions
-         WHERE (revoked_reason IS NULL AND (refresh_expires_at <= ? OR revoked_at IS NOT NULL))
-            OR (revoked_reason IS NOT NULL AND revoked_at <= ?)
-            OR (pending_confirm_expires_at IS NOT NULL AND pending_confirm_expires_at <= ?)",
+    maintenance_step(
+        "使用済みリフレッシュトークンの削除",
+        async {
+            sqlx::query("DELETE FROM used_refresh_tokens WHERE expires_at <= ?")
+                .bind(now)
+                .execute(&state.pool)
+                .await
+                .map(|_| ())
+        },
+        &mut failed,
     )
-    .bind(now)
-    .bind(now.saturating_sub(SESSION_REVOCATION_NOTICE_RETENTION_MS))
-    .bind(now)
-    .execute(&state.pool)
-    .await?;
+    .await;
+    maintenance_step(
+        "期限切れのセッションの削除",
+        async {
+            sqlx::query(
+                "DELETE FROM sessions
+                 WHERE (revoked_reason IS NULL AND (refresh_expires_at <= ? OR revoked_at IS NOT NULL))
+                    OR (revoked_reason IS NOT NULL AND revoked_at <= ?)
+                    OR (pending_confirm_expires_at IS NOT NULL AND pending_confirm_expires_at <= ?)",
+            )
+            .bind(now)
+            .bind(now.saturating_sub(SESSION_REVOCATION_NOTICE_RETENTION_MS))
+            .bind(now)
+            .execute(&state.pool)
+            .await
+            .map(|_| ())
+        },
+        &mut failed,
+    )
+    .await;
+    if failed > 0 {
+        anyhow::bail!("定期処理の {failed} 個の手順が失敗しました");
+    }
     Ok(())
+}
+
+/// 定期処理の 1 つの手順を実行する。失敗しても記録して数えるだけで、後ろの手順は続ける。
+async fn maintenance_step<T, E, F>(name: &'static str, step: F, failed: &mut usize) -> Option<T>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Debug,
+{
+    match step.await {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::error!(error = ?err, step = name, "定期処理の手順に失敗しました");
+            *failed += 1;
+            None
+        }
+    }
 }
 
 /// ルーター全体を組み立てる。

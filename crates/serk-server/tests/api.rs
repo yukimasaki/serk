@@ -24,6 +24,7 @@ use serk_server::{AppState, db, router};
 use sqlx::SqlitePool;
 use tower::ServiceExt as _;
 
+#[derive(Clone)]
 struct TestApp {
     router: Router,
     pool: SqlitePool,
@@ -1614,6 +1615,158 @@ async fn expired_trash_is_purged_and_synced() {
     assert_eq!(ids(&delta.body, "vaults"), vec!["v"]);
 }
 
+/// 期限切れのゴミ箱は、バッチに分けて消してもすべて消え、削除記録の上限の整理も
+/// バッチごとに当たる。
+#[tokio::test]
+async fn expired_trash_is_purged_in_batches() {
+    let app = app().await;
+    let (c, token) = signup(&app, "batch@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..5 {
+        create_item(&app, &token, &vk, "v", &format!("t{i}"), "x").await;
+    }
+    create_item(&app, &token, &vk, "v", "keep", "y").await;
+    for i in 0..5 {
+        let id = format!("t{i}");
+        let v = item_version(&app, &token, "v", &id).await;
+        let res = app
+            .call(
+                Method::DELETE,
+                &format!("/api/v1/vaults/v/items/{id}"),
+                Some(&token),
+                Some(v),
+                None,
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK);
+    }
+    // 5 件とも 31 日前にゴミ箱へ入れたことにする。
+    sqlx::query("UPDATE items SET deleted_at = deleted_at - ? WHERE deleted_at IS NOT NULL")
+        .bind(31 * 24 * 60 * 60 * 1000_i64)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    // バッチ 2 件で 5 件を消す（3 バッチにまたがる）。上限 2 件の整理もバッチごとに当たる。
+    let purged = serk_server::api::items::purge_expired_trash_with_batch(
+        &app.pool,
+        std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        2,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged, 5);
+    let trash: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE deleted_at IS NOT NULL")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(trash, 0);
+    let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+    let tombstones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tombstones")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(tombstones, 2);
+    let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(floor > 0);
+}
+
+/// 保持期間 0 は、何も消さない（0 は「すぐ消す」ではなく、自動では消さないの意味）。
+/// 削除記録の下限も進まない。
+#[tokio::test]
+async fn zero_retention_purges_nothing() {
+    let app = app().await;
+    let (c, token) = signup(&app, "zero@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    create_item(&app, &token, &vk, "v", "trash", "x").await;
+    create_item(&app, &token, &vk, "v", "gone", "y").await;
+    let v = item_version(&app, &token, "v", "trash").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/trash",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    let v = item_version(&app, &token, "v", "gone").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/gone?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    // ゴミ箱のアイテムも削除記録も、期限をとっくに過ぎたことにする。
+    sqlx::query("UPDATE items SET deleted_at = deleted_at - ? WHERE deleted_at IS NOT NULL")
+        .bind(100 * 24 * 60 * 60 * 1000_i64)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(100 * 24 * 60 * 60 * 1000_i64)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let purged =
+        serk_server::api::items::purge_expired_trash(&app.pool, std::time::Duration::ZERO, 0)
+            .await
+            .unwrap();
+    assert_eq!(purged, 0);
+    let purged =
+        serk_server::api::sync::purge_expired_tombstones(&app.pool, std::time::Duration::ZERO)
+            .await
+            .unwrap();
+    assert_eq!(purged, 0);
+    let floor: (i64, i64) = sqlx::query_as("SELECT tombstone_floor, tombstone_floor_at FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(floor, (0, 0));
+    let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(items, 1);
+    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tombstones")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(records, 1);
+
+    // 0 でない保持期間なら、同じ行が消える（防御は 0 のときだけ効く）。
+    let purged = serk_server::api::items::purge_expired_trash(
+        &app.pool,
+        std::time::Duration::from_secs(30 * 24 * 60 * 60),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged, 1);
+    let purged = serk_server::api::sync::purge_expired_tombstones(
+        &app.pool,
+        std::time::Duration::from_secs(90 * 24 * 60 * 60),
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged, 1);
+    let floor: i64 = sqlx::query_scalar("SELECT tombstone_floor FROM users")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(floor > 0);
+}
+
 // ---------------------------------------------------------------------------
 // 差分同期
 // ---------------------------------------------------------------------------
@@ -1952,6 +2105,43 @@ async fn maintenance_removes_revoked_sessions() {
     };
     assert_eq!(count("sessions").await, 0);
     assert_eq!(count("used_refresh_tokens").await, 0);
+}
+
+/// 定期処理の手順が 1 つ失敗しても、後ろの掃除（セッションの掃除など）は続け、最後に
+/// エラーを返す。
+#[tokio::test]
+async fn maintenance_continues_after_a_failed_step() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let state = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let c = new_client("steps@example.com");
+    register(&app, &c).await;
+    login(&app, &c).await;
+    // 期限切れのセッションにする。
+    sqlx::query("UPDATE sessions SET refresh_expires_at = ?")
+        .bind(serk_server::db::now_ms() - 1000)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    // 削除記録の表を壊して、その掃除だけを失敗させる。
+    sqlx::query("DROP TABLE tombstones")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let res = serk_server::run_maintenance(&state).await;
+    assert!(res.is_err());
+    // 失敗した手順より後ろの、セッションの掃除は走っている。
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
 }
 
 #[tokio::test]
@@ -2988,6 +3178,81 @@ async fn continuation_is_read_from_the_header_and_capped_per_session() {
     );
     let res = sync_cont(&app, &token, next, last.as_deref()).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+}
+
+/// 同じ継続トークンで 2 つの同期が本当に並んだときも、使えるのは 1 つだけ（1 回は 200、
+/// もう 1 回は 410 `cursor_expired`）。トークンの消費は書き込みのトランザクションの中で
+/// 1 行だけ消せたかを確かめるので、並んだ要求でも二重に使えない。
+#[tokio::test]
+async fn concurrent_sync_with_the_same_continuation_consumes_it_once() {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-continuation-once-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("c.db").display()))
+        .await
+        .unwrap();
+    let state = AppState::new(
+        pool.clone(),
+        Settings {
+            page_max_changes: 1,
+            tombstone_retention: Some(std::time::Duration::from_secs(90 * 24 * 60 * 60)),
+            ..Settings::for_tests()
+        },
+    )
+    .await
+    .unwrap();
+    let app = TestApp {
+        router: router(state.clone()),
+        pool,
+    };
+    let (c, token) = signup(&app, "once@example.com").await;
+    let vk = create_vault(&app, &c, &token, "v").await;
+    for i in 0..4 {
+        create_item(&app, &token, &vk, "v", &format!("a{i}"), "x").await;
+    }
+    create_item(&app, &token, &vk, "v", "z", "gone").await;
+    let v = item_version(&app, &token, "v", "z").await;
+    app.call(
+        Method::DELETE,
+        "/api/v1/vaults/v/items/z?purge=true",
+        Some(&token),
+        Some(v),
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE tombstones SET deleted_at = deleted_at - ?")
+        .bind(91 * 24 * 60 * 60 * 1000_i64)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    serk_server::run_maintenance(&state).await.unwrap();
+
+    let first = sync(&app, &token, 0).await;
+    let next = first.body["cursor"].as_i64().unwrap();
+    let cont = continuation_of(&first).expect("継続トークン");
+
+    // 書き込みのロックを握る。2 つの要求はどちらもトークンを読んでから、書き込みで待つ。
+    let hold = db::begin_write(&app.pool).await.unwrap();
+    let run = |app: TestApp, token: String, cont: String| {
+        tokio::spawn(async move { sync_cont(&app, &token, next, Some(&cont)).await })
+    };
+    let a = run(app.clone(), token.clone(), cont.clone());
+    let b = run(app.clone(), token.clone(), cont);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    hold.rollback().await.unwrap();
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+
+    let statuses = [a.status, b.status];
+    assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
+    assert!(statuses.contains(&StatusCode::GONE), "{statuses:?}");
+    let gone = if a.status == StatusCode::GONE { a } else { b };
+    assert_eq!(gone.body["error"], "cursor_expired");
+    app.pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // ---------------------------------------------------------------------------
