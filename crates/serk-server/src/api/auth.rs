@@ -567,6 +567,7 @@ struct AccessSession {
     access_expires_at: i64,
     revoked_at: Option<i64>,
     revoked_reason: Option<String>,
+    pending_confirm_expires_at: Option<i64>,
 }
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -587,7 +588,8 @@ where
             .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
         let row: Option<AccessSession> = sqlx::query_as(
-            "SELECT id, user_id, kind, login_method, access_expires_at, revoked_at, revoked_reason
+            "SELECT id, user_id, kind, login_method, access_expires_at, revoked_at, revoked_reason,
+                    pending_confirm_expires_at
              FROM sessions WHERE access_token_hash = ?",
         )
         .bind(token_hash(token))
@@ -601,6 +603,7 @@ where
             access_expires_at,
             revoked_at,
             revoked_reason,
+            pending_confirm_expires_at,
         } = row.ok_or(ApiError::Unauthorized)?;
         if let Some(at) = revoked_at {
             return Err(match revoked_reason {
@@ -628,6 +631,15 @@ where
             // 知らない種類のセッションは、何にも使わせない。
             _ => return Err(ApiError::Unauthorized),
         };
+        // 範囲の変更で発行したセッションは、許した要求の最初の 1 回で確定する（ADR 0014 の 9-4）。
+        // 確認の要らないセッション（`pending_confirm_expires_at` が NULL）では、書き込みを起こさない。
+        if pending_confirm_expires_at.is_some() {
+            let mut tx = db::begin_write(&state.pool).await?;
+            let confirmed = confirm_pending_extension_session(&mut tx, &session_id, now_ms()).await;
+            // 断ったときも、新しいセッションを失効させた結果を残してから返す。
+            tx.commit().await?;
+            confirmed?;
+        }
         Ok(Self {
             user_id,
             session_id,
@@ -636,6 +648,100 @@ where
             extension_approval,
         })
     }
+}
+
+/// 確認待ちのセッションの行（[`confirm_pending_extension_session`] が読む）。
+#[derive(sqlx::FromRow)]
+struct PendingConfirmRow {
+    user_id: i64,
+    revoked_at: Option<i64>,
+    pending_confirm_expires_at: Option<i64>,
+    replaces_session_id: Option<String>,
+    login_credential_id: Option<i64>,
+}
+
+/// 範囲の変更で発行した拡張用のセッションの「最初の要求の確認」を行う（ADR 0014 の 9-4）。
+///
+/// 新しいセッションは、最初の要求を受け取るまで確定しない（`pending_confirm_expires_at` を持つ）。
+/// 最初の要求（アクセストークンでも、リフレッシュでも）の書き込みトランザクションで、置き換える
+/// 古いセッションを失効させ、新しいセッションを確定する。
+///
+/// - 期限を過ぎていたら、新しいセッションを失効させる（古いセッションはそのまま）
+/// - 承認に使ったパスキーが消えていたら、新しいセッションを失効させる
+/// - 置き換える古いセッションがすでに失効していたら、新しいセッションを失効させる
+///
+/// 断るときは、新しいセッションの失効を書いて `Err(ApiError::Unauthorized)` を返す。呼び出し側は、
+/// トランザクションをコミットしてからエラーを返すこと（落とすと失効も巻き戻る）。
+/// `pending_confirm_expires_at` が無いセッション（普通のセッション・確認済み）では何もしない。
+pub(crate) async fn confirm_pending_extension_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    now: i64,
+) -> ApiResult<()> {
+    let row: Option<PendingConfirmRow> = sqlx::query_as(
+        "SELECT user_id, revoked_at, pending_confirm_expires_at, replaces_session_id,
+                login_credential_id
+         FROM sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(PendingConfirmRow {
+        user_id,
+        revoked_at,
+        pending_confirm_expires_at: Some(confirm_deadline),
+        replaces_session_id,
+        login_credential_id,
+    }) = row
+    else {
+        return Ok(());
+    };
+    if revoked_at.is_some() {
+        return Err(ApiError::Unauthorized);
+    }
+    let credential_alive: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM webauthn_credentials WHERE id = ? AND user_id = ?")
+            .bind(login_credential_id)
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let replaced_alive = match &replaces_session_id {
+        Some(old) => sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM sessions
+                 WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
+        )
+        .bind(old)
+        .bind(user_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some(),
+        None => true,
+    };
+    if now >= confirm_deadline || credential_alive.is_none() || !replaced_alive {
+        sqlx::query("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        return Err(ApiError::Unauthorized);
+    }
+    // 古いセッションを失効させてから、新しいセッションを確定する（同じトランザクション）。
+    if let Some(old) = &replaces_session_id {
+        sqlx::query("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+            .bind(now)
+            .bind(old)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE sessions SET pending_confirm_expires_at = NULL, replaces_session_id = NULL
+         WHERE id = ?",
+    )
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 impl AuthUser {
@@ -1205,8 +1311,8 @@ pub async fn refresh(
     // 書き込みロックを待つあいだに期限が切れることがあるので、時刻はロックを取ってから読む。
     let now = now_ms();
 
-    let current: Option<(String, i64)> = sqlx::query_as(
-        "SELECT id, refresh_expires_at FROM sessions
+    let current: Option<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, refresh_expires_at, pending_confirm_expires_at FROM sessions
          WHERE refresh_token_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
     )
     .bind(&presented)
@@ -1214,7 +1320,7 @@ pub async fn refresh(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((session_id, presented_expires_at)) = current else {
+    let Some((session_id, presented_expires_at, pending_confirm)) = current else {
         let revoked: Option<(String, i64)> = sqlx::query_as(
             "SELECT revoked_reason, revoked_at FROM sessions
              WHERE revoked_reason IS NOT NULL AND revoked_at IS NOT NULL
@@ -1249,6 +1355,15 @@ pub async fn refresh(
         }
         return Err(ApiError::Unauthorized);
     };
+
+    // 範囲の変更で発行したセッションは、最初の要求（リフレッシュも含む）で確定する（ADR 0014 の
+    // 9-4・9-5 の #36）。断ったときも、新しいセッションを失効させた結果を残してから返す。
+    if pending_confirm.is_some()
+        && let Err(err) = confirm_pending_extension_session(&mut tx, &session_id, now).await
+    {
+        tx.commit().await?;
+        return Err(err);
+    }
 
     let tokens = issue_tokens(&state, session_id.clone())?;
     sqlx::query(
