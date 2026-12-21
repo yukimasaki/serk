@@ -601,6 +601,46 @@ async fn scope_change_first_request_fails_if_old_session_was_revoked() {
 }
 
 #[tokio::test]
+async fn scope_change_first_request_fails_if_old_session_row_was_deleted() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "old-deleted@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+    let old_session = ext["session_id"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_token = issued["access_token"].as_str().unwrap().to_owned();
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+
+    // 定期処理で旧セッションの行自体が消えても、replaces_session_id が NULL に化けず 401 で断る。
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&old_session)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let new_read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(
+        new_read.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        new_read.raw
+    );
+    let (new_revoked, _, _) = session_confirm_state(&app, &new_session).await;
+    assert!(new_revoked.is_some());
+}
+
+#[tokio::test]
 async fn extension_login_and_scope_change_issue_scoped_sessions() {
     let app = app().await;
     let (owner, web, mut key, credential) = account_with_passkey(&app, "ext@example.com").await;

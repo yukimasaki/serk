@@ -635,10 +635,15 @@ where
         // 確認の要らないセッション（`pending_confirm_expires_at` が NULL）では、書き込みを起こさない。
         if pending_confirm_expires_at.is_some() {
             let mut tx = db::begin_write(&state.pool).await?;
-            let confirmed = confirm_pending_extension_session(&mut tx, &session_id, now_ms()).await;
-            // 断ったときも、新しいセッションを失効させた結果を残してから返す。
-            tx.commit().await?;
-            confirmed?;
+            match confirm_pending_extension_session(&mut tx, &session_id, now_ms()).await {
+                Ok(()) => tx.commit().await?,
+                Err(ApiError::Unauthorized) => {
+                    // 断ったときも、新しいセッションを失効させた結果を残してから返す。
+                    tx.commit().await?;
+                    return Err(ApiError::Unauthorized);
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(Self {
             user_id,
@@ -1361,7 +1366,9 @@ pub async fn refresh(
     if pending_confirm.is_some()
         && let Err(err) = confirm_pending_extension_session(&mut tx, &session_id, now).await
     {
-        tx.commit().await?;
+        if matches!(err, ApiError::Unauthorized) {
+            tx.commit().await?;
+        }
         return Err(err);
     }
 

@@ -217,10 +217,12 @@ pub async fn run_maintenance(state: &AppState) -> anyhow::Result<()> {
     sqlx::query(
         "DELETE FROM sessions
          WHERE (revoked_reason IS NULL AND (refresh_expires_at <= ? OR revoked_at IS NOT NULL))
-            OR (revoked_reason IS NOT NULL AND revoked_at <= ?)",
+            OR (revoked_reason IS NOT NULL AND revoked_at <= ?)
+            OR (pending_confirm_expires_at IS NOT NULL AND pending_confirm_expires_at <= ?)",
     )
     .bind(now)
     .bind(now.saturating_sub(SESSION_REVOCATION_NOTICE_RETENTION_MS))
+    .bind(now)
     .execute(&state.pool)
     .await?;
     Ok(())
