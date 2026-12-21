@@ -454,19 +454,33 @@ fn entry_value(value: &str, spaced: bool) -> Result<Zeroizing<String>, Problem> 
 /// 取り込んだ変数（名前と値）の並び。
 pub type Vars = Vec<(String, Zeroizing<String>)>;
 
+/// 取り込んだ変数（名前と値）と、代入が始まる行番号（1 から）の並び。
+pub type VarsWithLines = Vec<(usize, String, Zeroizing<String>)>;
+
 /// `.env` の内容から、変数をファイルの順に取り出す。
 ///
 /// 読み手で解釈が割れる行が 1 つでもあれば、その行の番号と理由だけを返す（値は返さない）。
 /// 選択された元の行番号の代入は読み飛ばす。複数行の代入の一部だけの除外は受け付けない。
 /// 行の区切り（引用符の閉じ忘れなど）の誤りを先に調べ、無ければ最初の誤った代入を返す。
 pub fn parse_skipping(text: &str, skip: &BTreeSet<usize>) -> Result<Vars, ParseError> {
+    Ok(parse_skipping_lines(text, skip)?
+        .into_iter()
+        .map(|(_, key, value)| (key, value))
+        .collect())
+}
+
+/// [`parse_skipping`] と同じ読み方をして、変数ごとに代入が始まる行番号も返す。
+pub fn parse_skipping_lines(
+    text: &str,
+    skip: &BTreeSet<usize>,
+) -> Result<VarsWithLines, ParseError> {
     if let Some(&line) = skip.last().filter(|&&line| line > text.lines().count()) {
         return Err(ParseError {
             line,
             problem: Problem::MissingLine,
         });
     }
-    let mut vars: Vars = Vec::new();
+    let mut vars: VarsWithLines = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in scan(text, skip)? {
         let (Some(key), Some(value)) = (entry.key, entry.value) else {
@@ -534,7 +548,7 @@ pub fn parse_skipping(text: &str, skip: &BTreeSet<usize>) -> Result<Vars, ParseE
         if exported && !quoted && value.is_empty() {
             return Err(fail(Problem::ExportedEmpty));
         }
-        vars.push((key.to_owned(), value));
+        vars.push((entry.line, key.to_owned(), value));
     }
     Ok(vars)
 }
@@ -737,6 +751,18 @@ mod tests {
             parsed(&out),
             vars.map(|(k, v)| (k.to_owned(), v.to_owned()))
         );
+    }
+
+    #[test]
+    fn parse_skipping_lines_reports_the_line_of_each_assignment() {
+        let text = "# c\nA=1\nBLOCK='multi\nline'\nB=2\n";
+        let vars = parse_skipping_lines(text, &Default::default()).unwrap();
+        let lines: Vec<(usize, &str)> = vars
+            .iter()
+            .map(|(line, key, _)| (*line, key.as_str()))
+            .collect();
+        // 複数行の値は、代入が始まる行を指す。
+        assert_eq!(lines, [(2, "A"), (3, "BLOCK"), (5, "B")]);
     }
 
     #[test]

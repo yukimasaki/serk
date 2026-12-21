@@ -1448,7 +1448,10 @@ fn ref_parts(r: Result<Secret, RefDrop>) -> (Vec<Secret>, Option<RefDrop>) {
 }
 
 /// 1PUX の 1 件を、読み元に依らない形にする。
-fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
+///
+/// `default_match` は、URL ごとの照合方式が無い URL（mode が無い・空・`default`）と、`overview.url`
+/// だけの URL を、ドメインで照合するかどうか（[`DefaultMatch`]）。
+fn from_pux(item: PuxItem, vault_name: Option<&str>, default_match: DefaultMatch) -> OpItem {
     let category = item
         .category_uuid
         .as_deref()
@@ -1473,15 +1476,20 @@ fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|C(u)| {
-            let domain = u
-                .mode
-                .as_deref()
-                .is_none_or(|m| m.is_empty() || m == "default");
+            // URL ごとの照合方式が無い（または既定の）URL は、取り込み元の既定で決める。
+            // 明示された既定以外の方式（exact など）は、ドメインより狭いので text にする。
+            let domain = match u.mode.as_deref() {
+                Some(m) if !m.is_empty() && m != "default" => false,
+                _ => default_match == DefaultMatch::Domain,
+            };
             Some((non_empty(u.url)?, domain))
         })
         .collect();
     out.urls = if list.is_empty() {
-        non_empty(url).map(|u| vec![(u, true)]).unwrap_or_default()
+        // `overview.url` には照合方式が無いので、既定で決める。
+        non_empty(url)
+            .map(|u| vec![(u, default_match == DefaultMatch::Domain)])
+            .unwrap_or_default()
     } else {
         list
     };
@@ -1739,7 +1747,12 @@ fn from_pux(item: PuxItem, vault_name: Option<&str>) -> OpItem {
 
 /// 1PUX の `export.data` を読む（サーバには触れない）。
 /// `export.data` から保管庫を読む。アイテムの中身は `full` が真を返す保管庫（位置）の分だけ読む。
-fn pux_vaults(data: &[u8], full: &dyn Fn(usize) -> bool) -> anyhow::Result<Vec<SourceVault>> {
+/// `default_match` は、URL ごとの照合方式が無い URL の扱い（[`from_pux`]）。
+fn pux_vaults(
+    data: &[u8],
+    full: &dyn Fn(usize) -> bool,
+    default_match: DefaultMatch,
+) -> anyhow::Result<Vec<SourceVault>> {
     let C(export): C<PuxExport<'_>> = serde_json::from_slice(data).map_err(|e| {
         anyhow::anyhow!(
             "1PUX の export.data として読めません（{} 行 {} 列）",
@@ -1764,7 +1777,9 @@ fn pux_vaults(data: &[u8], full: &dyn Fn(usize) -> bool) -> anyhow::Result<Vec<S
                 raws.iter()
                     .zip(&heads)
                     .map(|(r, h)| match serde_json::from_str::<C<PuxItem>>(r.get()) {
-                        Ok(C(i)) => from_pux(i, raw_name.as_deref().map(|n| n.as_str())),
+                        Ok(C(i)) => {
+                            from_pux(i, raw_name.as_deref().map(|n| n.as_str()), default_match)
+                        }
                         // 誤りの文は値を含みうるので出さない。
                         Err(_) => {
                             let mut item = OpItem::new(Some(h.name.clone()), h.category);
@@ -1989,8 +2004,13 @@ pub(crate) struct Report {
 /// 保管庫の一覧を出す（取り込まない）。
 pub(crate) fn list(source: &Source<'_>) -> anyhow::Result<(serde_json::Value, Vec<VaultSummary>)> {
     let (vaults, from_op, name) = match source {
+        // 一覧ではアイテムの中身を読まないので、URL の既定は関係ない。
         Source::Op(op) => (op_vaults(*op)?, true, "op"),
-        Source::File(path) => (pux_vaults(&read_1pux(path)?, &|_| false)?, false, "1pux"),
+        Source::File(path) => (
+            pux_vaults(&read_1pux(path)?, &|_| false, DefaultMatch::Other)?,
+            false,
+            "1pux",
+        ),
     };
     let summary = summarize(&vaults, from_op);
     Ok((summary_json(name, &summary), summary))
@@ -2013,7 +2033,7 @@ pub(crate) fn import(
     let (data, mut vaults) = match source {
         Source::File(path) => {
             let data = read_1pux(path)?;
-            let vaults = pux_vaults(&data, &|_| false)?;
+            let vaults = pux_vaults(&data, &|_| false, default_match)?;
             (Some(data), vaults)
         }
         Source::Op(op) => (None, op_vaults(*op)?),
@@ -2021,7 +2041,7 @@ pub(crate) fn import(
     let picked = select(&vaults, maps)?;
     // 1PUX は、選んだ保管庫の分だけアイテムの中身を読む。
     if let Some(data) = &data {
-        vaults = pux_vaults(data, &|i| picked.contains(&i))?;
+        vaults = pux_vaults(data, &|i| picked.contains(&i), default_match)?;
     }
     // 書き込む前に、入れる先の Vault がすべてあるかを確かめ、ID に揃える（名前と ID で同じ Vault を
     // 指していても、1 つにまとめるため）。
@@ -2193,11 +2213,6 @@ pub fn onepassword(
     default_match: Option<DefaultMatch>,
     json: bool,
 ) -> anyhow::Result<()> {
-    // 1PUX には URL ごとの照合方式が入っているので、まとめての指定は使わせない。
-    anyhow::ensure!(
-        file.is_none() || default_match.is_none(),
-        "--default-match は 1PUX には使えません（1PUX には URL ごとの照合方式が入っているので、そのまま使います）"
-    );
     let op = OpCli::new(op_program, crate::agent::is_wsl());
     let source = match file {
         Some(path) => Source::File(path),
@@ -2808,34 +2823,28 @@ mod tests {
         );
     }
 
-    /// #272：1PUX には URL ごとの照合方式が入っているので、`--default-match` を付けたら、読み元を
-    /// 読む前・書き込む前に断る（状態のフォルダにも触らない）。
+    /// #313（#156 の監査 P2）：1PUX の URL は、URL ごとの mode を優先し、mode が無い・空・`default` の
+    /// URL と `overview.url` だけの URL は `--default-match` で決める。既定（other）は text にして
+    /// 自動入力の候補に使わない。`domain` を明示したときだけ url にする。
     #[test]
-    fn default_match_is_refused_for_1pux() {
-        let dir = crate::testing::TempDir::new();
-        let path = dir.path().join("export.1pux");
-        let zip = super::super::zip::build(&[("export.data", PUX.as_bytes())], false);
-        std::fs::write(&path, zip).unwrap();
-        let home = dir.path().join("home");
-        let ctx = Ctx {
-            home: crate::state::Home::new(&home),
-            caller: crate::agent::Caller::default(),
-            no_sync: false,
-            prompter: Box::new(crate::testing::Scripted::new(&[])),
+    fn pux_urls_follow_default_match() {
+        let json = r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[
+          {"categoryUuid":"001","overview":{"title":"Site",
+            "urls":[{"url":"https://default.example.com","mode":"default"},
+                    {"url":"https://empty.example.com","mode":""},
+                    {"url":"https://no-mode.example.com"},
+                    {"url":"https://exact.example.com","mode":"exact"}]}},
+          {"categoryUuid":"001","overview":{"title":"Only","url":"https://only.example.com"}}
+        ]}]}]}"#;
+        let run = |m: DefaultMatch| {
+            let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true, m).unwrap());
+            let site = &plan.items[0].payload;
+            let types = ["url", "url-2", "url-3", "url-4"].map(|n| get(site, n).field_type.clone());
+            (types, get(&plan.items[1].payload, "url").field_type.clone())
         };
-        for m in [DefaultMatch::Domain, DefaultMatch::Other] {
-            let err =
-                onepassword(&ctx, Some(&path), None, false, &[], None, Some(m), false).unwrap_err();
-            let text = format!("{err:#}");
-            assert!(
-                text.contains("1PUX") && text.contains("--default-match"),
-                "{text}"
-            );
-        }
-        assert!(!home.exists(), "書き込みの前に断る");
-        // 指定しなければ、断らずに先へ進む（この場合は --map の検査で止まる）。
-        let err = onepassword(&ctx, Some(&path), None, false, &[], None, None, false).unwrap_err();
-        assert!(format!("{err:#}").contains("--map"), "{err:#}");
+        use serk_core::FieldType::{Text, Url};
+        assert_eq!(run(DefaultMatch::Other), ([Text, Text, Text, Text], Text));
+        assert_eq!(run(DefaultMatch::Domain), ([Url, Url, Url, Text], Url));
     }
 
     #[test]
@@ -2863,7 +2872,7 @@ mod tests {
 
     #[test]
     fn pux_items_map_to_serk_items() {
-        let vaults = pux_vaults(PUX.as_bytes(), &|_| true).unwrap();
+        let vaults = pux_vaults(PUX.as_bytes(), &|_| true, DefaultMatch::Other).unwrap();
         let summary = summarize(&vaults, false);
         assert_eq!(summary[0].name, "Personal");
         assert_eq!(summary[0].id, "pv1");
@@ -2893,7 +2902,8 @@ mod tests {
         let login = &plan.items[0].payload;
         assert_eq!(get(login, "username").value, "alice@example.com");
         assert_eq!(get(login, "password").field_type, FieldType::Hidden);
-        assert_eq!(get(login, "url").field_type, FieldType::Url);
+        // mode が default の URL は、既定（other）では text にして自動入力の候補に使わない。
+        assert_eq!(get(login, "url").field_type, FieldType::Text);
         assert_eq!(get(login, "url-2").field_type, FieldType::Text);
         assert_eq!(get(login, "one-time-password").field_type, FieldType::Totp);
         assert_eq!(login.field("Extra", "since").unwrap().value, "2023-11-14");
@@ -2986,7 +2996,9 @@ mod tests {
             );
             plan
         };
-        let pux = |json: &str| plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+        let pux = |json: &str| {
+            plan_of(pux_vaults(json.as_bytes(), &|_| true, DefaultMatch::Other).unwrap())
+        };
 
         // 分けられる値（`op` の整数と文字列、1PUX の monthYear）。
         for plan in [
@@ -3071,7 +3083,7 @@ mod tests {
             r#"{"accounts": [{"vaults": [{"items": [{"name": "SECRETVALUE"#,
         ] {
             // 外側の形が違えば止まり、アイテムの形が違えばそのアイテムを「読めなかった」にする。
-            let text = match pux_vaults(bad.as_bytes(), &|_| true) {
+            let text = match pux_vaults(bad.as_bytes(), &|_| true, DefaultMatch::Other) {
                 Err(err) => format!("{err:#} {err:?}"),
                 Ok(vaults) => {
                     let plan = plan_of(vaults);
@@ -3081,7 +3093,9 @@ mod tests {
             };
             assert!(!text.contains("SECRET"), "{bad}: {text}");
         }
-        let err = pux_vaults(br#"{"items": []}"#, &|_| true).err().unwrap();
+        let err = pux_vaults(br#"{"items": []}"#, &|_| true, DefaultMatch::Other)
+            .err()
+            .unwrap();
         assert!(format!("{err:#}").contains("accounts"), "{err:#}");
     }
 
@@ -3177,7 +3191,7 @@ mod tests {
         let json = r#"{"accounts":[{"vaults":[{"attrs":{"name":"V"},"items":[{"categoryUuid":"003",
           "details":{"sections":[{"fields":[{"title":"x\u001b]52;c;AAAA\u0007","value":{"address":{"street":"s"}}}]}]},
           "overview":{"title":"N"}}]}]}]}"#;
-        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true, DefaultMatch::Other).unwrap());
         let reason = &plan.warnings[0].reason;
         assert!(!reason.chars().any(char::is_control), "{reason:?}");
     }
@@ -3241,12 +3255,12 @@ mod tests {
              "details":{"loginFields":"not-a-list","password":"dummy-odd"}},
             {"state":"active","categoryUuid":"005","overview":{"title":"Fine"},
              "details":{"password":"dummy-fine"}}]}]}]}"#;
-        let heads = pux_vaults(json.as_bytes(), &|_| false).unwrap();
+        let heads = pux_vaults(json.as_bytes(), &|_| false, DefaultMatch::Other).unwrap();
         assert_eq!(heads[0].heads.len(), 2);
         assert!(heads[0].items.is_empty());
         assert_eq!(summarize(&heads, false)[0].importable, 2);
 
-        let full = pux_vaults(json.as_bytes(), &|_| true).unwrap();
+        let full = pux_vaults(json.as_bytes(), &|_| true, DefaultMatch::Other).unwrap();
         let plan = plan_of(full);
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.reserved.len(), 1);
@@ -3275,7 +3289,7 @@ mod tests {
         );
         assert!(refs.contains(&"op://Private/deploy key/public key"));
 
-        let vaults = pux_vaults(PUX.as_bytes(), &|_| true).unwrap();
+        let vaults = pux_vaults(PUX.as_bytes(), &|_| true, DefaultMatch::Other).unwrap();
         let plan = plan_of(vaults);
         let ssh = plan
             .items
@@ -3341,7 +3355,7 @@ mod tests {
             r#"{{"accounts":[{{"vaults":[{}]}}]}}"#,
             item("My Dev", "Api key", "token key")
         );
-        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+        let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true, DefaultMatch::Other).unwrap());
         let refs: Vec<&str> = plan.items[0].refs.iter().map(|(a, _)| a.as_str()).collect();
         assert_eq!(
             refs,
@@ -3356,7 +3370,8 @@ mod tests {
                 r#"{{"accounts":[{{"vaults":[{}]}}]}}"#,
                 item(vault, title, field)
             );
-            let plan = plan_of(pux_vaults(json.as_bytes(), &|_| true).unwrap());
+            let plan =
+                plan_of(pux_vaults(json.as_bytes(), &|_| true, DefaultMatch::Other).unwrap());
             let p = &plan.items[0];
             let refs: Vec<&str> = p.refs.iter().map(|(a, _)| a.as_str()).collect();
             if password_ok {

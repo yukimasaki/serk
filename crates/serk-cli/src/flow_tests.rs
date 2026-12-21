@@ -1358,6 +1358,44 @@ fn depositing_keys_to_the_agent_records_the_key_epoch() {
     assert!(format!("{err:#}").contains("鍵の巻き戻し"), "{err:#}");
 }
 
+/// #313（#156 の監査 P2）：サービスモードで話していても、サービスが `not_enrolled` を返して
+/// user モードに切り替わったあとに鍵を預けたら、`user_mode_keys` を立てる（`logout`・`purge` が
+/// user モード側の鍵を片付けられるように）。
+#[test]
+fn depositing_after_the_service_falls_back_to_user_mode_records_user_mode_keys() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let mut f = Fixture::new(Mode::Keyring);
+    f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    // サービスモードで話し始めた（登録されていると答えた）状態：user モードの鍵は預けていない。
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().user_mode_keys = false;
+    f.home.save_account(&account).unwrap();
+    // 鍵を預けるときに、サービスが「この利用者は登録されていない」と返す。
+    fake.fail("svc", "store_key", Some("not_enrolled"));
+    let ctx = f.ctx(Scripted::new(&[]));
+    let cache = f.server_state();
+    let masters = f.masters();
+    let mut account = f.home.account().unwrap();
+    session::deposit_vault_keys(&ctx, &mut account, &masters, &cache).unwrap();
+    let cfg = f.home.account().unwrap().agent.unwrap();
+    assert!(cfg.user_mode_keys, "user モードに預けた鍵を記録する");
+    assert!(!cfg.sealed_by_service);
+    assert!(
+        fake.mode_log()
+            .iter()
+            .any(|l| l.starts_with("user store_key")),
+        "{:?}",
+        fake.mode_log()
+    );
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #16（3 回目のレビュー P1）：切り替えのあとの同期に失敗して、キャッシュに前の鍵が残っても
 /// （差分に Vault が来なければ同期の照合にも当たらない）、確認済みの世代より古い鍵は、
 /// 復号にも、エージェントへの預け直しにも、預けた鍵の利用にも使わない。
@@ -2900,6 +2938,51 @@ fn unlock_reseals_names_without_marks_once() {
     assert!(p.asked.borrow().is_empty());
 }
 
+/// #313（#156 の監査 P2）：`serk import env` は、値が `op://`・`serk://` の参照の行を、参照の
+/// 文字列のまま秘密として取り込まずに止まる（値を出さない）。`--skip-line` で除けば取り込める。
+#[test]
+fn import_env_refuses_reference_lines() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vid = f.create_vault("dev");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let dir = crate::testing::TempDir::new();
+    let env = dir.path().join(".env");
+    let count = || f.server_state().items.get(&vid).map_or(0, |m| m.len());
+    for reference in ["op://dev/app/token", "serk://dev/app/token"] {
+        std::fs::write(&env, format!("KEEP=kept\nREF={reference}\n")).unwrap();
+        let err = items::import_env(&ctx, Some("dev"), "refs", Some(&env), &[]).unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("2 行目"), "{shown}");
+        assert!(shown.contains("参照文字列"), "{shown}");
+        assert!(
+            shown.contains("serk run --env-file") && shown.contains("--skip-line 2"),
+            "{shown}"
+        );
+        // 参照の値は、エラーに出さない。
+        assert!(!shown.contains("token"), "{shown}");
+        assert_eq!(count(), 0);
+    }
+    // 除いた行のほかの変数は取り込める。
+    std::fs::write(&env, "KEEP=kept\nREF=op://dev/app/token\n").unwrap();
+    let skip = [std::num::NonZeroUsize::new(2).unwrap()];
+    items::import_env(&ctx, Some("dev"), "refs", Some(&env), &skip).unwrap();
+    assert_eq!(count(), 1);
+    let (_, store) = items::open_store(&ctx).unwrap();
+    let found = store
+        .item(&store.vault(Some("dev")).unwrap(), "refs", false)
+        .unwrap();
+    let names: Vec<&str> = found.payload.sections[0]
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(names, ["KEEP"]);
+}
+
 /// #150：`.env` の形のファイルから作ったアイテムは、`serk read` と `serk run` で同じ値を返す。
 /// 読めない行のあるファイルや、使われているタイトルでは、アイテムを作らない。
 #[test]
@@ -3035,13 +3118,7 @@ fn bitwarden_import_creates_items_once() {
         out
     };
 
-    crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap();
+    crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other).unwrap();
     let first = titles();
     let names: Vec<&str> = first.iter().map(|(_, p)| p.title.as_str()).collect();
     assert_eq!(
@@ -3080,13 +3157,7 @@ fn bitwarden_import_creates_items_once() {
     );
 
     // 2 回目は何も作らない。
-    crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap();
+    crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other).unwrap();
     let second = titles();
     assert_eq!(
         first.iter().map(|(id, _)| id).collect::<Vec<_>>(),
@@ -3101,7 +3172,7 @@ fn bitwarden_import_creates_items_once() {
           {{"type": 2, "name": "huge", "notes": "{big}"}},
           {{"type": 2, "name": "after-huge", "folderId": "f2", "notes": "small"}}]}}"#
     );
-    let plan = crate::import::plan(json.as_bytes(), crate::import::DefaultMatch::Domain).unwrap();
+    let plan = crate::import::plan(json.as_bytes(), crate::import::DefaultMatch::Other).unwrap();
     let outcome = crate::import::run(&ctx, plan, Some("dev"), None).unwrap();
     assert!(outcome.warnings.iter().any(|note| {
         note.name.as_str() == "after-huge"
@@ -3117,13 +3188,9 @@ fn bitwarden_import_creates_items_once() {
 
     // 暗号化された書き出しは、サーバに触れる前に断る。
     std::fs::write(&path, r#"{"encrypted": true, "data": "2.x"}"#).unwrap();
-    let err = crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap_err();
+    let err =
+        crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other)
+            .unwrap_err();
     assert!(
         format!("{err:#}").contains("暗号化された書き出し"),
         "{err:#}"
@@ -3147,13 +3214,9 @@ fn bitwarden_import_stops_at_the_account_item_limit() {
     let ctx = f.ctx(Scripted::new(&[]));
     let path = f.dir.path().join("bitwarden.json");
     std::fs::write(&path, crate::import::SAMPLE).unwrap();
-    let err = crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap_err();
+    let err =
+        crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other)
+            .unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("空きを作ってから流し直すと"), "{text}");
     assert!(text.contains("アイテム数が上限に達しました"), "{text}");
@@ -3182,13 +3245,7 @@ fn bitwarden_import_skips_items_that_do_not_fit_the_storage_limit() {
           {{"type": 2, "name": "small", "notes": "small"}}]}}"#
     );
     std::fs::write(&path, json).unwrap();
-    crate::import::bitwarden(
-        &ctx,
-        &path,
-        Some("dev"),
-        crate::import::DefaultMatch::Domain,
-    )
-    .unwrap();
+    crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other).unwrap();
     assert_eq!(f.server_state().items_in(&vid, false).count(), 1);
 }
 

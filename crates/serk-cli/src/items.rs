@@ -1275,7 +1275,9 @@ fn read_env_source(source: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> 
 
 /// `serk import env`：`.env` の形の内容から、変数ごとに隠したフィールドを持つアイテムを 1 つ作る。
 ///
-/// 読めない行が 1 つでもあれば、行の番号と理由だけを出し、何も作らない。
+/// 読めない行が 1 つでもあれば、行の番号と理由だけを出し、何も作らない。値が `op://`・`serk://` の
+/// 参照の行も、値を出さずに断る（参照のまま使うなら取り込まずに `serk run --env-file`、取り込みから
+/// 外すなら `--skip-line <行番号>`）。
 pub fn import_env(
     ctx: &Ctx,
     vault: Option<&str>,
@@ -1294,8 +1296,24 @@ pub fn import_env(
         let bytes = read_env_source(source)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| anyhow::anyhow!("内容が UTF-8 ではありません"))?;
-        crate::dotenv::parse_skipping(text, &skipped)
-            .map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?
+        let vars = crate::dotenv::parse_skipping_lines(text, &skipped)
+            .map_err(|e| anyhow::anyhow!("{e}。何も保存していません"))?;
+        // `op://`・`serk://` の参照の行は、参照の文字列がそのまま秘密の値として保存される。
+        // 値は出さずに、行の番号と選べる直し方を伝えて止まる。
+        if let Some((line, _, _)) = vars
+            .iter()
+            .find(|(_, _, value)| value.starts_with("op://") || value.starts_with("serk://"))
+        {
+            anyhow::bail!(
+                "{line} 行目: 値が参照文字列（op:// / serk://）なので、そのままでは取り込めません。\
+                 参照のまま使う場合は取り込まずに `serk run --env-file` で読んでください。\
+                 取り込みから外す行は `--skip-line {line}` で除外してください。\
+                 実際の値に置き換えてから取り込むこともできます。何も保存していません"
+            );
+        }
+        vars.into_iter()
+            .map(|(_, key, value)| (key, value))
+            .collect::<crate::dotenv::Vars>()
     };
     anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
     let (account, store) = open_for_write(ctx)?;
