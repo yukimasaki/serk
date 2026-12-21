@@ -1533,11 +1533,23 @@ async fn send_raw(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, String) {
+    send_raw_at(app, token, method, uri, 1, body).await
+}
+
+/// `If-Match` に渡す版を選べる [`send_raw`]。
+async fn send_raw_at(
+    app: &TestApp,
+    token: &str,
+    method: Method,
+    uri: &str,
+    etag: i64,
+    body: Option<Value>,
+) -> (StatusCode, String) {
     let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::IF_MATCH, "\"1\"");
+        .header(header::IF_MATCH, format!("\"{etag}\""));
     let body = match body {
         Some(v) => {
             req = req.header(header::CONTENT_TYPE, "application/json");
@@ -1672,6 +1684,52 @@ async fn destructive_operations_need_a_step_up_with_passkeys() {
     }
     let res = app.post("/api/v1/account/master-kdf", &token, switch).await;
     assert_ne!(res.body["error"], "step_up_required", "{}", res.raw);
+}
+
+/// Vault の `wrapped_key` を置き換えるのは、CLI の承認セッションに限らず、パスキーを登録した
+/// アカウントのどのセッションでも step-up を要る（#317）。メタデータだけの更新は要らない。
+#[tokio::test]
+async fn rewrapping_a_vault_key_needs_a_step_up_from_any_session() {
+    let app = app().await;
+    let (c, token) = signup(&app, "rewrap@example.com").await;
+    let mut key = SoftPasskey::new(true);
+    let res = register_passkey(&app, &token, Some(&c.auth_key_b64), &mut key, "k").await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+    forget_second_factor(&app).await;
+
+    let envelope = "v1:xchacha20poly1305:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAA";
+    let res = app
+        .post(
+            "/api/v1/vaults",
+            &token,
+            json!({ "id": "v-rewrap", "encrypted_metadata": envelope, "wrapped_key": envelope }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.raw);
+
+    let update = "/api/v1/vaults/v-rewrap";
+    let rewrap = json!({ "wrapped_key": envelope, "key_epoch": 1 });
+    // 通常のセッション（CLI の承認ではない）からの `wrapped_key` の置き換えは断る。
+    let (status, raw) = send_raw(&app, &token, Method::PATCH, update, Some(rewrap.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{raw}");
+    assert!(raw.contains("step_up_required"), "{raw}");
+
+    // メタデータだけの更新は、step-up が無くても通る（版が 2 に進む）。
+    let (status, raw) = send_raw(
+        &app,
+        &token,
+        Method::PATCH,
+        update,
+        Some(json!({ "encrypted_metadata": envelope, "key_epoch": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+
+    // step-up のあとは通る。
+    let res = step_up(&app, &token, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    let (status, raw) = send_raw_at(&app, &token, Method::PATCH, update, 2, Some(rewrap)).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
 }
 
 // ---------------------------------------------------------------------------
