@@ -49,17 +49,18 @@ use crate::approval::{
 use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
-    DEVICE_SEALED_REVISION, Decision, EngineError, ForgetRequest, Forgotten, PromptText, StoredKey,
-    UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
+    DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
+    PromptText, StoredKey, UnlockMaterial, extension_line, is_device_vault, sanitize_for_prompt,
 };
 use crate::key_records::{KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultRef,
-    KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION, Operation,
-    PROTOCOL_VERSION, RecordKind, Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames,
-    SecretString, VAULT_KEY_LEN, base64_len, is_valid_id, parse_request_version,
+    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultAdd,
+    ExtensionVaultRef, KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN,
+    MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request, Response,
+    SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len, is_valid_id,
+    parse_request_version,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -823,6 +824,14 @@ impl<P: Platform> Service<P> {
                     "高機密の印の反映にはサービスモードが必要です",
                 ),
             },
+            Command::SetExtensionVaults { add, remove } => match self.signed() {
+                Some(s) => self.set_extension_vaults(s, id, &add, &remove, proof),
+                None => Response::err(
+                    id,
+                    ErrorCode::Unsupported,
+                    "拡張に出す Vault の変更にはサービスモードが必要です",
+                ),
+            },
             Command::SetPolicy { policy, version } => match self.signed() {
                 Some(s) => self.set_policy(s, id, &policy, version, proof),
                 None => Response::err(
@@ -1135,6 +1144,51 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    /// 拡張に渡す鍵の記録を読む（ADR 0014 の 9-1）。読めなければ、預け直しを案内する応答を返す。
+    fn load_extension_records(&self, id: Option<u64>) -> Result<KeyRecords, Response> {
+        let unreadable = || {
+            Response::err(
+                id,
+                ErrorCode::Internal,
+                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+            )
+        };
+        match self.platform.load_key_records() {
+            Ok(None) => Ok(KeyRecords::default()),
+            Ok(Some(sealed)) => {
+                let unlock_key = self
+                    .platform
+                    .obtain_unlock_key()
+                    .map_err(|_| unreadable())?;
+                sealed.open(&unlock_key).map_err(|_| unreadable())
+            }
+            Err(_) => Err(unreadable()),
+        }
+    }
+
+    /// 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）。
+    /// ペアリングをやり直すと番号が上がるので、前のペアリングの記録は無いものとして扱う。
+    fn is_current_pairing(&self, record: &KeyRecord) -> bool {
+        let Ok(scope) = serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
+        else {
+            return false;
+        };
+        let slot = format!("{scope}-{}", record.account_tag);
+        let (Ok(Some(pairing)), Ok(numbers)) = (
+            self.platform.load_web_pairing(&slot),
+            self.platform.load_pairing_numbers(),
+        ) else {
+            return false;
+        };
+        numbers.is_current(&scope, &slot)
+            && pairing
+                .service_id(&record.origin, &record.account_id)
+                .ok()
+                .as_deref()
+                == Some(record.pairing_id.as_str())
+            && numbers.current(&scope) == record.pairing_number
+    }
+
     /// ブラウザ拡張のための状態（ADR 0014 の 6）。ホストが定期的に照会し、変わったら拡張に知らせる。
     fn extension_status(&self, s: &Signed, id: Option<u64>) -> Response {
         // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
@@ -1259,50 +1313,12 @@ impl<P: Platform> Service<P> {
         }
         // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。記録のファイルがあるのに
         // 読めないときは、`:v:` を含めて 1 つも渡さない（`:c:` の記録の有無を確かめられないため）
-        let records_unreadable = || {
-            Response::err(
-                id,
-                ErrorCode::Internal,
-                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
-            )
+        let records = match self.load_extension_records(id) {
+            Ok(records) => records,
+            Err(resp) => return resp,
         };
-        let records = match self.platform.load_key_records() {
-            Ok(None) => KeyRecords::default(),
-            Ok(Some(sealed)) => {
-                let unlock_key = match self.platform.obtain_unlock_key() {
-                    Ok(unlock_key) => unlock_key,
-                    Err(_) => return records_unreadable(),
-                };
-                match sealed.open(&unlock_key) {
-                    Ok(records) => records,
-                    Err(_) => return records_unreadable(),
-                }
-            }
-            Err(_) => return records_unreadable(),
-        };
-        // 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）。
-        // ペアリングをやり直すと番号が上がるので、前のペアリングの記録は無いものとして扱う
-        let is_current_pairing = |record: &KeyRecord| -> bool {
-            let Ok(scope) =
-                serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
-            else {
-                return false;
-            };
-            let slot = format!("{scope}-{}", record.account_tag);
-            let (Ok(Some(pairing)), Ok(numbers)) = (
-                self.platform.load_web_pairing(&slot),
-                self.platform.load_pairing_numbers(),
-            ) else {
-                return false;
-            };
-            numbers.is_current(&scope, &slot)
-                && pairing
-                    .service_id(&record.origin, &record.account_id)
-                    .ok()
-                    .as_deref()
-                    == Some(record.pairing_id.as_str())
-                && numbers.current(&scope) == record.pairing_number
-        };
+        // 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）
+        let is_current_pairing = |record: &KeyRecord| self.is_current_pairing(record);
         // 形 2 で求める Vault は、形 1 の包みから外す（求めた形と違う形では渡さない）
         let wants_v2 = |v: &crate::protocol::ExtensionVaultRef| {
             v2_vault_ids.iter().any(|id| id == &v.vault_id)
@@ -1683,6 +1699,230 @@ impl<P: Platform> Service<P> {
         }
         match self.commit_policy(s, &mut current, &mut core, next, &bytes, config) {
             Ok(()) => result(true, next),
+            Err(e) => platform_err(id, e),
+        }
+    }
+
+    /// ブラウザ拡張に出す Vault を変える（サービスモードだけ。ADR 0014 の 9-3）。
+    ///
+    /// 変更後のポリシーは、`set_policy_from_marks` と同じく常駐サービスが現行から作る。承認の画面に
+    /// 出す Vault の名前は、CLI の申告を使わず、預かっている鍵で `metadata_ciphertext` を復号したもの
+    /// だけを使う（同じユーザーの権限で動くコードは、別の名前のメタデータを暗号化できるため、ID も
+    /// 必ず並べる）。1 回目は承認の要求を返し、署名つきの送り直しで、署名した本文・元の版・次の版・
+    /// 増える Vault の鍵と同じ条件のときだけ保存する。
+    ///
+    /// 増える Vault があるときは解錠を求める（名前の復号にも記録の照合にも要る。9-5 #20）。減らすだけ
+    /// ならロック中でも受ける（9-5 #33）。
+    fn set_extension_vaults(
+        &self,
+        s: &Signed,
+        id: Option<u64>,
+        add: &[ExtensionVaultAdd],
+        remove: &[String],
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        // set_policy と同じ順にロックする。署名を待つ間は保持しない（呼び出しのあいだだけ）。
+        let mut current = lock_ignoring_poison(&s.policy_version);
+        let base = *current;
+        let now = self.now();
+        let mut core = self.core();
+        let generation = core.generation(now).ok();
+
+        let config = core.config().clone();
+        let mut next = config.clone();
+        // (Vault の ID, 画面に出す行) と、署名の対象に入れる鍵の ID。
+        let mut added: Vec<(String, String)> = Vec::new();
+        let mut added_key_ids: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+
+        if !add.is_empty() {
+            let Some(generation) = generation else {
+                return Response::err(
+                    id,
+                    ErrorCode::Locked,
+                    "ロックされています。解錠してからやり直してください",
+                );
+            };
+            // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。読めなければ断る
+            let records = match self.load_extension_records(id) {
+                Ok(records) => records,
+                Err(resp) => return resp,
+            };
+            for v in add {
+                let before = config.vault(&v.vault_id);
+                if before.require_prompt_every_time {
+                    return bad(
+                        id,
+                        "高機密の Vault はブラウザ拡張に出せません（高機密の印を外してから実行してください）",
+                    );
+                }
+                if before.expose_to_extension {
+                    continue;
+                }
+                let target = ExtensionVaultRef {
+                    vault_id: v.vault_id.clone(),
+                    generation: v.generation,
+                    key_epoch: v.key_epoch,
+                };
+                let registry = self.creator_registry(&mut core, &records, &target);
+                let choice = match core.extension_metadata_key(
+                    now,
+                    generation,
+                    &target,
+                    &records,
+                    registry,
+                    |record| self.is_current_pairing(record),
+                ) {
+                    Ok(choice) => choice,
+                    Err(e) => return engine_err(id, &e),
+                };
+                let key = match choice {
+                    ExtensionMetadataKey::Key { key_id, key } => {
+                        added_key_ids.push(key_id);
+                        key
+                    }
+                    ExtensionMetadataKey::Missing => {
+                        return bad(
+                            id,
+                            "拡張に渡せる鍵がありません。CLI で鍵を預けてから実行してください",
+                        );
+                    }
+                    ExtensionMetadataKey::Redeposit => {
+                        return bad(
+                            id,
+                            "拡張に渡せる鍵がありません。WebUI から預け直してから実行してください",
+                        );
+                    }
+                };
+                let envelope: Envelope = match v.metadata_ciphertext.parse() {
+                    Ok(envelope) => envelope,
+                    Err(_) => {
+                        return bad(
+                            id,
+                            "metadata_ciphertext が Vault のメタデータの形ではありません",
+                        );
+                    }
+                };
+                let metadata = match serk_core::decrypt_vault_metadata(&key, &v.vault_id, &envelope)
+                {
+                    Ok(metadata) => metadata,
+                    Err(_) => {
+                        return bad(
+                            id,
+                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確かめてください",
+                        );
+                    }
+                };
+                let name = if metadata.name.is_empty() {
+                    v.vault_id.clone()
+                } else {
+                    sanitize_for_prompt(&metadata.name, 32)
+                };
+                added.push((v.vault_id.clone(), name));
+                let mut after = before.clone();
+                after.expose_to_extension = true;
+                next.vaults.insert(v.vault_id.clone(), after);
+            }
+        }
+        for vault_id in remove {
+            let Some(entry) = next.vaults.get_mut(vault_id) else {
+                continue;
+            };
+            if !entry.expose_to_extension {
+                continue;
+            }
+            entry.expose_to_extension = false;
+            let label = match &config.vault(vault_id).display_name {
+                Some(name) => {
+                    format!("{}（{}）", sanitize_for_prompt(name, 32), vault_id)
+                }
+                None => vault_id.clone(),
+            };
+            removed.push(label);
+        }
+
+        if added.is_empty() && removed.is_empty() {
+            if proof.is_some() {
+                return bad(id, "承認の対象が変わりました。もう一度実行してください");
+            }
+            return Response::ok(
+                id,
+                json!({"applied": false, "previous_policy_version": base, "policy_version": base}),
+            );
+        }
+        let extension = match extension_line(&next) {
+            Ok(line) => line,
+            Err(message) => return bad(id, &message),
+        };
+        let Some(next_version) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
+            return bad(id, "ポリシーの版番号を上げられません");
+        };
+        let Ok(bytes) = next.to_json() else {
+            return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
+        };
+        if let Err(e) = PolicyConfig::from_json(&bytes) {
+            return bad(id, &format!("変更後のポリシーが不正です: {e}"));
+        }
+        if bytes.len() > MAX_POLICY_LEN {
+            return bad(id, "変更後のポリシーがサイズの上限を超えます");
+        }
+
+        let mut summary = String::from("serk: 拡張に出す Vault を変更しますか");
+        {
+            use std::fmt::Write as _;
+            if !added.is_empty() {
+                let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
+                for (vault_id, name) in &added {
+                    let _ = write!(summary, "\n- {name}（{vault_id}）");
+                }
+            }
+            if !removed.is_empty() {
+                let _ = write!(summary, "\n外れる Vault（{} 件）:", removed.len());
+                for label in &removed {
+                    let _ = write!(summary, "\n- {label}");
+                }
+            }
+            let _ = write!(
+                summary,
+                "\n{extension}\nポリシーの版: {base} → {next_version}"
+            );
+        }
+
+        let body_sha256: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&bytes).into()
+        };
+        // 増える Vault があるときは、解錠の世代に承認を結び付ける（鍵を選んだ状態が変われば断る）。
+        // 減らすだけなら、`set_policy` と同じく世代に結び付けず、ロックの世代番号で無効にする。
+        let approval_generation = if add.is_empty() { None } else { generation };
+        if let Err(resp) = self.signed_gate(
+            s,
+            id,
+            Subject::set_extension_vaults(base, next_version, body_sha256, &added_key_ids),
+            &PromptText::policy(summary).confirm_text(),
+            None,
+            core.lock_epoch(),
+            approval_generation,
+            proof,
+        ) {
+            return resp;
+        }
+        // 承認のあいだに版が変わっていないことを、同じロックの中で確かめる（9-5 #12）。
+        if *current != base {
+            return bad(
+                id,
+                "ポリシーの版が変わったので適用しません。もう一度実行してください",
+            );
+        }
+        match self.commit_policy(s, &mut current, &mut core, next_version, &bytes, next) {
+            Ok(()) => Response::ok(
+                id,
+                json!({
+                    "applied": true,
+                    "previous_policy_version": base,
+                    "policy_version": next_version,
+                }),
+            ),
             Err(e) => platform_err(id, e),
         }
     }
@@ -6005,6 +6245,234 @@ mod tests {
         )
         .unwrap()
         .as_bytes()
+    }
+
+    // ---------------------------------------------------------------------
+    // 拡張に出す Vault を CLI から変える（ADR 0014 の 9-3）
+    // ---------------------------------------------------------------------
+
+    /// web を拡張に出し、dev・webbed はまだ出さない。prod は高機密。
+    const EXT_CHANGE_POLICY: &str = r#"{"vaults":{"web":{"expose_to_extension":true,"display_name":"ウェブ"},"web2":{"expose_to_extension":true},"prod":{"require_prompt_every_time":true,"display_name":"本番"},"dev":{},"webbed":{}}}"#;
+
+    /// Vault のメタデータのエンベロープ（`key` で暗号化する）。
+    fn vault_metadata(vault: &str, name: &str, key: &[u8; 32]) -> String {
+        let meta = serk_core::VaultMetadata {
+            name: name.into(),
+            description: String::new(),
+            sensitive: false,
+            extra: Default::default(),
+        };
+        serk_core::encrypt_vault_metadata(&SymmetricKey::from_bytes(*key), vault, &meta)
+            .unwrap()
+            .to_string()
+    }
+
+    fn extension_change_line(add: &[(&str, u64, u64, String)], remove: &[&str]) -> String {
+        json!({
+            "v": 2, "cmd": "set_extension_vaults",
+            "add": add
+                .iter()
+                .map(|(vault_id, generation, key_epoch, metadata)| json!({
+                    "vault_id": vault_id,
+                    "generation": generation,
+                    "key_epoch": key_epoch,
+                    "metadata_ciphertext": metadata,
+                }))
+                .collect::<Vec<_>>(),
+            "remove": remove,
+        })
+        .to_string()
+    }
+
+    /// 拡張に渡す鍵を、種別（`:v:`・`:w:`・`:c:`）を指定して預ける。値は [`KEY_B64`]。
+    fn store_extension_key(
+        f: &Signed,
+        tag: &str,
+        kind: &str,
+        vault: &str,
+        generation: u64,
+        key_epoch: u64,
+    ) -> String {
+        let suffix = crate::engine::extension_key_suffix(vault, generation, key_epoch);
+        let key_id = format!("{tag}{}", suffix.replacen(":v:", &format!(":{kind}:"), 1));
+        let line = json!({
+            "v": 2, "cmd": "store_key", "key_id": key_id, "vault_id": vault,
+            "material": KEY_B64, "persist": true,
+        })
+        .to_string();
+        let mut v = f.send(&line);
+        if code(&v) == "approval_required" {
+            v = f.approved(&line, key(), CHOICE_ONCE);
+        }
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        key_id
+    }
+
+    #[test]
+    fn set_extension_vaults_requires_approval_and_updates_policy() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version().as_u64().unwrap();
+        let key_id = store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let line = extension_change_line(
+            &[("dev", 1, 1, vault_metadata("dev", "開発用", &[1; 32]))],
+            &[],
+        );
+        // 署名なしでは変わらない（承認の要求を返すだけ。9-5 #11）
+        let c = f.challenge(&line);
+        assert_eq!(f.policy_version().as_u64().unwrap(), version);
+        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        let req = request_of(&c);
+        assert_eq!(req["subject"]["kind"], "policy");
+        assert_eq!(req["subject"]["policy_base_version"], version);
+        assert_eq!(req["subject"]["policy_version"], version + 1);
+        assert_eq!(req["subject"]["policy_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(req["subject"]["targets_sha256"].as_str().unwrap().len(), 64);
+        let body = req["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("増える Vault（1 件）"), "{body}");
+        assert!(body.contains("開発用（dev）"), "{body}");
+        assert!(body.contains("ブラウザ拡張に出す Vault（全"), "{body}");
+        assert!(
+            body.contains(&format!("ポリシーの版: {version} → {}", version + 1)),
+            "{body}"
+        );
+        // 承認で版と expose_to_extension が更新される
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["applied"], true, "{v}");
+        assert_eq!(v["result"]["policy_version"], version + 1);
+        let cfg = f.svc.core().config().clone();
+        assert!(cfg.vault("dev").expose_to_extension);
+        assert!(cfg.extension_vaults().contains(&"dev"));
+        assert_eq!(f.mock.st().policy.as_ref().unwrap().0, version + 1);
+        // 保存したポリシーには、選んだ鍵の ID が入った承認の対象が要る（鍵はまだ預けている）
+        assert!(
+            f.svc
+                .core()
+                .check_keys(*f.now.lock().unwrap(), &[key_id])
+                .unwrap()
+        );
+        // 変更が無ければ承認を出さず、何も変えない
+        let v = f.send(&line);
+        assert_eq!(v["result"]["applied"], false, "{v}");
+        assert_eq!(v["result"]["policy_version"], version + 1);
+    }
+
+    #[test]
+    fn set_extension_vaults_refuses_undecryptable_metadata_and_concurrent_version_change() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version().as_u64().unwrap();
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        // 別の鍵で暗号化したメタデータは復号できない（名前を見せられないので断る。9-5 #12）
+        let wrong = vault_metadata("dev", "開発用", &[2; 32]);
+        let v = f.send(&extension_change_line(&[("dev", 1, 1, wrong)], &[]));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("メタデータ"),
+            "{v}"
+        );
+        assert_eq!(f.policy_version().as_u64().unwrap(), version);
+        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        // 承認のあいだに版が変わったら適用しない
+        let line = extension_change_line(
+            &[("dev", 1, 1, vault_metadata("dev", "開発用", &[1; 32]))],
+            &[],
+        );
+        let c = f.challenge(&line);
+        f.set_policy(r#"{"vaults":{"web":{"expose_to_extension":true},"dev":{}}}"#);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_ne!(v["ok"], true, "{v}");
+        assert_eq!(f.policy_version().as_u64().unwrap(), version + 1);
+        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+    }
+
+    #[test]
+    fn set_extension_vaults_refuses_add_while_locked_and_recordless_web_key() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let line = extension_change_line(
+            &[("dev", 1, 1, vault_metadata("dev", "開発用", &[1; 32]))],
+            &[],
+        );
+        // ロック中は増やす変更を断り、解錠を案内する（9-5 #20）
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        let v = f.send(&line);
+        assert_eq!(code(&v), "locked", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("解錠してから"),
+            "{v}"
+        );
+        f.unlock();
+        // 高機密の Vault は断る
+        store_extension_key(&f, "aabbccddeeff", "v", "prod", 1, 1);
+        let v = f.send(&extension_change_line(
+            &[("prod", 1, 1, vault_metadata("prod", "本番", &[1; 32]))],
+            &[],
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("高機密"),
+            "{v}"
+        );
+        // 記録の無い `:w:` だけの Vault は、WebUI からの預け直しを案内する
+        let (pairing, account_id) = web_pair(&f);
+        let deposit = web_deposit(&f, &pairing, &account_id, "webbed", 1, 1, 9);
+        assert_eq!(deposit["result"]["stored"], true, "{deposit}");
+        // 記録のファイルを失った状態（鍵だけが残っている）
+        f.mock.st().key_records = None;
+        let v = f.send(&extension_change_line(
+            &[("webbed", 1, 1, vault_metadata("webbed", "預けた", &[9; 32]))],
+            &[],
+        ));
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("WebUI から預け直して"),
+            "{v}"
+        );
+        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        assert!(!f.svc.core().config().vault("webbed").expose_to_extension);
+    }
+
+    #[test]
+    fn set_extension_vaults_allows_remove_while_locked() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version().as_u64().unwrap();
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        // 減らすだけならロック中でも受け、ID とポリシーの名前を出す（9-5 #33）
+        let line = extension_change_line(&[], &["web"]);
+        let c = f.challenge(&line);
+        let req = request_of(&c);
+        let body = req["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("外れる Vault（1 件）"), "{body}");
+        assert!(body.contains("ウェブ（web）"), "{body}");
+        assert_eq!(req["subject"]["policy_base_version"], version);
+        assert_eq!(req["subject"]["policy_version"], version + 1);
+        let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
+        assert_eq!(v["result"]["applied"], true, "{v}");
+        let cfg = f.svc.core().config().clone();
+        assert!(!cfg.vault("web").expose_to_extension);
+        assert_eq!(cfg.vault("web").display_name.as_deref(), Some("ウェブ"));
+        assert_eq!(f.mock.st().policy.as_ref().unwrap().0, version + 1);
+        // 解錠はしていない（ロックのまま保存した）
+        assert_eq!(
+            f.send(r#"{"v":2,"cmd":"extension_status"}"#)["result"]["locked"],
+            true
+        );
     }
 
     #[test]

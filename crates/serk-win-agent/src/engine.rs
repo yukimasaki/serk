@@ -1026,6 +1026,75 @@ impl AgentCore {
         }))
     }
 
+    /// 拡張に渡せる鍵を選び、Vault のメタデータの復号に使う鍵を返す（ADR 0014 の 9-1・9-3）。
+    ///
+    /// 選び方は [`select_extension_key`]、選ばれなければ `:c:` の
+    /// [`select_creator_extension_key`]。`registry` は `:c:` の鍵を選ぶときの一覧の版とダイジェスト
+    /// （無ければ `:c:` は選ばない）。選ばれないときに、`:w:`・`:c:` の鍵だけを預かっているなら、
+    /// 預け直しで直る見込みとして [`ExtensionMetadataKey::Redeposit`] を返す。
+    ///
+    /// 解錠の世代が `generation` と違えば `SessionChanged`。
+    pub fn extension_metadata_key(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        target: &ExtensionVaultRef,
+        records: &KeyRecords,
+        registry: Option<(u64, [u8; 32])>,
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<ExtensionMetadataKey, EngineError> {
+        let session = self.session_for(now, generation)?;
+        if let Some((key_id, key)) = select_extension_key_with_id(
+            &session.keys,
+            &session.unrestored,
+            &session.unlock_key,
+            records,
+            target,
+            &is_current_pairing,
+        ) {
+            return Ok(ExtensionMetadataKey::Key {
+                key_id: key_id.clone(),
+                key: key.key.clone(),
+            });
+        }
+        if let Some((registry_version, registry_digest)) = registry {
+            if let Some(selected) = select_creator_extension_key(
+                &session.keys,
+                &session.unrestored,
+                &session.unlock_key,
+                records,
+                target,
+                registry_version,
+                &registry_digest,
+                is_current_pairing,
+            ) {
+                return Ok(ExtensionMetadataKey::Key {
+                    key_id: selected.key_id.to_string(),
+                    key: selected.key.key.clone(),
+                });
+            }
+        }
+        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        let mut plain = false;
+        let mut exported = false;
+        for (id, key) in &session.keys {
+            if key.vault_id != target.vault_id {
+                continue;
+            }
+            match extension_key_kind(id, hex) {
+                Some(ExtensionKeyKind::Vault) => plain = true,
+                Some(ExtensionKeyKind::Web | ExtensionKeyKind::Creator) => exported = true,
+                None => {}
+            }
+        }
+        Ok(if !plain && exported {
+            ExtensionMetadataKey::Redeposit
+        } else {
+            ExtensionMetadataKey::Missing
+        })
+    }
+
     /// 解錠中に鍵を消す前に、対象の数と、承認ダイアログが要るか（都度承認の Vault・端末鍵の鍵を
     /// 含むか）を決める。ロック中なら `Locked`。
     ///
@@ -1599,6 +1668,16 @@ impl CurrentPairingCheck<'_> {
     }
 }
 
+/// [`AgentCore::extension_metadata_key`] の結果。
+pub enum ExtensionMetadataKey {
+    /// 拡張に渡せる鍵。`key_id` は承認の対象に入れる。
+    Key { key_id: String, key: SymmetricKey },
+    /// 拡張に渡せる鍵が無い。
+    Missing,
+    /// `:w:`・`:c:` の鍵は預かっているが、記録かペアリングが合わない（WebUI から預け直す）。
+    Redeposit,
+}
+
 /// 拡張に渡す Vault の鍵を選ぶ（ADR 0014 の 9-1）。
 ///
 /// 1. `target` の Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の `key_id` を探す
@@ -1618,6 +1697,26 @@ pub fn select_extension_key<'a>(
     target: &ExtensionVaultRef,
     is_current_pairing: impl Fn(&KeyRecord) -> bool,
 ) -> Option<&'a StoredKey> {
+    select_extension_key_with_id(
+        keys,
+        unrestored,
+        unlock_key,
+        records,
+        target,
+        is_current_pairing,
+    )
+    .map(|(_, key)| key)
+}
+
+/// [`select_extension_key`] と同じだが、選んだ鍵の `key_id` も返す（承認の対象に入れるため）。
+fn select_extension_key_with_id<'a>(
+    keys: &'a BTreeMap<String, StoredKey>,
+    unrestored: &BTreeMap<String, SealedEntry>,
+    unlock_key: &UnlockKey,
+    records: &KeyRecords,
+    target: &ExtensionVaultRef,
+    is_current_pairing: impl Fn(&KeyRecord) -> bool,
+) -> Option<(&'a String, &'a StoredKey)> {
     let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
     let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
 
@@ -1673,11 +1772,11 @@ pub fn select_extension_key<'a>(
         return None;
     }
 
-    if let Some((_, _, key)) = candidates
+    if let Some((id, _, key)) = candidates
         .iter()
         .find(|(_, kind, _)| *kind == ExtensionKeyKind::Vault)
     {
-        return Some(key);
+        return Some((id, key));
     }
 
     // `:w:` だけなら、すべての候補に、今のペアリングで作られた正しい記録が要る。
@@ -1693,7 +1792,7 @@ pub fn select_extension_key<'a>(
             return None;
         }
     }
-    candidates.first().map(|(_, _, key)| *key)
+    candidates.first().map(|(id, _, key)| (*id, *key))
 }
 
 /// [`select_creator_extension_key`] が選んだ `:c:` の鍵と、その記録。

@@ -316,6 +316,23 @@ impl Subject {
         }
     }
 
+    /// 拡張に出す Vault の変更を、変更後の本文・元の版・次の版・増える Vault の鍵に結び付ける
+    /// （ADR 0014 の 9-3）。`body_sha256` は変更後の本文の SHA-256。
+    pub fn set_extension_vaults(
+        from_version: u64,
+        next_version: u64,
+        body_sha256: [u8; 32],
+        added_key_ids: &[String],
+    ) -> Self {
+        Self {
+            policy_base_version: Some(from_version),
+            policy_version: Some(next_version),
+            policy_sha256: Some(hex(&body_sha256)),
+            targets_sha256: Some(list_digest("set-extension-vaults", added_key_ids)),
+            ..Self::empty(ApprovalKind::Policy)
+        }
+    }
+
     /// 鍵の削除。`targets` と `vaults` は、承認画面に出す時点で対象だった鍵の ID と、それぞれの Vault
     /// （同じ ID の鍵を、承認のあとに別の Vault の鍵として預け直されても、前の承認で消させないため）。
     pub fn forget(req: &ForgetRequest, targets: &[String], vaults: &[String]) -> Self {
