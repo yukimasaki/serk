@@ -1994,6 +1994,9 @@ fn deposit_keys(
         cfg.sealed_secret_key = sealed_sk;
         cfg.sealed_by_service = link.is_service();
     }
+    // サービスが `not_enrolled` を返して user モードに切り替わったあとに預けた鍵は、user モード側の
+    // エージェントに残る。`logout`・`purge`・`agent migrate` がそれを片付けられるよう、記録する（#313）。
+    cfg.user_mode_keys |= !link.is_service();
     cfg.sealed_vault_names = Some(sealed_names);
     cfg.sealed_marks = true;
     cfg.stored = stored;

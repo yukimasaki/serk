@@ -499,8 +499,9 @@ pub enum ImportCommand {
         /// 取り込む先の Vault（名前または ID。Vault が 1 つだけなら省略できる）。
         #[arg(long)]
         vault: Option<String>,
-        /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメイン以外に変えていたら other。
-        #[arg(long, value_enum, default_value_t = import::DefaultMatch::Domain)]
+        /// Bitwarden の既定の照合方式（設定の「既定の URI 一致検出」）。ドメインのままなら domain。
+        /// 指定しなければ other（URL を自動入力の候補に使わない）。
+        #[arg(long, value_enum, default_value_t = import::DefaultMatch::Other)]
         default_match: import::DefaultMatch,
     },
     /// 1Password から取り込む（サインイン済みの `op`、または 1PUX の書き出し）。
@@ -520,7 +521,8 @@ pub enum ImportCommand {
         /// `op://` の参照と `serk://` の参照の対応表を書き出すファイル。
         #[arg(long, value_name = "ファイル")]
         ref_map: Option<PathBuf>,
-        /// `op` から読む URL の照合方式（1Password の設定で既定を変えていたら other）。1PUX には URL ごとの照合方式が入っているので使えない。
+        /// URL ごとの照合方式が無い URL（`op` と、1PUX の mode が default の URL）の扱い。
+        /// 1Password の既定の照合方式がドメインのままなら domain。指定しなければ other。
         #[arg(long, value_enum)]
         default_match: Option<import::DefaultMatch>,
         /// 結果を JSON で出す。
@@ -661,6 +663,56 @@ pub fn check_command(
     Ok(())
 }
 
+/// 承認画面に出す文字列の上限（文字数）。ダイアログの 1 行に収まる長さ。
+const APPROVAL_TEXT_CHARS: usize = 200;
+
+/// Unicode の General_Category=Cf（書式文字）の範囲（Unicode 16 の UnicodeData.txt）。
+/// 双方向の制御（Bidi）やゼロ幅文字など、目に見えないのに並びや見た目を変える文字がここに入る。
+const FORMAT_CHARS: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),   // SOFT HYPHEN
+    (0x0600, 0x0605),   // ARABIC NUMBER SIGN など
+    (0x061C, 0x061C),   // ARABIC LETTER MARK
+    (0x06DD, 0x06DD),   // ARABIC END OF AYAH
+    (0x070F, 0x070F),   // SYRIAC ABBREVIATION MARK
+    (0x0890, 0x0891),   // ARABIC POUND MARK ABOVE など
+    (0x08E2, 0x08E2),   // ARABIC DISPUTED END OF AYAH
+    (0x180E, 0x180E),   // MONGOLIAN VOWEL SEPARATOR
+    (0x200B, 0x200F),   // ZERO WIDTH SPACE 〜 RIGHT-TO-LEFT MARK
+    (0x202A, 0x202E),   // LEFT-TO-RIGHT EMBEDDING 〜 RIGHT-TO-LEFT OVERRIDE
+    (0x2060, 0x2064),   // WORD JOINER 〜 INVISIBLE ARROW
+    (0x2066, 0x206F),   // LEFT-TO-RIGHT ISOLATE 〜 NOMINAL DIGIT SHAPES
+    (0xFEFF, 0xFEFF),   // ZERO WIDTH NO-BREAK SPACE
+    (0xFFF9, 0xFFFB),   // INTERLINEAR ANNOTATION ANCHOR など
+    (0x110BD, 0x110BD), // KAITHI NUMBER SIGN
+    (0x110CD, 0x110CD), // KAITHI NUMBER SIGN ABOVE
+    (0x13430, 0x1343F), // EGYPTIAN HIEROGLYPH FORMAT CONTROLS
+    (0x1BCA0, 0x1BCA3), // SHORTHAND FORMAT LETTER OVERLAP など
+    (0x1D173, 0x1D17A), // MUSICAL SYMBOL BEGIN BEAM など
+    (0xE0001, 0xE0001), // LANGUAGE TAG
+    (0xE0020, 0xE007F), // TAG SPACE 〜 CANCEL TAG
+];
+
+/// 承認画面に出すと見えない・並びを変える文字か（制御文字と書式文字）。
+fn is_invisible(c: char) -> bool {
+    let n = u32::from(c);
+    c.is_control() || FORMAT_CHARS.iter().any(|&(a, b)| (a..=b).contains(&n))
+}
+
+/// 承認画面に出す文字列から、見えない・並びを変える文字を除く。
+fn sanitize_for_approval(s: &str) -> String {
+    s.chars().filter(|&c| !is_invisible(c)).collect()
+}
+
+/// 承認画面の 1 行に収まる長さに切り詰める。切り詰めたときは、末尾の `…（省略）` で明示する。
+fn truncate_for_approval(s: &str) -> String {
+    if s.chars().count() <= APPROVAL_TEXT_CHARS {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(APPROVAL_TEXT_CHARS).collect();
+    out.push_str("…（省略）");
+    out
+}
+
 /// 承認画面に出すコマンドの説明（秘密の値は入らない。参照と名前だけ）。
 fn describe(cmd: &Command) -> String {
     let s = match cmd {
@@ -733,8 +785,8 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RotateKey { .. }) => "account rotate-key".to_owned(),
     };
     let s = format!("serk {s}");
-    // 承認画面の 1 行に収まる長さにし、制御文字を除く。
-    s.chars().filter(|c| !c.is_control()).take(200).collect()
+    // 承認画面の 1 行に収まる長さにし、見えない文字・並びを変える文字を除く。
+    truncate_for_approval(&sanitize_for_approval(&s))
 }
 
 /// コマンドを実行する。
@@ -743,7 +795,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         home: Home::from_env()?,
         caller: Caller {
             command: describe(&cli.command),
-            intent: cli.intent.clone(),
+            // 理由も承認画面に出るので、コマンドの説明と同じく無害化する（Bidi の上書きなどで
+            // 別の項目に見せかけられないように）。長さはプロトコルの上限に任せる。
+            intent: cli.intent.as_deref().map(sanitize_for_approval),
             grant_secs: cli.grant,
         },
         no_sync: cli.no_sync,
@@ -1151,6 +1205,50 @@ mod tests {
         assert_eq!(describe(&cli.command), "serk read serk://dev/api/token");
     }
 
+    /// #313（#156 の監査 P2）：承認画面に出す説明から、Bidi の制御・ゼロ幅文字・制御文字を除き、
+    /// 切り詰めたときは末尾に明示する。`--intent` の理由にも同じ無害化を当てる。
+    #[test]
+    fn approval_text_drops_invisible_characters_and_marks_truncation() {
+        // RLO（U+202E）で並びを逆に見せかけても、文字は残らない。
+        let cli = Cli::try_parse_from(["serk", "vault", "create", "\u{202E}gpj.exe"]).unwrap();
+        assert_eq!(describe(&cli.command), "serk vault create gpj.exe");
+        // ゼロ幅文字・BOM・制御文字も除く。
+        assert_eq!(
+            sanitize_for_approval("a\u{200B}b\u{200D}c\u{FEFF}d\u{1b}e"),
+            "abcde"
+        );
+        // ARABIC LETTER MARK と、分離（LRI・PDI）も除く。
+        assert_eq!(sanitize_for_approval("\u{061C}x\u{2066}y\u{2069}"), "xy");
+        // 200 文字はそのまま、201 文字からは切り詰めて明示する。
+        let long = "あ".repeat(APPROVAL_TEXT_CHARS);
+        assert_eq!(truncate_for_approval(&long), long);
+        let shown = truncate_for_approval(&format!("{long}い"));
+        assert!(shown.ends_with("…（省略）"));
+        assert_eq!(
+            shown.chars().count(),
+            APPROVAL_TEXT_CHARS + "…（省略）".chars().count()
+        );
+        // --intent の理由は、無害化する（長さの上限はエージェントのプロトコルに任せる）。
+        let cli =
+            Cli::try_parse_from(["serk", "sync", "--intent", "\u{202E}deploy\u{200B}"]).unwrap();
+        assert_eq!(
+            sanitize_for_approval(cli.intent.as_deref().unwrap()),
+            "deploy"
+        );
+    }
+
+    /// 除く範囲の端の文字が、どれも書式文字として除かれる。
+    #[test]
+    fn every_format_range_is_removed() {
+        for &(a, b) in FORMAT_CHARS {
+            for n in [a, b] {
+                let c = char::from_u32(n).unwrap();
+                assert!(is_invisible(c), "U+{n:04X}");
+                assert_eq!(sanitize_for_approval(&c.to_string()), "", "U+{n:04X}");
+            }
+        }
+    }
+
     #[test]
     fn global_options_and_field_specs_parse() {
         let cli = Cli::try_parse_from([
@@ -1280,7 +1378,7 @@ mod tests {
         };
         assert_eq!(default_match, None);
         assert!(parse(&["import", "1password", "--list", "--default-match", "domain"]).is_err());
-        // 1PUX のファイルと一緒でも引数の解釈は通る（実行するときに断る）。
+        // 1PUX のファイルと一緒に使える（URL ごとの mode が無い URL に当てる）。
         assert!(
             parse(&[
                 "import",
@@ -1292,8 +1390,20 @@ mod tests {
             .is_ok()
         );
         assert!(parse(&["import", "1password", "--default-match", "exact"]).is_err());
-        // Bitwarden の既定は domain のまま。
+        // Bitwarden の既定は安全側の other。domain は明示したときだけ。
         let cli = parse(&["import", "bitwarden", "bw.json"]).unwrap();
+        let Command::Import(ImportCommand::Bitwarden { default_match, .. }) = cli.command else {
+            panic!("import bitwarden として解釈されていません");
+        };
+        assert_eq!(default_match, import::DefaultMatch::Other);
+        let cli = parse(&[
+            "import",
+            "bitwarden",
+            "bw.json",
+            "--default-match",
+            "domain",
+        ])
+        .unwrap();
         let Command::Import(ImportCommand::Bitwarden { default_match, .. }) = cli.command else {
             panic!("import bitwarden として解釈されていません");
         };

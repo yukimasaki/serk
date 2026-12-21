@@ -211,12 +211,15 @@ struct SshKey {
 }
 
 /// 照合方式を指定していない URL の扱い（取り込み元の既定の照合方式）。
+///
+/// 既定は安全側の [`DefaultMatch::Other`]（text にし、自動入力の候補に使わない）。取り込み元の
+/// 既定の照合方式がドメインのままなら、`--default-match domain` を明示する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DefaultMatch {
     /// 取り込み元の既定の照合方式がドメイン（ベースドメイン）のまま。型 url にする
-    #[default]
     Domain,
-    /// 既定の照合方式をドメイン以外に変えていた。text にし、自動入力の候補に使わない
+    /// 既定の照合方式をドメイン以外に変えていた（か、分からない）。text にし、自動入力の候補に使わない
+    #[default]
     Other,
 }
 
@@ -1214,7 +1217,7 @@ mod tests {
 
     #[test]
     fn maps_items_fields_and_reasons() {
-        let mut plan = plan(SAMPLE.as_bytes(), DefaultMatch::Domain).unwrap();
+        let mut plan = plan(SAMPLE.as_bytes(), DefaultMatch::Other).unwrap();
         let renamed = assign_titles(&mut plan.items);
         let titles: Vec<&str> = plan
             .items
@@ -1252,7 +1255,9 @@ mod tests {
         assert_eq!(get(login, "password").value, "dummy-pass-1");
         assert_eq!(get(login, "password").field_type, FieldType::Hidden);
         assert_eq!(get(login, "url").value, "https://example.com/login");
-        assert_eq!(get(login, "url-2").field_type, FieldType::Url);
+        // 照合方式の指定が無い URL は、既定（other）では text にして候補に使わない。
+        assert_eq!(get(login, "url").field_type, FieldType::Text);
+        assert_eq!(get(login, "url-2").field_type, FieldType::Text);
         assert_eq!(get(login, "otp").field_type, FieldType::Totp);
         assert_eq!(get(login, "PIN-code").field_type, FieldType::Hidden);
         assert_eq!(get(login, "region").field_type, FieldType::Text);
@@ -1304,10 +1309,10 @@ mod tests {
         assert_eq!(skipped, ["Me", "Future"]);
         assert!(plan.skipped[1].reason.contains("type 9"));
         let warnings: Vec<&str> = plan.warnings.iter().map(|n| n.reason.as_str()).collect();
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert!(warnings[2].contains("照合方式"));
-        assert!(warnings[0].contains("otp"));
-        assert!(warnings[1].contains("パスキー"));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("照合方式")));
+        assert!(warnings.iter().any(|w| w.contains("otp")));
+        assert!(warnings.iter().any(|w| w.contains("パスキー")));
         // カードの値は、取り込めなかった理由や注意に出ない。
         assert!(!format!("{:?}{:?}", plan.skipped, plan.warnings).contains("4111"));
     }
