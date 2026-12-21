@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-10
-- 関連: [ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0018](0018-recovery-key.md)、[#168](https://github.com/yukimasaki/serk/issues/168)
+- 関連: [ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0018](0018-recovery-key.md)、#168
 
 ## 背景
 

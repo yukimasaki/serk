@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-09
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0007](0007-server-auth-derived-auth-key.md)、[ADR 0009](0009-delta-sync-and-encrypted-local-cache.md)、[#34](https://github.com/yukimasaki/serk/issues/34)、[#17](https://github.com/yukimasaki/serk/issues/17)
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0007](0007-server-auth-derived-auth-key.md)、[ADR 0009](0009-delta-sync-and-encrypted-local-cache.md)、#34、#17
 
 ## 背景
 
@@ -16,7 +16,7 @@
 
 ### 解きたいこと
 
-#17 の変更（ブランチ `feat/15-17-13-server`、未マージ）は、既定のコストを DB を作った最初の起動で `server_settings` に記録して固定した。既定を変えると、登録済みのアカウントは古いコストを、存在しないアカウントは新しいコストを返し、`kdf-params` の応答から登録済みかが分かってしまうため。その結果、既存の DB ではコストを上げられない。
+#17 の変更は、既定のコストを DB を作った最初の起動で `server_settings` に記録して固定した。既定を変えると、登録済みのアカウントは古いコストを、存在しないアカウントは新しいコストを返し、`kdf-params` の応答から登録済みかが分かってしまうため。その結果、既存の DB ではコストを上げられない。
 
 #34 の合格ラインは次の 3 つ。
 

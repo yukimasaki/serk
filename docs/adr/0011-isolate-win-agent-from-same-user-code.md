@@ -1,8 +1,8 @@
 # 0011. Windows 常駐エージェントを、同じユーザーの権限で動くコードから隔離する
 
 - 状態: 決定
-- 日付: 2026-12-09（同日、[#39](https://github.com/yukimasaki/serk/issues/39) の実機の結果に合わせて改訂。[#68](https://github.com/yukimasaki/serk/issues/68)。末尾の「改訂の記録」）
-- 関連: [ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[#12](https://github.com/yukimasaki/serk/issues/12)、[#7](https://github.com/yukimasaki/serk/issues/7)
+- 日付: 2026-12-09（同日、#39 の実機の結果に合わせて改訂。#68。末尾の「改訂の記録」）
+- 関連: [ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、#12、#7
 
 ## 背景
 
@@ -104,7 +104,7 @@ Virtualization-based Security の enclave に Vault 鍵と復号を閉じ込め�
 - 管理者権限の無い端末のために、今の利用者のユーザーで動くエージェントを user モードとして残す（7）
 - 解錠は、新しいノンスへの Windows Hello の署名をサービスが確かめる形に変え、既存の利用者は `serk agent migrate` で移す（5、7）
 - 承認ダイアログの文面の偽装は、SECURITY.md の「守らないもの」に書く（6）
-- 配布の形は、WiX v6 の MSI を正本にし、1 回の昇格で MSI と `serk-win-agent.exe enroll --setup`（`%ProgramFiles%\serk` に置いたもの）を続けて流す `serk-setup.exe`（MSI を埋め込む）を入口にする（[#47](https://github.com/yukimasaki/serk/issues/47)、#44）。コード署名は、公開して最初のリリースを出したあとに申し込む（#51）。winget は、署名つきの最初のリリースのあとにする
+- 配布の形は、WiX v6 の MSI を正本にし、1 回の昇格で MSI と `serk-win-agent.exe enroll --setup`（`%ProgramFiles%\serk` に置いたもの）を続けて流す `serk-setup.exe`（MSI を埋め込む）を入口にする（#47、#44）。コード署名は、公開して最初のリリースを出したあとに申し込む（#51）。winget は、署名つきの最初のリリースのあとにする
 
 ### 1. 構成
 

@@ -1,8 +1,8 @@
 # 0016. アカウントの基本機能（登録の可否の事前確認と招待、マスターパスワードとメールアドレスの変更、忘れたときの道、削除）
 
 - 状態: 決定
-- 日付: 2026-12-10（2026-12-11、3-3 の同期の前の確かめを改めた。[#226](https://github.com/yukimasaki/serk/issues/226)。末尾の「改訂の記録」）
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0007](0007-server-auth-derived-auth-key.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0015](0015-passkey-second-factor.md)、[#155](https://github.com/yukimasaki/serk/issues/155)、[#163](https://github.com/yukimasaki/serk/issues/163)
+- 日付: 2026-12-10（2026-12-11、3-3 の同期の前の確かめを改めた。#226。末尾の「改訂の記録」）
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0007](0007-server-auth-derived-auth-key.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0015](0015-passkey-second-factor.md)、#155、#163
 
 ## 背景
 
@@ -192,7 +192,7 @@ CLI（`serk register`）も WebUI も、Secret Key を作って表示し、利�
 | E. Account Key を足す。Vault Key は Account Key でラップし、Account Key を Master Key と復旧キーの両方でラップする | 取り戻せる | 変わらない | 鍵の階層が変わる。全 Vault のラップを一度作り直す（ADR 0012 の切り替えの仕組みで）。パスワードの変更と第 2 段の切り替えが Account Key 1 つのラップし直しで済み、チームの共有（ADR 0012 の却下した案で「決め直す」としたもの）の土台にもなる |
 
 - C の「復旧キーだけで取り戻せる」形も、D と E も、復旧キーを持つ人はパスワードと Secret Key の両方を飛ばせる。サーバの DB が漏れても復旧キー（128 ビット以上）が無ければ開けないので、ゼロ知識の境界は崩れない。危ないのは印刷した復旧キーの保管で、これは緊急キットにパスワードを書いたときと同じ
-- **#155 では A と B を入れる。復旧キーは E の形で、別の ADR で決める（[#163](https://github.com/yukimasaki/serk/issues/163)）**。#155 の合格ラインは「前もって作る復旧の手段か、データを消してアカウントを作り直す道が画面で分かる」で、A と B で満たせる。E は鍵の階層を変えるので、パスワードの変更（2）とは分けて設計する。2 の作り（全 Vault のラップし直し）は E のあとも、E への移行の仕組みとして使える
+- **#155 では A と B を入れる。復旧キーは E の形で、別の ADR で決める（#163）**。#155 の合格ラインは「前もって作る復旧の手段か、データを消してアカウントを作り直す道が画面で分かる」で、A と B で満たせる。E は鍵の階層を変えるので、パスワードの変更（2）とは分けて設計する。2 の作り（全 Vault のラップし直し）は E のあとも、E への移行の仕組みとして使える
 
 #### 4-1. 画面
 
@@ -259,7 +259,7 @@ CLI（`serk register`）も WebUI も、Secret Key を作って表示し、利�
 
 - 1 は 6 と同じファイルを触るので、先にマージする
 - 版は 4・5・6 がそろってから出す（パスワードの変更で v2 になったアカウントを、ADR 0012 より前の版のクライアントは開けない。2-2）
-- 復旧キー（4 の E）は、[#163](https://github.com/yukimasaki/serk/issues/163) で別の ADR にする
+- 復旧キー（4 の E）は、#163 で別の ADR にする
 
 ## 却下した案
 
@@ -281,7 +281,7 @@ CLI（`serk register`）も WebUI も、Secret Key を作って表示し、利�
 
 ## 今後
 
-- 復旧キー（4 の E。Account Key を足す）。[#163](https://github.com/yukimasaki/serk/issues/163) で別の ADR にする
+- 復旧キー（4 の E。Account Key を足す）。#163 で別の ADR にする
 - Secret Key の作り直し（2-1。API は同じものを使える。各端末に保存した Secret Key の入れ替えの設計が要る）
 - データの書き出し（`serk export`。忘れたときの作り直しの前と、ほかのサービスへの移行に）
 - 招待の一覧と取り消しを WebUI から行う（管理者の役割を設計するとき）
@@ -295,4 +295,4 @@ CLI（`serk register`）も WebUI も、Secret Key を作って表示し、利�
 
 ## 改訂の記録
 
-- 2026-12-11（[#226](https://github.com/yukimasaki/serk/issues/226)、[#227](https://github.com/yukimasaki/serk/issues/227)）：3-3 の同期の前の確かめを改めた。前の版の記録から作り直すとき（`rebuild`）と、このブラウザで初めてのアカウント（`newAccount`）は、確かめずに空の基準で始める（記録の無いブラウザの最初の同期で、巻き戻しを 1 回見逃しうることを受け入れる）。前と違うアカウント（`changed`）は、聞かずに止め、［この端末から削除］で前のアカウントの記録を消してからログインし直す形にした
+- 2026-12-11（#226、#227）：3-3 の同期の前の確かめを改めた。前の版の記録から作り直すとき（`rebuild`）と、このブラウザで初めてのアカウント（`newAccount`）は、確かめずに空の基準で始める（記録の無いブラウザの最初の同期で、巻き戻しを 1 回見逃しうることを受け入れる）。前と違うアカウント（`changed`）は、聞かずに止め、［この端末から削除］で前のアカウントの記録を消してからログインし直す形にした

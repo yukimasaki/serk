@@ -2,7 +2,7 @@
 
 - 状態: 決定（2026-12-18 追記。#271）
 - 日付: 2026-12-09
-- 関連: [ADR 0001](0001-project-scope-and-naming.md)（この ADR で改訂）、[ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、[#96](https://github.com/yukimasaki/serk/issues/96)、[#92](https://github.com/yukimasaki/serk/issues/92)、[#95](https://github.com/yukimasaki/serk/issues/95)、[ADR 0020](0020-vault-creation-with-windows-agent.md)、[ADR 0021](0021-cli-login-and-unlock-by-approval.md)、[#271](https://github.com/yukimasaki/serk/issues/271)（2026-12-18 追記。9）
+- 関連: [ADR 0001](0001-project-scope-and-naming.md)（この ADR で改訂）、[ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、#96、#92、#95、[ADR 0020](0020-vault-creation-with-windows-agent.md)、[ADR 0021](0021-cli-login-and-unlock-by-approval.md)、#271（2026-12-18 追記。9）
 
 ## 背景
 
