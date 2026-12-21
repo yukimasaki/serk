@@ -51,8 +51,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function open(api: ReturnType<typeof fakeApi>, code = "ABCD-EFGH") {
-  render(<ExtensionApproval api={api as unknown as ApiClient} initialCode={code} />);
+function open(
+  api: ReturnType<typeof fakeApi>,
+  code = "ABCD-EFGH",
+  vaultNames?: Readonly<Record<string, string>>,
+  requireVaultNames = false,
+) {
+  render(
+    <ExtensionApproval
+      api={api as unknown as ApiClient}
+      initialCode={code}
+      vaultNames={vaultNames}
+      requireVaultNames={requireVaultNames}
+    />,
+  );
 }
 
 describe("ExtensionApproval", () => {
@@ -112,11 +124,79 @@ describe("ExtensionApproval", () => {
     expect(screen.getByText("現在の範囲")).toBeInTheDocument();
     expect(screen.getByText("vlt_old")).toBeInTheDocument();
     expect(screen.getByText("vlt_new")).toBeInTheDocument();
+    expect(screen.getByText("アカウントに無い Vault")).toBeInTheDocument();
+    expect(screen.getByText("1 件")).toBeInTheDocument();
     expect(screen.getByText("vlt_missing")).toBeInTheDocument();
     // 端末名は既存のセッションから来るので「申告」にせず、ログイン日時も出す
     expect(screen.getByText("端末名")).toBeInTheDocument();
     expect(screen.queryByText("端末名（申告）")).not.toBeInTheDocument();
     expect(screen.getByText("ログイン日時")).toBeInTheDocument();
     expect(screen.getByText(formatTime(sessionCreatedAt))).toBeInTheDocument();
+  });
+
+  it("Vault の名前が分かれば「名前（ID）」で出す", async () => {
+    const api = fakeApi();
+    open(api, "ABCD-EFGH", { vlt_personal: "個人用" });
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    await screen.findByRole("heading", { name: "拡張のログインを承認" });
+    expect(screen.getByText(/個人用/)).toHaveTextContent("個人用（vlt_personal）");
+    // 名前の分からない Vault は ID だけを出す
+    expect(screen.getByText("vlt_work")).toBeInTheDocument();
+  });
+
+  it("ログインの照会でも、アカウントに無い Vault は件数と一覧を出す", async () => {
+    const api = fakeApi();
+    api.extensionApprovalLookup.mockResolvedValueOnce({
+      ...lookup,
+      vault_ids: ["vlt_personal"],
+      missing_vault_ids: ["vlt_gone", "vlt_also_gone"],
+    });
+    open(api);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    await screen.findByRole("heading", { name: "拡張のログインを承認" });
+    expect(screen.getByText("アカウントに無い Vault")).toBeInTheDocument();
+    expect(screen.getByText("2 件")).toBeInTheDocument();
+    expect(screen.getByText("vlt_gone")).toBeInTheDocument();
+    expect(screen.getByText("vlt_also_gone")).toBeInTheDocument();
+  });
+
+  it("名前を復号できない Vault があると、承認できない", async () => {
+    const api = fakeApi();
+    open(api, "ABCD-EFGH", { vlt_personal: "個人用" }, true);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    await screen.findByRole("heading", { name: "拡張のログインを承認" });
+    expect(screen.getByText("名前を復号できない Vault があるため承認できません。")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "承認" })).toBeDisabled();
+  });
+
+  it("すべての Vault の名前が復号できれば、requireVaultNames でも承認できる", async () => {
+    const api = fakeApi();
+    open(api, "ABCD-EFGH", { vlt_personal: "個人用", vlt_work: "仕事用" }, true);
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    await screen.findByRole("heading", { name: "拡張のログインを承認" });
+    expect(screen.queryByText("名前を復号できない Vault があるため承認できません。")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "承認" })).toBeEnabled();
+  });
+
+  it("Vault の ID が constructor でも、prototype の値を名前として出さない", async () => {
+    const api = fakeApi();
+    api.extensionApprovalLookup.mockResolvedValueOnce({
+      ...lookup,
+      vault_ids: ["constructor", "vlt_work"],
+    });
+    open(api, "ABCD-EFGH", { vlt_work: "仕事用" });
+    fireEvent.click(screen.getByRole("button", { name: "確認" }));
+    await screen.findByRole("heading", { name: "拡張のログインを承認" });
+    // Object.prototype の constructor ではなく、Vault の ID を出す
+    expect(screen.getByText("constructor")).toBeInTheDocument();
+    expect(screen.getByText(/仕事用/)).toHaveTextContent("仕事用（vlt_work）");
+  });
+
+  it("onClose を渡すと、戻るで閉じられる", () => {
+    const api = fakeApi();
+    const onClose = vi.fn();
+    render(<ExtensionApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

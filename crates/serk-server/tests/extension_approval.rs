@@ -335,6 +335,12 @@ async fn lookup(app: &TestApp, user_code: &Value) -> Res {
     anon(app, LOOKUP, json!({ "user_code": user_code })).await
 }
 
+/// 承認の画面：セッションを付けてコードで要求を引く。
+async fn lookup_as(app: &TestApp, token: &str, user_code: &Value) -> Res {
+    app.post(LOOKUP, token, json!({ "user_code": user_code }))
+        .await
+}
+
 /// 承認の画面：コードで要求を引き、パスキーで承認する。
 async fn approve(
     app: &TestApp,
@@ -910,6 +916,58 @@ async fn another_accounts_passkey_cannot_approve() {
         "{}",
         change_poll.raw
     );
+}
+
+/// ログインの照会で、アカウントに無い Vault を分けて返すのは、要求したアカウント本人の通常の
+/// セッションで引いたときだけ。匿名・別アカウント・拡張用のセッションでは、アカウントや Vault の
+/// 有無を漏らさないため分けない（#307）。
+#[tokio::test]
+async fn login_lookup_splits_missing_vaults_only_for_the_accounts_own_session() {
+    let app = app().await;
+    let (owner, web, _key, _credential) = account_with_passkey(&app, "owner@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    let (_other, other_web, _other_key, _other_credential) =
+        account_with_passkey(&app, "other@example.com").await;
+    let pending = start_login(&app, &owner.email, &["vault-a", "vault-missing"]).await;
+
+    // 匿名：要求のまま返し、分けない。
+    let found = lookup(&app, &pending["user_code"]).await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.raw);
+    assert_eq!(found.body["kind"], "login");
+    assert_eq!(found.body["vault_ids"], json!(["vault-a", "vault-missing"]));
+    assert!(
+        found.body.get("missing_vault_ids").is_none(),
+        "{}",
+        found.raw
+    );
+
+    // 別アカウントの通常のセッション：同じく分けない。
+    let found = lookup_as(&app, &other_web, &pending["user_code"]).await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.raw);
+    assert_eq!(found.body["vault_ids"], json!(["vault-a", "vault-missing"]));
+    assert!(
+        found.body.get("missing_vault_ids").is_none(),
+        "{}",
+        found.raw
+    );
+
+    // 拡張用のセッション：同じく分けない。
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let ext_token = ext["access_token"].as_str().unwrap();
+    let found = lookup_as(&app, ext_token, &pending["user_code"]).await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.raw);
+    assert_eq!(found.body["vault_ids"], json!(["vault-a", "vault-missing"]));
+    assert!(
+        found.body.get("missing_vault_ids").is_none(),
+        "{}",
+        found.raw
+    );
+
+    // 本人の通常のセッション：アカウントにある Vault と無い Vault に分ける。
+    let found = lookup_as(&app, &web, &pending["user_code"]).await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.raw);
+    assert_eq!(found.body["vault_ids"], json!(["vault-a"]));
+    assert_eq!(found.body["missing_vault_ids"], json!(["vault-missing"]));
 }
 
 #[tokio::test]
