@@ -1099,11 +1099,20 @@ export class Controller {
         policyVersion: result.policyVersion,
       };
       // 照合のあいだ（await のあいだ）に常駐エージェントの状態が変わったら、受け取った鍵を残さない。
+      // ただし常駐ホストは「解錠の結果」のあとに「解錠後の状態」を送るため、agentUnlocked=true で
+      // 要求前の状態のまま（未着）のときは誤ってロックせず、直後の onAgentStatus に委ねる。
       const current = link.status;
-      const statusStale = !current || current.locked
-        || current.lockEpoch !== result.lockEpoch
-        || current.unlockGeneration !== result.unlockGeneration;
-      if (statusStale || (current && current.policyVersion !== result.policyVersion)) {
+      const notYetUpdated = result.agentUnlocked && current !== null
+        && current.locked === status.locked
+        && current.lockEpoch === status.lockEpoch
+        && current.unlockGeneration === status.unlockGeneration
+        && current.policyVersion === status.policyVersion;
+      const statusStale = !current
+        || (!notYetUpdated && (current.locked
+          || current.lockEpoch !== result.lockEpoch
+          || current.unlockGeneration !== result.unlockGeneration));
+      const policyChanged = !notYetUpdated && current !== null && current.policyVersion !== result.policyVersion;
+      if (statusStale || policyChanged) {
         const reason = statusStale ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
         await this.lock(reason);
         throw new UserError(reason);
