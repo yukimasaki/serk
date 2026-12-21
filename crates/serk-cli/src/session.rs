@@ -3875,6 +3875,67 @@ fn remember_policy_marks(
     Ok(())
 }
 
+/// `serk agent extension-vaults --add <Vault> --remove <Vault>`：ブラウザ拡張に鍵を渡す Vault を
+/// 変える（ADR 0014 の 9-3。サービスモードだけ）。
+///
+/// `--add` の Vault は、ローカルキャッシュから ID・作成世代・鍵の世代・メタデータの暗号文を取る
+/// （名前でも ID でも指せる）。`--remove` の Vault は、キャッシュにあれば ID に直し、無ければ指定された
+/// 文字列をそのまま ID として送る（削除済みの Vault も外せるようにするため）。反映後のポリシーの
+/// 版番号を表示する。
+pub fn agent_set_extension_vaults(
+    ctx: &Ctx,
+    add: &[String],
+    remove: &[String],
+    json: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !add.is_empty() || !remove.is_empty(),
+        "--add か --remove のどちらかを指定してください（拡張に出す Vault を増やす・外す）"
+    );
+    let account = ctx.home.account()?;
+    let mut link = agent::open_link(ctx.caller.clone(), None, || {
+        Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更").into())
+    })?;
+    let cache = cache_for_read(ctx, &account)?;
+    let store =
+        crate::store::Store::new(cache, open_keys(ctx, &account)?).with_home(ctx.home.clone());
+    let mut adds = Vec::with_capacity(add.len());
+    for target in add {
+        let vault = store.vault(Some(target))?;
+        keys::check_vault_epoch(Some(&ctx.home), &vault)?;
+        adds.push(agent::ExtensionVaultAddArg {
+            vault_id: vault.id.clone(),
+            generation: u64::try_from(vault.generation)?,
+            key_epoch: u64::try_from(vault.key_epoch)?,
+            metadata_ciphertext: vault.encrypted_metadata.clone(),
+        });
+    }
+    let mut removes = Vec::with_capacity(remove.len());
+    for target in remove {
+        let id = match store.vault(Some(target)) {
+            Ok(vault) => vault.id,
+            // キャッシュに無い Vault（削除済みなど）は、指定された文字列を ID として送る。
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<crate::store::LookupError>(),
+                    Some(crate::store::LookupError::NoVault(_))
+                ) =>
+            {
+                target.clone()
+            }
+            Err(e) => return Err(e),
+        };
+        removes.push(id);
+    }
+    let version = link.set_extension_vaults(&adds, &removes)?;
+    if json {
+        println!("{}", serde_json::json!({ "policy_version": version }));
+    } else {
+        println!("拡張に出す Vault を変更しました（ポリシーの版 {version}）。");
+    }
+    Ok(())
+}
+
 /// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
 fn policy_drift_lines(
     record: Option<&crate::state::PolicyMarks>,

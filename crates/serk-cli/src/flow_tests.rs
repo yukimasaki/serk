@@ -2791,6 +2791,90 @@ fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 
+/// #307：`serk agent extension-vaults` は、--add の Vault の ID・作成世代・鍵の世代・メタデータの
+/// 暗号文と、--remove の Vault の ID をサービスに送り、適用した版を出す。--remove はキャッシュに
+/// 無ければ指定された文字列を ID として送る（削除済みの Vault を外せる）。空の指定とエラーは止める。
+#[test]
+fn extension_vaults_sends_vault_metadata_and_removes_ids() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let prod = f.create_vault("prod");
+    let dev = f.create_vault("dev");
+    let fake = f.use_fake_agent();
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    // 名前でも引けるように、封印した Vault の名前の一覧を用意する。
+    let mut account = f.home.account().unwrap();
+    account.agent.as_mut().unwrap().sealed_vault_names = Some("sealed".into());
+    f.home.save_account(&account).unwrap();
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&serde_json::json!({
+            (&prod): "prod",
+            (&dev): "dev",
+        }))
+        .unwrap(),
+    );
+    let ctx = f.ctx(Scripted::new(&[]));
+    let request = fake.dir.join("extension-vaults-req");
+    let sent = || {
+        fake.log()
+            .iter()
+            .filter(|l| l.starts_with("set_extension_vaults"))
+            .count()
+    };
+
+    // --add も --remove も無ければ、何も送らずに止める。
+    let err = session::agent_set_extension_vaults(&ctx, &[], &[], false).unwrap_err();
+    assert!(format!("{err:#}").contains("--add"), "{err:#}");
+    assert_eq!(sent(), 0);
+
+    // キャッシュに無い Vault を --add に指定したら止める。
+    assert!(session::agent_set_extension_vaults(&ctx, &["nope".to_owned()], &[], false).is_err());
+    assert_eq!(sent(), 0);
+
+    // サービスが断ったらエラー。
+    fake.fail("svc", "set_extension_vaults", Some("denied"));
+    assert!(session::agent_set_extension_vaults(&ctx, &["prod".to_owned()], &[], false).is_err());
+    fake.fail("svc", "set_extension_vaults", None);
+
+    // 古いエージェントは知らないコマンドとして断る。
+    fake.flag("old", true);
+    let err =
+        session::agent_set_extension_vaults(&ctx, &["prod".to_owned()], &[], false).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<crate::agent::AgentError>(),
+        Some(crate::agent::AgentError::Unsupported(
+            "拡張に出す Vault の変更"
+        ))
+    ));
+    fake.flag("old", false);
+
+    // 名前で --add、名前で --remove、キャッシュに無い ID の --remove。
+    session::agent_set_extension_vaults(
+        &ctx,
+        &["prod".to_owned()],
+        &["dev".to_owned(), "gone-vault".to_owned()],
+        true,
+    )
+    .unwrap();
+    let req: serde_json::Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
+    let cache = f.home.load_cache().unwrap();
+    let v = &cache.vaults[&prod];
+    assert_eq!(req["cmd"], "set_extension_vaults");
+    assert_eq!(
+        req["add"],
+        serde_json::json!([{
+            "vault_id": &prod,
+            "generation": v.generation,
+            "key_epoch": v.key_epoch,
+            "metadata_ciphertext": v.encrypted_metadata,
+        }])
+    );
+    assert_eq!(req["remove"], serde_json::json!([&dev, "gone-vault"]));
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 /// #125（レビュー 2 回目 P2）：印を足す前の CLI が封印した名前の一覧（`sealed_marks` が偽）なら、Vault が
 /// 変わっていなくても `serk unlock` で預け直し、印を封印に入れる。入れたあとは聞かない。
 #[test]

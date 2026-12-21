@@ -776,6 +776,15 @@ while IFS= read -r line; do
         [ -f '{d}/inherited-mark-policy-vaults' ] && inherited=$(cat '{d}/inherited-mark-policy-vaults')
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s,"inherited_vaults":%s}}}}\n' "$id" "$prev" "$((prev + 1))" "$inherited"
       fi ;;
+    set_extension_vaults)
+      printf '%s\n' "$line" > '{d}/extension-vaults-req'
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":2,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        n=0; [ -f '{d}/extension-vaults-count' ] && n=$(cat '{d}/extension-vaults-count')
+        n=$((n + 1)); printf '%s' "$n" > '{d}/extension-vaults-count'
+        printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"previous_policy_version":%s,"policy_version":%s}}}}\n' "$id" "$n" "$((n + 1))"
+      fi ;;
     set_policy)
       printf '%s\n' "$line" > '{d}/set-policy-req'
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"applied":true,"policy_version":2}}}}\n' "$id" ;;

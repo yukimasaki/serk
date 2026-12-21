@@ -20,6 +20,9 @@
 //! - ポリシーは `set_policy` で変える（サービスモードだけ。user モードは `unsupported`）。本文
 //!   （`policy`、`policy.json` の中身の文字列）を送ると、本文の SHA-256 と新しい版番号を対象にした承認の
 //!   要求が返る。署名を付けて同じ要求を送り直すと、今の版より大きい版番号のときだけ適用する
+//! - ブラウザ拡張に鍵を渡す Vault は `set_extension_vaults` で変える（サービスモードだけ。ADR 0014 の 9-3）。
+//!   変更後のポリシーは常駐サービスが作り、増える Vault のメタデータの名前も、預かっている鍵で復号した
+//!   ものだけを承認の画面に出す
 //!
 //! ```text
 //! → {"v":1,"id":1,"cmd":"ping"}
@@ -399,6 +402,14 @@ pub enum Command {
         account_tag: String,
         vaults: Vec<ExtensionVaultRef>,
     },
+    /// ブラウザ拡張に鍵を渡す Vault を増やす・減らす（サービスモードだけ。ADR 0014 の 9-3）。
+    ///
+    /// 変更後のポリシーは常駐サービスが現行から作る。1 回目は承認の要求を返し、署名つきの送り直しで、
+    /// 署名した本文・元の版・次の版・増える Vault の鍵と同じ条件のときだけ保存する。
+    SetExtensionVaults {
+        add: Vec<ExtensionVaultAdd>,
+        remove: Vec<String>,
+    },
     /// ブラウザ拡張のための状態（サービスモードだけ。ADR 0014 の 6）：ロックしているか、ロックと解錠の
     /// 世代、ポリシーの版、拡張に出す Vault の ID。承認は求めない（秘密の値を含まない）。
     ExtensionStatus,
@@ -433,6 +444,24 @@ pub struct ExtensionVaultRef {
     pub vault_id: String,
     pub generation: u64,
     pub key_epoch: u64,
+}
+
+/// `set_extension_vaults` で拡張に出す Vault を増やすときの 1 件（ADR 0014 の 9-3）。
+///
+/// Vault の名前は CLI の申告を使わない。`metadata_ciphertext`（`vault_metadata` の AAD で暗号化した
+/// エンベロープ）を、常駐サービスが預かっている鍵で復号して得る。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionVaultAdd {
+    /// Vault の ID。
+    pub vault_id: String,
+    /// 作成世代。
+    pub generation: u64,
+    /// 鍵の世代。
+    pub key_epoch: u64,
+    /// Vault のメタデータのエンベロープ（base64）。`item_id` を空、版番号を 0 にした
+    /// `vault_metadata` の AAD（`Aad::vault_metadata(vault_id)`）で暗号化したもの。
+    pub metadata_ciphertext: String,
 }
 
 /// `set_policy` の本文の上限（バイト）。
@@ -632,6 +661,12 @@ struct RawRequest<'a> {
     /// 形 2 で渡す Vault の ID（ADR 0014 の 9-2）。
     #[serde(default)]
     v2_vault_ids: Option<Vec<String>>,
+    /// 拡張に出す Vault を増やす（ADR 0014 の 9-3）。
+    #[serde(default)]
+    add: Option<Vec<ExtensionVaultAdd>>,
+    /// 拡張に出す Vault を減らす（ADR 0014 の 9-3）。
+    #[serde(default)]
+    remove: Option<Vec<String>>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -1276,6 +1311,10 @@ impl Command {
                 account_tag: required(r.account_tag, "account_tag")?,
                 vaults: required(r.vaults, "vaults")?,
             },
+            "set_extension_vaults" => Command::SetExtensionVaults {
+                add: r.add.unwrap_or_default(),
+                remove: r.remove.unwrap_or_default(),
+            },
             "set_policy" => Command::SetPolicy {
                 policy: required(r.policy, "policy")?,
                 version: r.policy_version,
@@ -1538,6 +1577,58 @@ impl Command {
                         || !seen.insert(v.vault_id.as_str())
                     {
                         return Err("vaults must have unique IDs and valid generations".into());
+                    }
+                }
+                Ok(())
+            }
+            Command::SetExtensionVaults { add, remove } => {
+                if add.is_empty() && remove.is_empty() {
+                    return Err("add or remove is required".into());
+                }
+                if add.len() > crate::policy::MAX_EXTENSION_VAULTS
+                    || remove.len() > crate::policy::MAX_EXTENSION_VAULTS
+                {
+                    return Err(format!(
+                        "add and remove must have at most {} entries",
+                        crate::policy::MAX_EXTENSION_VAULTS
+                    ));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for v in add {
+                    check_id("add.vault_id", &v.vault_id)?;
+                    if !v
+                        .vault_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    {
+                        return Err("invalid server vault_id".into());
+                    }
+                    if !(1..=MAX_POLICY_VERSION).contains(&v.generation)
+                        || !(1..=MAX_POLICY_VERSION).contains(&v.key_epoch)
+                    {
+                        return Err("add.generation and add.key_epoch must be 1 or more".into());
+                    }
+                    if v.metadata_ciphertext.is_empty()
+                        || v.metadata_ciphertext.len() > MAX_VAULT_METADATA_ENVELOPE_LEN
+                    {
+                        return Err(format!(
+                            "metadata_ciphertext must be 1-{MAX_VAULT_METADATA_ENVELOPE_LEN} bytes"
+                        ));
+                    }
+                    if !seen.insert(v.vault_id.as_str()) {
+                        return Err("add must not repeat a vault_id".into());
+                    }
+                }
+                for vault_id in remove {
+                    check_id("remove", vault_id)?;
+                    if !vault_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    {
+                        return Err("invalid server vault_id".into());
+                    }
+                    if !seen.insert(vault_id.as_str()) {
+                        return Err("add and remove must not repeat or share a vault_id".into());
                     }
                 }
                 Ok(())
@@ -2475,6 +2566,60 @@ mod tests {
             br#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"name":"x"}]}"#,
         ] {
             assert!(parse_request(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn set_extension_vaults_requires_a_well_formed_change() {
+        let add = |id: &str| json!({"vault_id": id, "generation": 1, "key_epoch": 2, "metadata_ciphertext": "AAAA"});
+        let parse = |add: Value, remove: Value| {
+            parse_request_version(
+                json!({"v":2,"cmd":"set_extension_vaults","add":add,"remove":remove})
+                    .to_string()
+                    .as_bytes(),
+                SERVICE_PROTOCOL_VERSION,
+            )
+        };
+        let req = parse(json!([add("web")]), json!(["old"])).unwrap();
+        assert_eq!(
+            req.command,
+            Command::SetExtensionVaults {
+                add: vec![ExtensionVaultAdd {
+                    vault_id: "web".into(),
+                    generation: 1,
+                    key_epoch: 2,
+                    metadata_ciphertext: "AAAA".into(),
+                }],
+                remove: vec!["old".into()],
+            }
+        );
+        // 片方だけでもよい
+        assert!(parse(json!([add("web")]), json!([])).is_ok());
+        assert!(parse(json!([]), json!(["old"])).is_ok());
+        for (add, remove) in [
+            // 両方が空
+            (json!([]), json!([])),
+            // add の中の重複
+            (json!([add("web"), add("web")]), json!([])),
+            // add と remove の重複
+            (json!([add("web")]), json!(["web"])),
+            // remove の中の重複
+            (json!([]), json!(["old", "old"])),
+            // 世代は 1 以上
+            (
+                json!([{"vault_id":"web","generation":0,"key_epoch":1,"metadata_ciphertext":"AAAA"}]),
+                json!([]),
+            ),
+            // メタデータは空にできない
+            (
+                json!([{"vault_id":"web","generation":1,"key_epoch":1,"metadata_ciphertext":""}]),
+                json!([]),
+            ),
+            // Vault の ID の形
+            (json!([add("a b")]), json!([])),
+            (json!([]), json!(["a:b"])),
+        ] {
+            assert!(parse(add, remove).is_err());
         }
     }
 }
