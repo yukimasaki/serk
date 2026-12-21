@@ -5,10 +5,12 @@ WebUI の［インポート］からこの文書に来たときも、ここか�
 
 ## 最初に守ること
 
-[setup.md の「最初に守ること」](setup.md#最初に守ること) と同じです。特に次の 2 つを守ってください。
+[setup.md の「最初に守ること」](setup.md#最初に守ること) と同じです。特に次を守ってください。
 
 - 取り込み元のファイル（書き出したファイル、`.env`）と、参照を書き換えるファイルの中身を読まない。パスを `serk import` に渡すだけにする
 - 取り込み元のマスターパスワードを会話で聞かない。エクスポート時にアプリが本人確認を求めたら、利用者がその画面で応じる
+- `script`・`expect` などで端末を作って、入力を代行しない。`op signin` を代わりに実行せず、`OP_SESSION` の値も受け取らない
+- 1Password アプリがロックされているときは、利用者が Windows のアプリで直接ロックを解除する
 
 ## 1. 前提を確かめる
 
@@ -27,19 +29,19 @@ command -v serk && serk status --json
 - `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、WSL の常駐エージェントの方式なら、エージェントが `serk login --approval --server <URL> --email <メール>` を流し、利用者が WebUI の承認の画面でパスキーにより承認する。Linux と `--no-agent` の WSL なら、利用者が自分の端末で同じサーバとメールアドレスの `serk login` を流す
 - `unlocked` が `false` → WSL の常駐エージェントの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。未預託の Vault があれば、`serk agent deposit-vault <Vault ID>` で 1 つずつ預けてもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
 - `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
-- 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインする。以下のコマンドは、すべて同じ `SERK_HOME` を付けて流す
+- 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインする。エージェントのシェルはコマンドごとに別のプロセスになることがあり、`export` が残らないので、`export` には頼らず、以下のコマンドはすべて先頭に `SERK_HOME=...` を付けて流す（利用者の端末でログインするなら、その 1 行も同じ）
 
 ```sh
-export SERK_HOME="$HOME/.config/serk-import"    # コマンドを流すシェル（利用者の端末でログインするなら、その端末にも）に入れる
-
 # WSL の常駐エージェントの方式（エージェントが流し、利用者が WebUI で承認する）
-serk login --approval --server https://serk.example.com --email dev@example.com
+SERK_HOME="$HOME/.config/serk-import" serk login --approval --server https://serk.example.com --email dev@example.com
 
 # Linux と --no-agent の WSL（利用者の端末で流す）
-serk login --server https://serk.example.com --email dev@example.com --no-agent
+SERK_HOME="$HOME/.config/serk-import" serk login --server https://serk.example.com --email dev@example.com --no-agent
 ```
 
   `--no-agent` は、Windows Hello を使わない（Linux、または Windows Hello を使わないと決めた WSL）ときだけ付ける。`--approval` とは一緒に使えない。Windows Hello を使う WSL で `--no-agent` を付けると、鍵が Windows のサービスではなく Linux の鍵束に置かれ、高機密の Vault の承認も効かない
+
+  以降のコマンドも同じく先頭に `SERK_HOME=...` を付け、流す前に毎回 `SERK_HOME="$HOME/.config/serk-import" serk status --json` で `server` と `email` を確かめる。違うアカウントのままだと、取り込み先を取り違える。
 
 新しい通常 Vault が必要な Windows 端末では、移行前にパスキーで WebUI を解錠でき、Chrome 拡張と Windows サービスのペアリングが済んでいることを確かめます。ペアリングがまだなら、エージェントが `serk agent pair-web` を流し、利用者が WebUI の［登録を開始］と Windows Hello の承認を行います（[セットアップ](setup.md#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)）。Vault 作成用の登録が初回なら、エージェントが `serk account register-vault-creator --initialize` を実行します。署名鍵一覧がすでにあるアカウントでは、信頼済みの確認値を用意し、エージェントが `serk account register-vault-creator` を実行します。CLI が WebUI を開き、利用者はパスキー認証と Windows Hello の承認を行います。 Account Key を作り直した端末は、[再生成後の手順](account-key-rotation.md#4-終わったあと)で WebUI のペアリングを更新します。
 
@@ -49,8 +51,11 @@ Windows Hello を使う構成で移行先を新しく作るときは、エージ
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
 2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
+3. **移行後に使いたい機能**：Chrome 拡張の自動入力、TOTP（ワンタイムコード）の表示、`serk run` など。自動入力か TOTP が目的なら、移行を始める前に README の「取り込むもの・取り込まないもの」を読み、TOTP が移るかと URL の扱いを利用者に伝える
 
 Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
+
+`set-policy` が失敗したら、保留のまま終わらせず、次を案内します：「この Vault だけ、パスワードで鍵を預け直す必要があります。WSL のターミナルで `serk unlock --rekey` を実行し、マスターパスワードと Secret Key はそのターミナルに入力してください（会話には書かないでください）」。`--rekey` は Secret Key も聞き直し、すべての Vault の鍵を預け直します。終わったら、エージェントが `serk agent set-policy --from-marks --vault <VaultのID>` を再実行し、反映を確かめてから取り込みます。それでも失敗するなら、その Vault への取り込みは保留し、理由を利用者に伝えます。
 
 ## 3. 1Password から移す
 
@@ -83,7 +88,9 @@ mkdir -p -m 700 ~/serk-import && chmod 700 ~/serk-import
        ```
 
    - WSL 以外で 1Password CLI とデスクトップアプリを連携済みなら、エージェントが下の 2・4 を流す。WSL でも同様にエージェントが実行し、承認画面が出たら利用者が内容を確認して承認する。Windows ではプロセスごとに承認が必要になる場合がある。承認が何度も出る場合は 1PUX に進む
-   - **手動サインインが必要な場合や、CLI とアプリを連携できない場合は 1PUX を使う。** 利用者が 1Password アプリの「データをエクスポート」で 1PUX（`.1pux`）を選んで保存し、保存先を伝える。エージェントが利用者の了承を得て、[4 の 2](#4-bitwardenvaultwarden-から移す) と同じ手順で `~/serk-import` に移す。2・4 のコマンドでは、`1password` の直後に移動先のファイルのパスを渡す
+   - **手動サインインが必要な場合や、CLI とアプリを連携できない場合は 1PUX を使う。** 利用者が 1Password アプリの「データをエクスポート」で 1PUX（`.1pux`）を選んで保存し、保存先を伝える。1PUX は暗号化されていない全データなので、保存先は OneDrive などの同期フォルダを避けてもらう。エージェントが利用者の了承を得て、[4 の 2](#4-bitwardenvaultwarden-から移す) と同じ手順で `~/serk-import` に移す。2・4 のコマンドでは、`1password` の直後に移動先のファイルのパスを渡す
+     - 業務の保管庫を移す前に、「会社のルールで、業務の資格情報を個人のツールに複製してよいですか？」と 1 回確認する
+     - 業務アカウント（Business など）では、管理者の設定により書き出せない、または個人の保管庫しか書き出せないことがある。その保管庫は、`op` の経路（上の手順）に戻すか、移さないかを利用者に選んでもらう
    - **1PUX を使えず、利用者が手動サインインを選んだ場合**は、サインインと 2・4 の各コマンドをつないだ 1 行を作り、利用者が自分の端末で実行する。利用者から受け取るのは結果の JSON だけ。エージェントは `op signin` を実行せず、`OP_SESSION` の値も受け取らない
      - 利用者のログインシェル（`getent passwd "$USER" | cut -d: -f7`）に合うコマンドを渡す。4 のコマンドは、3 で決めた `--map` と `--ref-map` を埋める。WSL で手動サインインする場合は、Linux 版の `op` を `--op` で指定する
      - サインインが失敗したときに取り込みが始まらないよう、サインインの終了コードを確認する次の形を使う
@@ -170,7 +177,7 @@ serk import 1password --map "Private=<Vault の ID>" --map "Engineering=<Vault �
    7. 終了コードは、すべて置き換わったときだけ 0。`op://` が残っている、または書き換えられなかったファイルがあると 0 以外で、ファイルを処理できなかった理由は `error` に、残った参照の情報は `remaining_details` に出る。シンボリックリンクはリンク先のパスを渡す。ほかのユーザーのファイル、ハードリンクのあるファイル、所有者以外に権限のあるファイル（`0644` など。秘密の値が残っていることがあるため）は、`--dry-run` でも断る。権限のファイルは、利用者の了承を得て `chmod 600 <ファイル>` してから流し直す。権限は元のファイルのまま
    8. `op run --env-file` を `serk run --env-file` に、`op inject` を `serk inject` に替えるのは、そのファイルを `--dry-run` なしの `serk import rewrite-refs` に渡し、終了コードが 0 で、そのファイルの `error` が `null`、`remaining` が 0 になってから。書き換えられなかったファイルは、`op://` が残っていても `remaining` が 0 で出るので、`remaining` だけで判断しない。`op://…` が残ったまま替えると、`serk run` はその参照を文字のままアプリに渡し、`serk inject` は展開しない
    9. `serk inject` は `{{ }}` で囲んだ `serk://…` だけを展開する。囲まずに書いた参照は文字のまま出力に残る
-7. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。書き換えが済んだら、対応表も削除する
+7. 1PUX を使ったときは、4 の 8 と同じく、利用者の了承を得て書き出したファイルを削除する。移したあとに Windows 側（ダウンロードフォルダや同期フォルダ）の元ファイルが残っていれば、利用者に Windows で削除してもらい、ごみ箱も空にしてもらう（エージェントは了承を得た書き出しファイルだけを `rm` し、Windows 側の残りは利用者に頼む）。書き換えが済んだら、対応表も削除する
 
 取り込むもの・取り込まないものの一覧は [README](../../README.md#4-cli-で読む) にあります。
 
@@ -204,6 +211,19 @@ serk import bitwarden <書き出したファイル> --vault <Vault>
 同じファイルをもう一度流しても、Vault に同じタイトルのアイテムがあれば作らないので、重複はできません。取り込むもの・取り込まないものの一覧は [README](../../README.md#4-cli-で読む) にあります。
 
 ## 5. `.env` から移す
+
+0. 取り込む前に、参照の行が残っていないかを、中身を出さずに確かめる
+
+```sh
+grep -c -e 'op://' -e 'serk://' <ファイル>     # 参照を含む行の数だけが出る（値は出ない）
+serk import rewrite-refs <ファイル> --dry-run --json
+```
+
+   数が 0 で、`replaced` と `remaining` も両方 0 なら、参照は無い。そうでなければ、まず [3 の 6](#3-1password-から移す) の `rewrite-refs` を済ませる（`op://` が `serk://` に変わる）。`serk://` の行は書き換えても消えないので、そのファイルをそのまま 5 で取り込まない（参照の文字列が「値」としてアイテムに入り、`serk run` で解決されなくなる）。`serk import env` は参照行を自動で除かないので、参照行と平文行が混ざるファイルは、参照行の番号を値を出さずに確かめ、`--skip-line` で外して平文の行だけを取り込む
+
+```sh
+grep -n -o -e 'op://' -e 'serk://' <ファイル> | cut -d: -f1 | sort -un
+```
 
 1. `.env` の場所を探す。中身は開かず、名前だけを見る
 
@@ -258,3 +278,8 @@ serk item list --vault <Vault> --json
 ```
 
 `serk vault list --json` は `{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}`、`serk item list --json` は `{"items":[{"id":…,"vault_id":…,"vault":…,"title":…,"kind":…,"tags":[…],"deleted_at":null}]}` の形です。フィールドの値は入りません。一覧には前からあったアイテムも入るので、取り込んだ件数は `serk import` の結果の件数で伝え、一覧は取り込んだタイトルがあるかの確かめに使います。そのうえで、WebUI で［同期］を押すと取り込んだアイテムが出ることを伝えます。
+
+利用者が Chrome 拡張を使う場合は、旧マネージャーを削除・解約する前に、代表 3 件で次を確かめてもらいます（確かめられるまで、旧マネージャーのデータと書き出しファイルを消さない）。
+
+- 拡張がログインページで候補を出し、自動入力できる
+- TOTP のコードが表示され、元のアプリと同じコードになる（`serk item get <アイテム> --vault <Vault> --otp` のコードとも比べられる）
