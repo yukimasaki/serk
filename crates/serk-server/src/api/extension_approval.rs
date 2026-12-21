@@ -31,9 +31,12 @@
 //! 承認に使ったパスキー。ステップアップの時刻（`second_factor_at`）には流用しない（`NULL`）。
 //! 範囲は承認のときの Vault の ID と作成世代で固定し、ポーリングで 1 回だけ発行する。
 
+use std::collections::HashSet;
+
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{FromRef, FromRequestParts, State};
 use axum::http::StatusCode;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -302,6 +305,24 @@ fn challenge(state: &AppState) -> ApiResult<(RequestChallengeResponse, String)> 
     let auth = serde_json::to_string(&auth)
         .map_err(|_| ApiError::internal("challenge の状態を保存できませんでした"))?;
     Ok((options, auth))
+}
+
+/// 認証してもしなくてもよい route のための、任意の認証ユーザー。
+///
+/// トークンが無い・無効・その route に使えない（拡張用のセッションなど）ときは `None` にして、
+/// 401 にはしない。照会はログインしていなくても開ける画面（ADR 0014 の 9-4）から呼ばれる。
+pub struct OptionalAuthUser(Option<AuthUser>);
+
+impl<S> FromRequestParts<S> for OptionalAuthUser
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(AuthUser::from_request_parts(parts, state).await.ok()))
+    }
 }
 
 /// 承認前の要求の共通の欄。
@@ -640,7 +661,8 @@ pub struct Lookup {
     pub expires_at: i64,
     /// 要求にあった Vault の ID。
     pub vault_ids: Vec<String>,
-    /// アカウントに無かった ID（範囲の変更では要求のときに分かる）。
+    /// アカウントに無かった ID（範囲の変更では要求のときに、ログインでは要求したアカウント本人の
+    /// 通常のセッションで照会したときに分かる）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_vault_ids: Option<Vec<String>>,
     /// いまの範囲（範囲の変更のとき。増える・外れる・変わらないを画面で分けるため）。
@@ -655,6 +677,7 @@ pub struct Lookup {
 #[derive(sqlx::FromRow)]
 struct LookupRow {
     kind: String,
+    expected_email_hash: Option<Vec<u8>>,
     device_name: String,
     extension_id: String,
     requested_vault_ids: String,
@@ -666,9 +689,15 @@ struct LookupRow {
 
 /// 確認コードで要求を引く。見つかれば、パスキーの要求のオプションと操作用のトークンを返す。
 /// 見つからなければ 404（失敗として枠を消費する）。
+///
+/// ログインの要求では、要求したメールアドレスのアカウント本人の通常のセッションで引いたときだけ、
+/// アカウントにある Vault と無い Vault を分けて返す（承認の画面で、無い Vault を確かめられるように）。
+/// 匿名・別アカウント・拡張用のセッションでは分けない（アカウントや Vault の有無を漏らさない。
+/// ADR 0014 の 9-4）。
 pub async fn lookup(
     State(state): State<AppState>,
     source: ClientSource,
+    auth_user: OptionalAuthUser,
     SecretJson(req): SecretJson<LookupRequest>,
 ) -> ApiResult<SecretJsonResponse<Lookup>> {
     let mut tx = db::begin_write(&state.pool).await?;
@@ -691,8 +720,8 @@ pub async fn lookup(
         "UPDATE extension_approval_requests
          SET approval_token_hash = ?, challenge_state = ?, challenge_expires_at = ?
          WHERE user_code_hash = ? AND expires_at > ? AND user_id IS NULL
-         RETURNING kind, device_name, extension_id, requested_vault_ids, source_session_id,
-                   created_at, expires_at, missing_vault_ids",
+         RETURNING kind, expected_email_hash, device_name, extension_id, requested_vault_ids,
+                   source_session_id, created_at, expires_at, missing_vault_ids",
     )
     .bind(token_hash(&token))
     .bind(auth)
@@ -722,6 +751,45 @@ pub async fn lookup(
         }
         None => (None, None),
     };
+    let mut vault_ids: Vec<String> = decode_entries(&found.requested_vault_ids)?
+        .into_iter()
+        .map(|entry| entry.vault_id)
+        .collect();
+    let mut missing_vault_ids = match &found.missing_vault_ids {
+        Some(raw) => Some(decode_missing(Some(raw))?),
+        None => None,
+    };
+    // ログインの要求は、要求したアカウント本人の通常のセッションで引いたときだけ分ける。
+    if found.kind == KIND_LOGIN
+        && let Some(user) = &auth_user.0
+        && user.scope.is_none()
+        && !user.cli_approval
+    {
+        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+            .bind(user.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let same_account = match &email {
+            Some(email) => {
+                found.expected_email_hash.as_deref()
+                    == Some(token_hash(&normalize_email(email)?).as_slice())
+            }
+            None => false,
+        };
+        if same_account {
+            let present: HashSet<String> =
+                sqlx::query_scalar("SELECT id FROM vaults WHERE user_id = ?")
+                    .bind(user.user_id)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
+            let (kept, gone): (Vec<String>, Vec<String>) =
+                vault_ids.into_iter().partition(|id| present.contains(id));
+            vault_ids = kept;
+            missing_vault_ids = Some(gone);
+        }
+    }
     reservation.release(&mut tx).await?;
     tx.commit().await?;
     Ok(SecretJsonResponse(Lookup {
@@ -731,14 +799,8 @@ pub async fn lookup(
         extension_id: found.extension_id,
         created_at: found.created_at,
         expires_at: found.expires_at,
-        vault_ids: decode_entries(&found.requested_vault_ids)?
-            .into_iter()
-            .map(|entry| entry.vault_id)
-            .collect(),
-        missing_vault_ids: match &found.missing_vault_ids {
-            Some(raw) => Some(decode_missing(Some(raw))?),
-            None => None,
-        },
+        vault_ids,
+        missing_vault_ids,
         current_vault_ids,
         session_created_at,
         options,

@@ -18,7 +18,16 @@ type Step =
  * 拡張のログインと範囲の変更を、パスキーで承認する画面（ADR 0014 の 9-4）。ログインしていなくても開ける。
  * コードで照会し、要求の内容を出してから、パスキーで承認するか拒否する。
  */
-export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiClient; initialCode?: string }) {
+export function ExtensionApproval({
+  api: given,
+  initialCode = "",
+  vaultNames,
+}: {
+  api?: ApiClient;
+  initialCode?: string;
+  /** Vault の ID から名前への対応。分かる Vault だけ「名前（ID）」で出す。 */
+  vaultNames?: Readonly<Record<string, string>>;
+}) {
   const api = useMemo(() => given ?? new ApiClient(), [given]);
   const [code, setCode] = useState(initialCode);
   const [step, setStep] = useState<Step>({ kind: "code" });
@@ -132,14 +141,17 @@ export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiC
           <dt className="text-on-surface-variant">要求日時</dt>
           <dd>{formatTime(found.created_at)}</dd>
           <dt className="text-on-surface-variant">対象 Vault</dt>
-          <dd className="min-w-0"><VaultIds ids={found.vault_ids} /></dd>
+          <dd className="min-w-0"><VaultIds ids={found.vault_ids} names={vaultNames} /></dd>
           {scopeChange && found.current_vault_ids && <>
             <dt className="text-on-surface-variant">現在の範囲</dt>
-            <dd className="min-w-0"><VaultIds ids={found.current_vault_ids} /></dd>
+            <dd className="min-w-0"><VaultIds ids={found.current_vault_ids} names={vaultNames} /></dd>
           </>}
-          {scopeChange && found.missing_vault_ids && found.missing_vault_ids.length > 0 && <>
-            <dt className="text-on-surface-variant">見つからない Vault</dt>
-            <dd className="min-w-0"><VaultIds ids={found.missing_vault_ids} /></dd>
+          {found.missing_vault_ids && found.missing_vault_ids.length > 0 && <>
+            <dt className="text-on-surface-variant">アカウントに無い Vault</dt>
+            <dd className="flex min-w-0 flex-col gap-1">
+              <span>{found.missing_vault_ids.length} 件</span>
+              <VaultIds ids={found.missing_vault_ids} names={vaultNames} />
+            </dd>
           </>}
         </dl>
         {error && <ErrorMessage>{error}</ErrorMessage>}
@@ -157,14 +169,19 @@ export function ExtensionApproval({ api: given, initialCode = "" }: { api?: ApiC
   );
 }
 
-/** Vault の ID の一覧。空なら「なし」。 */
-function VaultIds({ ids }: { ids: readonly string[] }) {
+/** Vault の ID の一覧。名前が分かる Vault は「名前（ID）」で、ID だけを等幅で出す。空なら「なし」。 */
+function VaultIds({ ids, names }: { ids: readonly string[]; names?: Readonly<Record<string, string>> }) {
   if (ids.length === 0) return <span className="text-on-surface-variant">なし</span>;
   return (
-    <ul className="flex flex-col gap-1 font-mono">
-      {ids.map((id) => (
-        <li key={id} className="break-all">{id}</li>
-      ))}
+    <ul className="flex flex-col gap-1">
+      {ids.map((id) => {
+        const name = names?.[id];
+        return name ? (
+          <li key={id} className="break-all">{name}（<span className="font-mono">{id}</span>）</li>
+        ) : (
+          <li key={id} className="break-all font-mono">{id}</li>
+        );
+      })}
     </ul>
   );
 }

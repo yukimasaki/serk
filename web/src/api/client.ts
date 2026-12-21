@@ -865,10 +865,13 @@ export class ApiClient {
     return this.request("POST", "/auth/extension-approvals/scope-change", { body: req });
   }
 
-  /** 承認の画面で、確認コードから要求を引く。 */
+  /**
+   * 承認の画面で、確認コードから要求を引く。ログインしていなくても使えるが、セッションがあれば
+   * 送る（要求したアカウント本人なら、アカウントに無い Vault が分かる）。
+   */
   extensionApprovalLookup(userCode: string): Promise<ExtensionApprovalLookup> {
     return this.request("POST", "/auth/extension-approvals/lookup", {
-      body: { user_code: userCode }, anonymous: true,
+      body: { user_code: userCode },
     });
   }
 
