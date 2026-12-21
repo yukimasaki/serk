@@ -382,6 +382,12 @@ struct Req<'a> {
     account_tag: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vaults: Option<&'a [PolicyMarkVault]>,
+    /// `set_extension_vaults` で拡張に出す Vault を増やす一覧。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    add: Option<&'a [ExtensionVaultAddArg]>,
+    /// `set_extension_vaults` で拡張に出すのをやめる Vault の ID。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remove: Option<&'a [String]>,
 }
 
 #[derive(Serialize)]
@@ -389,6 +395,18 @@ pub struct PolicyMarkVault {
     pub vault_id: String,
     pub generation: u64,
     pub key_epoch: u64,
+}
+
+/// `set_extension_vaults` で拡張に出す Vault を増やすときの 1 件（ADR 0014 の 9-3）。
+///
+/// `metadata_ciphertext` は Vault のメタデータのエンベロープ（キャッシュの
+/// `encrypted_metadata`）。サービスが預かっている鍵で復号して、承認の画面に出す名前を得る。
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtensionVaultAddArg {
+    pub vault_id: String,
+    pub generation: u64,
+    pub key_epoch: u64,
+    pub metadata_ciphertext: String,
 }
 
 /// サービスが 1 回の承認画面に出す Vault の数の上限。
@@ -467,6 +485,8 @@ impl<'a> Req<'a> {
             policy_version: None,
             account_tag: None,
             vaults: None,
+            add: None,
+            remove: None,
         }
     }
 
@@ -1002,6 +1022,37 @@ impl Link {
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
+    /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。ADR 0014 の 9-3）。
+    ///
+    /// サービスが現行のポリシーから変更後のポリシーを作り、承認の画面で要約を出して、Windows Hello で
+    /// 承認されたときだけ適用する。適用後のポリシーの版番号を返す。user モードでは送らずに断る。
+    pub fn set_extension_vaults(
+        &mut self,
+        add: &[ExtensionVaultAddArg],
+        remove: &[String],
+    ) -> Result<u64, AgentError> {
+        const CMD: &str = "set_extension_vaults";
+        #[derive(Deserialize)]
+        struct R {
+            policy_version: u64,
+        }
+        if !self.service {
+            return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
+        }
+        let mut req = Req::new(CMD);
+        if !add.is_empty() {
+            req.add = Some(add);
+        }
+        if !remove.is_empty() {
+            req.remove = Some(remove);
+        }
+        let raw = self
+            .roundtrip_once(&mut req)
+            .map_err(|e| unsupported(e, CMD))?;
+        let r: R = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
+        Ok(r.policy_version)
+    }
+
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
     pub fn store_key(
         &mut self,
@@ -1310,6 +1361,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
             "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
             "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
+            "set_extension_vaults" => AgentError::Unsupported("拡張に出す Vault の変更"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,

@@ -387,6 +387,19 @@ pub enum AgentCommand {
         #[arg(long)]
         no_policy: bool,
     },
+    /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。承認の画面で要約を確かめ、
+    /// Windows Hello で承認する）。
+    ExtensionVaults {
+        /// 拡張に出す Vault（名前または ID）。複数回指定できる。
+        #[arg(long, value_name = "VAULT")]
+        add: Vec<String>,
+        /// 拡張に出さない Vault（名前または ID）。複数回指定できる。
+        #[arg(long, value_name = "VAULT")]
+        remove: Vec<String>,
+        /// 結果を JSON で出す。
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -699,6 +712,7 @@ fn describe(cmd: &Command) -> String {
         Command::TrustCreatorCheckpoint { .. } => "trust-creator-checkpoint".to_owned(),
         Command::Apply(a) => format!("apply {}", a.target),
         Command::Agent(AgentCommand::Migrate { .. }) => "agent migrate".to_owned(),
+        Command::Agent(AgentCommand::ExtensionVaults { .. }) => "agent extension-vaults".to_owned(),
         Command::Agent(_) => "agent".to_owned(),
         Command::Purge(_) => "purge".to_owned(),
         Command::Account(AccountCommand::Password) => "account password".to_owned(),
@@ -924,6 +938,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(AgentCommand::Migrate { policy, no_policy }) => {
             session::agent_migrate(&ctx, policy.as_deref(), no_policy)?
         }
+        Command::Agent(AgentCommand::ExtensionVaults { add, remove, json }) => {
+            session::agent_set_extension_vaults(&ctx, &add, &remove, json)?
+        }
         Command::Agent(AgentCommand::SetPolicy {
             path: Some(path),
             version,
@@ -963,6 +980,8 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 AgentCommand::Forget { .. } => "forget",
                 AgentCommand::SetPolicy { .. } => "set-policy",
                 AgentCommand::Migrate { .. } => "migrate",
+                // 引数を使うので、上の ExtensionVaults の分岐で扱う。
+                AgentCommand::ExtensionVaults { .. } => unreachable!(),
             },
         )?,
         Command::Purge(a) => session::purge(&ctx, a.yes)?,
@@ -1088,6 +1107,30 @@ mod tests {
         ] {
             assert!(help.contains(op), "{op}");
         }
+    }
+
+    #[test]
+    fn extension_vaults_takes_add_and_remove_repeatedly() {
+        let cli = Cli::try_parse_from([
+            "serk",
+            "agent",
+            "extension-vaults",
+            "--add",
+            "prod",
+            "--add",
+            "dev",
+            "--remove",
+            "old",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Agent(AgentCommand::ExtensionVaults { add, remove, json }) = cli.command
+        else {
+            panic!("agent extension-vaults として解釈されていません");
+        };
+        assert_eq!(add, ["prod", "dev"]);
+        assert_eq!(remove, ["old"]);
+        assert!(json);
     }
 
     #[test]
