@@ -27,7 +27,7 @@
 mod local_transfer;
 mod vault_creation;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -2198,19 +2198,29 @@ impl<P: Platform> Service<P> {
             Ok(None) => return Some(Ok(Forgotten::default())),
             Err(e) => return Some(Err(platform_err(id, e))),
         };
-        // ロック中は承認を求めないので、承認が要る鍵を無承認では消さない
-        let refused = {
+        // ロック中は承認を求めないので、承認が要る鍵を無承認では消さない。保護する鍵は残し、
+        // 承認不要な通常の :v: の鍵だけを消す（消せる鍵が 1 つも無ければ、これまでどおり断る）
+        let (protected, matched) = {
             let core = self.core();
             let policy = core.config();
-            file.keys.iter().any(|(key_id, entry)| {
-                selector.matches(key_id)
-                    && (policy.vault(&entry.vault_id).require_prompt_every_time
-                        || is_device_vault(&entry.vault_id)
-                        || is_device_key_id(key_id)
-                        || is_deposited_key_id(key_id))
-            })
+            let mut protected = BTreeSet::new();
+            let mut matched = 0;
+            for (key_id, entry) in &file.keys {
+                if !selector.matches(key_id) {
+                    continue;
+                }
+                matched += 1;
+                if policy.vault(&entry.vault_id).require_prompt_every_time
+                    || is_device_vault(&entry.vault_id)
+                    || is_device_key_id(key_id)
+                    || is_deposited_key_id(key_id)
+                {
+                    protected.insert(key_id.clone());
+                }
+            }
+            (protected, matched)
         };
-        if refused {
+        if matched > 0 && protected.len() == matched {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
@@ -2218,7 +2228,8 @@ impl<P: Platform> Service<P> {
             )));
         }
         let before = file.keys.len();
-        file.keys.retain(|key_id, _| !selector.matches(key_id));
+        file.keys
+            .retain(|key_id, _| !selector.matches(key_id) || protected.contains(key_id));
         let removed = before - file.keys.len();
         if removed > 0 {
             if let Err(e) = self.platform.save_sealed(&file) {
@@ -2412,6 +2423,11 @@ impl<P: Platform> Service<P> {
             .check_store_key(self.now(), &key_id, &vault_id, &key)
         {
             StoreKeyCheck::Conflict => return engine_err(id, &EngineError::KeyConflict),
+            // 保存済みの鍵を persist: false で預け直して、黙ってディスクから外させない
+            // （外したいときは forget_keys を使う）
+            StoreKeyCheck::Same { persisted: true } if !persist => {
+                return engine_err(id, &EngineError::KeyConflict);
+            }
             // 変えるものが無いので、そのまま成功を返す（冪等）
             StoreKeyCheck::Same { persisted } if persisted == persist => {
                 return Response::ok(
@@ -3360,14 +3376,20 @@ mod tests {
     fn failed_save_can_be_retried() {
         let f = Fixture::new();
         f.call(r#"{"v":1,"cmd":"unlock"}"#);
-        f.store("k", "dev", true);
+        f.store("k", "dev", false);
         f.mock.st().fail_save = true;
-        let v = f.store("k", "dev", false);
+        // メモリだけの鍵をディスクへ保存する（昇格の）書き込みが失敗したら、メモリの状態も変えない
+        let v = f.store("k", "dev", true);
         assert_eq!(code(&v), "internal");
-        f.mock.st().fail_save = false;
+        // まだメモリだけの鍵なので、同じ persist: false の預け直しは保存を伴わずに成功する
+        let saves = f.mock.st().saves;
         assert_eq!(f.store("k", "dev", false)["ok"], true);
-        assert_eq!(f.mock.st().saves, 2);
-        assert!(f.mock.st().sealed.as_ref().unwrap().keys.is_empty());
+        assert_eq!(f.mock.st().saves, saves);
+        // 保存できるようになったら、もう一度の預け直しでディスクにも保存する
+        f.mock.st().fail_save = false;
+        assert_eq!(f.store("k", "dev", true)["ok"], true);
+        assert_eq!(f.mock.st().saves, saves + 1);
+        assert!(f.mock.st().sealed.as_ref().unwrap().keys.contains_key("k"));
     }
 
     #[test]
@@ -3513,6 +3535,13 @@ mod tests {
         let saves = f.mock.st().saves;
         let v = f.store("k", "prod", true);
         assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(f.mock.st().saves, saves);
+        // 保存済みの鍵を persist: false で預け直して、ディスクから黙って外させない
+        // （承認を求める前に断る。外したいときは forget_keys を使う）
+        let prompts = f.prompts().len();
+        let v = f.store("k", "prod", false);
+        assert_eq!(code(&v), "bad_request", "{v}");
+        assert_eq!(f.prompts().len(), prompts);
         assert_eq!(f.mock.st().saves, saves);
         // 異なる鍵素材での上書きは、承認を求める前に断る
         let prompts = f.prompts().len();
@@ -3709,6 +3738,7 @@ mod tests {
         let mut file = SealedFile::default();
         for (key_id, vault) in [
             ("acc:v:1", "dev"),
+            ("acc:v:3", "dev"),
             ("acc:v:2", "prod"),
             ("acc:local", "serk:acc"),
             ("acc:x:local", "dev"),
@@ -3735,16 +3765,30 @@ mod tests {
             ));
             assert_eq!(code(&v), "locked", "{key_id}: {v}");
         }
-        // まとめて選んでも、1 つでも該当すれば何も消さない
-        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        // 保護する鍵だけをまとめて選んだときも、何も消さずに断る
+        let v = f.call(
+            r#"{"v":1,"cmd":"forget_keys","key_ids":["acc:v:2","acc:local","acc:w:0123456789abcdef"]}"#,
+        );
         assert_eq!(code(&v), "locked");
-        assert_eq!(sealed_ids(&f).len(), 6);
+        assert_eq!(sealed_ids(&f).len(), 7);
         assert_eq!(f.mock.st().saves, saves);
-        // 承認不要な通常の :v: だけなら、ロック中でも消せる
-        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_ids":["acc:v:1"]}"#);
-        assert_eq!(v["result"]["forgotten"], 1, "{v}");
+        // 前置きで通常の :v: と保護する鍵が混ざったら、承認不要な :v: だけを消して成功する
+        let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
+        assert_eq!(v["result"]["forgotten"], 2, "{v}");
+        assert_eq!(v["result"]["forgotten_from_disk"], 2);
         assert_eq!(v["result"]["was_locked"], true);
-        assert_eq!(sealed_ids(&f).len(), 5);
+        assert_eq!(f.mock.st().saves, saves + 1);
+        let left = sealed_ids(&f);
+        for key_id in [
+            "acc:v:2",
+            "acc:local",
+            "acc:x:local",
+            "acc:w:0123456789abcdef",
+            "acc:c:0123456789abcdef",
+        ] {
+            assert!(left.contains(&key_id.to_string()), "{key_id}: {left:?}");
+        }
+        assert_eq!(left.len(), 5);
     }
 
     #[test]

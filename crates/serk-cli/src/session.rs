@@ -1956,6 +1956,9 @@ fn deposit_keys(
     let sealed_sk = match sk {
         Some(sk) => {
             let device = SymmetricKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
+            // 端末鍵は預けるたびに作り直す。同じ key_id に別の鍵素材があると store_key が
+            // KeyConflict で断るので、先に消す（解錠中なら承認なしで消える。無ければ 0 件で成功する）
+            link.forget_key_ids(&[keys::device_key_id(&tag)])?;
             link.store_key(
                 &keys::device_key_id(&tag),
                 &keys::device_vault_id(&tag),
@@ -2753,9 +2756,10 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
 /// エージェントの鍵を消せなかったとき（エージェントが動いていない、古い）の備えとして、
 /// `account.json` にログアウトの印も残す。`unlock` と復号はその印を見て断る。
 ///
-/// 鍵を消す前に、ログアウトの印を保存し、エージェントをロックする。鍵の削除の途中で CLI が
-/// 止められても、解錠中のエージェントで別の CLI がキャッシュを復号できる状態を残さないため。
-/// ロックしたエージェントは、承認を求めずに保存ファイルから鍵を消す。
+/// 鍵を消す前に、ログアウトの印を保存する。鍵の削除の途中で CLI が止められても、解錠中の
+/// エージェントで別の CLI がキャッシュを復号できる状態を残さないため。
+/// 端末鍵は解錠中にしか消せないので、鍵はロックする前に消しに行く。消せなかったときは、
+/// ロックしたあとにもう一度、承認の要らない範囲（`:v:` の鍵）で試す。
 pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
     let server = with_api(&ctx.home, &account, |api| api.logout());
@@ -2763,11 +2767,21 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     clear_agent_state(&mut account);
     ctx.home.save_account(&account)?;
     ctx.home.remove_session()?;
+    // 解錠中なら、ロックする前に端末鍵も含めて消す
+    let before_lock = if account.mode == Mode::Agent {
+        forget_agent_keys(ctx, &account).ok()
+    } else {
+        None
+    };
     for w in lock_all(ctx, &account) {
         eprintln!("警告: {w}");
     }
     if account.mode == Mode::Agent {
-        match forget_agent_keys(ctx, &account) {
+        let forgotten = match before_lock {
+            Some(f) => Ok(f),
+            None => forget_agent_keys(ctx, &account),
+        };
+        match forgotten {
             Ok(f) => {
                 println!("{}", forgotten_message(&f));
                 // どのエージェントにも、このアカウントの鍵は残っていない
@@ -3383,10 +3397,20 @@ pub(crate) fn purge_steps(
                 "session.json を読めないので、サーバのセッションを失効できませんでした（{e:#}）"
             )),
         }
-        // 先にロックする（ロックしたエージェントは、承認を求めずに保存ファイルから消す）
+        // 解錠中なら、ロックする前に端末鍵も含めて消す（端末鍵は解錠中にしか消せない）。
+        // 消せなかったときは、ロックしたあとに承認の要らない範囲（:v: の鍵）でもう一度試す
+        let before_lock = if account.mode == Mode::Agent {
+            forget_agent_keys(ctx, account).ok()
+        } else {
+            None
+        };
         problems.extend(lock_all(ctx, account));
         if account.mode == Mode::Agent {
-            match forget_agent_keys(ctx, account) {
+            let forgotten = match before_lock {
+                Some(f) => Ok(f),
+                None => forget_agent_keys(ctx, account),
+            };
+            match forgotten {
                 Ok(f) => println!("{}", forgotten_message(&f)),
                 Err(e) => problems.push(format!("{e}。{}", purge_forget_hint(&account.tag))),
             }

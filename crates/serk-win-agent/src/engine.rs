@@ -810,6 +810,9 @@ impl AgentCore {
     ///
     /// 同じ `key_id` に既に鍵があるときは、同じ Vault の、同じ鍵素材のときだけ通す
     /// （素材は定数時間で比べる）。違えば `KeyConflict`。
+    ///
+    /// ディスクに保存した鍵（`persist: true`）を、`persist: false` で預け直すことはできない
+    /// （`KeyConflict`。ディスクから外したいときは、承認つきの `forget_keys` を使う）。
     #[allow(clippy::too_many_arguments)]
     pub fn store_key(
         &mut self,
@@ -825,7 +828,7 @@ impl AgentCore {
         if session.unrestored.contains_key(key_id) {
             return Err(EngineError::KeyConflict);
         }
-        let was_persisted = match session.keys.get(key_id) {
+        match session.keys.get(key_id) {
             Some(old) if old.vault_id != vault_id => return Err(EngineError::KeyConflict),
             Some(old) => {
                 use subtle::ConstantTimeEq as _;
@@ -836,11 +839,15 @@ impl AgentCore {
                     // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
                     return Ok(());
                 }
-                old.persist
+                // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
+                // 消すのは承認の要る forget_keys の経路だけにする
+                if old.persist {
+                    return Err(EngineError::KeyConflict);
+                }
             }
-            None => false,
-        };
-        if persist || was_persisted {
+            None => {}
+        }
+        if persist {
             let mut file = SealedFile::default();
             for (id, k) in session
                 .keys
@@ -852,12 +859,10 @@ impl AgentCore {
                     seal(&session.unlock_key, id, &k.vault_id, k.key.as_bytes())?,
                 );
             }
-            if persist {
-                file.keys.insert(
-                    key_id.to_string(),
-                    seal(&session.unlock_key, key_id, vault_id, key.as_bytes())?,
-                );
-            }
+            file.keys.insert(
+                key_id.to_string(),
+                seal(&session.unlock_key, key_id, vault_id, key.as_bytes())?,
+            );
             // 復元できなかった鍵は、消さずにそのまま書き戻す
             for (id, e) in &session.unrestored {
                 file.keys.entry(id.clone()).or_insert_with(|| e.clone());
@@ -2805,22 +2810,40 @@ mod tests {
             &[1u8; 32]
         );
 
-        // persist を外す書き込みが失敗したら、メモリの状態も変えない
+        // 保存済みの鍵を persist: false で預け直して、ディスクから黙って外させない
+        // （外したいときは forget_keys を使う）
+        assert_eq!(
+            core.store_key(now, g, "a", "dev", vkey(1), false, &mut no_save),
+            Err(EngineError::KeyConflict)
+        );
+        // 同じ設定での預け直しは冪等で、ディスクも書き換えない
+        assert_eq!(
+            core.store_key(now, g, "a", "dev", vkey(1), true, &mut no_save),
+            Ok(())
+        );
+
+        // メモリだけの鍵をディスクへ永続化する書き込みが失敗したら、メモリの状態も変えない
+        core.store_key(now, g, "b", "dev", vkey(2), false, &mut no_save)
+            .unwrap();
         let mut fail = |_: &SealedFile| Err("disk full".to_string());
         assert_eq!(
-            core.store_key(now, g, "a", "dev", vkey(1), false, &mut fail),
+            core.store_key(now, g, "b", "dev", vkey(2), true, &mut fail),
             Err(EngineError::Persist("disk full".into()))
         );
-        // 再試行では、もう一度書き込む（外したつもりの鍵が残らない）
+        // 再試行では、もう一度書き込む（昇格したつもりの鍵がディスクに無いまま残らない）
         let mut saved2: Vec<SealedFile> = Vec::new();
         let mut ok2 = |f: &SealedFile| {
             saved2.push(f.clone());
             Ok(())
         };
-        core.store_key(now, g, "a", "dev", vkey(1), false, &mut ok2)
+        core.store_key(now, g, "b", "dev", vkey(2), true, &mut ok2)
             .unwrap();
         assert_eq!(saved2.len(), 1);
-        assert!(saved2[0].keys.is_empty());
+        assert_eq!(
+            unseal(&luk, "b", &saved2[0].keys["b"]).unwrap().as_slice(),
+            &[2u8; 32]
+        );
+        assert!(saved2[0].keys.contains_key("a"));
     }
 
     #[test]

@@ -191,9 +191,9 @@ fn logout_forgets_agent_keys_of_the_account() {
     session::logout(&ctx).unwrap();
     let account = f.home.account().unwrap();
     let log = fake.log();
-    // 先にロックしてから消す（ロックしたエージェントは承認を待たずに消す）
-    assert_eq!(log[0].trim(), "lock", "{log:?}");
-    assert_eq!(log[1], format!("forget_keys {}:", account.tag), "{log:?}");
+    // 解錠中に端末鍵も含めて消してからロックする（端末鍵は解錠中にしか消せない）
+    assert_eq!(log[0], format!("forget_keys {}:", account.tag), "{log:?}");
+    assert_eq!(log[1].trim(), "lock", "{log:?}");
     // 鍵を消すときには、ログアウトの印と控えの消去がもう保存されている
     let at_forget: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fake.dir.join("account-at-forget.json")).unwrap())
@@ -1837,6 +1837,18 @@ fn first_login_asks_to_approve_the_policy_before_depositing_keys() {
         }
         let stored = f.home.account().unwrap().agent.unwrap().stored;
         assert_eq!(stored.len(), 2, "承認してもしなくても、鍵は預ける");
+        // 端末鍵は作り直す前に消す（同じ key_id に別の素材を預けて KeyConflict にならないように）
+        let keylog = fake.key_log();
+        let device = crate::keys::device_key_id(&f.account.tag);
+        let forget = keylog
+            .iter()
+            .position(|l| *l == format!("forget_keys {device}"))
+            .unwrap();
+        let store = keylog
+            .iter()
+            .position(|l| *l == format!("store_key {device}"))
+            .unwrap();
+        assert!(forget < store, "{keylog:?}");
         let req = std::fs::read_to_string(fake.dir.join("policy-req")).ok();
         (fake.hello_log(), fake.log(), req)
     }
