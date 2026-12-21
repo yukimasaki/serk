@@ -1180,11 +1180,15 @@ pub async fn poll(
 
     let session_id = URL_SAFE_NO_PAD.encode(random_bytes::<16>()?);
     let tokens = issue_tokens(&state, session_id.clone())?;
+    // 新しいセッションは、最初の要求を受け取るまで確定しない（ADR 0014 の 9-4）。最初の要求の
+    // トランザクションで、範囲の変更なら置き換える古いセッションを失効させる（`api::auth` の
+    // `confirm_pending_extension_session`）。期限は承認前の要求と同じ短い期限。
     sqlx::query(
         "INSERT INTO sessions (id, user_id, device_name, access_token_hash, access_expires_at,
                                refresh_token_hash, refresh_expires_at, created_at, last_used_at,
-                               kind, second_factor_at, login_method, login_credential_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                               kind, second_factor_at, login_method, login_credential_id,
+                               pending_confirm_expires_at, replaces_session_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(user)
@@ -1198,6 +1202,8 @@ pub async fn poll(
     .bind(KIND_EXTENSION)
     .bind(LOGIN_METHOD_EXTENSION_APPROVAL)
     .bind(credential)
+    .bind(now.saturating_add(ttl_ms(state.settings.pending_login_ttl)))
+    .bind(pending.source_session_id.as_deref())
     .execute(&mut *tx)
     .await?;
     for entry in &scope {

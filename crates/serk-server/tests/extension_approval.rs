@@ -374,6 +374,272 @@ async fn issue_extension_session(app: &TestApp, token: &str, vault_ids: &[&str])
     res.body
 }
 
+/// 範囲の変更を始め、パスキーで承認し、ポーリングで新しいセッションを受け取る。
+async fn change_scope(
+    app: &TestApp,
+    key: &mut SoftPasskey,
+    credential_id: i64,
+    token: &str,
+    vault_ids: &[&str],
+) -> Value {
+    let change = app
+        .post(
+            SCOPE_CHANGE,
+            token,
+            json!({ "extension_id": EXTENSION_ID, "vault_ids": vault_ids }),
+        )
+        .await;
+    assert_eq!(change.status, StatusCode::OK, "{}", change.raw);
+    assert_eq!(change.body["status"], "pending");
+    let approved = approve(app, key, credential_id, &change.body["user_code"]).await;
+    assert_eq!(approved.status, StatusCode::NO_CONTENT, "{}", approved.raw);
+    let issued = poll(app, &change.body).await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.raw);
+    issued.body
+}
+
+/// セッションの（失効の時刻、確認待ちの期限、置き換えるセッション）。
+async fn session_confirm_state(
+    app: &TestApp,
+    session_id: &str,
+) -> (Option<i64>, Option<i64>, Option<String>) {
+    sqlx::query_as(
+        "SELECT revoked_at, pending_confirm_expires_at, replaces_session_id
+         FROM sessions WHERE id = ?",
+    )
+    .bind(session_id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap()
+}
+
+/// 範囲の変更で発行したセッションの最初の要求で、置き換えた古いセッションを失効させる（#32）。
+/// 発行直後は両方使え、最初の要求のあとは古いほうが使えない。
+#[tokio::test]
+async fn scope_change_first_request_revokes_old_session() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) = account_with_passkey(&app, "first@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+    let old_session = ext["session_id"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_token = issued["access_token"].as_str().unwrap().to_owned();
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+    // 発行しただけでは、古いセッションはまだ使える（確認待ち）。
+    let (_, pending, replaces) = session_confirm_state(&app, &new_session).await;
+    assert!(pending.is_some());
+    assert_eq!(replaces.as_deref(), Some(old_session.as_str()));
+
+    let old_read = app.get("/api/v1/vaults/vault-a", &old_token).await;
+    assert_eq!(old_read.status, StatusCode::OK, "{}", old_read.raw);
+
+    // 新しいトークンでの最初の要求は成功し、同じトランザクションで古いセッションが失効する。
+    let new_read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(new_read.status, StatusCode::OK, "{}", new_read.raw);
+    let old_after = app.get("/api/v1/vaults/vault-a", &old_token).await;
+    assert_eq!(
+        old_after.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        old_after.raw
+    );
+    let (old_revoked, _, _) = session_confirm_state(&app, &old_session).await;
+    assert!(old_revoked.is_some());
+    // 新しいセッションは確定している（確認待ちの欄が消える）。
+    assert_eq!(
+        session_confirm_state(&app, &new_session).await,
+        (None, None, None)
+    );
+    let again = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.raw);
+}
+
+/// 最初の要求がリフレッシュでも、古いセッションを失効させる（#36）。
+#[tokio::test]
+async fn scope_change_first_refresh_also_revokes_old_session() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "first-refresh@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+    let old_session = ext["session_id"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+    let new_refresh = issued["refresh_token"].as_str().unwrap().to_owned();
+    assert!(session_confirm_state(&app, &new_session).await.1.is_some());
+
+    let refreshed = anon(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({ "refresh_token": new_refresh }),
+    )
+    .await;
+    assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.raw);
+
+    let old_after = app.get("/api/v1/vaults/vault-a", &old_token).await;
+    assert_eq!(
+        old_after.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        old_after.raw
+    );
+    let (old_revoked, _, _) = session_confirm_state(&app, &old_session).await;
+    assert!(old_revoked.is_some());
+    assert_eq!(
+        session_confirm_state(&app, &new_session).await,
+        (None, None, None)
+    );
+    // 取り替えたトークンで、新しい範囲の Vault を読める。
+    let new_token = refreshed.body["access_token"].as_str().unwrap();
+    let read = app.get("/api/v1/vaults/vault-b", new_token).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.raw);
+}
+
+/// 最初の要求の前に確認の期限が切れたら、新しいセッションは使えず、古いセッションは使えたまま（#21）。
+#[tokio::test]
+async fn pending_extension_session_expires_before_first_request_leaving_old_session_alive() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "expired@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_token = issued["access_token"].as_str().unwrap().to_owned();
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+    // 時計を進める代わりに、確認の期限を過去にする。
+    sqlx::query("UPDATE sessions SET pending_confirm_expires_at = 0 WHERE id = ?")
+        .bind(&new_session)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let new_read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(
+        new_read.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        new_read.raw
+    );
+    // 新しいセッションは失効し、古いセッションはそのまま使える。
+    let (new_revoked, _, _) = session_confirm_state(&app, &new_session).await;
+    assert!(new_revoked.is_some());
+    let old_read = app.get("/api/v1/vaults/vault-a", &old_token).await;
+    assert_eq!(old_read.status, StatusCode::OK, "{}", old_read.raw);
+}
+
+/// 最初の要求の前に古いセッションが失効していたら、新しいセッションも使えない（9-4）。
+#[tokio::test]
+async fn scope_change_first_request_fails_if_old_session_was_revoked() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "old-revoked@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+    let old_session = ext["session_id"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_token = issued["access_token"].as_str().unwrap().to_owned();
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+    let revoked = app
+        .call(
+            Method::DELETE,
+            &format!("/api/v1/auth/sessions/{old_session}"),
+            Some(&web),
+            None,
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::NO_CONTENT, "{}", revoked.raw);
+
+    let new_read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(
+        new_read.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        new_read.raw
+    );
+    let (new_revoked, _, _) = session_confirm_state(&app, &new_session).await;
+    assert!(new_revoked.is_some());
+}
+
+#[tokio::test]
+async fn scope_change_first_request_fails_if_old_session_row_was_deleted() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "old-deleted@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap().to_owned();
+    let old_session = ext["session_id"].as_str().unwrap().to_owned();
+
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_token = issued["access_token"].as_str().unwrap().to_owned();
+    let new_session = issued["session_id"].as_str().unwrap().to_owned();
+
+    // 定期処理で旧セッションの行自体が消えても、replaces_session_id が NULL に化けず 401 で断る。
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&old_session)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let new_read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(
+        new_read.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        new_read.raw
+    );
+    let (new_revoked, _, _) = session_confirm_state(&app, &new_session).await;
+    assert!(new_revoked.is_some());
+}
+
 #[tokio::test]
 async fn extension_login_and_scope_change_issue_scoped_sessions() {
     let app = app().await;
