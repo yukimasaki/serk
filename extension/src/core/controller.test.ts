@@ -9,6 +9,7 @@ import { FakeArea, fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { FakeAgent, type FakeAgentState } from "../test/fakeAgent";
 import { fromBase64Url, jsonBytes, toBase64Url } from "@web/lib/encoding";
+import { Keyring } from "@web/wasm";
 import type { AgentV2Meta } from "./agentLink";
 import {
   APPROVAL_EXPIRED,
@@ -1558,6 +1559,40 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(c.holdsVaultKey(loginVault().id)).toBe(true);
   });
 
+  it("形 2 の AAD には、常駐側の応答値ではなく拡張が独立に得た値を渡す（F1）", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    const spy = vi.spyOn(Keyring.prototype, "import_transferred_v2");
+    let args: Parameters<Keyring["import_transferred_v2"]> | undefined;
+    try {
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      expect(spy).toHaveBeenCalledTimes(1);
+      args = spy.mock.calls[0];
+    } finally {
+      spy.mockRestore();
+    }
+    expect(args).toBeDefined();
+    const a = args!;
+    const vault = server.vaults.get(loginVault().id)!;
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    // サーバの行・ラップ・確認値から独立に組み立てた値（常駐側の応答の値ではない）。
+    expect(a[1]).toBe(loginVault().id);
+    expect(a[5]).toBe(new URL(BASE).origin);
+    expect(a[6]).toBe(server.user(EMAIL).accountId);
+    expect(a[7]).toBe(vault.account_key_id);
+    expect(a[8]).toBe(vault.recipient_key_id);
+    expect(a[9]).toBe(BigInt(vault.recipient_key_generation!));
+    expect(a[10]).toBe(vault.wrapped_key.split(":")[3]);
+    // ダイジェストは常駐側の応答の base64url の文字列ではなく、拡張が計算したバイト列。
+    expect(a[11]).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(a[11]).toString("hex")).toBe(createHash("sha256").update(vault.wrapped_key).digest("hex"));
+    expect(a[12]).toBe(BigInt(pin.version));
+    expect(a[13]).toEqual(fromBase64Url(pin.digest));
+  });
+
   it("署名の鍵の一覧の確認値が取れなければ、形 2 の鍵を求めず、確認値の登録し直しを案内する", async () => {
     server.accountApi = true;
     const agent = agentForV2([loginVault().id, secretVault().id]);
@@ -1624,6 +1659,96 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(flipped.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(flipped.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
+  });
+
+  it("つなぐ形でも、同期のたびに署名鍵の一覧の版とダイジェストを照合し、変わったら形 2 の Vault の鍵と平文を捨てる（F2・9-5 #19）", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id, secretVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+    expect(c.view().items.map((i) => i.title)).toContain("Example");
+
+    // 署名の鍵の一覧の版とダイジェストが変わった。
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: pin.version + 1, digest: toBase64Url(randomBytes(32)) });
+    const changed = await call(c, { type: "sync" });
+    expect(changed.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(changed.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
+    expect(changed.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    // 形 2 でない Vault の鍵は残す。
+    expect(changed.view.vaults.find((v) => v.id === secretVault().id)?.state).toBe("ok");
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+
+    // 確認値を戻して開き直したあと、確認値が取れなくなった（同期で行を消した）。
+    server.creatorCheckpoints.set(EMAIL, pin);
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+    server.creatorCheckpoints.delete(EMAIL);
+    const missing = await call(c, { type: "sync" });
+    expect(missing.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(missing.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
+
+  it("非同期の照合の最中にロックされたら、受け取った鍵束を残さない（F3）", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    // 照合の中の SHA-256 を止めて、await のあいだを作る。
+    const real = crypto.subtle.digest.bind(crypto.subtle);
+    let started!: () => void;
+    const reached = new Promise<void>((r) => (started = r));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const spy = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (alg, data) => {
+      started();
+      await gate;
+      return real(alg, data);
+    });
+    try {
+      agent.hold();
+      const pending = call(c, { type: "unlockAgent" });
+      await vi.waitFor(() => expect(agent.received.some((m) => m.type === "unlock")).toBe(true));
+      agent.release();
+      await reached;
+      expect((await call(c, { type: "lock" })).view.status).toBe("locked");
+      release();
+      const res = await pending;
+      expect(res.view.status).toBe("locked");
+      expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+      expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+  });
+
+  it("非同期の照合の最中に常駐エージェントがロックされたら、受け取った鍵束を残さずロックする（F3）", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(loginVault().id);
+    agent.hold();
+    const pending = call(c, { type: "unlockAgent" });
+    await vi.waitFor(() => expect(agent.received.some((m) => m.type === "unlock")).toBe(true));
+    agent.release();
+    // 応答を返した直後、拡張が照合を終える前に常駐エージェントがロックされた。
+    agent.set({ locked: true, unlockGeneration: null });
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.view.status).toBe("locked");
+    expect(res.view.notices).toEqual([LOCKED_AGENT]);
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
   });
 
   /** 承認の API（extension-approvals）のふり。`respond` が返した応答を、その要求だけに使う。 */

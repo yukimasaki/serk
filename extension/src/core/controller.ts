@@ -1010,7 +1010,16 @@ export class Controller {
             states.set(r.vaultId, "needsUnlock");
             continue;
           }
+          // AAD には常駐側の応答値（r.v2）ではなく、拡張が独立に得た値（サーバの行・ラップ・確認値）を渡す。
+          // 応答の値は v2Matches で照合するだけにし、照合に抜けがあっても AAD で開けないようにする。
+          const signingKeyId = signingKeyIdOf(v.wrapped_key);
+          if (signingKeyId === null) {
+            states.set(r.vaultId, "needsUnlock");
+            continue;
+          }
+          let meta: AgentV2Meta | null = null;
           try {
+            const wrappedKeySha256 = await wrappedKeySha256Bytes(v.wrapped_key);
             temp.import_transferred_v2(
               pair,
               r.vaultId,
@@ -1020,21 +1029,34 @@ export class Controller {
               origin,
               accountId,
               v.account_key_id!,
-              r.v2.recipientKeyId,
-              BigInt(r.v2.recipientKeyEpoch),
-              r.v2.signingKeyId,
-              fromBase64Url(r.v2.wrappedKeySha256),
-              BigInt(r.v2.registryVersion),
-              fromBase64Url(r.v2.registryDigest),
+              v.recipient_key_id!,
+              BigInt(v.recipient_key_generation!),
+              signingKeyId,
+              wrappedKeySha256,
+              BigInt(checkpoint.version),
+              fromBase64Url(checkpoint.digest),
               r.wrapped,
             );
             name = decryptLabel(temp, v);
+            if (name !== null) {
+              meta = {
+                origin,
+                accountId,
+                accountKeyId: v.account_key_id!,
+                recipientKeyId: v.recipient_key_id!,
+                recipientKeyEpoch: v.recipient_key_generation!,
+                signingKeyId,
+                wrappedKeySha256: toBase64Url(wrappedKeySha256),
+                registryVersion: checkpoint.version,
+                registryDigest: checkpoint.digest,
+              };
+            }
           } catch {
             name = null;
           }
-          // 開けたら、受け取ったときの値を控える（同期で行が変わっていないか見る）
-          if (name !== null) {
-            v2Vaults.set(r.vaultId, { meta: r.v2, marker: publicVaultWrapMarker(v), generation: r.generation, keyEpoch: r.keyEpoch });
+          // 開けたら、照合した値を控える（同期で行が変わっていないか見る）
+          if (meta !== null) {
+            v2Vaults.set(r.vaultId, { meta, marker: publicVaultWrapMarker(v), generation: r.generation, keyEpoch: r.keyEpoch });
           }
         } else {
           try {
@@ -1062,6 +1084,7 @@ export class Controller {
         throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
       }
 
+      this.check(epoch);
       this.resetUnlocked();
       this.epoch += 1;
       this.keyring = temp;
@@ -1075,6 +1098,16 @@ export class Controller {
         unlockGeneration: result.unlockGeneration,
         policyVersion: result.policyVersion,
       };
+      // 照合のあいだ（await のあいだ）に常駐エージェントの状態が変わったら、受け取った鍵を残さない。
+      const current = link.status;
+      const statusStale = !current || current.locked
+        || current.lockEpoch !== result.lockEpoch
+        || current.unlockGeneration !== result.unlockGeneration;
+      if (statusStale || (current && current.policyVersion !== result.policyVersion)) {
+        const reason = statusStale ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
+        await this.lock(reason);
+        throw new UserError(reason);
+      }
       this.notices = [...noticesFor(states), ...guidance];
       if (stale) this.notices.push(AGENT_KEY_STALE);
       await this.touch();
@@ -2184,6 +2217,22 @@ export class Controller {
         this.addNotice("ログインし直してください。");
       }
     }
+    // つなぐ形の形 2 の Vault は、同期のたびに署名の鍵の一覧の版とダイジェストを照合する。受け取ったときの
+    // 確認値から変わった・取れなくなったら、鍵と平文を捨てて登録し直してもらう（ADR 0014 の 9-2・9-5 #19）。
+    if (account.agent === true && this.agentV2Vaults.size > 0) {
+      let pin: CreatorRegistryPin | null;
+      try {
+        pin = parseCreatorPin(JSON.stringify(await api.creatorCheckpoint()));
+      } catch {
+        pin = null;
+      }
+      this.check(epoch);
+      for (const [id, entry] of [...this.agentV2Vaults]) {
+        if (pin !== null && entry.meta.registryVersion === pin.version && entry.meta.registryDigest === pin.digest) continue;
+        this.dropVault(id, "needsUnlock", this.items);
+        this.addNotice(CREATOR_PIN_REREGISTER);
+      }
+    }
     // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
     void this.retryRevocations();
     let since = this.cursor;
@@ -2800,10 +2849,14 @@ function signingKeyIdOf(wrappedKey: string): string | null {
   return wrappedKey.slice(prefix.length).split(":", 1)[0] ?? null;
 }
 
+/** ラップの全文（署名を含む）の SHA-256（AAD に入れるバイト列）。 */
+async function wrappedKeySha256Bytes(wrappedKey: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", utf8(wrappedKey) as Uint8Array<ArrayBuffer>));
+}
+
 /** ラップの全文（署名を含む）の SHA-256 を、base64url（パディング無し）で返す。 */
 async function wrappedKeySha256(wrappedKey: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", utf8(wrappedKey) as Uint8Array<ArrayBuffer>);
-  return toBase64Url(new Uint8Array(digest));
+  return toBase64Url(await wrappedKeySha256Bytes(wrappedKey));
 }
 
 /**
