@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-08
-- 関連: [ADR 0005](0005-cli-design-and-template-engine.md)、[#1](https://github.com/yukimasaki/serk/issues/1)
+- 関連: [ADR 0005](0005-cli-design-and-template-engine.md)、#1
 
 ## 背景
 

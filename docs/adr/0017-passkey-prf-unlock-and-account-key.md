@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-10
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[#168](https://github.com/yukimasaki/serk/issues/168)、[#163](https://github.com/yukimasaki/serk/issues/163)、[#154](https://github.com/yukimasaki/serk/issues/154)、[#167](https://github.com/yukimasaki/serk/issues/167)
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、#168、#163、#154、#167
 
 ## 背景
 

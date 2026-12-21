@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-10
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[#163](https://github.com/yukimasaki/serk/issues/163)、[#165](https://github.com/yukimasaki/serk/issues/165)
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、#163、#165
 
 ## 背景
 

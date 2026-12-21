@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-08
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0008](0008-item-history-and-soft-delete.md)、[#1](https://github.com/yukimasaki/serk/issues/1)、[#14](https://github.com/yukimasaki/serk/issues/14)
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0008](0008-item-history-and-soft-delete.md)、#1、#14
 
 ## 背景
 

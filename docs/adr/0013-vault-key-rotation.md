@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-09
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0008](0008-item-history-and-soft-delete.md)、[ADR 0009](0009-delta-sync-and-encrypted-local-cache.md)、[#16](https://github.com/yukimasaki/serk/issues/16)
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0008](0008-item-history-and-soft-delete.md)、[ADR 0009](0009-delta-sync-and-encrypted-local-cache.md)、#16
 
 ## 背景
 
