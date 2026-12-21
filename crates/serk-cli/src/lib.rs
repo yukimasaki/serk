@@ -666,6 +666,13 @@ pub fn check_command(
 /// 承認画面に出す文字列の上限（文字数）。ダイアログの 1 行に収まる長さ。
 const APPROVAL_TEXT_CHARS: usize = 200;
 
+/// エージェントのプロトコルが `declared_caller.command` に受け付ける上限（バイト数。
+/// `serk-win-agent` の `MAX_TEXT_LEN` と同じ値）。これを超えると要求ごと断られる。
+const APPROVAL_TEXT_BYTES: usize = 512;
+
+/// 切り詰めたことを示す末尾（15 バイト）。
+const APPROVAL_ELLIPSIS: &str = "…（省略）";
+
 /// Unicode の General_Category=Cf（書式文字）の範囲（Unicode 16 の UnicodeData.txt）。
 /// 双方向の制御（Bidi）やゼロ幅文字など、目に見えないのに並びや見た目を変える文字がここに入る。
 const FORMAT_CHARS: &[(u32, u32)] = &[
@@ -692,24 +699,36 @@ const FORMAT_CHARS: &[(u32, u32)] = &[
     (0xE0020, 0xE007F), // TAG SPACE 〜 CANCEL TAG
 ];
 
-/// 承認画面に出すと見えない・並びを変える文字か（制御文字と書式文字）。
+/// 承認画面に出すと見えない・並びや行を変える文字か（制御文字・書式文字・行区切り）。
 fn is_invisible(c: char) -> bool {
     let n = u32::from(c);
-    c.is_control() || FORMAT_CHARS.iter().any(|&(a, b)| (a..=b).contains(&n))
+    // U+2028（LINE SEPARATOR）と U+2029（PARAGRAPH SEPARATOR）は Cc でも Cf でもないが、
+    // 改行として描く画面では 1 行の表示が崩れる。
+    matches!(c, '\u{2028}' | '\u{2029}')
+        || c.is_control()
+        || FORMAT_CHARS.iter().any(|&(a, b)| (a..=b).contains(&n))
 }
 
-/// 承認画面に出す文字列から、見えない・並びを変える文字を除く。
+/// 承認画面に出す文字列から、見えない・並びや行を変える文字を除く。
 fn sanitize_for_approval(s: &str) -> String {
     s.chars().filter(|&c| !is_invisible(c)).collect()
 }
 
-/// 承認画面の 1 行に収まる長さに切り詰める。切り詰めたときは、末尾の `…（省略）` で明示する。
+/// 承認画面の 1 行に収まる長さに切り詰める。文字数と、プロトコルのバイト数の両方に収める。
+/// 切り詰めたときは、末尾の `…（省略）` で明示する。
 fn truncate_for_approval(s: &str) -> String {
-    if s.chars().count() <= APPROVAL_TEXT_CHARS {
-        return s.to_owned();
+    // 末尾の印を入れる分を先に引く。
+    let max_bytes = APPROVAL_TEXT_BYTES - APPROVAL_ELLIPSIS.len();
+    let mut out = String::new();
+    let mut bytes = 0;
+    for (chars, c) in s.chars().enumerate() {
+        if chars == APPROVAL_TEXT_CHARS || bytes + c.len_utf8() > max_bytes {
+            out.push_str(APPROVAL_ELLIPSIS);
+            break;
+        }
+        bytes += c.len_utf8();
+        out.push(c);
     }
-    let mut out: String = s.chars().take(APPROVAL_TEXT_CHARS).collect();
-    out.push_str("…（省略）");
     out
 }
 
@@ -1219,15 +1238,25 @@ mod tests {
         );
         // ARABIC LETTER MARK と、分離（LRI・PDI）も除く。
         assert_eq!(sanitize_for_approval("\u{061C}x\u{2066}y\u{2069}"), "xy");
-        // 200 文字はそのまま、201 文字からは切り詰めて明示する。
-        let long = "あ".repeat(APPROVAL_TEXT_CHARS);
-        assert_eq!(truncate_for_approval(&long), long);
-        let shown = truncate_for_approval(&format!("{long}い"));
-        assert!(shown.ends_with("…（省略）"));
+        // 行区切りも除く（改行として描く画面では 1 行の表示が崩れる）。
+        assert_eq!(sanitize_for_approval("a\u{2028}b\u{2029}c"), "abc");
+        // 200 文字で、バイト数も足りれば、そのまま。
+        let ascii = "a".repeat(APPROVAL_TEXT_CHARS);
+        assert_eq!(truncate_for_approval(&ascii), ascii);
+        // 201 文字からは切り詰めて明示する。
+        let shown = truncate_for_approval(&format!("{ascii}b"));
+        assert!(shown.ends_with(APPROVAL_ELLIPSIS));
         assert_eq!(
             shown.chars().count(),
-            APPROVAL_TEXT_CHARS + "…（省略）".chars().count()
+            APPROVAL_TEXT_CHARS + APPROVAL_ELLIPSIS.chars().count()
         );
+        // 200 文字でも、プロトコルのバイト数の上限を超えるなら、バイト数に収まるまで切る
+        // （日本語は 1 文字 3 バイト）。
+        let jp = "あ".repeat(APPROVAL_TEXT_CHARS);
+        let shown = truncate_for_approval(&jp);
+        assert!(shown.ends_with(APPROVAL_ELLIPSIS));
+        assert!(shown.len() <= APPROVAL_TEXT_BYTES, "{}", shown.len());
+        assert!(shown.chars().count() < APPROVAL_TEXT_CHARS);
         // --intent の理由は、無害化する（長さの上限はエージェントのプロトコルに任せる）。
         let cli =
             Cli::try_parse_from(["serk", "sync", "--intent", "\u{202E}deploy\u{200B}"]).unwrap();

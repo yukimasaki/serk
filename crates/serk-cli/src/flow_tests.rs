@@ -2959,7 +2959,7 @@ fn import_env_refuses_reference_lines() {
         assert!(shown.contains("2 行目"), "{shown}");
         assert!(shown.contains("参照文字列"), "{shown}");
         assert!(
-            shown.contains("rewrite-refs") && shown.contains("--skip-line"),
+            shown.contains("serk run --env-file") && shown.contains("--skip-line 2"),
             "{shown}"
         );
         // 参照の値は、エラーに出さない。

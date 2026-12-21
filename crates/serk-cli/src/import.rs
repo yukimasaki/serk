@@ -8,7 +8,7 @@
 //!
 //! | Bitwarden | serk |
 //! |---|---|
-//! | ログイン（type 1） | 種類 `login`。`username`（text）・`password`（hidden）・`url`・`url-2`…（url）・`otp`（totp） |
+//! | ログイン（type 1） | 種類 `login`。`username`（text）・`password`（hidden）・`url`・`url-2`…（照合方式がドメインなら url、それ以外は text）・`otp`（totp） |
 //! | セキュアメモ（type 2） | 種類 `secret_bundle`。本文はメモ |
 //! | カード（type 3） | 種類 `card`。`cardholder`・`brand`・`exp_month`・`exp_year`（text）・`number`・`security_code`（hidden） |
 //! | ID（type 4） | 取り込まない（serk に種類が無い） |
@@ -17,10 +17,12 @@
 //! | メモ | メモ |
 //! | フォルダ | タグ（フォルダの名前） |
 //!
-//! URL の照合方式がドメイン（既定）以外（ホスト・前方一致・完全一致・正規表現・一致させない）の URL は、
-//! 型 url ではなく text にする。serk の拡張はドメインで照合するので、url にすると Bitwarden では
-//! 出さなかったページにも候補を出すため。照合方式を指定していない URL（Bitwarden の既定に従う）は、
-//! 既定ではドメインとして扱い、`--default-match other` のときは text にする。
+//! URL のフィールドは、ドメイン（ベースドメイン）で照合するものだけを型 url にし、それ以外（ホスト・
+//! 前方一致・完全一致・正規表現・一致させない）は text にする。serk の拡張はドメインで照合するので、
+//! url にすると Bitwarden では出さなかったページにも候補を出すため。照合方式を指定していない URL
+//! （Bitwarden の既定に従う）は、既定（`--default-match` を指定しない）では text にして候補に使わず、
+//! `--default-match domain` を明示したときだけ url にする（Bitwarden の既定の照合方式がドメインのままの
+//! とき）。
 //!
 //! マスターパスワードの再確認（`reprompt`）は引き継がず、そのアイテムを「注意」に出す。
 //!
