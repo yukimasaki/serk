@@ -491,7 +491,13 @@ struct ExpiredItem {
     user_id: i64,
 }
 
+/// 1 回の書き込みのトランザクションで完全削除する、期限切れのゴミ箱のアイテムの数。
+const TRASH_PURGE_BATCH_SIZE: i64 = 500;
+
 /// ゴミ箱に入れてから `retention` を過ぎたアイテムを完全削除する（ADR 0008）。
+///
+/// 1 回の書き込みのトランザクションが長くならないよう、[`TRASH_PURGE_BATCH_SIZE`] 件ずつの
+/// バッチに分けて消す（[`purge_expired_trash_with_batch`]）。
 ///
 /// 明示的な完全削除と同じく、差分同期用の削除記録を残す。消した件数を返す。
 ///
@@ -501,37 +507,69 @@ pub async fn purge_expired_trash(
     retention: std::time::Duration,
     tombstone_cap: u64,
 ) -> ApiResult<u64> {
+    purge_expired_trash_with_batch(pool, retention, tombstone_cap, TRASH_PURGE_BATCH_SIZE).await
+}
+
+/// [`purge_expired_trash`] の本体。バッチの大きさを変えてテストできるように分けてある。
+///
+/// 1 バッチは 1 つの書き込みのトランザクション（[`db::begin_write`]）で、期限切れの取得・
+/// 完全削除・アカウントごとの削除記録の上限の整理までを行ってからコミットする。
+/// 保持期間が 0 のときは何も消さない（0 は「すぐ消す」ではなく、自動では消さないの意味。
+/// 設定の取り違えで、ゴミ箱の全件を消さないため）。
+pub async fn purge_expired_trash_with_batch(
+    pool: &sqlx::SqlitePool,
+    retention: std::time::Duration,
+    tombstone_cap: u64,
+    batch_size: i64,
+) -> ApiResult<u64> {
+    if retention.is_zero() {
+        return Ok(0);
+    }
+    let batch_size = batch_size.max(1);
     let cutoff = now_ms().saturating_sub(i64::try_from(retention.as_millis()).unwrap_or(i64::MAX));
-    let mut tx = db::begin_write(pool).await?;
-    let expired: Vec<ExpiredItem> = sqlx::query_as(
-        "SELECT i.pk, i.id, i.vault_pk, v.id AS vault_id, v.user_id
-         FROM items i JOIN vaults v ON v.pk = i.vault_pk
-         WHERE i.deleted_at IS NOT NULL AND i.deleted_at <= ?
-         ORDER BY i.deleted_at",
-    )
-    .bind(cutoff)
-    .fetch_all(&mut *tx)
-    .await?;
-    for item in &expired {
-        let seq = touch(&mut tx, item.user_id, item.vault_pk).await?;
-        purge_item(
-            &mut tx,
-            item.user_id,
-            &item.vault_id,
-            &item.id,
-            item.pk,
-            seq,
+    let mut purged = 0u64;
+    loop {
+        let mut tx = db::begin_write(pool).await?;
+        let expired: Vec<ExpiredItem> = sqlx::query_as(
+            "SELECT i.pk, i.id, i.vault_pk, v.id AS vault_id, v.user_id
+             FROM items i JOIN vaults v ON v.pk = i.vault_pk
+             WHERE i.deleted_at IS NOT NULL AND i.deleted_at <= ?
+             ORDER BY i.deleted_at LIMIT ?",
         )
+        .bind(cutoff)
+        .bind(batch_size)
+        .fetch_all(&mut *tx)
         .await?;
+        if expired.is_empty() {
+            tx.rollback().await?;
+            break;
+        }
+        for item in &expired {
+            let seq = touch(&mut tx, item.user_id, item.vault_pk).await?;
+            purge_item(
+                &mut tx,
+                item.user_id,
+                &item.vault_id,
+                &item.id,
+                item.pk,
+                seq,
+            )
+            .await?;
+        }
+        let mut users: Vec<i64> = expired.iter().map(|i| i.user_id).collect();
+        users.sort_unstable();
+        users.dedup();
+        for user_id in users {
+            quota::cap_tombstones(&mut tx, user_id, tombstone_cap).await?;
+        }
+        tx.commit().await?;
+        purged += expired.len() as u64;
+        // バッチの件数より少なければ、期限切れはもう残っていない。
+        if i64::try_from(expired.len()).unwrap_or(i64::MAX) < batch_size {
+            break;
+        }
     }
-    let mut users: Vec<i64> = expired.iter().map(|i| i.user_id).collect();
-    users.sort_unstable();
-    users.dedup();
-    for user_id in users {
-        quota::cap_tombstones(&mut tx, user_id, tombstone_cap).await?;
-    }
-    tx.commit().await?;
-    Ok(expired.len() as u64)
+    Ok(purged)
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
