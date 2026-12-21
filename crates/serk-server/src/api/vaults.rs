@@ -484,10 +484,9 @@ pub async fn update(
 
     let mut tx = user.begin_write(&state).await?;
     if req.wrapped_key.is_some() {
-        // CLI 承認セッションで既存のラップを変えると Vault 全体が開けなくなり得る。
-        if user.cli_approval {
-            crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
-        }
+        // `wrapped_key` を置き換えると Vault 全体が開けなくなり得るため、パスキー登録済み
+        // アカウントではセッション種別を問わず step-up を求める（#317、ADR 0015 の 4）。
+        crate::api::account::ensure_step_up_if_passkeys(&state, &mut tx, &user).await?;
         check_wrapping_key(
             &mut tx,
             user.user_id,

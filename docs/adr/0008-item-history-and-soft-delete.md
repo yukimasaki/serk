@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-08
-- 関連: [ADR 0001](0001-project-scope-and-naming.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[#1](https://github.com/yukimasaki/serk/issues/1)、[#14](https://github.com/yukimasaki/serk/issues/14)
+- 関連: [ADR 0001](0001-project-scope-and-naming.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、#1、#14
 
 ## 背景
 

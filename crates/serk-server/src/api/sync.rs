@@ -40,7 +40,8 @@
 //!   [`MAX_CONTINUATIONS_PER_SESSION`] 件だけ残す（最初のページの取り直しが続いても増えない）
 //! - `0 < since < tombstone_floor` は、送られたトークンが、そのセッションに記録した
 //!   トークンで、位置が `since` と一致し、[`CONTINUATION_TTL_MS`] 以内に作ったもので、取り直しを
-//!   始めた時刻が `tombstone_floor_at` より後のときだけ受け付ける。使ったトークンは消す。
+//!   始めた時刻が `tombstone_floor_at` より後のときだけ受け付ける。使ったトークンは消し、
+//!   同じトークンで並んだ要求のうち、消せた 1 つだけが通る（ほかは 410）。
 //!   トークンが無いか合わなければ 410。トークンを送らない古いクライアントも 410 になる
 //!   （位置の値をトークンとして扱うと、古いカーソルが通る限界が残るため。ADR 0009）
 //! - `since=0` と `since >= tombstone_floor` では、トークンを見ない
@@ -459,12 +460,21 @@ pub async fn sync(
     let mut continuation = None;
     if used_token.is_some() || next_started.is_some() {
         let mut tx = user.begin_write(&state).await?;
-        if let Some(hash) = used_token {
-            // 使った継続トークンを消す。
-            sqlx::query("DELETE FROM sync_continuations WHERE token_hash = ?")
-                .bind(hash)
-                .execute(&mut *tx)
-                .await?;
+        if let Some(hash) = &used_token {
+            // 使った継続トークンを消す。同じトークンで 2 つの要求が並んでも、書き込みは直列な
+            // ので消せるのは 1 つだけ。消せなければ、もう一方の要求が先に使っている。
+            let consumed = sqlx::query(
+                "DELETE FROM sync_continuations WHERE token_hash = ? AND session_id = ?",
+            )
+            .bind(hash)
+            .bind(&user.session_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if consumed != 1 {
+                // コミットしない。新しい継続トークンも発行しない。
+                return Err(ApiError::Gone("cursor_expired"));
+            }
         }
         if let Some(started) = next_started {
             let token = new_token("")?;
@@ -541,10 +551,16 @@ pub async fn purge_sync_bookkeeping(pool: &sqlx::SqlitePool) -> Result<(), sqlx:
 ///
 /// ユーザーごとに、消した記録の番号の最大値を `users.tombstone_floor`、削除時刻の最大値を
 /// `users.tombstone_floor_at` に残す（差分同期は、それより前のカーソルに 410 を返す）。記録の更新と削除は 1 つのトランザクションで行う。
+///
+/// 保持期間が 0 のときは何も消さない（0 は「すぐ消す」ではなく、自動では消さないの意味。
+/// 設定の取り違えで、クライアントがまだ受け取っていない記録を全部消さないため）。
 pub async fn purge_expired_tombstones(
     pool: &sqlx::SqlitePool,
     retention: std::time::Duration,
 ) -> Result<u64, sqlx::Error> {
+    if retention.is_zero() {
+        return Ok(0);
+    }
     let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
     let cutoff = db::now_ms().saturating_sub(retention_ms);
     let mut tx = db::begin_write(pool).await?;

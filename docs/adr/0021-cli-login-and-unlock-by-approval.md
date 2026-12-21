@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-11
-- 関連: [#235](https://github.com/yukimasaki/serk/issues/235)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0020](0020-vault-creation-with-windows-agent.md)
+- 関連: #235、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0020](0020-vault-creation-with-windows-agent.md)
 
 ## 背景
 

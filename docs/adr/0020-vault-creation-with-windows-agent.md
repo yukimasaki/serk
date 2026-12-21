@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-11（#234 で決定）、2026-12-18 追記（#271。拡張への検証結果の引き渡し）
-- 関連: [#234](https://github.com/yukimasaki/serk/issues/234)、[#271](https://github.com/yukimasaki/serk/issues/271)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0018](0018-recovery-key.md)、[ADR 0019](0019-account-key-rotation.md)
+- 関連: #234、#271、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0017](0017-passkey-prf-unlock-and-account-key.md)、[ADR 0018](0018-recovery-key.md)、[ADR 0019](0019-account-key-rotation.md)
 
 ## 背景
 
