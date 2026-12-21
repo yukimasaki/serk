@@ -41,6 +41,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq as _;
 use webauthn_rs::prelude::{
     DiscoverableAuthentication, Passkey, PublicKeyCredential, RequestChallengeResponse,
 };
@@ -769,11 +770,15 @@ pub async fn lookup(
             .bind(user.user_id)
             .fetch_optional(&mut *tx)
             .await?;
+        // 付加情報を作るだけの比較なので、正規化の失敗は「一致しない」に倒す（照会を 400 にしない）。
+        // ハッシュは総当たりできるので、比べるときは差異の位置で時間が変わらない方法にする。
         let same_account = match &email {
-            Some(email) => {
-                found.expected_email_hash.as_deref()
-                    == Some(token_hash(&normalize_email(email)?).as_slice())
-            }
+            Some(email) => normalize_email(email).ok().is_some_and(|email| {
+                found
+                    .expected_email_hash
+                    .as_deref()
+                    .is_some_and(|expected| bool::from(token_hash(&email).ct_eq(expected)))
+            }),
             None => false,
         };
         if same_account {
@@ -787,7 +792,8 @@ pub async fn lookup(
             let (kept, gone): (Vec<String>, Vec<String>) =
                 vault_ids.into_iter().partition(|id| present.contains(id));
             vault_ids = kept;
-            missing_vault_ids = Some(gone);
+            // 空のときは匿名の応答と同じくキーを出さない（`skip_serializing_if` は中身を見ない）。
+            missing_vault_ids = (!gone.is_empty()).then_some(gone);
         }
     }
     reservation.release(&mut tx).await?;
