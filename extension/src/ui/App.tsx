@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import type { AgentPasskeyPending, ItemView, LoginRequest, MatchView, Request, Response, View } from "../core/messages";
+import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
+import { RestoreEntry, RestoreForm, RestoredNotices } from "./ServerRestore";
 import type { Bridge } from "./bridge";
-
-const input = "w-full rounded border border-gray-300 px-2 py-1 text-sm";
-const button = "rounded bg-gray-900 px-3 py-1 text-sm text-white disabled:opacity-50";
-const subtle = "rounded border border-gray-300 px-3 py-1 text-sm disabled:opacity-50";
+import { Field, button, input, subtle } from "./parts";
 
 /** 承認を待つあいだに状態を読み直す間隔。 */
 const AGENT_POLL_MS = 500;
@@ -20,6 +18,11 @@ export function App({ bridge }: { bridge: Bridge }) {
   const [busy, setBusy] = useState(false);
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // サーバの復元の確認の画面（ADR 0019 の 7-1）を開いているか。確認するものが無くなったら閉じる。
+  const [restoring, setRestoring] = useState(false);
+  if (restoring && view && !view.restore) setRestoring(false);
+  // 保存していない Secret Key を、確認の画面で入れ直さなくてよいように、このポップアップのあいだだけ持つ。
+  const [typedKey, setTypedKey] = useState("");
 
   // 承認を待つあいだの読み直しを続けてよいか。応答が返ったら、表示を変える前に同じ処理の中で偽にし、
   // あとから届いた読み直しの古い応答（ロック中・指紋あり）で上書きしない（#135）
@@ -167,17 +170,40 @@ export function App({ bridge }: { bridge: Bridge }) {
   if (!view) return <Shell>{error ? <p role="alert">{error}</p> : <p>読み込み中…</p>}</Shell>;
 
   const login = async (req: LoginRequest) => {
+    setTypedKey(req.secretKey ?? "");
     if (await send(req)) setReselect(false);
   };
+  const unlock = (password: string, secretKey: string | null) => {
+    setTypedKey(secretKey ?? "");
+    void send({ type: "unlock", password, secretKey });
+  };
+  const restore = view.accountChanged ? undefined : view.restore;
 
   // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
   const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
   const startScopeChange = () => void send({ type: "scopeChangeStart" });
   // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
-  const agentSwitch = reselect ? undefined : view.agentSwitch;
+  const agentSwitch = reselect || (restoring && restore) ? undefined : view.agentSwitch;
 
   let body: ReactNode;
-  if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
+  if (restoring && restore) {
+    body = (
+      <RestoreForm
+        restore={restore}
+        initialSecretKey={typedKey}
+        busy={busy}
+        onSubmit={(req) =>
+          void send(req).then((ok) => {
+            if (!ok) return;
+            setRestoring(false);
+            setReselect(false);
+            setTypedKey("");
+          })
+        }
+        onCancel={() => setRestoring(false)}
+      />
+    );
+  } else if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
       <LoginForm
         view={view}
@@ -225,7 +251,7 @@ export function App({ bridge }: { bridge: Bridge }) {
         ) : view.agent !== null ? (
           <AgentUnlock view={view} busy={busy} onUnlock={() => void askAgent("unlockAgent")} />
         ) : (
-          <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+          <UnlockForm view={view} busy={busy} onSubmit={unlock} />
         )}
         <div className="mt-3 flex gap-2">
           {scopeChange?.state === "declined" && (
@@ -254,6 +280,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           send={send}
           sendFull={sendFull}
           onReselect={() => setReselect(true)}
+          onUnlock={unlock}
           onUnlockAgent={() => void askAgent("unlockAgent")}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
         />
@@ -277,7 +304,9 @@ export function App({ bridge }: { bridge: Bridge }) {
           </button>
         </div>
       )}
-      {view.notices.map((n) => (
+      <RestoredNotices view={view} busy={busy} onDismiss={() => void send({ type: "dismissRestoreNotice" })} />
+      {/* 古いデータの通知は、復元の確認の入口と同じことを言うので、重ねて出さない。 */}
+      {view.notices.filter((n) => !(restore && n === ROLLBACK)).map((n) => (
         <p key={n} className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
           {n}
         </p>
@@ -318,6 +347,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           />
         </div>
       )}
+      {restore && !restoring && <RestoreEntry busy={busy} reason={error === null} onOpen={() => { setError(null); setRestoring(true); }} />}
       {body}
       {agentSwitch === "trying" && view.agentFingerprint && (
         <div className="mt-3">
@@ -372,15 +402,6 @@ function Shell({ children }: { children: ReactNode }) {
       <h1 className="mb-3 text-base font-semibold">serk</h1>
       {children}
     </main>
-  );
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="mb-2 block text-sm">
-      <span className="mb-1 block">{label}</span>
-      {children}
-    </label>
   );
 }
 
@@ -1014,6 +1035,7 @@ function Unlocked(props: {
   busy: boolean;
   send: (req: Request) => Promise<boolean>;
   sendFull: (req: Request) => Promise<Response | null>;
+  onUnlock: (password: string, secretKey: string | null) => void;
   onUnlockAgent: () => void;
   onReselect: () => void;
   onOptions: (req: Extract<Request, { type: "setItemOptions" }>) => void;
@@ -1037,7 +1059,7 @@ function Unlocked(props: {
           {view.agent !== null ? (
             <AgentUnlock view={view} busy={busy} onUnlock={props.onUnlockAgent} />
           ) : (
-            <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
+            <UnlockForm view={view} busy={busy} onSubmit={props.onUnlock} />
           )}
         </div>
       )}
