@@ -420,16 +420,21 @@ describe("App", () => {
 
     it("ロック中も解錠中も今の形の画面に並べて出し、選ぶまで始めない。待っているあいだも今の形で使える", async () => {
       for (const status of ["locked", "unlocked"] as const) {
-        const b = bridge((req) => ({
-          ok: true,
-          view: view({
-            ...base,
-            status,
-            ...(req.type === "agentSwitchStart"
-              ? { agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } }
-              : { agentSwitch: "available" }),
-          }),
-        }));
+        let started = false;
+        const b = bridge((req) => {
+          if (req.type === "agentSwitchStart") started = true;
+          if (req.type === "scopeChangeCancel") started = false;
+          return {
+            ok: true,
+            view: view({
+              ...base,
+              status,
+              ...(started
+                ? { agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } }
+                : { agentSwitch: "available" }),
+            }),
+          };
+        });
         const { unmount } = render(<App bridge={b} />);
         const current = status === "locked" ? "ロックを解除" : "ロック";
         const start = await screen.findByRole("button", { name: SWITCH });
