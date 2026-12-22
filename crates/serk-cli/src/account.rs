@@ -359,19 +359,9 @@ fn update_creator_registry(
             public_key: enrolled.public_key,
             revoked: false,
         };
-        match registry
-            .signers
-            .iter()
-            .find(|entry| entry.signer_id == signer.signer_id)
-        {
-            Some(existing) => {
-                anyhow::ensure!(existing == &signer, "署名鍵を登録できません");
-            }
-            None => registry.signers.push(signer),
-        }
         registry
-            .signers
-            .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+            .register(signer)
+            .context("署名鍵を登録できません")?;
     }
 
     registry.version = registry

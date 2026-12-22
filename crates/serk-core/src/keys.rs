@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result};
@@ -123,6 +124,11 @@ impl AccountKey {
         Self::random()
     }
 
+    /// 同じ鍵かを、定数時間で比べる。
+    pub fn ct_matches(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+
     /// Account Key を AEAD の鍵として使う（Vault Key のラップ用）。
     pub fn as_symmetric_key(&self) -> SymmetricKey {
         SymmetricKey(self.0)
@@ -211,6 +217,17 @@ mod tests {
             SymmetricKey::generate().unwrap(),
             SymmetricKey::generate().unwrap()
         );
+    }
+
+    #[test]
+    fn account_key_ct_matches_compares_every_byte() {
+        let key = AccountKey::from_bytes([7; KEY_LEN]);
+        assert!(key.ct_matches(&AccountKey::from_bytes([7; KEY_LEN])));
+        for i in 0..KEY_LEN {
+            let mut other = [7; KEY_LEN];
+            other[i] ^= 1;
+            assert!(!key.ct_matches(&AccountKey::from_bytes(other)));
+        }
     }
 
     #[test]
