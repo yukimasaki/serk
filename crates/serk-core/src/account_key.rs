@@ -7,17 +7,19 @@
 //! ```
 //!
 //! - Account Key はアカウントごとに 1 つの 32 バイトの乱数で、クライアントが作る
-//! - ラップの AAD は `vault_id` を空にし、`item_id` に何で包んだかを示す ID を入れる。
-//!   Master Key のラップは Account Key の ID、PRF のラップはクレデンシャル ID（base64url、パディングなし）、
-//!   復旧キーのラップは復旧キーの ID。別の ID のラップへの差し替えは復号に失敗する
+//! - ラップの AAD は `item_id` に何で包んだかを示す ID を入れる。Master Key のラップは Account Key の ID、
+//!   PRF のラップはクレデンシャル ID（base64url、パディングなし）、復旧キーのラップは復旧キーの ID。
+//!   別の ID のラップへの差し替えは復号に失敗する
+//! - PRF と復旧キーのラップには 2 つの形式がある（[`AccountKeyWrapFormat`]）。新しく作るのは v2 だけで、
+//!   AAD の `vault_id` に Account Key の ID を入れる。v1 は `vault_id` が空で、読むだけ
 //! - PRF Wrap Key と復旧キーの鍵は、HKDF の salt に Secret Key を入れる（ADR 0017 の 3、ADR 0018 の 2）
 //! - 復旧キーの表記は Secret Key と同じ base32 の前に `RK-` を付ける。読むときは `RK` を必須にする
 //!
 //! エラーには入力を含めない（入力は秘密の値そのもの）。
 //!
 //! Account Key を開く関数に渡す ID（`account_key_id`）は、サーバが返した `users.account_key_id` の値を
-//! そのまま渡す。PRF と復旧キーのラップの AAD には Account Key の ID が入らないので、ID とラップの組は
-//! ここでは確かめられない（取り違えると、あとで Master Key のラップを作り直すときに別の ID が入る）。
+//! そのまま渡す。Master Key のラップと v2 のラップは、ID が違えば開けない。v1 のラップは ID を確かめられ
+//! ないので、開いた鍵を ID の確かめられた鍵として扱わない（v2 のラップを作らない）。
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -45,6 +47,25 @@ pub const RECOVERY_AUTH_KEY_LABEL: &[u8] = b"serk/v1/recovery-auth-key";
 pub const KEY_ID_BYTES: usize = 16;
 /// クレデンシャル ID の長さの上限（WebAuthn の credential ID は 1023 バイトまで）。
 pub const MAX_CREDENTIAL_ID_LEN: usize = 1023;
+
+/// PRF と復旧キーのラップの形式。エンベロープの文字列には出ないので、開けた AAD で見分ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountKeyWrapFormat {
+    /// AAD に Account Key の ID が入っていない。ID とラップの組を確かめられない。
+    V1,
+    /// AAD に Account Key の ID が入っている。
+    V2,
+}
+
+impl AccountKeyWrapFormat {
+    /// 形式の番号（API の `wrap_format`）。
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+        }
+    }
+}
 
 /// 新しい Account Key を作る。
 pub fn generate_account_key() -> Result<AccountKey> {
@@ -86,27 +107,25 @@ fn check_credential_id(credential_id: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn account_key_aad(kind: RecordKind, id: &str) -> Aad {
-    Aad::new("", id, kind)
-}
-
-fn wrap(
-    key: &SymmetricKey,
-    kind: RecordKind,
-    id: &str,
-    account_key: &AccountKey,
-) -> Result<Envelope> {
-    encrypt(key, account_key.as_bytes(), &account_key_aad(kind, id))
-}
-
-fn unwrap(
-    key: &SymmetricKey,
-    kind: RecordKind,
-    id: &str,
-    wrapped: &Envelope,
-) -> Result<AccountKey> {
-    let plaintext = decrypt(key, wrapped, &account_key_aad(kind, id))?;
+fn unwrap(key: &SymmetricKey, aad: &Aad, wrapped: &Envelope) -> Result<AccountKey> {
+    let plaintext = decrypt(key, wrapped, aad)?;
     AccountKey::from_slice(plaintext.as_bytes())
+}
+
+/// v2 の AAD で開き、開けなければ v1 の AAD で開く。どちらで開けたかを返す（サーバの申告は使わない）。
+fn unwrap_v2_or_v1(
+    key: &SymmetricKey,
+    v2: &Aad,
+    v1: &Aad,
+    wrapped: &Envelope,
+) -> Result<(AccountKey, AccountKeyWrapFormat)> {
+    match unwrap(key, v2, wrapped) {
+        Ok(account_key) => Ok((account_key, AccountKeyWrapFormat::V2)),
+        Err(Error::Decryption) => {
+            unwrap(key, v1, wrapped).map(|account_key| (account_key, AccountKeyWrapFormat::V1))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Account Key を Master Key で包む（`users.wrapped_account_key`）。`account_key_id` は Account Key の ID。
@@ -116,11 +135,10 @@ pub fn wrap_account_key_with_master(
     account_key: &AccountKey,
 ) -> Result<Envelope> {
     check_id("account_key_id", account_key_id)?;
-    wrap(
+    encrypt(
         &master_key.as_symmetric_key(),
-        RecordKind::AccountKeyWrap,
-        account_key_id,
-        account_key,
+        account_key.as_bytes(),
+        &Aad::new("", account_key_id, RecordKind::AccountKeyWrap),
     )
 }
 
@@ -133,8 +151,7 @@ pub fn unwrap_account_key_with_master(
     check_id("account_key_id", account_key_id)?;
     unwrap(
         &master_key.as_symmetric_key(),
-        RecordKind::AccountKeyWrap,
-        account_key_id,
+        &Aad::new("", account_key_id, RecordKind::AccountKeyWrap),
         wrapped,
     )
 }
@@ -166,30 +183,37 @@ fn credential_item_id(credential_id: &[u8]) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(credential_id))
 }
 
-/// Account Key を PRF Wrap Key で包む（`webauthn_credentials.prf_wrapped_account_key`）。
+/// Account Key を PRF Wrap Key で包む（`webauthn_credentials.prf_wrapped_account_key`。形式は v2）。
+///
+/// `account_key` は、ID が `account_key_id` だと確かめた鍵に限る（v1 のラップから開いた鍵を渡さない）。
 pub fn wrap_account_key_with_prf(
     prf_wrap_key: &SymmetricKey,
     credential_id: &[u8],
+    account_key_id: &str,
     account_key: &AccountKey,
 ) -> Result<Envelope> {
-    wrap(
+    check_id("account_key_id", account_key_id)?;
+    let item_id = credential_item_id(credential_id)?;
+    encrypt(
         prf_wrap_key,
-        RecordKind::AccountKeyPrfWrap,
-        &credential_item_id(credential_id)?,
-        account_key,
+        account_key.as_bytes(),
+        &Aad::new(account_key_id, item_id, RecordKind::AccountKeyPrfWrapV2),
     )
 }
 
-/// PRF Wrap Key で包んだ Account Key を取り出す。
+/// PRF Wrap Key で包んだ Account Key と、開けた形式を返す。v2 は、`account_key_id` が違えば開けない。
 pub fn unwrap_account_key_with_prf(
     prf_wrap_key: &SymmetricKey,
     credential_id: &[u8],
+    account_key_id: &str,
     wrapped: &Envelope,
-) -> Result<AccountKey> {
-    unwrap(
+) -> Result<(AccountKey, AccountKeyWrapFormat)> {
+    check_id("account_key_id", account_key_id)?;
+    let item_id = credential_item_id(credential_id)?;
+    unwrap_v2_or_v1(
         prf_wrap_key,
-        RecordKind::AccountKeyPrfWrap,
-        &credential_item_id(credential_id)?,
+        &Aad::new(account_key_id, &*item_id, RecordKind::AccountKeyPrfWrapV2),
+        &Aad::new("", &*item_id, RecordKind::AccountKeyPrfWrap),
         wrapped,
     )
 }
@@ -225,32 +249,45 @@ pub fn derive_recovery_keys(
     })
 }
 
-/// Account Key を Recovery Wrap Key で包む（`users.recovery_wrapped_account_key`）。
+/// Account Key を Recovery Wrap Key で包む（`users.recovery_wrapped_account_key`。形式は v2）。
+///
+/// `account_key` は、ID が `account_key_id` だと確かめた鍵に限る（v1 のラップから開いた鍵を渡さない）。
 pub fn wrap_account_key_with_recovery(
     recovery_wrap_key: &SymmetricKey,
     recovery_key_id: &str,
+    account_key_id: &str,
     account_key: &AccountKey,
 ) -> Result<Envelope> {
     check_id("recovery_key_id", recovery_key_id)?;
-    wrap(
+    check_id("account_key_id", account_key_id)?;
+    encrypt(
         recovery_wrap_key,
-        RecordKind::AccountKeyRecoveryWrap,
-        recovery_key_id,
-        account_key,
+        account_key.as_bytes(),
+        &Aad::new(
+            account_key_id,
+            recovery_key_id,
+            RecordKind::AccountKeyRecoveryWrapV2,
+        ),
     )
 }
 
-/// Recovery Wrap Key で包んだ Account Key を取り出す。
+/// Recovery Wrap Key で包んだ Account Key と、開けた形式を返す。v2 は、`account_key_id` が違えば開けない。
 pub fn unwrap_account_key_with_recovery(
     recovery_wrap_key: &SymmetricKey,
     recovery_key_id: &str,
+    account_key_id: &str,
     wrapped: &Envelope,
-) -> Result<AccountKey> {
+) -> Result<(AccountKey, AccountKeyWrapFormat)> {
     check_id("recovery_key_id", recovery_key_id)?;
-    unwrap(
+    check_id("account_key_id", account_key_id)?;
+    unwrap_v2_or_v1(
         recovery_wrap_key,
-        RecordKind::AccountKeyRecoveryWrap,
-        recovery_key_id,
+        &Aad::new(
+            account_key_id,
+            recovery_key_id,
+            RecordKind::AccountKeyRecoveryWrapV2,
+        ),
+        &Aad::new("", recovery_key_id, RecordKind::AccountKeyRecoveryWrap),
         wrapped,
     )
 }
@@ -288,23 +325,62 @@ mod tests {
         let master = MasterKey::from_bytes([2; KEY_LEN]);
         // 同じ鍵と同じ ID の文字列でも、種類が違えば開けない
         let id = URL_SAFE_NO_PAD.encode(b"cred");
-        let prf = wrap_account_key_with_prf(&key, b"cred", &ak).unwrap();
+        let prf = wrap_account_key_with_prf(&key, b"cred", "ak", &ak).unwrap();
         assert_eq!(
             unwrap_account_key_with_master(&master, &id, &prf),
             Err(Error::Decryption)
         );
         assert_eq!(
-            unwrap_account_key_with_recovery(&key, &id, &prf),
+            unwrap_account_key_with_recovery(&key, &id, "ak", &prf),
             Err(Error::Decryption)
         );
         assert_eq!(
-            unwrap_account_key_with_prf(&key, b"cred", &prf).unwrap(),
-            ak
+            unwrap_account_key_with_prf(&key, b"cred", "ak", &prf).unwrap(),
+            (ak, AccountKeyWrapFormat::V2)
         );
         assert_eq!(
-            unwrap_account_key_with_prf(&key, b"cred2", &prf),
+            unwrap_account_key_with_prf(&key, b"cred2", "ak", &prf),
             Err(Error::Decryption)
         );
+    }
+
+    /// v2 は「今の ID ＋ 古いラップ」を開かない。v1 は ID を確かめられないまま開き、v1 だと分かる。
+    #[test]
+    fn v2_binds_the_account_key_id_and_v1_is_reported() {
+        let key = SymmetricKey::from_bytes([2; KEY_LEN]);
+        let old = AccountKey::from_bytes([3; KEY_LEN]);
+        let prf = wrap_account_key_with_prf(&key, b"cred", "old", &old).unwrap();
+        let recovery = wrap_account_key_with_recovery(&key, "rk", "old", &old).unwrap();
+        assert_eq!(
+            unwrap_account_key_with_prf(&key, b"cred", "current", &prf),
+            Err(Error::Decryption)
+        );
+        assert_eq!(
+            unwrap_account_key_with_recovery(&key, "rk", "current", &recovery),
+            Err(Error::Decryption)
+        );
+
+        let v1 = |id: &str, kind| encrypt(&key, old.as_bytes(), &Aad::new("", id, kind)).unwrap();
+        let prf = v1(
+            &URL_SAFE_NO_PAD.encode(b"cred"),
+            RecordKind::AccountKeyPrfWrap,
+        );
+        let recovery = v1("rk", RecordKind::AccountKeyRecoveryWrap);
+        for id in ["old", "current"] {
+            assert_eq!(
+                unwrap_account_key_with_prf(&key, b"cred", id, &prf).unwrap(),
+                (old.clone(), AccountKeyWrapFormat::V1)
+            );
+            assert_eq!(
+                unwrap_account_key_with_recovery(&key, "rk", id, &recovery).unwrap(),
+                (old.clone(), AccountKeyWrapFormat::V1)
+            );
+        }
+        // ID が空なら、結び付ける相手が無いので断る
+        assert!(wrap_account_key_with_prf(&key, b"cred", "", &old).is_err());
+        assert!(wrap_account_key_with_recovery(&key, "rk", "", &old).is_err());
+        assert!(unwrap_account_key_with_prf(&key, b"cred", "", &prf).is_err());
+        assert!(unwrap_account_key_with_recovery(&key, "rk", "", &recovery).is_err());
     }
 
     #[test]

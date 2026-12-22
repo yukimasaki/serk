@@ -483,6 +483,8 @@ pub struct PasskeyInfo {
     pub last_used_at: Option<i64>,
     /// このパスキーでの PRF の解錠が有効か（ADR 0017 の 2）。
     pub prf_enabled: bool,
+    /// PRF のラップの形式の番号。`prf_enabled` で `None` なら v1 で、設定し直しが要る（ADR 0017 の 1）。
+    pub prf_wrap_format: Option<i64>,
 }
 
 /// パスキーの一覧。
@@ -492,7 +494,8 @@ pub async fn list(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_full_session(&user)?;
     let passkeys: Vec<PasskeyInfo> = sqlx::query_as(
-        "SELECT id, name, created_at, last_used_at, prf_enabled_at IS NOT NULL AS prf_enabled
+        "SELECT id, name, created_at, last_used_at, prf_enabled_at IS NOT NULL AS prf_enabled,
+                prf_wrap_format
          FROM webauthn_credentials WHERE user_id = ? ORDER BY id",
     )
     .bind(user.user_id)
@@ -743,6 +746,7 @@ pub async fn register(
                 created_at: now,
                 last_used_at: None,
                 prf_enabled: false,
+                prf_wrap_format: None,
             },
             recovery_codes,
             revoked_sessions,

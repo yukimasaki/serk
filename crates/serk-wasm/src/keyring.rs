@@ -19,8 +19,8 @@ use serk_core::account_encryption::{self, AccountEncryptionSecret};
 use serk_core::local_transfer::{Offer, PairingKey, Scope, Subject, pairing_slot};
 use serk_core::webui_pairing::{BrowserPairing, CommitReply};
 use serk_core::{
-    AccountKey, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey, PrfOutput, RecoveryKey,
-    SecretKey, SymmetricKey, VaultMetadata,
+    AccountKey, AccountKeyWrapFormat, AuthKey, Envelope, ItemPayload, KdfParams, MasterKey,
+    PrfOutput, RecoveryKey, SecretKey, SymmetricKey, VaultMetadata,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -32,6 +32,24 @@ use crate::{copy_in, to_js_error};
 
 /// Account Key と、その ID。
 type HeldAccountKey = (String, Box<AccountKey>);
+
+/// 確定した Account Key と、鍵がその ID のものだと確かめたか。
+struct CurrentAccountKey {
+    held: HeldAccountKey,
+    /// ID が AAD に入ったラップ（Master Key のラップか、PRF・復旧キーの v2 のラップ）から開いた鍵か、
+    /// この端末が ID と一緒に作った鍵。v1 のラップから開いた鍵は、サーバが返した ID を付けただけなので
+    /// 偽にし、ラップを作らせない（古い鍵を今の ID に結び付けないため。ADR 0017 の 1）。
+    id_verified: bool,
+}
+
+impl CurrentAccountKey {
+    fn verified(held: HeldAccountKey) -> Self {
+        Self {
+            held,
+            id_verified: true,
+        }
+    }
+}
 
 /// ローテーションの Vault の ID・鍵の世代・新しい Vault Key・その包み方。
 type Rotation = (String, u64, Box<SymmetricKey>, Wrap);
@@ -50,7 +68,7 @@ pub struct Keyring {
     vault_only: bool,
     /// 確定した Account Key と、その ID（鍵の階層の版 2。ADR 0017 の 1）。これがあるときだけ、
     /// 鍵束は版 2 として Vault Key を Account Key で包む。
-    account: Option<HeldAccountKey>,
+    account: Option<CurrentAccountKey>,
     /// 版 1 → 版 2 の切り替えで作り、サーバの確定を待っている Account Key
     /// （[`Keyring::create_account_key`] → [`Keyring::commit_account_key`] か [`Keyring::discard_account_key`]）。
     /// 確定するまで、鍵束は版 1 のまま Master Key で包む。
@@ -213,7 +231,7 @@ impl Keyring {
         account_id: &str,
         wrapped: &str,
     ) -> Result<PairingKey, JsError> {
-        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
+        let (id, key) = self.held_account().ok_or_else(locked)?;
         if self.next_account.is_some() {
             return Err(JsError::new("Account Key を確認できません"));
         }
@@ -226,7 +244,7 @@ impl Keyring {
     }
 
     fn local_transfer_pairing(&self, scope: &Scope, wrapped: &str) -> Result<PairingKey, JsError> {
-        if self.account.as_ref().map(|(id, _)| id) != Some(&scope.account_key_id) {
+        if self.held_account().map(|(id, _)| id) != Some(&scope.account_key_id) {
             return Err(JsError::new("Account Key を確認できません"));
         }
         self.web_pairing(&scope.origin, &scope.account_id, wrapped)
@@ -239,7 +257,7 @@ impl Keyring {
         account_id: &str,
         pairing: &PairingKey,
     ) -> Result<String, JsError> {
-        let (id, key) = self.account.as_ref().ok_or_else(locked)?;
+        let (id, key) = self.held_account().ok_or_else(locked)?;
         if self.next_account.is_some() {
             return Err(JsError::new(
                 "Account Key のローテーションを完了してください",
@@ -711,7 +729,7 @@ impl Keyring {
 
     /// 確定した Account Key の ID。無ければ `undefined`。
     pub fn account_key_id(&self) -> Option<String> {
-        self.account.as_ref().map(|(id, _)| id.clone())
+        self.held_account().map(|(id, _)| id.clone())
     }
 
     /// 切り替えで作り、確定を待っている Account Key の ID。無ければ `undefined`。
@@ -826,7 +844,7 @@ impl Keyring {
                 "確定した Account Key を確かめられませんでした",
             ));
         }
-        self.account = self.next_account.take();
+        self.account = self.next_account.take().map(CurrentAccountKey::verified);
         Ok(())
     }
 
@@ -895,7 +913,7 @@ impl Keyring {
         if self.account.is_some() {
             return Err(JsError::new("Account Key はすでにあります"));
         }
-        self.account = self.pending_account.take();
+        self.account = self.pending_account.take().map(CurrentAccountKey::verified);
         Ok(())
     }
 
@@ -919,15 +937,29 @@ impl Keyring {
         let env = parse_envelope(wrapped)?;
         let key = serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
             .map_err(to_js_error)?;
-        self.set_account(account_key_id, key)
+        self.set_account(account_key_id, key, true)
     }
 
     /// 確定した Account Key を `target` の Master Key で包んだ暗号文を返す（版 2 のアカウントでの
     /// パスワードの変更、第 2 段の切り替え）。`target` に自分を渡せば、今の Master Key で包む。
     /// 保留の Account Key は包まない（版 2 への切り替えでは [`Keyring::wrap_pending_account_key_for`]）。
     ///
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）では断る。Master Key のラップから開き直した鍵は、
+    /// ID を確かめたものとして扱われるため。
+    ///
     /// 包んだものを開き直し、元の Account Key と一致することを確かめてから返す。
     pub fn wrap_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
+        let (id, key) = self.verified_account_key()?;
+        wrap_account_key_checked(target.master()?, id, key)
+    }
+
+    /// 復旧キーで開いた Account Key を、`target` の新しい Master Key で包んだ暗号文を返す（ADR 0018 の 5）。
+    /// 復旧の完了だけで使う。
+    ///
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）も包む、ただ 1 つの例外。断ると、v1 の復旧キーで
+    /// 復旧できなくなる（ADR 0018 の 2 の制約）。v1 を読む処理と一緒に消し、
+    /// [`Keyring::wrap_account_key_for`] に戻す。
+    pub fn wrap_recovered_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
         let (id, key) = self.account_key()?;
         wrap_account_key_checked(target.master()?, id, key)
     }
@@ -941,8 +973,9 @@ impl Keyring {
         wrap_account_key_checked(target.master()?, id, key)
     }
 
-    /// PRF の出力と Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0017 の 2-1）。
+    /// PRF の出力と Secret Key で、開いている Account Key を包んだ暗号文（v2）を返す（ADR 0017 の 2-1）。
     ///
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）では断る。
     /// `prf_output`（32 バイト）と `secret_key`（16 バイト）は、呼び出し側で使い終わったら `fill(0)` すること。
     pub fn wrap_account_key_with_prf(
         &self,
@@ -950,20 +983,22 @@ impl Keyring {
         secret_key: &Uint8Array,
         credential_id: &Uint8Array,
     ) -> Result<String, JsError> {
-        let (_, key) = self.account_key()?;
+        let (id, key) = self.verified_account_key()?;
         let credential_id = credential_id.to_vec();
         let wrap_key = prf_wrap_key(prf_output, secret_key, &credential_id)?;
-        let wrapped = serk_core::wrap_account_key_with_prf(&wrap_key, &credential_id, key)
+        let wrapped = serk_core::wrap_account_key_with_prf(&wrap_key, &credential_id, id, key)
             .map_err(to_js_error)?;
-        let reopened = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &wrapped)
-            .map_err(to_js_error)?;
-        if reopened != **key {
+        let (reopened, format) =
+            serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, id, &wrapped)
+                .map_err(to_js_error)?;
+        if reopened != **key || format != AccountKeyWrapFormat::V2 {
             return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
         }
         Ok(wrapped.to_string())
     }
 
     /// PRF の出力と Secret Key で、包んだ Account Key を取り出して鍵束に入れる（ADR 0017 の 4・5）。
+    /// 開けたラップの形式の番号（1 か 2）を返す。1 なら、設定し直しが要る。
     pub fn unlock_account_key_with_prf(
         &mut self,
         prf_output: &Uint8Array,
@@ -971,17 +1006,20 @@ impl Keyring {
         credential_id: &Uint8Array,
         account_key_id: &str,
         wrapped: &str,
-    ) -> Result<(), JsError> {
+    ) -> Result<u32, JsError> {
         let env = parse_envelope(wrapped)?;
         let credential_id = credential_id.to_vec();
         let wrap_key = prf_wrap_key(prf_output, secret_key, &credential_id)?;
-        let key = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &env)
-            .map_err(to_js_error)?;
-        self.set_account(account_key_id, key)
+        let (key, format) =
+            serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, account_key_id, &env)
+                .map_err(to_js_error)?;
+        self.set_account(account_key_id, key, format == AccountKeyWrapFormat::V2)?;
+        Ok(format.number())
     }
 
-    /// 復旧キーと Secret Key で、開いている Account Key を包んだ暗号文を返す（ADR 0018 の 4）。
+    /// 復旧キーと Secret Key で、開いている Account Key を包んだ暗号文（v2）を返す（ADR 0018 の 4）。
     ///
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）では断る。
     /// `recovery_key`（16 バイト）と `secret_key` は、呼び出し側で使い終わったら `fill(0)` すること。
     pub fn wrap_account_key_with_recovery(
         &self,
@@ -989,21 +1027,26 @@ impl Keyring {
         secret_key: &Uint8Array,
         recovery_key_id: &str,
     ) -> Result<String, JsError> {
-        let (_, key) = self.account_key()?;
+        let (id, key) = self.verified_account_key()?;
         let keys = recovery_keys(recovery_key, secret_key)?;
         let wrapped =
-            serk_core::wrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, key)
+            serk_core::wrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, id, key)
                 .map_err(to_js_error)?;
-        let reopened =
-            serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &wrapped)
-                .map_err(to_js_error)?;
-        if reopened != **key {
+        let (reopened, format) = serk_core::unwrap_account_key_with_recovery(
+            &keys.wrap_key,
+            recovery_key_id,
+            id,
+            &wrapped,
+        )
+        .map_err(to_js_error)?;
+        if reopened != **key || format != AccountKeyWrapFormat::V2 {
             return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
         }
         Ok(wrapped.to_string())
     }
 
     /// 復旧キーと Secret Key で、包んだ Account Key を取り出して鍵束に入れる（ADR 0018 の 5）。
+    /// 開けたラップの形式の番号（1 か 2）を返す。
     pub fn unlock_account_key_with_recovery(
         &mut self,
         recovery_key: &Uint8Array,
@@ -1011,13 +1054,18 @@ impl Keyring {
         recovery_key_id: &str,
         account_key_id: &str,
         wrapped: &str,
-    ) -> Result<(), JsError> {
+    ) -> Result<u32, JsError> {
         let env = parse_envelope(wrapped)?;
         let keys = recovery_keys(recovery_key, secret_key)?;
-        let key =
-            serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &env)
-                .map_err(to_js_error)?;
-        self.set_account(account_key_id, key)
+        let (key, format) = serk_core::unwrap_account_key_with_recovery(
+            &keys.wrap_key,
+            recovery_key_id,
+            account_key_id,
+            &env,
+        )
+        .map_err(to_js_error)?;
+        self.set_account(account_key_id, key, format == AccountKeyWrapFormat::V2)?;
+        Ok(format.number())
     }
 
     /// 鍵ペアを生成し、確定済みの Account Key で秘密鍵を封印して公開鍵を認証する。
@@ -1375,7 +1423,10 @@ impl Keyring {
     /// Account Key を鍵束に入れる。違う ID の Account Key がすでにあれば断る（開いた Vault Key が
     /// 2 つの Account Key のものに混ざらないように）。同じ ID でも、鍵が違えば上書きせずに断る。
     /// Vault Key だけの鍵束には入れない。
-    fn set_account(&mut self, id: &str, key: AccountKey) -> Result<(), JsError> {
+    ///
+    /// `id_verified` は、鍵がこの ID のものだと確かめたか（[`CurrentAccountKey`]）。同じ鍵を開き直したとき
+    /// は、どちらかで確かめていればよい。
+    fn set_account(&mut self, id: &str, key: AccountKey, id_verified: bool) -> Result<(), JsError> {
         if self.vault_only {
             return Err(JsError::new("この鍵束には Account Key を入れられません"));
         }
@@ -1384,20 +1435,26 @@ impl Keyring {
                 "版 2 への切り替えの途中です。確定するか捨ててから開いてください",
             ));
         }
-        if let Some((current, held)) = &self.account {
+        if let Some(account) = &mut self.account {
+            let (current, held) = &account.held;
             if current != id {
                 return Err(JsError::new("別の Account Key がすでにあります"));
             }
-            return same_account_key(held, &key);
+            same_account_key(held, &key)?;
+            account.id_verified |= id_verified;
+            return Ok(());
         }
-        self.account = Some((id.to_owned(), Box::new(key)));
+        self.account = Some(CurrentAccountKey {
+            held: (id.to_owned(), Box::new(key)),
+            id_verified,
+        });
         Ok(())
     }
 
     /// 新しいローテーションの包み方。作り直しの保留の Account Key があればそれ、確定した Account Key が
     /// あれば Account Key（版 2）、無ければ Master Key（版 1）。
     fn current_wrap(&self) -> Result<Wrap, JsError> {
-        if let Some((id, _)) = self.next_account.as_ref().or(self.account.as_ref()) {
+        if let Some((id, _)) = self.next_account.as_ref().or(self.held_account()) {
             Ok(Wrap::Account(id.clone()))
         } else {
             self.master()?;
@@ -1483,7 +1540,7 @@ impl Keyring {
 
     /// その ID の Account Key（確定した鍵か、作り直しの保留の鍵）。どちらでもなければエラー。
     fn account_key_by_id(&self, id: &str) -> Result<&AccountKey, JsError> {
-        [self.account.as_ref(), self.next_account.as_ref()]
+        [self.held_account(), self.next_account.as_ref()]
             .into_iter()
             .flatten()
             .find(|(k, _)| k == id)
@@ -1491,10 +1548,25 @@ impl Keyring {
             .ok_or_else(|| JsError::new("ローテーションを包んだ Account Key がありません"))
     }
 
+    fn held_account(&self) -> Option<&HeldAccountKey> {
+        self.account.as_ref().map(|account| &account.held)
+    }
+
     fn account_key(&self) -> Result<&HeldAccountKey, JsError> {
-        self.account
-            .as_ref()
+        self.held_account()
             .ok_or_else(|| JsError::new("Account Key がありません"))
+    }
+
+    /// Master Key・PRF・復旧キーで包むための Account Key。ID を確かめていない鍵なら断る（ADR 0017 の 1）。
+    fn verified_account_key(&self) -> Result<&HeldAccountKey, JsError> {
+        let held = self.account_key()?;
+        if self.account.as_ref().is_some_and(|a| a.id_verified) {
+            Ok(held)
+        } else {
+            Err(JsError::new(
+                "Account Key の ID を確かめていません。マスターパスワードで開き直してください",
+            ))
+        }
     }
 
     fn check_new_handle(&self, handle: &str, vault_id: &str) -> Result<(), JsError> {
@@ -1612,6 +1684,7 @@ impl Keyring {
     /// ADR 0017 の 4）に移し、`source` はロックする。`wrapped` はサーバの今の `wrapped_account_key`。
     /// `source` の Master Key でそれを開き、鍵束の Account Key と同じ鍵のときだけ移す（違うパスワードや、
     /// 別のアカウントの Master Key を入れない）。Account Key の作り直し（ADR 0019）は Master Key が要るため。
+    /// Master Key のラップの AAD には ID が入っているので、移したら Account Key の ID も確かめたことになる。
     pub fn adopt_master_verified(
         &mut self,
         source: &mut Keyring,
@@ -1633,6 +1706,9 @@ impl Keyring {
         let master = source.master.take().ok_or_else(locked)?;
         source.clear();
         self.master = Some(master);
+        if let Some(account) = &mut self.account {
+            account.id_verified = true;
+        }
         Ok(())
     }
 
@@ -1876,8 +1952,8 @@ mod tests {
         let _: &Option<Box<AuthKey>> = &kr.auth;
         let _: &BTreeMap<String, Box<SymmetricKey>> = &kr.vaults;
         let _: &BTreeMap<String, (String, u64, Box<SymmetricKey>, Wrap)> = &kr.rotations;
-        let _: [&Option<(String, Box<AccountKey>)>; 3] =
-            [&kr.account, &kr.pending_account, &kr.next_account];
+        let _: Option<&(String, Box<AccountKey>)> = kr.held_account();
+        let _: [&Option<(String, Box<AccountKey>)>; 2] = [&kr.pending_account, &kr.next_account];
     }
 
     #[test]
@@ -2095,7 +2171,7 @@ mod residue_tests {
 
         let mut target = Keyring::empty();
         target
-            .set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)))
+            .set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)), true)
             .unwrap();
         let mut source = keyring();
         target
@@ -2199,7 +2275,7 @@ mod residue_tests {
         use serk_core::webui_pairing::test_vector as v;
 
         let mut kr = keyring();
-        kr.set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)))
+        kr.set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)), true)
             .unwrap();
         let mut service = v::service().unwrap();
         let mut pairing = WebuiPairing::begin(

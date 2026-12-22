@@ -202,14 +202,25 @@ fn modal(mut options: RequestChallengeResponse) -> RequestChallengeResponse {
     options
 }
 
+/// PRF と復旧キーのラップの形式の番号を確かめる。省略（番号を送らない古いクライアント）か 2 だけを
+/// 受け付ける。クライアントの申告なので、設定し直しの案内にだけ使う（ADR 0017 の 1）。
+pub(crate) fn validate_wrap_format(format: Option<i64>) -> ApiResult<()> {
+    match format {
+        None | Some(2) => Ok(()),
+        Some(_) => Err(ApiError::BadRequest("invalid_wrap_format")),
+    }
+}
+
 /// `PUT /account/passkeys/{id}/prf` の本文。
 #[derive(Deserialize)]
 pub struct EnablePrf {
     pub challenge_id: String,
     /// `options` の challenge への、そのパスキーのアサーション（PRF の値は入れない）。
     pub assertion: ClientCredential<PublicKeyCredential>,
-    /// PRF Wrap Key で包んだ Account Key（エンベロープ。AAD の `record_kind` は `account_key_prf`）。
+    /// PRF Wrap Key で包んだ Account Key（エンベロープ。AAD の `record_kind` は `account_key_prf_v2`）。
     pub prf_wrapped_account_key: String,
+    /// ラップの形式の番号。省略したら NULL にする（前の番号を残さない）。
+    pub wrap_format: Option<i64>,
     /// 包んだ Account Key の ID。今の `users.account_key_id` と照らす。
     pub account_key_id: String,
     /// パスキーだけで始めたセッションでだけ要る、今のパスワードの Auth Key（ADR 0017 の 4）。
@@ -232,6 +243,7 @@ pub async fn enable(
     require_full_session(&user)?;
     let webauthn = webauthn(&state)?;
     validate_account_key_id(&req.account_key_id)?;
+    validate_wrap_format(req.wrap_format)?;
     if req.prf_wrapped_account_key.len() > MAX_REWRAPPED_KEY_LEN {
         return Err(ApiError::BadRequest("invalid_envelope"));
     }
@@ -273,12 +285,14 @@ pub async fn enable(
     let now = now_ms();
     let updated = sqlx::query(
         "UPDATE webauthn_credentials
-         SET prf_wrapped_account_key = ?, prf_account_key_id = ?, prf_enabled_at = ?
+         SET prf_wrapped_account_key = ?, prf_account_key_id = ?, prf_enabled_at = ?,
+             prf_wrap_format = ?
          WHERE id = ? AND user_id = ?",
     )
     .bind(&req.prf_wrapped_account_key)
     .bind(&req.account_key_id)
     .bind(now)
+    .bind(req.wrap_format)
     .bind(id)
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -329,7 +343,8 @@ pub async fn disable(
     }
     sqlx::query(
         "UPDATE webauthn_credentials
-         SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL
+         SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL,
+             prf_wrap_format = NULL
          WHERE id = ? AND user_id = ?",
     )
     .bind(id)
