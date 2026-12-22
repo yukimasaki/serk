@@ -445,6 +445,16 @@ describe("ロック", () => {
     expect(ok.view.items.map((i) => i.title)).toEqual(["Example"]);
   });
 
+  it("解錠の途中でトークンが取り替わっても、使用済みのリフレッシュトークンを保存しない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    // アクセストークンの期限切れ
+    server.access.clear();
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).view.status).toBe("unlocked");
+    expect(server.refresh.get(stored().account.refreshToken!)).toBe(true);
+  });
+
   it("操作が無いまま 15 分経つと、定期の確認でロックする。操作すると期限が延びる", async () => {
     const c = new Controller(platform);
     await signIn(c);

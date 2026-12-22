@@ -2841,7 +2841,8 @@ export class Controller {
       this.vaultStates = states;
       this.vaultNames = names;
       this.notices = noticesFor(states);
-      this.account = { ...account, masterKdf: master.kdf, ...accountKeys };
+      // 待つあいだにリフレッシュでトークンが取り替わりうるので、始めに読んだ記録ではなく、今の記録を元にする。
+      this.account = { ...this.account!, masterKdf: master.kdf, ...accountKeys };
       await this.saveAccount();
       await this.persistKeys(this.epoch);
       await this.touch();
