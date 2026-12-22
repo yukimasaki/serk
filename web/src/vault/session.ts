@@ -116,7 +116,7 @@ import {
 import { KeySettingsRolledBackError, KnownAccountKeys, readCheckedMasterState, type CheckedMasterState } from "./knownAccountKeys";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import {
-  RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, ensureScopeShown, readServer, rebuildRecords, rolledBackScope,
+  RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, ensureScopeShown, isOlderCreatorPin, readServer, rebuildRecords, rolledBackScope,
   type RestoreScope,
 } from "./serverRestore";
 import { RotationBatcher } from "./rotationBatch";
@@ -571,9 +571,7 @@ async function confirmServerState(
     const now = local();
     const next = rebuildRecords(before, now, server);
     if (pin !== null && !sameCreatorPin(knownPin, currentPin())) throw new UserError(RESTORE_CONFLICT);
-    const olderCreators =
-      pin !== null && knownPin !== null && pin.version <= knownPin.version && !sameCreatorPin(pin, knownPin);
-    const found = rolledBackScope(now, server, olderCreators);
+    const found = rolledBackScope(now, server, isOlderCreatorPin(pin, knownPin));
     const olderMaster = opened !== null && (opened.passwordChanged || isKeySettingsRollback(opened.master, master));
     ensureScopeShown(shown, { ...found, accountKey: found.accountKey || olderMaster });
     const used = opened?.master.account ? [opened.master.account.id, opened.master.pending?.id] : null;

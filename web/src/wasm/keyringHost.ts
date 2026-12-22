@@ -9,6 +9,7 @@
 import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, WebuiPairing, loadWasm } from "./index";
 import { fromBase64Url, readJsonAndWipe, toBase64Url } from "../lib/encoding";
 import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import { confirmCreatorRegistry } from "./creatorPin";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
@@ -322,13 +323,9 @@ export class KeyringHost {
         }
       }
       case "confirm_creator_registry": {
-        // 確認済みの版と比べずに MAC だけを確かめ、一覧の確認値を返す（サーバの復元の確認。ADR 0019 の 7-1）。
-        // 確認値は MAC を付け直した写しから作り、照らすのは渡された一覧の MAC。写しの MAC は外に出さない。
         const [accountId, registry] = args as [string, CreatorRegistry];
         try {
-          const json = JSON.stringify(registry);
-          const [, pin] = JSON.parse(keyring.authenticate_creator_registry(json)) as [CreatorRegistry, CreatorRegistryPin];
-          return keyring.verify_creator_registry(accountId, json, JSON.stringify(pin));
+          return confirmCreatorRegistry(keyring, accountId, registry);
         } catch {
           return null;
         }

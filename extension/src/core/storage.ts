@@ -11,6 +11,8 @@
  * `setAccessLevel` で `TRUSTED_CONTEXTS`（拡張のページと service worker）に絞る。
  */
 import { isAccountEncryptionState, type AccountEncryptionState, type CreatorRegistry, type CreatorRegistryPin, type KdfParams, type MasterKdf } from "@web/api/client";
+import type { RevertedKeys } from "@web/vault/knownAccountKeys";
+import { readResets } from "@web/vault/resets";
 
 /** `chrome.storage` の保存場所のうち、使う操作だけ（テストでは差し替える）。 */
 export type StorageArea = {
@@ -88,9 +90,21 @@ export type StoredAccount = {
    * これを今か保留の鍵として出し直しても受け付けない。
    */
   retiredAccountKeyIds?: string[];
+  /** サーバの復元を確認した番号（ADR 0019 の 7-1。無ければ 0）。番号の違う控えどうしは合わせない（`resets.ts`）。 */
+  resets?: number;
+  /** 鍵の階層の版 1 に戻ったと確認した。版 2 の Account Key を開くまで、版 1 の応答を受け付ける。 */
+  v1Confirmed?: true;
+  /** 復元の確認で、古いものに戻った鍵。作り直すまで案内を出す。 */
+  reverted?: RevertedKeys;
   /** 最初の要求がまだ成功していないセッションの控え。無ければ確定済み（この欄の無い古い記録も）。 */
   unconfirmed?: UnconfirmedSession;
 };
+
+/** `reverted` の形か。違えば、この項目だけを捨てる。 */
+export function isRevertedKeys(value: unknown): value is RevertedKeys {
+  if (!isObject(value) || !isObject(value.vaults)) return false;
+  return (value.account === null || typeof value.account === "string") && Object.values(value.vaults).every(Number.isSafeInteger);
+}
 
 export type ScopeMissing = { policyVersion: number; ids: string[] };
 
@@ -325,6 +339,8 @@ export function parseRevoked(value: unknown): StoredRevoked | null {
 }
 
 export const SESSION_UNLOCK = "unlock";
+/** サーバの復元を確認したあとの案内を、まだ閉じていない印。 */
+export const SESSION_RESTORE_CONFIRMED = "restoreConfirmed";
 export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */
 export const SESSION_LAST_ACTIVE = "lastActiveAt";
@@ -426,6 +442,10 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   const a = { ...value };
   // 範囲を縮める要求の控えは、失っても作り直せる。形が違えば、この項目だけを捨てる
   if (!isScopeShrink(a.scopeShrink)) delete a.scopeShrink;
+  // 復元の確認の控えも同じ。番号を失えば確認の前の控えとして扱うので、また止まる
+  if (readResets(a.resets) === 0) delete a.resets;
+  if (a.v1Confirmed !== true) delete a.v1Confirmed;
+  if (!isRevertedKeys(a.reverted)) delete a.reverted;
   if (typeof a.serverUrl !== "string" || typeof a.email !== "string") return null;
   if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
   // つなぐ形（承認でのログイン）は鍵導出のパラメータを持たない。持たない（null）のを許すのは、つなぐ形だけ

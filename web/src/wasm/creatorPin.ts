@@ -1,4 +1,5 @@
-import type { CreatorRegistryPin } from "../api/client";
+import type { CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import type { Keyring } from "./index";
 
 export function creatorPinPrefix(accountId: string, accountKeyId: string): string {
   return `serk/creator-pin/${accountId}/${accountKeyId}/`;
@@ -45,6 +46,16 @@ export function latestCreatorPin(
     }
   }
   return conflict ? null : latest;
+}
+
+/**
+ * 確認済みの版と比べずに MAC だけを確かめ、一覧の確認値を返す（サーバの復元の確認。ADR 0019 の 7-1）。合わなければ
+ * 例外。確認値は MAC を付け直した写しから作り、照らすのは渡された一覧の MAC。写しの MAC は外に出さない。
+ */
+export function confirmCreatorRegistry(keyring: Keyring, accountId: string, registry: CreatorRegistry): string {
+  const json = JSON.stringify(registry);
+  const [, pin] = JSON.parse(keyring.authenticate_creator_registry(json)) as [CreatorRegistry, CreatorRegistryPin];
+  return keyring.verify_creator_registry(accountId, json, JSON.stringify(pin));
 }
 
 /** この Account Key の確認値の、localStorage の鍵（版ごと）。 */

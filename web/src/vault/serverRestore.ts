@@ -10,7 +10,7 @@
  * 画面と保存先に頼らないので、WebUI とブラウザ拡張の両方で使える。
  */
 import { ApiError, type ApiClient, type CreatorRegistryPin, type ServerItem, type ServerVault } from "../api/client";
-import { parseCreatorPin } from "../wasm/creatorPin";
+import { parseCreatorPin, sameCreatorPin } from "../wasm/creatorPin";
 import { isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import type { RemoteKeyring } from "../wasm/remoteKeyring";
 import { UserError, type MasterState } from "./kdfState";
@@ -91,6 +91,14 @@ export function ensureScopeShown(shown: RestoreScope, found: RestoreScope): void
 
 /** 同期の続きが途中で切れたときに、最初から取り直す回数の上限。 */
 const MAX_RESTARTS = 3;
+
+/** `readServer` が使う鍵束の操作。WebUI は Worker の鍵束を、ブラウザ拡張は手元の鍵束を包んで渡す。 */
+export type RestoreKeyring = Pick<RemoteKeyring, "openVault" | "openPublicVault" | "decryptItems" | "confirmCreatorRegistry">;
+
+/** MAC を確かめた一覧 `pin` が、確認値 `known` より古いか（同じ版で中身が違うときも）。 */
+export function isOlderCreatorPin(pin: CreatorRegistryPin | null, known: CreatorRegistryPin | null): boolean {
+  return pin !== null && known !== null && pin.version <= known.version && !sameCreatorPin(pin, known);
+}
 
 /** 1 回に Worker へ渡して復号するアイテムの数。 */
 const DECRYPT_CHUNK = 100;
@@ -213,7 +221,7 @@ function rebuildRevisions(
  */
 export async function readServer(
   api: ApiClient,
-  keyring: RemoteKeyring,
+  keyring: RestoreKeyring,
   master: MasterState,
   accountId: string | null,
   trustsCreators: boolean,
