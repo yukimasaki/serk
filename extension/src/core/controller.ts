@@ -237,7 +237,9 @@ export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してくだ
 /** 鍵導出のパラメータを持たないアカウント（承認でのログイン）は、マスターパスワードで解錠できない（ADR 0014 の 9-4）。 */
 export const PASSWORD_UNLOCK_UNAVAILABLE = "マスターパスワードではロックを解除できません。ログインし直してください。";
 /** 承認の待ちが無い（取り消したあと、または別の要求を始めたあと）。 */
-export const AGENT_APPROVAL_NOT_STARTED = "承認の待ちがありません。ログインを始め直してください。";
+export const AGENT_APPROVAL_NOT_STARTED = "承認の待ちがありません。";
+/** 範囲の変更の API が無いか、パスキーの設定が無いサーバ。 */
+export const APPROVAL_UNSUPPORTED = "サーバがパスキーの承認に対応していません。";
 /** 承認は済んだが、発行されたセッションを受け取れなかった・使えなかった。 */
 export const APPROVAL_LOST = "承認の結果を受け取れませんでした。もう一度お試しください。";
 /** 範囲の変更が 410 になったか、期限が過ぎた（外れた Vault が無いので、前の範囲のまま使える）。 */
@@ -453,6 +455,8 @@ export class Controller {
   private approving: Approving | null = null;
   /** 範囲の Vault が 404 で、範囲の変更が要ると分かったときのポリシーの版（ポリシーの一覧だけでは分からない）。 */
   private scopeNotFound: number | null = null;
+  /** 最後に受け取った承認の要求の ID（定期の確認やほかのポップアップが先に受け取ったことを、問い合わせに返す）。 */
+  private receivedApproval: string | null = null;
   /** 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求（session にも置く）。 */
   private agentApproval: StoredAgentApproval | null = null;
   private notices: string[] = [];
@@ -793,6 +797,9 @@ export class Controller {
   /** 定期の確認（`chrome.alarms`）。期限が来ていればロックし、解錠中なら同期する。 */
   async onAlarm(): Promise<void> {
     await this.start();
+    // 承認の画面を開くとポップアップは閉じるので、承認の結果をここでも受け取る。期限の確かめより先に行う
+    // （承認されているのに、期限切れとして捨てない）。
+    await this.pollInBackground();
     await this.expireScopeChange().catch(() => undefined);
     if (!this.keyring) return;
     if (await this.lockIfDue()) return;
@@ -940,9 +947,9 @@ export class Controller {
     let epoch = this.epoch;
     const { api, link, status } = await this.connectAgent();
     this.check(epoch);
+    // 同じ一覧で承認を待っているなら、始め直さない（出してある確認コードを使えなくしない）
+    if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
     if (this.needsScopeChange(status)) {
-      // 同じ一覧で承認を待っているなら、始め直さない（出してある確認コードを使えなくしない）
-      if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
       // 範囲を変える（ADR 0014 の 9-4）。承認が要れば、確認コードを出して待つ。要らなければ、そのまま解錠する
       const next = await this.changeScope(api, status);
       if (next === null) return;
@@ -952,6 +959,7 @@ export class Controller {
       // 待っているあいだに、ポリシーの一覧が前の範囲に戻った
       this.cancelScopeRequest();
       await this.endScopeApproval();
+      this.check(epoch);
       this.account = withoutScopeChange(this.account!);
       await this.saveAccount();
       this.check(epoch);
@@ -1230,6 +1238,9 @@ export class Controller {
 
   /** 範囲の変更を利用者が取りやめた。始める前でも、承認を待っているあいだでも同じ扱いにする。 */
   private async cancelScopeChange(): Promise<void> {
+    // 変更が済んだあとに届いた取りやめでは、何もしない。
+    const status = this.link?.status ?? null;
+    if (!this.scopeApproval() && !this.account?.scopeChange && !(status && this.scopeChangeOffered(status))) return;
     this.cancelScopeRequest();
     await this.endScopeChange(null);
   }
@@ -1264,10 +1275,19 @@ export class Controller {
     if (notice) this.addNotice(notice);
   }
 
-  /** 範囲の変更の期限が過ぎていれば終わらせる（ブラウザを閉じて、待ちの控えが消えていても）。 */
+  /** 変更が要ると、ポップアップに出すか（404 で気づいたものを含む）。 */
+  private scopeChangeOffered(status: AgentStatus): boolean {
+    return this.scopeNotFound === status.policyVersion || this.needsScopeChange(status);
+  }
+
+  /**
+   * 待ちの控えが消えた（ブラウザを閉じた）範囲の変更を、期限が過ぎていれば終わらせる。控えがあるあいだは、
+   * 端末の時計ではなく、問い合わせに返るサーバの 410 で終わりを決める（時計が進んだ端末で、始めた直後に終わらせない）。
+   */
   private async expireScopeChange(): Promise<void> {
     const due = () => {
       const account = this.account;
+      if (this.scopeApproval()) return false;
       return !!account?.scopeChange && account.refreshToken !== null && this.platform.now() >= account.scopeChange.expiresAt;
     };
     if (!due()) return;
@@ -1285,14 +1305,15 @@ export class Controller {
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (account.scopeDeclined === status.policyVersion) return { state: "declined", signsOut };
-    const needed = this.scopeNotFound === status.policyVersion || this.needsScopeChange(status);
-    return needed ? { state: "needed", signsOut } : undefined;
+    if (!this.scopeChangeOffered(status)) return undefined;
+    return { state: "needed", signsOut, ...(status.extensionVaults.length === 0 && { empty: true as const }) };
   }
 
   /** ポップアップから、拡張に出す Vault の変更を始める。 */
   private async requestScopeChange(): Promise<void> {
     await this.confirmSession();
     const { api, status } = await this.connectAgent();
+    if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
     await this.changeScope(api, status);
   }
 
@@ -1321,6 +1342,9 @@ export class Controller {
       res = await api.extensionApprovalScopeChange({ extension_id: this.platform.extensionId, vault_ids: requested });
     } catch (err) {
       if (err instanceof ApiError && err.status === 400 && err.code === "empty_scope") return this.rejectEmptyScope(status);
+      if (err instanceof ApiError && (err.status === 404 || err.code === "passkey_not_configured")) {
+        throw new UserError(APPROVAL_UNSUPPORTED);
+      }
       throw err;
     }
     if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
@@ -1328,6 +1352,7 @@ export class Controller {
     this.scopeNotFound = null;
     // 前の要求の待ちは使わない（サーバも、同じセッションの古い要求を消す）
     await this.endScopeApproval();
+    if (signOuts !== this.signOuts || !this.account) throw new Cancelled();
     const missing = scopeMissing(status.policyVersion, requested, res.missing_vault_ids);
     if (res.status === "unchanged") {
       this.account = {
@@ -1436,6 +1461,7 @@ export class Controller {
    */
   async pollAgentPasskeyLogin(pendingId: string, pollSecret: string): Promise<"pending" | "issued"> {
     const pending = await this.agentApprovalContext();
+    if (!pending && pendingId === this.receivedApproval) return "issued";
     // 前の要求を出したままのポップアップから届いても、今の要求の待ちを終わらせない。
     if (!pending || pending.pendingId !== pendingId) throw new UserError(AGENT_APPROVAL_NOT_STARTED);
     const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
@@ -1455,12 +1481,13 @@ export class Controller {
         throw new UserError(APPROVAL_LOST);
       }
       // 間隔より早い問い合わせ（ポップアップを開き直した直後など）は、次の間隔で問い合わせ直す
-      if (err instanceof ApiError && err.status === 429) return "pending";
+      if (err instanceof ApiError && err.code === "slow_down") return "pending";
       throw err;
     }
     if (!("access_token" in result)) return "pending";
     try {
       await this.finishAgentApproval(pending, result);
+      this.receivedApproval = pendingId;
     } catch (err) {
       // 前のセッションに戻った（ログインし直さなくても、範囲の変更をやり直せる）
       if (pending.kind === "scopeChange" && this.account?.refreshToken != null && !(err instanceof UserError)) {
@@ -1472,6 +1499,28 @@ export class Controller {
       await this.endAgentApproval();
     }
     return "issued";
+  }
+
+  /**
+   * 待っている承認（ログインと範囲の変更）を、ポップアップが閉じていても 1 回問い合わせる。ポップアップの
+   * 問い合わせと重なったときの `slow_down` は、待ちを続けるだけなので害は無い。通信の失敗なども、次の回で送り直す。
+   */
+  private async pollInBackground(): Promise<void> {
+    if (!this.agentApproval) return;
+    await this.enqueue(async () => {
+      const pending = await this.agentApprovalContext();
+      if (pending?.pendingId === undefined || pending.pollSecret === undefined) return;
+      try {
+        await this.pollAgentPasskeyLogin(pending.pendingId, pending.pollSecret);
+      } catch (err) {
+        // 範囲の変更の 410 は、`endScopeChange` が知らせる。`AccountChanged` は、ポップアップが文と操作を出す。
+        if (err instanceof ApiError && err.status === 410) {
+          if (pending.kind === "login") this.addNotice(APPROVAL_EXPIRED);
+        } else if (err instanceof UserError && !(err instanceof AccountChanged)) {
+          this.addNotice(err.message);
+        }
+      }
+    });
   }
 
   /** 待っている承認を取り消す（サーバの要求を消す）。送れなくても、手元の待ちはやめる。 */
@@ -1735,6 +1784,7 @@ export class Controller {
   private async expireForRelogin(reason: string): Promise<void> {
     const account = this.account;
     if (!account) return;
+    const signOuts = this.signOuts;
     const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
     const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
     const pending = account.refreshToken
@@ -1742,9 +1792,12 @@ export class Controller {
       : null;
     await this.discardHeld(account);
     await this.endScopeApproval();
+    // 待つあいだにログアウトしていたら、消したアカウントを戻さない（セッションはログアウトの側も失効させる）。
+    if (signOuts !== this.signOuts) throw new Cancelled();
     this.api?.clearTokens();
     this.account = { ...withoutScopeChange(withoutHeld(account)), refreshToken: null };
     await this.saveAccount();
+    if (signOuts !== this.signOuts) throw new Cancelled();
     await this.lock(reason);
     if (pending) void this.sendOne(pending);
   }
@@ -1851,7 +1904,8 @@ export class Controller {
     const p = this.agentApproval?.kind === "scopeChange" ? this.scopeApproval() : this.agentApproval;
     if (!p || p.pendingId === undefined || p.pollSecret === undefined || p.userCode === undefined) return undefined;
     if (p.expiresAt === undefined || p.interval === undefined) return undefined;
-    if (this.platform.now() >= p.expiresAt) return undefined;
+    // 範囲の変更は、端末の時計では終わらせない（`expireScopeChange`）。
+    if (p.kind === "login" && this.platform.now() >= p.expiresAt) return undefined;
     return {
       pendingLoginId: p.pendingId,
       pollSecret: p.pollSecret,
@@ -2414,6 +2468,7 @@ export class Controller {
   /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
   private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens, recovery: AccountRecoveryNotice | null): void {
     this.account = account;
+    this.scopeNotFound = null;
     this.recovery = recovery;
     void this.platform.local.remove([LOCAL_REVOKED]);
     if (known.key !== this.knownKeyName) {

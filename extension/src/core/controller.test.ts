@@ -15,6 +15,7 @@ import {
   APPROVAL_EXPIRED,
   APPROVAL_INTERRUPTED,
   APPROVAL_LOST,
+  APPROVAL_UNSUPPORTED,
   ACCOUNT_MISMATCH,
   AGENT_DISCONNECTED,
   AGENT_UPDATE_REQUIRED,
@@ -1937,6 +1938,22 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
   });
 
+  it("パスキーでのログインも、ポップアップを開き直さずに受け取り、期限が切れたら知らせる", async () => {
+    agentFor([loginVault().id]);
+    const approval = approvalApi();
+    let answer = () => json(410, { error: "login_expired" });
+    approval.respond((path) => (path === "/auth/extension-approvals/start" ? json(200, STARTED) : answer()));
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    await c.onAlarm();
+    expect(c.view()).toMatchObject({ status: "signedOut", notices: [APPROVAL_EXPIRED] });
+    expect(c.view().agentPasskeyPending).toBeUndefined();
+    answer = () => json(200, issued([loginVault().id]));
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    await c.onAlarm();
+    expect(c.view()).toMatchObject({ status: "locked", notices: [] });
+  });
+
   it("承認の画面でない verification_uri は空にして、ポップアップと控えに渡さない", async () => {
     agentFor([loginVault().id]);
     const approval = approvalApi();
@@ -2397,6 +2414,79 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
       });
 
+      it("ポップアップを一度も開き直さなくても、承認されたら受け取って反映し、前のセッションを失効させる", async () => {
+        const [a, b] = [loginVault().id, secretVault().id];
+        for (const [i, [from, to]] of ([[[a], [a, b]], [[a, b], [a]]] as [string[], string[]][]).entries()) {
+          for (const restart of [false, true]) {
+            const name = `alarm-${i}-${restart}`;
+            let approved = false;
+            const { c, before } = await changed(from, to, (ids) => (approved ? json(200, issued(ids, name)) : null));
+            await call(c, { type: "scopeChangeStart" });
+            await c.onAlarm();
+            expect(c.view().scopeChange?.state).toBe("pending");
+            approved = true;
+            // service worker が止まっていても、定期の確認で起きて受け取る。期限の直前の承認も捨てない
+            const c2 = restart ? new Controller(platform) : c;
+            platform.clock.now = STARTED.expires_at;
+            await c2.onAlarm();
+            expect(stored().account).toMatchObject({ sessionId: `ext-session-${name}`, vaultIds: to });
+            expect(stored().account.unconfirmed).toBeUndefined();
+            await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+            await c2.onAlarm();
+            expect(c2.view().status).toBe("locked");
+            expect(c2.view().scopeChange).toBeUndefined();
+            expect(c2.view().notices).toEqual([]);
+            platform.clock.now = 1_000_000;
+            expect((await call(c2, { type: "unlockAgent" })).view.vaults.map((v) => v.id)).toEqual(to);
+            await call(c2, { type: "logout" });
+          }
+        }
+      });
+
+      it("定期の確認で受け取ったあとに届いたポップアップの問い合わせは、受け取り済みと返し、取りやめは何もしない", async () => {
+        const both = [loginVault().id, secretVault().id];
+        const { c } = await changed([loginVault().id], both, (ids) => json(200, issued(ids)));
+        await call(c, { type: "scopeChangeStart" });
+        await c.onAlarm();
+        const res = await poll(c);
+        expect(res.ok && res.agentPasskeyPollStatus).toBe("issued");
+        for (const type of ["scopeChangeCancel", "agentPasskeyCancel"] as const) {
+          await call(c, type === "scopeChangeCancel" ? { type } : { type, pendingId: "pending-1", pollSecret: "poll-secret-1" });
+          expect(c.view().scopeChange).toBeUndefined();
+          expect(stored().account.scopeDeclined).toBeUndefined();
+        }
+        expect(stored().account.vaultIds).toEqual(both);
+      });
+
+      it("429 は slow_down だけを待ちにし、試行回数の上限は待ちを残してエラーを出す", async () => {
+        const codes = ["slow_down", "too_many_attempts"];
+        const { c } = await changed([loginVault().id], [loginVault().id, secretVault().id], () => json(429, { error: codes.shift()! }));
+        await call(c, { type: "scopeChangeStart" });
+        const slow = await poll(c);
+        expect(slow.ok && slow.agentPasskeyPollStatus).toBe("pending");
+        const locked = await poll(c);
+        expect(locked.ok).toBe(false);
+        if (!locked.ok) expect(locked.error).toContain("試行回数が上限に達しました");
+        expect(locked.view.scopeChange?.state).toBe("pending");
+      });
+
+      it("深くなりすぎた控えから外すとき、確定していない範囲の変更のセッションには失効を送らない", async () => {
+        const both = [loginVault().id, secretVault().id];
+        const { c, before } = await changed([loginVault().id], both, (ids) => json(200, issued(ids)));
+        await call(c, { type: "scopeChangeStart" });
+        server.failNext(isCheckpoint, "network");
+        await poll(c);
+        for (let i = 0; i < MAX_HELD_DEPTH + 1; i += 1) {
+          server.failNext(isCheckpoint, "network");
+          await approve(c, () => issued(both, `n${i}`));
+        }
+        await vi.waitFor(() => expect(revoked("ext-session-n0")).toBe(true));
+        expect(heldAccounts(stored().account).map((a) => a.sessionId)).not.toContain("ext-session-issued");
+        expect(logouts()).toEqual([]);
+        expect(revoked("ext-session-issued")).toBe(false);
+        expect(revoked(before.sessionId!)).toBe(false);
+      });
+
       it("前の要求の問い合わせでは、今の要求の待ちを終わらせない", async () => {
         const { c } = await changed([loginVault().id], [loginVault().id, secretVault().id], () => json(410, { error: "login_expired" }));
         await call(c, { type: "scopeChangeStart" });
@@ -2497,14 +2587,106 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       });
 
       it("service worker が動いたままでも、定期の確認で期限切れに気づく", async () => {
-        const { c, before } = await changed(both(), [loginVault().id]);
+        let over = false;
+        const { c, before } = await changed(both(), [loginVault().id], () => (over ? expired() : null));
         await call(c, { type: "scopeChangeStart" });
         await c.onAlarm();
         expect(c.view().scopeChange?.state).toBe("pending");
-        platform.clock.now = STARTED.expires_at;
+        // 待ちがあるあいだは、端末の時計が進んでいても終わらせず、サーバの 410 で決める
+        platform.clock.now = STARTED.expires_at + 1;
+        await c.onAlarm();
+        expect((await call(c, { type: "getState" })).view.agentPasskeyPending?.scopeChange).toBe(true);
+        expect(revoked(before.sessionId!)).toBe(false);
+        over = true;
         await c.onAlarm();
         expect(c.view().status).toBe("needsLogin");
         await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      });
+
+      it("端末の時計が進んでいても、起き直したときに待ちの控えを捨てない", async () => {
+        const { c, before } = await changed(both(), [loginVault().id]);
+        const api = approvalApi();
+        api.respond((path) =>
+          path === "/auth/extension-approvals/scope-change"
+            ? json(200, { ...STARTED, expires_at: Date.now() - 1, status: "pending", vault_ids: [loginVault().id], missing_vault_ids: [] })
+            : json(202, { status: "pending" }));
+        await call(c, { type: "scopeChangeStart" });
+        platform.clock.now = Date.now();
+        const c2 = new Controller(platform);
+        await c2.start();
+        await flush();
+        expect(c2.view().agentPasskeyPending?.scopeChange).toBe(true);
+        expect(c2.view().status).toBe("locked");
+        expect(revoked(before.sessionId!)).toBe(false);
+      });
+
+      it("失効を記録しているあいだにログアウトしたら、消したアカウントを戻さない", async () => {
+        const { c, before } = await changed(both(), [loginVault().id], expired);
+        await call(c, { type: "scopeChangeStart" });
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        let waiting = false;
+        platform.local.beforeSet = async (key) => {
+          if (key !== LOCAL_REVOCATIONS) return;
+          waiting = true;
+          await gate;
+        };
+        const polling = poll(c);
+        await vi.waitFor(() => expect(waiting).toBe(true));
+        const logout = call(c, { type: "logout" });
+        await flush();
+        platform.local.beforeSet = null;
+        release();
+        await Promise.all([polling, logout]);
+        await flush();
+        expect(c.view()).toMatchObject({ status: "signedOut", email: null, notices: [] });
+        expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+        await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      });
+
+      it("404 で気づいた変更を待っているあいだも、解錠や開始で確認コードを替えない", async () => {
+        agentFor(both());
+        const c = new Controller(platform);
+        await agentLogin(c);
+        const api = scopeChangeApi();
+        server.vaults.delete(secretVault().id);
+        await call(c, { type: "unlockAgent" });
+        for (const type of ["unlockAgent", "scopeChangeStart"] as const) {
+          expect((await call(c, { type })).view.scopeChange?.state).toBe("pending");
+        }
+        expect(scopeCalls(api)).toHaveLength(1);
+        expect(api.calls.some((r) => r.path.endsWith("/cancel"))).toBe(false);
+      });
+
+      it("404 で気づいたことを、ログインし直したあとに持ち越さない", async () => {
+        agentFor(both());
+        const c = new Controller(platform);
+        await agentLogin(c);
+        const vault = server.vaults.get(secretVault().id)!;
+        server.vaults.delete(secretVault().id);
+        approvalApi().respond(() => json(500, { error: "internal" }));
+        await call(c, { type: "unlockAgent" });
+        expect(c.view().scopeChange?.state).toBe("needed");
+        await call(c, { type: "logout" });
+        server.vaults.set(secretVault().id, vault);
+        await agentLogin(c);
+        expect(c.view().scopeChange).toBeUndefined();
+      });
+
+      it("一覧が空なら、承認を始められないことを表示に入れる", async () => {
+        const { c } = await changed([loginVault().id], []);
+        expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: true, empty: true });
+      });
+
+      it("パスキーの承認に対応しないサーバでは、理由の分かるエラーを出す", async () => {
+        for (const res of [() => json(404, { error: "not_found" }), () => json(503, { error: "passkey_not_configured" })]) {
+          const { c } = await changed([loginVault().id], both());
+          approvalApi().respond(res);
+          const started = await call(c, { type: "scopeChangeStart" });
+          expect(started.ok).toBe(false);
+          if (!started.ok) expect(started.error).toBe(APPROVAL_UNSUPPORTED);
+          await call(c, { type: "logout" });
+        }
       });
 
       it("待っているあいだにポリシーが前の範囲に戻ったら、要求を取り消してそのまま解錠する", async () => {

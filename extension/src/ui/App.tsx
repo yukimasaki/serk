@@ -208,7 +208,7 @@ export function App({ bridge }: { bridge: Bridge }) {
             busy={busy}
             pending={view.agentPasskeyPending ?? null}
             signsOut={scopeChange.signsOut}
-            onStart={startScopeChange}
+            onStart={scopeChange.empty ? null : startScopeChange}
             onCancel={() => void send({ type: "scopeChangeCancel" })}
             onPolled={onScopePolled}
           />
@@ -476,7 +476,8 @@ function ScopeChange(props: {
   pending: AgentPasskeyPending | null;
   /** 取りやめるとログアウトする（ポリシーから外れた Vault がある）。 */
   signsOut: boolean;
-  onStart: () => void;
+  /** 出す Vault が無く、承認を始められなければ `null`。 */
+  onStart: (() => void) | null;
   onCancel: () => void;
   onPolled: (res: Response | null) => void;
 }) {
@@ -492,9 +493,11 @@ function ScopeChange(props: {
         <PasskeyWait pending={pending} cancelLabel={cancelLabel} busy={busy} onCancel={props.onCancel} />
       ) : (
         <div className="flex gap-2">
-          <button type="button" className={button} disabled={busy} onClick={props.onStart}>
-            承認を開始
-          </button>
+          {props.onStart && (
+            <button type="button" className={button} disabled={busy} onClick={props.onStart}>
+              承認を開始
+            </button>
+          )}
           <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
             {cancelLabel}
           </button>

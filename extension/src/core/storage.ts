@@ -244,8 +244,8 @@ export function parseAgentApproval(value: unknown): StoredAgentApproval | null {
   for (const key of ["expiresAt", "interval", "policyVersion"] as const) {
     if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return null;
   }
-  // 期限切れの要求は使わない（問い合わせても 410 になるだけ）。
-  if (typeof value.expiresAt === "number" && Date.now() >= value.expiresAt) return null;
+  // 期限切れのログインの要求は使わない（問い合わせても 410 になるだけ）。範囲の変更は、終わりをサーバの 410 で決める。
+  if (value.kind !== "scopeChange" && typeof value.expiresAt === "number" && Date.now() >= value.expiresAt) return null;
   // 種類の無い控えは、範囲の変更ができる前の版のもの（ログインだけだった）
   if (value.kind !== undefined && value.kind !== "login" && value.kind !== "scopeChange") return null;
   if (value.sessionId !== undefined && value.sessionId !== null && typeof value.sessionId !== "string") return null;

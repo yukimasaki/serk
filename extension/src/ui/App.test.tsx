@@ -391,6 +391,13 @@ describe("App", () => {
       expect(await screen.findByTestId("passkey-code")).toBeInTheDocument();
     });
 
+    it("一覧が空なら、［承認を開始］を出さない", async () => {
+      const b = bridge(() => ({ ok: true, view: locked({ scopeChange: { state: "needed", signsOut: true, empty: true } }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("button", { name: "キャンセルしてログアウト" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "承認を開始" })).toBeNull();
+    });
+
     it("取りやめるとログアウトするときは、ボタンに示す", async () => {
       const b = bridge(() => ({ ok: true, view: { ...waiting, scopeChange: { state: "pending", signsOut: true } } }));
       render(<App bridge={b} />);
