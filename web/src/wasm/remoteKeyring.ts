@@ -451,6 +451,11 @@ export class RemoteKeyring {
     return this.call("verify_creator_registry", [accountId, registry, pin]);
   }
 
+  /** 確認済みの版と比べずに、一覧の MAC だけを確かめて確認値を返す（サーバの復元の確認だけで使う）。 */
+  confirmCreatorRegistry(accountId: string, registry: CreatorRegistry): Promise<string | null> {
+    return this.call("confirm_creator_registry", [accountId, registry]);
+  }
+
   openPublicVault(
     vaultId: string, epoch: number, wrapped: string, recipient: PublicVaultRecipient,
     registry: CreatorRegistry, pin: CreatorRegistryPin,

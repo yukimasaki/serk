@@ -47,18 +47,39 @@ export function latestCreatorPin(
   return conflict ? null : latest;
 }
 
+/** この Account Key の確認値の、localStorage の鍵（版ごと）。 */
+function browserPinKeys(accountId: string, accountKeyId: string): string[] {
+  const prefix = creatorPinPrefix(accountId, accountKeyId);
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(prefix)) keys.push(key);
+  }
+  return keys;
+}
+
 export function browserCreatorPin(accountId: string, accountKeyId: string): CreatorRegistryPin | null {
   try {
-    const prefix = creatorPinPrefix(accountId, accountKeyId);
-    const records: [string, unknown][] = [];
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i);
-      if (key?.startsWith(prefix)) records.push([key, localStorage.getItem(key)]);
-    }
+    const records = browserPinKeys(accountId, accountKeyId).map((key): [string, unknown] => [key, localStorage.getItem(key)]);
     return latestCreatorPin(records, accountId, accountKeyId);
   } catch {
     return null;
   }
+}
+
+/**
+ * サーバの復元の確認（ADR 0019 の 7-1）で、確認値を MAC を確かめた一覧のものに替える。読むときは版の大きい
+ * ものを使うので、ほかの版を消す。先に書き、書けなければ何も消さずに例外にする。
+ */
+export function resetBrowserCreatorPin(pin: CreatorRegistryPin): void {
+  const kept = creatorPinStorageKey(pin);
+  localStorage.setItem(kept, JSON.stringify(pin));
+  for (const key of browserPinKeys(pin.account_id, pin.account_key_id)) if (key !== kept) localStorage.removeItem(key);
+}
+
+/** この Account Key の確認値を消す。 */
+export function clearBrowserCreatorPins(accountId: string, accountKeyId: string): void {
+  for (const key of browserPinKeys(accountId, accountKeyId)) localStorage.removeItem(key);
 }
 
 /** 版は追記する。別タブの保存で古い版に戻さない。 */
