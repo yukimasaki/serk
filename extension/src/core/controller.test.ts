@@ -4287,6 +4287,32 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         });
       });
 
+      it("確定する前にポリシーから範囲の Vault がすべて外れ、変更を取りやめたら、ログアウトせずに拡張だけの形へ戻る", async () => {
+        for (const policy of [[], ["vault-of-another-account"]]) {
+          const { c, agent, before } = await waiting((ids) => json(200, issued(ids)));
+          const reply = globalThis.fetch;
+          vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+            isCheckpoint("", input) ? Promise.reject(new TypeError("network")) : reply(input, init),
+          );
+          await poll(c);
+          vi.stubGlobal("fetch", reply);
+          expect(stored().account).toMatchObject({ agent: true, unconfirmed: { previous: before } });
+          agent.set({ extensionVaults: policy, policyVersion: 2 });
+          await flush();
+          expect(c.view().scopeChange).toMatchObject({ state: "needed", signsOut: false });
+          server.requests.length = 0;
+          const res = await call(c, { type: "scopeChangeCancel" });
+          expect(res.view).toMatchObject({ status: "locked", agent: null, secretKeyStored: true, notices: [AGENT_POLICY_CHANGED] });
+          expect(stored().account).toEqual(before);
+          await flush();
+          // 新しいセッションに失効を送ると、サーバが最初の要求とみなして前のセッションを失効させる
+          expect(server.requests.some((r) => r.path.endsWith("/auth/logout"))).toBe(false);
+          expect(platform.local.read(LOCAL_REVOCATIONS) ?? []).toEqual([]);
+          await expectStandalone(c, before);
+          await call(c, { type: "logout" });
+        }
+      });
+
       it("待っているあいだに Vault を選び直したら、前の要求の待ちを使わない", async () => {
         const { c, agent } = await waiting((ids) => json(200, issued(ids)));
         // 選び直しのログインでは、常駐エージェントにつながらなかった

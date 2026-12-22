@@ -313,6 +313,11 @@ function canRestore(prev: StoredAccount, next: Pick<StoredAccount, "serverUrl" |
   );
 }
 
+/** 確定していないセッションの控えにある、戻せる記録のうち、拡張だけで解錠する形のもの。 */
+function standaloneHeld(account: StoredAccount): StoredAccount | null {
+  return heldAccounts(account).find((held) => !held.agent && canRestore(held, account)) ?? null;
+}
+
 type Selecting = {
   api: ApiClient;
   /** 普通のセッションの今のトークン（捨てるときに失効させる）。 */
@@ -1678,7 +1683,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
     const status = this.link?.status ?? null;
-    const signsOut = this.endingSignsOut(account, status);
+    const signsOut = this.endingSignsOut(account, status) && !standaloneHeld(account)?.refreshToken;
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
@@ -2317,6 +2322,11 @@ export class Controller {
       await this.expireSession(revocation);
       return;
     }
+    await this.restoreHeld(api, previous, revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
+  }
+
+  /** 控えの記録に戻す。そのセッションが無ければ、`expired` を出してログインし直してもらう。 */
+  private async restoreHeld(api: ApiClient | null, previous: StoredAccount, expired: string): Promise<void> {
     const recovery = await this.loadRecoveryNotice(previous);
     const known = await this.knownOf(previous);
     if (api !== this.api) throw new Cancelled();
@@ -2324,7 +2334,7 @@ export class Controller {
     this.resetUnlocked();
     const { refreshToken } = previous;
     this.adoptAccount(previous, known, refreshToken === null ? null : { accessToken: "", refreshToken }, recovery);
-    if (refreshToken === null) this.addNotice(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
+    if (refreshToken === null) this.addNotice(expired);
     if (!previous.agent) {
       this.link?.close();
       // 次にポップアップを開いたときに、切り替えをもう一度案内できるようにする。
@@ -2419,6 +2429,11 @@ export class Controller {
   private async expireForRelogin(reason: string): Promise<void> {
     const account = this.account;
     if (!account) return;
+    const standalone = standaloneHeld(account);
+    if (standalone) {
+      await this.returnToStandalone(account, standalone, reason);
+      return;
+    }
     const signOuts = this.signOuts;
     const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
     const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
@@ -2437,6 +2452,23 @@ export class Controller {
     if (pending) void this.sendOne(pending);
   }
 
+  /**
+   * 確定していない切り替えをやめ、控えにある拡張だけで解錠する形の記録へ戻す。範囲の変更で発行されたセッションには
+   * 失効を送らない（送ると、サーバがそれを最初の要求とみなして前のセッションを失効させる。確定しなければ期限で消える）。
+   */
+  private async returnToStandalone(account: StoredAccount, standalone: StoredAccount, reason: string): Promise<void> {
+    const api = this.api;
+    await this.endScopeApproval();
+    await this.lock(null);
+    if (api !== this.api) throw new Cancelled();
+    for (const old of [account, ...heldAccounts(account)]) {
+      if (old === standalone) break;
+      if (old.refreshToken === null || old.unconfirmed?.scopeChange) continue;
+      await this.discardSession(old.serverUrl, null, { accessToken: "", refreshToken: old.refreshToken }, true, false);
+    }
+    await this.restoreHeld(api, standalone, reason);
+    if (standalone.refreshToken !== null) this.addNotice(AGENT_POLICY_CHANGED);
+  }
 
   /** 鍵束がその Vault の Vault Key を持っているか（テストで、選ばなかった Vault の鍵を捨てたことを確かめる）。 */
   holdsVaultKey(vaultId: string): boolean {
