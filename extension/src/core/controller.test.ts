@@ -3483,13 +3483,13 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         const { c, agent, before } = await standalone([loginVault().id]);
         agent.silent = true;
         await call(c, { type: "lock" });
-        // 状態は届かない。待っていれば、ここで 3 秒かかる
-        const started = performance.now();
+        // 状態は届かず、待ちの時間切れも来ない。どこかで待っていれば、このテストは終わらない
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         const res = await call(c, { type: "getState" });
         expect(res.view).toMatchObject({ status: "locked", agentChecking: true });
         expect(res.view.agentSwitch).toBeUndefined();
         await expectStandalone(c, before);
-        expect(performance.now() - started).toBeLessThan(2500);
+        expect(c.view().agentChecking).toBe(true);
       });
 
       it("案内を出しただけでは、鍵・範囲・セッション・保存したものを変えず、ポリシーから Vault が外れてもロックも縮小もしない", async () => {
@@ -3798,6 +3798,200 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           expect(agent.connected).toBe(false);
           await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
           vi.stubGlobal("fetch", reply);
+        }
+      });
+
+      it("発行済み（409）なら待ちだけをやめ、今の形のまま使え、もう一度始められる", async () => {
+        const { c, before } = await waiting(() => json(409, { error: "already_issued" }));
+        const kept = snapshot();
+        expect(await poll(c)).toMatchObject({ ok: false, error: APPROVAL_LOST });
+        expect(c.view()).toMatchObject({ status: "unlocked", agentSwitch: "available" });
+        expect(snapshot()).toEqual(kept);
+        await expectStandalone(c, before);
+        expect((await call(c, { type: "agentSwitchStart" })).view.agentSwitch).toBe("pending");
+      });
+
+      it("待っているあいだに自動ロックしても、待ちを続け、承認されたら切り替わる", async () => {
+        let approved = false;
+        const { c, before } = await waiting((ids) => (approved ? json(200, issued(ids)) : null));
+        platform.clock.now += 15 * 60_000;
+        await c.onAlarm();
+        expect(c.view()).toMatchObject({ status: "locked", notices: [LOCKED_IDLE], agentSwitch: "pending" });
+        expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+        await expectStandalone(c, before);
+        approved = true;
+        await c.onAlarm();
+        expect(stored().account).toMatchObject({ agent: true, secretKey: null, sessionId: "ext-session-issued" });
+      });
+
+      it("「範囲は変わらない」で、鍵を消してから保存する前に止まったら、起き直して今の形で解錠できる", async () => {
+        const { c, before } = await standalone([loginVault().id]);
+        await open(c);
+        let writing = false;
+        platform.local.beforeSet = (key) => {
+          if (key !== LOCAL_ACCOUNT) return Promise.resolve();
+          writing = true;
+          return new Promise(() => undefined);
+        };
+        void call(c, { type: "agentSwitchStart" });
+        await vi.waitFor(() => expect(writing).toBe(true));
+        expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+        platform.local.beforeSet = null;
+        const again = new Controller(platform);
+        await again.start();
+        expect(again.view()).toMatchObject({ status: "locked", agent: null, secretKeyStored: true });
+        await expectStandalone(again, before);
+      });
+
+      it("リフレッシュのあとの送り直しも 401 なら、トークンを戻し、解錠中のセッションを使い続ける", async () => {
+        const { c, api } = await standalone([secretVault().id]);
+        await open(c);
+        api.respond(() => json(401, { error: "unauthorized" }));
+        const refreshes = () => server.requests.filter((r) => isRefresh(r.method, r.path)).length;
+        // ApiClient の中のリフレッシュは届かず、確かめ直しのリフレッシュは通り、送り直しの中では届かない
+        const fetchNow = globalThis.fetch;
+        let n = 0;
+        vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+          if (input.endsWith("/auth/refresh") && (n += 1) !== 2 && n < 4) return Promise.reject(new TypeError("network"));
+          return fetchNow(input, init);
+        });
+        expect((await call(c, { type: "agentSwitchStart" })).ok).toBe(false);
+        expect(n).toBeGreaterThanOrEqual(3);
+        n = 4;
+        expect(refreshes()).toBeGreaterThan(0);
+        const res = await call(c, { type: "sync" });
+        expect(res.ok).toBe(true);
+        expect(res.view.status).toBe("unlocked");
+      });
+
+      it("要求を送っているあいだに Vault がポリシーから外れたら、始めずに知らせ、サーバの要求を取り消す", async () => {
+        const both = [loginVault().id, secretVault().id];
+        for (const [from, to] of [[both, [loginVault().id]], [both, []], [[loginVault().id], []]] as [string[], string[]][]) {
+          const { c, agent, before, api } = await standalone(from);
+          await open(c);
+          const kept = snapshot();
+          const reply = globalThis.fetch;
+          vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+            const res = await reply(input, init);
+            if (input.endsWith("/scope-change")) {
+              agent.set({ extensionVaults: to, policyVersion: 2 });
+              await flush();
+            }
+            return res;
+          });
+          expect(await call(c, { type: "agentSwitchStart" })).toMatchObject({ ok: false, error: AGENT_POLICY_CHANGED });
+          vi.stubGlobal("fetch", reply);
+          await flush();
+          expect(c.view().agentPasskeyPending).toBeUndefined();
+          expect(c.view().status).toBe("unlocked");
+          expect(snapshot()).toEqual(kept);
+          expect(api.calls.some((r) => r.path.endsWith("/cancel"))).toBe(from.length === 2);
+          expect(agent.connected).toBe(to.length > 0);
+          await expectStandalone(c, before);
+          await call(c, { type: "logout" });
+        }
+      });
+
+      it("外れた Vault が、取り消す前にポリシーへ戻ったら、待ちを続ける。一覧が空になったら取り消してつなぎを閉じる", async () => {
+        const { c, agent, api } = await waiting();
+        const both = [...agent.state.extensionVaults];
+        // キューをふさいで、取り消しの前に一覧を戻す
+        server.requests.length = 0;
+        const release = server.hold((_, path) => path.endsWith("/sync"));
+        const syncing = call(c, { type: "sync" });
+        await vi.waitFor(() => expect(server.requests.some((r) => r.path.includes("/sync"))).toBe(true));
+        agent.set({ extensionVaults: [loginVault().id], policyVersion: 2 });
+        await flush();
+        agent.set({ extensionVaults: both, policyVersion: 3 });
+        await flush();
+        release();
+        await syncing;
+        await flush();
+        expect(c.view()).toMatchObject({ agentSwitch: "pending", notices: [] });
+        expect(api.calls.some((r) => r.path.endsWith("/cancel"))).toBe(false);
+        agent.set({ extensionVaults: [], policyVersion: 4 });
+        await vi.waitFor(() => expect(c.view().agentSwitch).toBeUndefined());
+        await flush();
+        expect(api.calls.some((r) => r.path.endsWith("/cancel"))).toBe(true);
+        expect(agent.connected).toBe(false);
+      });
+
+      it("形 2 に対応しない常駐サービスで、公開鍵ラップの Vault を使っていれば、始めずに更新を案内する", async () => {
+        for (const formats of [[1], [1, 2]]) {
+          const { c, api, before } = await standalone([loginVault().id]);
+          // 公開鍵ラップの Vault を選んだ記録
+          c["account"] = {
+            ...c["account"]!,
+            accountEncryption: { last_generation: 1, key: null } as unknown as NonNullable<ReturnType<typeof stored>["account"]["accountEncryption"]>,
+          };
+          agentForV2([loginVault().id], formats);
+          await open(c);
+          const res = await call(c, { type: "agentSwitchStart" });
+          if (formats.includes(2)) {
+            expect(res.ok).toBe(true);
+            expect(res.view.agent).toBe("connected");
+          } else {
+            expect(res).toMatchObject({ ok: false, error: AGENT_UPDATE_REQUIRED });
+            expect(res.view).toMatchObject({ status: "unlocked", agent: null });
+            expect(scopeCalls(api)).toEqual([]);
+            expect(stored().account.secretKey).toEqual(before.secretKey);
+          }
+          await call(c, { type: "logout" });
+        }
+      });
+
+      it("失効していて新しいログインに移る途中でログアウトしたら、承認の待ちを残さず、サーバの要求を取り消す", async () => {
+        const { c, agent, before, api } = await standalone([loginVault().id]);
+        await open(c);
+        server.sessions.get(before.sessionId!)!.revoked = true;
+        let release = () => {};
+        const gate = new Promise<void>((r) => (release = r));
+        api.respond((path) => {
+          if (path.endsWith("/scope-change")) return json(401, { error: "unauthorized" });
+          if (path.endsWith("/start")) return json(200, STARTED);
+          return new Response(null, { status: 204 });
+        });
+        const reply = globalThis.fetch;
+        let asked = false;
+        vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+          const res = await reply(input, init);
+          if (input.endsWith("/extension-approvals/start")) {
+            asked = true;
+            await gate;
+          }
+          return res;
+        });
+        const starting = call(c, { type: "agentSwitchStart" });
+        await vi.waitFor(() => expect(asked).toBe(true));
+        await call(c, { type: "logout" });
+        release();
+        expect((await starting).ok).toBe(false);
+        await flush();
+        expect(c.view().agentPasskeyPending).toBeUndefined();
+        expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+        expect(api.calls.some((r) => r.path.endsWith("/cancel"))).toBe(true);
+        expect(agent.connected).toBe(false);
+      });
+
+      it("account_id を控えていない古い記録も、同じサーバとメールアドレスなら、新しいセッションが確定するまで残す", async () => {
+        for (const [email, kept] of [[EMAIL, true], ["other@example.com", false]] as const) {
+          const { c, before } = await standalone([loginVault().id]);
+          const old: Record<string, unknown> = { ...before, email, refreshToken: null };
+          delete old.accountId;
+          await platform.local.set({ [LOCAL_ACCOUNT]: old });
+          const again = new Controller(platform);
+          await again.start();
+          expect(again.view().status).toBe("needsLogin");
+          await approve(again, () => {
+            const res = issued([loginVault().id]);
+            server.sessions.get("ext-session-issued")!.revoked = true;
+            return res;
+          });
+          expect(again.view()).toMatchObject({ status: "needsLogin", secretKeyStored: kept });
+          expect(secretInDisk()).toBe(kept);
+          if (kept) expect(stored().account).toMatchObject({ email, secretKey: before.secretKey });
+          await call(c, { type: "logout" });
+          await call(again, { type: "logout" });
         }
       });
 
