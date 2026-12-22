@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { wrapWith } from "../test/fakeAgent";
-import { AgentError, AgentLink, parseStatus, parseUnlockResult, supportsTransferV2, type NativePort } from "./agentLink";
+import { AgentError, AgentLink, OPEN_TIMEOUT_MS, parseStatus, parseUnlockResult, supportsTransferV2, type NativePort } from "./agentLink";
 
 /** 手で動かす Port。 */
 function manualPort() {
@@ -153,6 +153,25 @@ describe("AgentLink", () => {
     p.emit({ type: "status", locked: "no" });
     p.emit("?");
     expect(onStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("状態を待っているあいだに閉じてつなぎ直したら、閉じたつなぎの待ちを返さない", async () => {
+    vi.useFakeTimers();
+    try {
+      const ports = [manualPort(), manualPort()];
+      let n = 0;
+      const link = new AgentLink(() => ports[n++]!.port, { onStatus: vi.fn(), onDisconnect: vi.fn() });
+      const first = link.open();
+      link.close();
+      const second = link.open();
+      ports[1]!.emit(STATUS);
+      expect((await second)?.policyVersion).toBe(3);
+      await vi.advanceTimersByTimeAsync(OPEN_TIMEOUT_MS);
+      expect(await first).toBeNull();
+      expect(link.connected).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("つなげなければ null を返し、onDisconnect は呼ばない", async () => {
