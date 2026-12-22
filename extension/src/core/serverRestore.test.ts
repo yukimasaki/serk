@@ -945,6 +945,20 @@ describe("アカウントの取り違え", () => {
     void restoreOld;
   });
 
+  it("別のアカウントの記録に戻って比べる相手を捨てたら、軽い段の入口も残さない", async () => {
+    const { c } = await olderItem();
+    await confirm(c, { password: "wrong password" });
+    expect(c.view().restore).toMatchObject({ scope: ITEMS });
+    const mine = record();
+    // 確定していないセッションが断られて、別のアカウントの前の記録に戻ったところ（`restoreHeld` から呼ばれる）。
+    const inner = c as unknown as { advanceOpened(account: StoredAccount): void; openedKeys: unknown[]; restoreOffer: unknown };
+    inner.advanceOpened(mine);
+    expect(inner.restoreOffer).not.toBeNull();
+    inner.advanceOpened({ ...mine, email: "other@example.com", accountId: "acct-other" });
+    expect(inner.openedKeys).toEqual([]);
+    expect(inner.restoreOffer).toBeNull();
+  });
+
   it("解錠中の食い違いから広げた範囲は、食い違いが無くなった同期で消える", async () => {
     const { c } = await olderItem();
     server.failNext((_m, path) => path.endsWith("/auth/login"), "network");

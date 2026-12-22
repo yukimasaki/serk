@@ -3009,8 +3009,13 @@ export class Controller {
 
   /** 普通のログインかロックの解除で、同じアカウントの鍵の状態が進んだ。確認が済んでいなければ、それも比べる。 */
   private advanceOpened(account: StoredAccount): void {
-    if (this.openedKeys.some((o) => matchesIdentity(o, account))) this.rememberOpened(account);
-    else this.openedKeys = [];
+    if (this.openedKeys.some((o) => matchesIdentity(o, account))) {
+      this.rememberOpened(account);
+      return;
+    }
+    this.openedKeys = [];
+    // 比べる相手を捨てたので、別のアカウントの入口も残さない（残すと、次の確認が比べる相手の無いまま通る）。
+    if (this.restoreOffer && !sameLoginName(this.restoreOffer, account)) this.restoreOffer = null;
   }
 
   /** 解錠しているあいだに見つけた、控えより古いもの（つなぐ形で出さないことは `restoreView` が決める）。 */
