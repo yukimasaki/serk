@@ -70,6 +70,13 @@ ADR 0016 の 4 は、復旧キーを「E. Account Key を足す」形で別の A
 - **Account Key**：アカウントごとに 1 つの 32 バイトの乱数。クライアントが作り、サーバには送らない。Vault Key は Account Key でラップする
 - **Master Key のラップ**：`users.wrapped_account_key`（Master Key で Account Key を包んだエンベロープ）。パスワードの変更と第 2 段の切り替えは、このラップ 1 つを作り直すだけになり、全 Vault のラップし直しは要らなくなる
 - **AAD**：`record_kind` に `account_key`（Master Key のラップ。`item_id` に Account Key の ID を入れる）と `account_key_prf`（PRF のラップ。`item_id` にクレデンシャル ID を base64url（パディングなし）で入れ、別のクレデンシャルのラップへの差し替えを見つける）を足す。Account Key の ID は 16 バイトの乱数の小文字の 16 進（32 文字）にする（2026-12-10 追記、実装は `serk_core::account_key`）。`vault_id` は空にする。Vault Key のラップ（`vault-key`）の AAD は変えない。どの鍵でラップしたかは、アカウントの鍵の階層の版（下）で決める
+- **PRF と復旧キーのラップの v2**（2026-12-22 追記、#330）：上の `account_key_prf` と、ADR 0018 の 2 の `account_key_recovery` の AAD には、Account Key の ID が入っていない（v1）。サーバが「今の ID ＋ 古いラップ」を組にして返すと、クライアントは作り直し（1-1）で捨てたはずの Account Key を、今の ID の鍵として受け取る。古い Account Key が漏れていると、そのあとに作る Vault とローテーションの鍵を開かれる。そこで、AAD の `vault_id` に Account Key の ID を入れ、`record_kind` を `account_key_prf_v2`・`account_key_recovery_v2` に分けた v2 を足す。`item_id`、鍵の導出（3、ADR 0018 の 2）、エンベロープの書式は変えない
+  - **新しく作るラップは v2 だけ**。v1 は、設定し直しが済むまで読む。v1 を読む処理は、そのあとに消す
+  - **見分け方**：エンベロープに形式の番号は無い。v2 の AAD で開き、失敗したら v1 の AAD で開く。どちらで開けたかはクライアントが決め、サーバの申告（6 の `prf_wrap_format`）は使わない
+  - **v2 を作ってよいのは、ID を確かめた Account Key だけ**：`serk-wasm` の鍵束が、Account Key と一緒に「ID を確かめたか」を持ち、確かめていなければ v2 のラップを作る操作を断る。確かめたことになるのは、Master Key のラップか v2 のラップから開いたとき、この端末が鍵と ID を作って確定したとき（版 2 への切り替え、作り直し）、PRF で開いた鍵束に、Master Key のラップで同じ鍵だと確かめて Master Key を移したとき。v1 のラップから開いただけの鍵は、サーバが返した ID を付けただけなので、確かめたことにならない
+  - **v1 で開けたラップを、自動で v2 に包み直さない**：「今の ID ＋ 古いラップ」を返されたときに、古い鍵を今の ID の v2 として固定してしまうため。WebUI が、マスターパスワードを入れて設定し直すよう案内する。設定し直しは 2-1 の有効にする操作と同じで、ラップを置き換える。パスキーで開いたセッションでは、包む前に Master Key のラップを開き、鍵束の鍵と同じことを確かめる。マスターパスワードの変更（ADR 0016 の 2）でも、新しい Master Key で包み直す前に同じ確かめをする
+  - **残る制約**：v1 を読むあいだは、サーバが古い v1 のラップを返す攻撃は止まらない（開けはするが、v2 にはならない）。「古い ID ＋ 古いラップ」の組は v2 の AAD でも開くので、控え（ADR 0019 の 7）で断る
+  - **戻せない更新**：v2 のラップを作ったあとで WebUI を v1 しか知らない版に戻すと、パスキーでのロック解除と復旧キーが使えない（マスターパスワードは使える）。更新の前に DB のバックアップを取る（[serk-server をコンテナで動かす](../server-container.md)の「版を上げる」）
 - **鍵の階層の版**：`users.key_hierarchy`（`1` = Master Key が Vault Key を直接ラップ、`2` = Account Key を挟む）。版 2 への切り替えは、ADR 0012 の第 2 段の切り替えと同じ仕組み（全 Vault のラップを 1 つのトランザクションで置き換える、預けたラップの一時保存、`master_key_generation` を 1 増やしてほかの端末に知らせる）で行う。一時保存の `purpose` に `key_hierarchy` を足す（ADR 0016 の 2-4）。2 台の端末が同時に切り替えると、それぞれ別の Account Key を作るので、`purpose` と世代だけでは預けたラップを見分けられない。そこで、試みを見分ける ID（一時保存の `attempt_id` の列）を主キーに入れ、確定では同じ試みの行だけを使う。試みの ID には、切り替えのたびにクライアントが乱数で作る新しい Account Key の ID（`account_key_id`）を使う（預ける要求と確定の要求の両方に付ける。2026-12-10 追記、実装に合わせた）。確定したら、そのユーザーの一時保存を試みによらずすべて消す（負けた端末の確定は、もう版 2 なので 409 `key_hierarchy_changed` になる）。試みを取りやめるとき（`DELETE`）は、その試みの行だけを消す
 - **版 2 は第 2 段（ADR 0012 の v2）の上にだけ置く**：CLI（`masterkdf.rs` の `reconcile`）と WebUI は「第 2 段が無ければ世代 0」を前提にしている（ADR 0012 の 3、ADR 0016 の 2-2）。v1 のアカウント（世代 0）で鍵の階層だけを変えて世代を進めると、この前提が崩れる。そこで、v1 のアカウントを版 2 にする切り替えは、同じトランザクションで第 2 段も入れて v2 にする。第 2 段のコストは ADR 0016 の 2-2 の表と同じ（目標があれば目標、無ければ `MASTER_COST_MIN`）。版 2 のアカウントは必ず v2 で、世代は 1 以上になる
 - **切り替えの時機**：パスワードでログインしたクライアントが、初回の同期のあとに行う（ADR 0012 の 6-2 の切り替えと同じ時機。どちらも要るときは 1 回の切り替えにまとめる）。保留中のローテーション（ADR 0013）があれば見送る。PRF の解錠を有効にする操作（2-1）は、版 2 のアカウントでだけ出す
@@ -183,6 +190,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 | `webauthn_credentials.prf_wrapped_account_key` | PRF Wrap Key で Account Key を包んだエンベロープ。NULL なら PRF の解錠は無効 |
 | `webauthn_credentials.prf_account_key_id` | 包んだ Account Key の ID（Account Key を作り直したとき、古いラップを見分けるため） |
 | `webauthn_credentials.prf_enabled_at` | 有効にした時刻 |
+| `webauthn_credentials.prf_wrap_format` | ラップの形式の番号（1 の v2 なら 2）。NULL は、番号を送らないクライアントが作った v1（2026-12-22 追記。migration `0023_account_key_wrap_format.sql`） |
 | `users.key_hierarchy` | 1 の鍵の階層の版 |
 | `users.wrapped_account_key`、`users.account_key_id` | Master Key で包んだ Account Key と、その ID |
 | `sessions.login_method` | `auth_key` / `passkey_prf` |
@@ -195,6 +203,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 | `DELETE /account/passkeys/{id}/prf` | step-up | 2-1 |
 | `POST /account/key-hierarchy`、`POST`/`DELETE /account/key-hierarchy/staged-vaults` | 普通のセッション（PRF のセッションでは Auth Key も） | 1 の版 2 への切り替え（ADR 0012 の `master-kdf` と共通の関数で）。サーバの設定 `SERK_KEY_HIERARCHY_V2`（既定は無効）が有効になるまで、確定を 409 `key_hierarchy_disabled` で断る。管理者は、そのサーバを使うすべてのクライアントを版 2 を読める版に上げてから有効にする（ADR 0012 の 7 の目標の設定と同じ考え方）。クライアントの側で切り替えを止めるだけでは、先に上げた端末が確定し、古い CLI や拡張で開けなくなるため |
 
+- **ラップの形式の番号**（2026-12-22 追記、#330）：`PUT /account/passkeys/{id}/prf` の本文に `wrap_format` を足す。省略でき、受け付ける値は 2 だけ（ほかは 400 `invalid_wrap_format`）。DB の CHECK では絞らない（次の形式を足すときに、テーブルを作り直さないため）。省略した要求でラップを置き換えたら NULL に戻し、ラップを消したら番号も消す。`GET /account/passkeys` が `prf_wrap_format` を返し、WebUI は、有効なのに番号が無いパスキーと、v1 で開けたパスキーに設定し直しを案内する。番号はクライアントの申告なので、案内にだけ使う。サーバが嘘をついて起きるのは、案内が出ない・余計に出る、まで。v1 を読む処理を消してよいかも、番号の件数だけでは決めない
 - **PRF の値を送らない**：ブラウザは PRF の値を、アサーションと登録の結果（`getClientExtensionResults().prf.results`）に入れて返す。`PublicKeyCredential.toJSON()` などで結果を丸ごと文字列にすると、PRF の値がサーバへの本文に入る。WebUI は、登録・step-up・ログイン・有効にする操作のどれでも、サーバの検証に要るフィールド（`id`、`rawId`、`type`、`response` の各値、PRF 以外の拡張の結果）だけを手で組み立てて送り、`prf` の結果は本文に入れない。共通の関数を 1 つにし、本文に `prf` の鍵が無いことを単体テストで確かめる。サーバも、受け取った `clientExtensionResults` に `prf.results` があれば、ログに残さず 400 で断る（クライアントの誤りを早く見つけるため）
 - **ゼロ知識の境界**：サーバが受け取るのは、PRF Wrap Key で包んだ Account Key（AEAD の暗号文）と、Master Key で包んだ Account Key だけで、`prf_out`・PRF Wrap Key・Account Key・Secret Key は受け取らない。`prf_out` は 256 ビットの値で、サーバの DB が漏れても、PRF のラップからは総当たりで開けない
 - **承認したあとのポーリングでも照らし直す**：ADR 0015 の CLI と拡張のログイン（3-2）は、パスキーでの承認とポーリングでの発行が別の要求で、そのあいだにパスキーを削除すると、削除はまだ無いセッションを失効できない。保留中のログイン（`pending_logins`）に承認に使ったクレデンシャル ID を記録し、ポーリングでトークンを出す書き込みのトランザクションの中で、そのクレデンシャルの行がまだあることを確かめる。無ければ保留中のログインを消して 410 にする。作ったセッションの `login_credential_id` にも、その ID を入れる
