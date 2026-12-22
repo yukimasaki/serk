@@ -61,6 +61,11 @@ export type Request =
   | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string }
   /** 拡張に出す Vault の変更を始める（ADR 0014 の 9-4）。承認が要れば `View.agentPasskeyPending` に待ちが入る。 */
   | { type: "scopeChangeStart" }
+  /**
+   * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替えを始める（ADR 0014 の 9-4）。承認が要れば
+   * `View.agentPasskeyPending` に待ちが入る。取りやめは `scopeChangeCancel`。
+   */
+  | { type: "agentSwitchStart" }
   /** 拡張に出す Vault の変更を取りやめる（始める前でも、承認を待っているあいだでも）。 */
   | { type: "scopeChangeCancel" };
 
@@ -172,6 +177,13 @@ export type View = {
    * 要求がまだ届いていなければ偽で、押したあとに断られると、偽でもログアウトになる。`empty` は、ポリシーの一覧が空で、承認を始められない。
    */
   scopeChange?: { state: "needed" | "pending" | "declined"; signsOut: boolean; empty?: true };
+  /**
+   * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替え（ADR 0014 の 9-4）。`available` は切り替え
+   * られる（ポリシーに拡張に出す Vault がある）、`pending` は承認を待っている。どちらでも、今の形のまま使える。
+   */
+  agentSwitch?: "available" | "pending";
+  /** 切り替えられるかを、裏で常駐エージェントに確かめている。終わるまでポップアップが読み直す。 */
+  agentChecking?: true;
 };
 
 export type Response =
@@ -227,6 +239,7 @@ export function parseRequest(value: unknown): Request | null {
     case "cancelSelect":
     case "unlockAgent":
     case "scopeChangeStart":
+    case "agentSwitchStart":
     case "scopeChangeCancel":
     case "lock":
     case "sync":

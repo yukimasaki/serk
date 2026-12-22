@@ -15,6 +15,8 @@ const AGENT_POLL_MS = 500;
 export function App({ bridge }: { bridge: Bridge }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 承認の問い合わせのエラー。問い合わせは裏で繰り返すので、ほかの操作のエラーと分け、成功したらこれだけを消す。
+  const [pollError, setPollError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reselect, setReselect] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -27,6 +29,7 @@ export function App({ bridge }: { bridge: Bridge }) {
     async (req: Request): Promise<Response | null> => {
       setBusy(true);
       setError(null);
+      setPollError(null);
       setMessage(null);
       try {
         const res = await bridge.send(req);
@@ -87,7 +90,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   }, [send]);
 
   const onScopePolled = useCallback((res: Response | null) => {
-    setError(!res ? "拡張と通信できません。" : res.ok ? null : res.error);
+    setPollError(!res ? "拡張と通信できません。" : res.ok ? null : res.error);
     if (res) setView(res.view);
   }, []);
 
@@ -146,7 +149,8 @@ export function App({ bridge }: { bridge: Bridge }) {
   }, [bridge]);
 
   // 裏で同期しているあいだは、終わるまで読み直す（service worker が起きた直後など）。
-  const syncing = view?.syncing ?? false;
+  // つなぐ形に切り替えられるかを確かめているあいだも同じ。
+  const syncing = (view?.syncing ?? false) || (view?.agentChecking ?? false);
   useEffect(() => {
     if (!syncing || busy) return;
     const timer = setTimeout(() => {
@@ -167,6 +171,8 @@ export function App({ bridge }: { bridge: Bridge }) {
   // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
   const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
   const startScopeChange = () => void send({ type: "scopeChangeStart" });
+  // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
+  const agentSwitch = reselect ? undefined : view.agentSwitch;
 
   let body: ReactNode;
   if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
@@ -272,10 +278,13 @@ export function App({ bridge }: { bridge: Bridge }) {
           {n}
         </p>
       ))}
-      {error && (
-        <p className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
-          {error}
-        </p>
+      {[...new Set([error, pollError])].map(
+        (text) =>
+          text && (
+            <p key={text} className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+              {text}
+            </p>
+          ),
       )}
       {message && (
         <p className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900" role="status">
@@ -292,7 +301,23 @@ export function App({ bridge }: { bridge: Bridge }) {
           </button>
         </div>
       )}
+      {agentSwitch === "pending" && (
+        <div className="mb-3">
+          <ScopeChange
+            bridge={bridge}
+            busy={busy}
+            pending={view.agentPasskeyPending ?? null}
+            signsOut={false}
+            onStart={null}
+            onCancel={() => void send({ type: "scopeChangeCancel" })}
+            onPolled={onScopePolled}
+          />
+        </div>
+      )}
       {body}
+      {agentSwitch === "available" && (
+        <AgentSwitch busy={busy} secretKeyStored={view.secretKeyStored} onStart={() => void send({ type: "agentSwitchStart" })} />
+      )}
       {view.agent === null && !busy && (
         <details className="mt-3 text-sm">
           <summary>署名鍵の確認値をインポート</summary>
@@ -507,6 +532,45 @@ function ScopeChange(props: {
   );
 }
 
+/**
+ * 拡張だけで解錠する形から、つなぐ形への切り替え（ADR 0014 の 9-4）。保存した Secret Key が消え、元に戻す操作が
+ * 無いので、始める前に確かめる。
+ */
+function AgentSwitch(props: { busy: boolean; secretKeyStored: boolean; onStart: () => void }) {
+  const [confirming, setConfirming] = useState(false);
+  if (!confirming) {
+    return (
+      <button type="button" className={`${subtle} mt-3`} disabled={props.busy} onClick={() => setConfirming(true)}>
+        Windows Hello でのロック解除に切り替え
+      </button>
+    );
+  }
+  return (
+    <section className="mt-3" aria-labelledby="agent-switch-title">
+      <h2 id="agent-switch-title" className="mb-2 text-sm font-semibold">
+        Windows Hello でのロック解除に切り替え
+      </h2>
+      {props.secretKeyStored && <p className="mb-2 text-sm">保存した Secret Key を削除します</p>}
+      <div className="flex gap-2">
+        <button
+          type="button"
+          className={button}
+          disabled={props.busy}
+          onClick={() => {
+            setConfirming(false);
+            props.onStart();
+          }}
+        >
+          切り替え
+        </button>
+        <button type="button" className={subtle} disabled={props.busy} onClick={() => setConfirming(false)}>
+          キャンセル
+        </button>
+      </div>
+    </section>
+  );
+}
+
 /** パスキー承認ログインの待ち（`agentPasskeyStart` の応答と、開き直したときの `view.agentPasskeyPending`）。 */
 type PasskeyPending = AgentPasskeyPending;
 
@@ -530,7 +594,9 @@ function LoginForm(props: {
   const [storeSecretKey, setStoreSecretKey] = useState(true);
   // パスキー承認ログインの待ちと、始めている最中か。閉じたポップアップを開き直したら、
   // service worker が控え（`view.agentPasskeyPending`）から戻した待ちを続ける。
-  const [passkey, setPasskey] = useState<PasskeyPending | null>(() => view.agentPasskeyPending ?? null);
+  const [passkey, setPasskey] = useState<PasskeyPending | null>(() =>
+    view.agentPasskeyPending && !view.agentPasskeyPending.scopeChange ? view.agentPasskeyPending : null,
+  );
   const [startingPasskey, setStartingPasskey] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   // 許可の状態は、それが分かった URL と一緒に持つ（URL を変えたら前の表示を使わない）。

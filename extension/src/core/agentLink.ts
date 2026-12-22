@@ -202,7 +202,7 @@ export class AgentLink {
     }
     this.port = port;
     this.timedOut = false;
-    this.opening = new Promise<AgentStatus | null>((resolve) => {
+    const opening = new Promise<AgentStatus | null>((resolve) => {
       const timer = setTimeout(() => {
         if (this.port === port && !this.status) {
           this.timedOut = true;
@@ -214,7 +214,7 @@ export class AgentLink {
             // 既に切れている
           }
         }
-        resolve(this.status);
+        resolve(this.port === port ? this.status : null);
       }, timeoutMs);
       port.onMessage((m) => {
         if (this.port !== port) return;
@@ -230,9 +230,10 @@ export class AgentLink {
         resolve(null);
       });
     }).finally(() => {
-      this.opening = null;
+      if (this.opening === opening) this.opening = null;
     });
-    return this.opening;
+    this.opening = opening;
+    return opening;
   }
 
   /** 拡張に出す Vault の鍵を求める。承認の画面と Windows Hello が出る。`v2VaultIds` の Vault は形 2 で求める（ADR 0014 の 9-2）。 */
@@ -259,6 +260,8 @@ export class AgentLink {
 
   /** つなぎを閉じる。 */
   close(): void {
+    // 閉じたあとの `open` に、閉じたつなぎの待ちを返さない
+    this.opening = null;
     if (this.port) {
       const port = this.port;
       this.drop(port, false);
