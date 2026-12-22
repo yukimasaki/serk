@@ -59,6 +59,12 @@ function idsOf(state: MasterState): string[] {
   return [state.account?.id, state.pending?.id].filter((id) => id != null);
 }
 
+/** サーバの状態が控えと食い違うか：捨てた ID を今か保留の鍵として出しているか、版 2 から版 1 に戻っている。 */
+function conflicts(state: MasterState, seen: Seen): boolean {
+  if (state.account === null) return seen.live.size > 0 || seen.retired.size > 0;
+  return idsOf(state).some((id) => seen.retired.has(id));
+}
+
 export class KnownAccountKeys {
   private readonly key: string | null;
   private readonly store: RecordStorage;
@@ -183,14 +189,15 @@ export class KnownAccountKeys {
 }
 
 /**
- * サーバの鍵の状態を読み、控えと照らす。捨てた ID が今か保留として届いたら `KeySettingsRolledBackError`。
- * 応答を待つあいだにほかのタブが捨てた ID なら、応答が古いだけかもしれないので読み直す。
+ * サーバの鍵の状態を読み、控えと照らす。捨てた ID が今か保留として届いたとき、版 2 で使ったことがある（控えに
+ * ID がある）のに版 1 の応答が届いたときは `KeySettingsRolledBackError`。版 2 のアカウントは版 1 に戻らない。
+ * 応答を待つあいだにほかのタブが控えた ID との食い違いなら、応答が古いだけかもしれないので読み直す。
  */
 export async function readCheckedMasterState(api: ApiClient, keys: KnownAccountKeys): Promise<CheckedMasterState> {
   for (;;) {
     const seen = keys.snapshot();
     const state = await readMasterState(api);
-    if (idsOf(state).some((id) => seen.retired.has(id))) throw new KeySettingsRolledBackError();
-    if (!keys.rejects(state)) return { ...state, seen };
+    if (conflicts(state, seen)) throw new KeySettingsRolledBackError();
+    if (!conflicts(state, keys.snapshot())) return { ...state, seen };
   }
 }
