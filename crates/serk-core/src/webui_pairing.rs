@@ -581,6 +581,15 @@ mod tests {
             .collect()
     }
 
+    /// 秘密を直接持つ形に戻ったら、コンパイルで気づけるようにする（`respond` は所有権を取るので、直接持つと
+    /// 元の領域に写しが残る）。
+    #[test]
+    fn browser_secrets_are_boxed() {
+        let browser = v::browser().unwrap();
+        let _: Box<StaticSecret> = browser.secret;
+        let _: Box<Zeroizing<[u8; VALUE_LEN]>> = browser.random;
+    }
+
     #[test]
     fn pairing_matches_the_independent_golden_vector() {
         let mut service = v::service().unwrap();
