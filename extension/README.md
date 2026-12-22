@@ -20,6 +20,8 @@ Windows に serk の常駐エージェント（サービスモード）を入れ
 保存場所に置かない。常駐エージェントがロックしたとき・ポリシーが変わったとき・つなぎが切れたときは、拡張もロックする。
 
 - つなぎの処理は `src/core/agentLink.ts`、ログインと解錠は `src/core/controller.ts`
+- ポリシーで拡張に出す Vault が変わっても、ログアウトせずにロックし、ロックの画面から「拡張に出す Vault の変更」を始めて、
+  WebUI のパスキーの承認で反映する（ADR 0014 の 9-4）。始める条件は `src/core/scopeChange.ts`
 - テストでは `src/test/fakeAgent.ts` がホストと常駐エージェントのふりをする（同じ包み方を Node の暗号でする。golden vector で確かめる）
 - Windows Hello の承認を待つあいだ、ポップアップに「受取先の指紋」を出す。承認の画面の同じ行と見比べてから［解錠］を押してもらう（#135）
 - 拡張の ID は `wxt.config.ts` の `key` で `hnfmbjiopnedcjldcldgicgjefldoilo` に固定してある。ホストのマニフェストの
