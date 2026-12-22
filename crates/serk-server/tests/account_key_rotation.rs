@@ -1435,7 +1435,9 @@ fn recovery_key_body(a: &V2, expected: Option<&Value>) -> (Value, RecoveryKey) {
         "expected_recovery_key_id": expected,
         "recovery_key_id": id,
         "recovery_wrapped_account_key":
-            wrap_account_key_with_recovery(&keys.wrap_key, &id, &a.account_key).unwrap().to_string(),
+            wrap_account_key_with_recovery(&keys.wrap_key, &id, &a.account_key_id, &a.account_key)
+                .unwrap()
+                .to_string(),
         "account_key_id": a.account_key_id,
         "recovery_auth_key": URL_SAFE_NO_PAD.encode(keys.auth_key.as_bytes()),
     });
@@ -2039,9 +2041,10 @@ async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
         .unwrap()
         .parse()
         .unwrap();
-    let opened = unwrap_account_key_with_recovery(
+    let (opened, _) = unwrap_account_key_with_recovery(
         &keys.wrap_key,
         started.body["recovery_key_id"].as_str().unwrap(),
+        &a.account_key_id,
         &wrapped,
     )
     .unwrap();

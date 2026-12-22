@@ -85,10 +85,14 @@ pub enum RecordKind {
     VaultMetadata,
     /// Master Key で包んだ Account Key（ADR 0017 の 1）。`item_id` は Account Key の ID。
     AccountKeyWrap,
-    /// PRF Wrap Key で包んだ Account Key（ADR 0017 の 1）。`item_id` はクレデンシャル ID。
+    /// PRF Wrap Key で包んだ Account Key の v1（読むだけ。ADR 0017 の 1）。`item_id` はクレデンシャル ID。
     AccountKeyPrfWrap,
-    /// 復旧キーの鍵で包んだ Account Key（ADR 0018 の 2）。`item_id` は復旧キーの ID。
+    /// 復旧キーの鍵で包んだ Account Key の v1（読むだけ。ADR 0018 の 2）。`item_id` は復旧キーの ID。
     AccountKeyRecoveryWrap,
+    /// PRF Wrap Key で包んだ Account Key の v2。v1 に加えて、`vault_id` に Account Key の ID を入れる。
+    AccountKeyPrfWrapV2,
+    /// 復旧キーの鍵で包んだ Account Key の v2。v1 に加えて、`vault_id` に Account Key の ID を入れる。
+    AccountKeyRecoveryWrapV2,
     /// このブラウザに登録した Windows サービスのペアリング鍵。
     WebPairing,
 }
@@ -103,6 +107,8 @@ impl RecordKind {
             Self::AccountKeyWrap => "account_key",
             Self::AccountKeyPrfWrap => "account_key_prf",
             Self::AccountKeyRecoveryWrap => "account_key_recovery",
+            Self::AccountKeyPrfWrapV2 => "account_key_prf_v2",
+            Self::AccountKeyRecoveryWrapV2 => "account_key_recovery_v2",
             Self::WebPairing => "web_pairing",
         }
     }
@@ -120,6 +126,8 @@ impl FromStr for RecordKind {
             "account_key" => Ok(Self::AccountKeyWrap),
             "account_key_prf" => Ok(Self::AccountKeyPrfWrap),
             "account_key_recovery" => Ok(Self::AccountKeyRecoveryWrap),
+            "account_key_prf_v2" => Ok(Self::AccountKeyPrfWrapV2),
+            "account_key_recovery_v2" => Ok(Self::AccountKeyRecoveryWrapV2),
             "web_pairing" => Ok(Self::WebPairing),
             _ => Err(Error::MalformedEnvelope("record_kind が不明です")),
         }
