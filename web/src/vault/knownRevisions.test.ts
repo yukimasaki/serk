@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { KnownRevisions, storageKey } from "./knownRevisions";
+import { KnownRevisions, storageKey, type RevisionsRecord } from "./knownRevisions";
 
 const KEY = storageKey("user@example.com");
 
@@ -99,5 +99,58 @@ describe("KnownRevisions", () => {
     expect(fresh.get("__proto__/constructor")).toEqual({ revision: 3, seq: 6 });
     const stored = JSON.parse(localStorage.getItem(KEY)!) as { vaults: Record<string, unknown> };
     expect(Object.keys(stored.vaults)).toEqual(["__proto__"]);
+  });
+
+  describe("確認の番号（#339）", () => {
+    const record = (resets: number, item: number): RevisionsRecord => ({
+      resets,
+      items: new Map([["v/a", { revision: item, seq: 5 }]]),
+      vaults: new Map([["v", { revision: 1, seq: 4 }]]),
+      removedItems: new Map(),
+      removedVaults: new Map(),
+    });
+
+    it("番号の無い、今までの控えは 0 と読み、番号が 0 のあいだは書かない", () => {
+      const tab = new KnownRevisions(KEY);
+      tab.note("v/a", 3, 9);
+      expect(tab.resets).toBe(0);
+      expect(JSON.parse(localStorage.getItem(KEY)!)).not.toHaveProperty("resets");
+    });
+
+    it("開いたままのタブが保存しても、確認で下げた版と鍵の世代が戻らない", () => {
+      const [one, two] = [new KnownRevisions(KEY), new KnownRevisions(KEY)];
+      two.noteVault("v", 2, 9);
+      two.note("v/a", 3, 9);
+      two.forget("v/b", 10);
+      one.reset(record(1, 1));
+      two.note("v/c", 1, 11);
+      const fresh = new KnownRevisions(KEY);
+      expect([fresh.resets, fresh.get("v/a"), fresh.getVault("v"), fresh.get("v/c")]).toEqual([
+        1, { revision: 1, seq: 5 }, { revision: 1, seq: 4 }, undefined,
+      ]);
+      expect(fresh.snapshot().removedItems.size).toBe(0);
+      expect(two.snapshot()).toEqual(fresh.snapshot());
+    });
+
+    it("小さい番号の控えを書き戻されても、読まずに、次の保存で手元のものに替える", () => {
+      const other = new KnownRevisions(KEY);
+      other.note("v/a", 3, 9);
+      const stale = localStorage.getItem(KEY)!;
+      const tab = new KnownRevisions(KEY);
+      tab.reset(record(1, 1));
+      localStorage.setItem(KEY, stale);
+      tab.refresh();
+      expect(tab.get("v/a")).toEqual({ revision: 1, seq: 5 });
+      tab.note("v/a", 2, 6);
+      expect(new KnownRevisions(KEY).get("v/a")).toEqual({ revision: 2, seq: 6 });
+    });
+
+    it("同じ番号の控えは、大きいほうの版に合わせる", () => {
+      const [one, two] = [new KnownRevisions(KEY), new KnownRevisions(KEY)];
+      one.reset(record(1, 1));
+      two.reset(record(1, 2));
+      one.refresh();
+      expect(one.get("v/a")?.revision).toBe(2);
+    });
   });
 });
