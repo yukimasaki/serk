@@ -27,6 +27,8 @@ import {
 import { FORGOT_PASSWORD_PATH } from "../lib/forgotPassword";
 import { PasskeyCancelledError, getPasskey } from "../lib/webauthn";
 import { ACCOUNT_CHANGED } from "../vault/accountRecords";
+import { KEY_SETTINGS_ROLLED_BACK } from "../vault/kdfState";
+import { KeySettingsRolledBackError } from "../vault/knownAccountKeys";
 import { loadWasm } from "../wasm";
 import {
   AccountChangedError,
@@ -46,6 +48,7 @@ import {
 import { CopyButton } from "./CopyButton";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 import { TrashIcon } from "./icons";
+import { CONFIRM_RESTORE, ServerRestoreForm } from "./ServerRestore";
 
 type Mode = "login" | "register";
 
@@ -265,6 +268,13 @@ function LoginForm({
    * このメールアドレスと組だった前の `account_id`（［この端末から削除］で消すのは、この ID の記録だけ）。
    */
   const [changed, setChanged] = useState<{ email: string; previousId: string } | null>(null);
+  /**
+   * サーバの鍵の設定が、前に確かめたものより古いので止めた（ADR 0019 の 7-1）。`email` は止まったアカウント、
+   * `confirming` は確認の画面を開いているか。
+   */
+  /** 送信したときに保存していたアカウント（置き換えてよいと確かめたもの）。復元の確認のあとの保存でも、これと照らす。 */
+  const replacing = useRef<string | null>(null);
+  const [rolledBack, setRolledBack] = useState<{ email: string; confirming: boolean } | null>(null);
   const [factor, setFactor] = useState<PendingFactor | null>(null);
   /** パスキーだけのログインで、この端末に保存していない Secret Key を聞いている（ADR 0017 の 4）。 */
   const [askingKey, setAskingKey] = useState<PendingSecretKey | null>(null);
@@ -278,9 +288,14 @@ function LoginForm({
     setError(null);
     setPrfDisabled(false);
     setChanged(null);
+    setRolledBack(null);
   };
 
   const fail = (err: unknown) => {
+    if (err instanceof KeySettingsRolledBackError) {
+      setRolledBack({ email: err.email ?? loginEmail, confirming: false });
+      return;
+    }
     if (err instanceof AccountChangedError) setChanged({ email: err.email, previousId: err.previousId });
     else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfDisabled(true);
     else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
@@ -320,8 +335,28 @@ function LoginForm({
     if (!quick && remember && expected !== null && !isDeviceAccount({ email: expected }, email)) {
       if (!window.confirm(`${expected} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
     }
-    setBusy(true);
+    replacing.current = expected;
     clearErrors();
+    await signIn(loginEmail, password, () => (keySaved ? savedSecretKey(pinned) : secretKey), !quick && remember, expected, false);
+  };
+
+  /** 確認の画面の［復元を確認］。失敗したら、理由を出して確認の画面に残る。 */
+  const confirmRestore = (target: string, enteredPassword: string, key: string) => {
+    setError(null);
+    // ログインの画面で［この端末に保存］を選んでいたら、同じアカウントのときだけ引き継ぐ。
+    const keep = !quick && remember && target === loginEmail;
+    void signIn(target, enteredPassword, () => key, keep, replacing.current, true);
+  };
+
+  const signIn = async (
+    target: string,
+    enteredPassword: string,
+    readKey: () => string | null,
+    keep: boolean,
+    expected: string | null,
+    confirm: boolean,
+  ) => {
+    setBusy(true);
     // パスキーを登録したアカウントは、2 つ目の要素の画面を出し、終えるかキャンセルするまで待つ。
     let viaRecoveryCode = false;
     const secondFactor = (pending: PendingLogin) =>
@@ -337,20 +372,21 @@ function LoginForm({
       );
     try {
       await loadWasm();
-      const key = keySaved ? savedSecretKey(pinned) : secretKey;
+      const key = readKey();
       if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(
         api,
-        loginEmail,
-        password,
+        target,
+        enteredPassword,
         key,
         undefined,
         undefined,
         secondFactor,
         creatorRegistration,
+        confirm,
       );
-      const stored = !quick && remember ? await saveDeviceAccount(loginEmail, key, expected) : "saved";
+      const stored = keep ? await saveDeviceAccount(target, key, expected) : "saved";
       setPassword("");
       setSecretKey("");
       onLogin(
@@ -440,13 +476,27 @@ function LoginForm({
       <AuthLayout>
         <SecondFactorForm
           api={api}
-          email={loginEmail}
+          email={rolledBack?.email ?? loginEmail}
           initialMode={preferRecovery ? "recovery" : "passkey"}
           pending={factor.pending}
           onDone={factor.resolve}
           onCancel={(err) => factor.reject(err ?? new UserError("ログインをキャンセルしました。"))}
         />
       </AuthLayout>
+    );
+  }
+
+  if (rolledBack?.confirming) {
+    return (
+      <ServerRestoreForm
+        email={rolledBack.email}
+        rolledBack={{ accountKey: true }}
+        initialSecretKey={secretKey}
+        busy={busy}
+        error={error}
+        onSubmit={(entered, key) => confirmRestore(rolledBack.email, entered, key)}
+        onCancel={clearErrors}
+      />
     );
   }
 
@@ -463,6 +513,11 @@ function LoginForm({
         <ErrorWithAction action="この端末から削除" onAction={() => void forgetChanged()}>
           <span className="block font-medium">{changed.email}</span>
           {ACCOUNT_CHANGED}
+        </ErrorWithAction>
+      )}
+      {rolledBack !== null && (
+        <ErrorWithAction action={CONFIRM_RESTORE} onAction={() => setRolledBack({ ...rolledBack, confirming: true })}>
+          {KEY_SETTINGS_ROLLED_BACK}
         </ErrorWithAction>
       )}
     </>
@@ -1201,7 +1256,16 @@ function RegisterFlow({
   );
 }
 
-export function UnlockScreen({ session, onLogout }: { session: VaultSession; onLogout: () => void }) {
+export function UnlockScreen({
+  session,
+  onLogout,
+  onConfirmRestore,
+}: {
+  session: VaultSession;
+  onLogout: () => void;
+  /** サーバの復元の確認の画面を開く。 */
+  onConfirmRestore: () => void;
+}) {
   const { lockReason } = useSyncExternalStore(session.subscribe, session.getSnapshot);
   /** 利用者が［Secret Key を入力］を選んだ（保存した Secret Key が古いときなど。保存は消さない）。 */
   const [manualKey, setManualKey] = useState(false);
@@ -1250,10 +1314,21 @@ export function UnlockScreen({ session, onLogout }: { session: VaultSession; onL
           ロック中
         </h1>
         <AccountBadge email={session.email} />
-        {lockReason && <InfoMessage>{lockReason}</InfoMessage>}
+        {lockReason === KEY_SETTINGS_ROLLED_BACK && error === null && (
+          <ErrorWithAction action={CONFIRM_RESTORE} onAction={onConfirmRestore}>
+            {lockReason}
+          </ErrorWithAction>
+        )}
+        {lockReason && lockReason !== KEY_SETTINGS_ROLLED_BACK && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
         {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
-        {error && <ErrorMessage>{error}</ErrorMessage>}
+        {error === KEY_SETTINGS_ROLLED_BACK ? (
+          <ErrorWithAction action={CONFIRM_RESTORE} onAction={onConfirmRestore}>
+            {error}
+          </ErrorWithAction>
+        ) : (
+          error && <ErrorMessage>{error}</ErrorMessage>
+        )}
         <FormActions
           alt={
             <div className="flex flex-wrap justify-center gap-2">

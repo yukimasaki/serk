@@ -19,6 +19,7 @@ import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
 import { StepUpUnavailableError } from "../api/stepUp";
 import { NoticeBar } from "./NoticeBar";
+import { CONFIRM_RESTORE } from "./ServerRestore";
 import { SettingsPanel, type AccountExit } from "./SettingsPanel";
 import { AppShell } from "./shell/AppShell";
 import { VaultHeader } from "./VaultHeader";
@@ -63,6 +64,7 @@ export function VaultScreen({
   onRecoveryFocused,
   accountExit,
   onRelogin,
+  onConfirmRestore,
 }: {
   session: VaultSession;
   snapshot: Snapshot;
@@ -71,6 +73,8 @@ export function VaultScreen({
   accountExit?: AccountExit;
   /** ログアウトしてから、復旧コードでログインし直す（ADR 0015 の 4）。 */
   onRelogin?: () => void;
+  /** サーバの復元の確認の画面を開く（ADR 0019 の 7-1）。 */
+  onConfirmRestore: () => void;
   /** ログインの直後に出すエラー（この端末に保存できなかった、など）。 */
   initialNotice?: string | null;
   securityNotice?: string | null;
@@ -270,6 +274,47 @@ export function VaultScreen({
               }
             >
               同期に失敗しました
+            </NoticeBar>
+          )}
+          {snapshot.rolledBack && (
+            <NoticeBar
+              tone="error"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={onConfirmRestore}>
+                  {CONFIRM_RESTORE}
+                </Button>
+              }
+            >
+              サーバのデータが、前回の確認より古くなっています
+            </NoticeBar>
+          )}
+          {snapshot.restored?.confirmed && (
+            <NoticeBar tone="info" onDismiss={() => session.dismissRestoreNotice()}>
+              マスターパスワードも、復元した時点のものに戻っています
+            </NoticeBar>
+          )}
+          {snapshot.restored?.accountKey && (
+            <NoticeBar
+              tone="info"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={() => setPanel({ kind: "settings" })}>
+                  設定を開く
+                </Button>
+              }
+            >
+              アカウントの鍵が、復元した時点のものに戻っています。再生成してください
+            </NoticeBar>
+          )}
+          {snapshot.restored && !snapshot.restored.accountKey && snapshot.restored.vaults.length > 0 && (
+            <NoticeBar
+              tone="info"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={() => select(snapshot.restored!.vaults[0]!)}>
+                  Vault を開く
+                </Button>
+              }
+            >
+              {snapshot.restored.vaults.length} 個の Vault の鍵が、復元した時点のものに戻っています。ローテーションしてください
             </NoticeBar>
           )}
           {snapshot.accountKeyRotation && (
