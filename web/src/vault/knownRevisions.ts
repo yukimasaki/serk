@@ -175,7 +175,8 @@ function trimmed(removed: Map<string, number>): Record<string, number> {
   return dict([...removed.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_REMOVED));
 }
 
-function serialize(record: RevisionsRecord): string {
+/** 保存する文字列にする。 */
+export function serializeRevisions(record: RevisionsRecord): string {
   const entries = (known: Map<string, Known>) =>
     dict([...known].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
   return JSON.stringify({
@@ -222,7 +223,7 @@ export class KnownRevisions {
   reset(record: RevisionsRecord): () => void {
     const before = { record: this.record, lastRaw: this.lastRaw };
     const stored = this.storageKey ? (this.backing?.getItem(this.storageKey) ?? "") : "";
-    const raw = serialize(record);
+    const raw = serializeRevisions(record);
     if (this.storageKey) {
       this.backing?.setItem(this.storageKey, raw);
       this.lastRaw = raw;
@@ -370,7 +371,7 @@ export class KnownRevisions {
     }
     this.mergeStored();
     try {
-      const raw = serialize(this.record);
+      const raw = serializeRevisions(this.record);
       this.backing?.setItem(this.storageKey, raw);
       this.lastRaw = raw;
     } catch {

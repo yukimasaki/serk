@@ -339,6 +339,8 @@ export function parseRevoked(value: unknown): StoredRevoked | null {
 }
 
 export const SESSION_UNLOCK = "unlock";
+/** サーバの復元を確認したあとの案内を、まだ閉じていない印。 */
+export const SESSION_RESTORE_CONFIRMED = "restoreConfirmed";
 export const SESSION_ACCESS_TOKEN = "accessToken";
 /** 最後に操作した時刻（ミリ秒）。ロックの期限は、これと設定の分数で決める。 */
 export const SESSION_LAST_ACTIVE = "lastActiveAt";

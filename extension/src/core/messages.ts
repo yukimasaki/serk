@@ -8,6 +8,11 @@
  * ポップアップに表示するために返す。コードを作る元のセットアップキーは返さない。
  */
 
+import type { RestoreScope } from "@web/vault/serverRestore";
+
+/** 確認済みの基準より古い Vault かアイテムが届いた（通知）。 */
+export const ROLLBACK = "サーバが古いデータを返しました。";
+
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -21,10 +26,16 @@ export type LoginRequest = {
   reselect: boolean;
 };
 
+/** サーバの復元を確認する（ADR 0019 の 7-1）。`shown` は、確認の画面に出した範囲。 */
+export type ConfirmRestoreRequest = Omit<LoginRequest, "type" | "reselect"> & { type: "confirmRestore"; shown: RestoreScope };
+
 export type Request =
   | { type: "getState" }
   | { type: "acknowledgeRecoveryNotice"; id: string }
   | LoginRequest
+  | ConfirmRestoreRequest
+  /** 復元を確認したあとの、マスターパスワードの案内を閉じる。 */
+  | { type: "dismissRestoreNotice" }
   | { type: "select"; vaultIds: string[] }
   /** 2 段階認証の承認の画面を、もう一度タブで開く（ADR 0015 の 3-2）。 */
   | { type: "openApproval" }
@@ -173,6 +184,25 @@ export type View = {
    * 出し、押したときにこの ID を付けて送る（ほかのポップアップで対象が変わっていたら、service worker は消さない）。
    */
   accountChanged: { email: string; previousId: string } | null;
+  /**
+   * サーバの状態が控えより古くて止まっているとき（ADR 0019 の 7-1）、復元の確認の画面に渡すもの。食い違いが
+   * 無ければ無い。常駐エージェントにつなぐ形では、まだ確認できないので出さない。
+   */
+  restore?: {
+    serverUrl: string;
+    email: string;
+    /** 前に確かめたものより古いもの（分かる範囲だけ）。 */
+    scope: RestoreScope;
+    /** この確認で使える Secret Key を持っている（入力しなくてよい）。 */
+    secretKeyStored: boolean;
+    /** 確認のあとも、この端末に Secret Key を保存しておくか（今の設定のまま）。 */
+    storeSecretKey: boolean;
+  };
+  /**
+   * 復元を確認したあとの案内（解錠中だけ）。`confirmed` は、マスターパスワードも戻っていることの案内（閉じるまで）。
+   * `accountKey` と `vaults`（拡張に出している Vault のうちの数）は、鍵が古いもののまま（作り直すまで）。
+   */
+  restored?: { confirmed: boolean; accountKey: boolean; vaults: number };
   /** 続けているパスキー承認ログインの待ち（期限内のものだけ）。 */
   agentPasskeyPending?: AgentPasskeyPending;
   /**
@@ -236,6 +266,13 @@ export function isTrustedSender(
   return url.startsWith(`${extensionOrigin}/`) && (sender.origin === undefined || sender.origin === extensionOrigin);
 }
 
+function isRestoreScope(value: unknown): value is RestoreScope {
+  if (typeof value !== "object" || value === null) return false;
+  const { accountKey, vaults, creators, items } = value as Record<string, unknown>;
+  const count = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
+  return typeof accountKey === "boolean" && typeof creators === "boolean" && count(vaults) && count(items);
+}
+
 /** 受け取ったメッセージの形を確かめる。違えば `null`。 */
 export function parseRequest(value: unknown): Request | null {
   if (typeof value !== "object" || value === null) return null;
@@ -244,6 +281,7 @@ export function parseRequest(value: unknown): Request | null {
   const strOrNull = (v: unknown) => v === null || typeof v === "string";
   switch (r.type) {
     case "getState":
+    case "dismissRestoreNotice":
     case "openApproval":
     case "cancelApproval":
     case "cancelSelect":
@@ -264,6 +302,11 @@ export function parseRequest(value: unknown): Request | null {
       if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
       if (typeof r.storeSecretKey !== "boolean" || typeof r.reselect !== "boolean") return null;
       return r as unknown as LoginRequest;
+    case "confirmRestore": {
+      if (!str(r.serverUrl) || !str(r.email) || !str(r.password) || !strOrNull(r.secretKey)) return null;
+      if (typeof r.storeSecretKey !== "boolean" || !isRestoreScope(r.shown)) return null;
+      return r as unknown as ConfirmRestoreRequest;
+    }
     case "acknowledgeRecoveryNotice":
       if (typeof r.id !== "string" || r.id.length === 0) return null;
       return { type: "acknowledgeRecoveryNotice", id: r.id };
