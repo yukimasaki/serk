@@ -20,6 +20,11 @@ export function sameIds(a: string[], b: string[]): boolean {
   return x.size === new Set(b).size && b.every((id) => x.has(id));
 }
 
+/** 今の範囲に、ポリシーの一覧から外れた Vault があるか。 */
+export function hasDropped(account: StoredAccount, policy: Pick<Policy, "extensionVaults">): boolean {
+  return account.vaultIds.some((id) => !policy.extensionVaults.includes(id));
+}
+
 /** サーバが「無い」と返した ID の控えを作る（要求した一覧にあるものだけ）。 */
 export function scopeMissing(policyVersion: number, requested: string[], missing: string[]): ScopeMissing {
   return { policyVersion, ids: requested.filter((id) => missing.includes(id)) };

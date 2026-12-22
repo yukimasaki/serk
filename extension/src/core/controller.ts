@@ -75,7 +75,7 @@ import { Autofill, type FillableItem, type ItemSource, type Pages } from "./auto
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
 import type { AgentPasskeyPending, CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
-import { agentScopeOf, sameIds, scopeChangeNeeded, scopeMissing } from "./scopeChange";
+import { agentScopeOf, hasDropped, sameIds, scopeChangeNeeded, scopeMissing } from "./scopeChange";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
@@ -108,6 +108,7 @@ import {
   restrictAccess,
   withoutHeld,
   withoutScopeChange,
+  withoutScopeShrink,
   type ItemOptions,
   type RestrictableArea,
   type StoredAccount,
@@ -161,6 +162,8 @@ const MAX_FULL_RESYNCS = 3;
 export const REVOCATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /** 失効の要求 1 本の時間の上限。 */
 const REVOCATION_TIMEOUT_MS = 15 * 1000;
+/** 範囲を縮める要求の時間の上限（裏で送るので、利用者の操作を長く待たせない）。 */
+const SHRINK_TIMEOUT_MS = 15 * 1000;
 /** 拡張用のセッションの範囲に入れられる Vault の数の上限（サーバと同じ）。 */
 const MAX_SCOPE_VAULTS = 100;
 
@@ -455,6 +458,13 @@ export class Controller {
   private approving: Approving | null = null;
   /** 範囲の Vault が 404 で、範囲の変更が要ると分かったときのポリシーの版（ポリシーの一覧だけでは分からない）。 */
   private scopeNotFound: number | null = null;
+  /**
+   * 範囲を縮める要求を送らない相手。API の無いサーバの origin と、断られたセッションとポリシーの版の組
+   * （`shrinkKey`）。1 分ごとに送り続けないよう、service worker が動いているあいだだけ覚える。
+   */
+  private shrinkRefused = new Set<string>();
+  /** 401 の扱いを自分で決める要求を送っているクライアント（`onExpired` に任せない）。 */
+  private probing: ApiClient | null = null;
   /** 最後に受け取った承認の要求の ID（定期の確認やほかのポップアップが先に受け取ったことを、問い合わせに返す）。 */
   private receivedApproval: string | null = null;
   /** 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求（session にも置く）。 */
@@ -512,6 +522,8 @@ export class Controller {
       if (this.account?.unconfirmed) void this.enqueue(() => this.confirmSession()).catch(() => undefined);
       // 範囲の変更の途中でブラウザを閉じ、期限が過ぎていたら終わらせる（待たない）。
       void this.expireScopeChange().catch(() => undefined);
+      // 起動のあいだに常駐エージェントの状態が届いていたか、前に届かなかった控えがあれば、範囲を縮める（待たない）。
+      this.requestShrink();
     }, (err: unknown) => {
       // 一時的な失敗（WASM の読み込みなど）なら、次の要求で起動し直す。
       this.ready = null;
@@ -801,6 +813,7 @@ export class Controller {
     // （承認されているのに、期限切れとして捨てない）。
     await this.pollInBackground();
     await this.expireScopeChange().catch(() => undefined);
+    if (this.shrinkDue()) await this.enqueue(() => this.shrinkScope()).catch(() => undefined);
     if (!this.keyring) return;
     if (await this.lockIfDue()) return;
     if (this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
@@ -837,9 +850,15 @@ export class Controller {
 
   /**
    * 常駐エージェントの状態が変わった。鍵を受け取ったあとに、ロックされた・ロックか解錠の世代が変わった・
-   * ポリシーの版が変わった、のどれかなら、確かめずにロックする（ロックは安全側の操作）。
+   * ポリシーの版が変わった、のどれかなら、確かめずにロックする（ロックは安全側の操作）。ポリシーから Vault が
+   * 外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
    */
   private async onAgentStatus(status: AgentStatus): Promise<void> {
+    await this.lockOnAgentChange(status);
+    this.requestShrink();
+  }
+
+  private async lockOnAgentChange(status: AgentStatus): Promise<void> {
     const s = this.agentSession;
     if (!this.account?.agent || !this.keyring || !s) return;
     // ロックしていれば解錠の世代は null なので（`parseStatus` が確かめる）、世代の照合でロックも分かる
@@ -949,6 +968,8 @@ export class Controller {
     this.check(epoch);
     // 同じ一覧で承認を待っているなら、始め直さない（出してある確認コードを使えなくしない）
     if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
+    await this.shrinkScope();
+    this.check(epoch);
     if (this.needsScopeChange(status)) {
       // 範囲を変える（ADR 0014 の 9-4）。承認が要れば、確認コードを出して待つ。要らなければ、そのまま解錠する
       const next = await this.changeScope(api, status);
@@ -1233,7 +1254,154 @@ export class Controller {
   /** 範囲を変える必要があるか。このポリシーの版で取りやめていれば、前の範囲のまま使う。 */
   private needsScopeChange(status: AgentStatus, notFound: string[] = []): boolean {
     const account = this.account;
-    return !!account && account.scopeDeclined !== status.policyVersion && scopeChangeNeeded(account, status, notFound);
+    return !!account && !this.scopeDeclined(account, status) && scopeChangeNeeded(account, status, notFound);
+  }
+
+  /**
+   * このポリシーの版で、範囲の変更を取りやめたか。外れた Vault があるあいだは、取りやめた印を使わない（常駐サービスの
+   * 入れ直しなどで版の番号が前と重なると、外れたことに気づけないため）。
+   */
+  private scopeDeclined(account: StoredAccount, status: AgentStatus): boolean {
+    return account.scopeDeclined === status.policyVersion && !hasDropped(account, status);
+  }
+
+  /** 範囲を縮める要求の、セッションとポリシーの版の組（`shrinkRefused`）。 */
+  private shrinkKey(account: StoredAccount, policyVersion: number): string {
+    return `${account.sessionId}|${policyVersion}`;
+  }
+
+  /** `shrinkScope` ですることがありそうか（キューに入れる前の、通信をしない確かめ）。 */
+  private shrinkDue(): boolean {
+    const account = this.account;
+    if (!account?.agent || account.refreshToken === null) return false;
+    if (account.scopeShrink) return true;
+    const status = this.link?.status ?? null;
+    if (!status) return false;
+    const pending = this.scopeApproval();
+    return hasDropped(account, status) || (pending !== null && pending.policyVersion !== status.policyVersion);
+  }
+
+  /** 裏で範囲を縮める。終わるまで `view().syncing` を `true` にする（ポップアップが読み直すため）。 */
+  private requestShrink(): void {
+    if (!this.shrinkDue()) return;
+    this.pendingSyncs += 1;
+    void this.enqueue(async () => {
+      // 起動の途中なら、承認の待ちを戻し終わってから判定する
+      await this.start();
+      await this.shrinkScope();
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingSyncs -= 1;
+      });
+  }
+
+  /**
+   * ポリシーから外れた Vault を、承認を求めずに、今のセッションの範囲から外す（ADR 0014 の 9-4）。縮めたら `true`。
+   * キューの中で呼ぶ。
+   *
+   * - 残す Vault が 1 つも無ければ、何もしない。ポリシーのファイルが無いときも一覧が空で届き、利用者がすべて
+   *   外したのと見分けられないため
+   * - 今のポリシーの版の承認を待っているあいだは、何もしない。縮めるとサーバが要求を消し、利用者が入力している
+   *   確認コードが使えなくなる。版が変わっていれば、要求を取り消してから縮める
+   * - 届かなければ、残す ID を控えて `false` を返す（定期の確認で送り直す）
+   *
+   * ログアウトの割り込みと、セッションが使えない（401）ときは投げる。
+   */
+  private async shrinkScope(): Promise<boolean> {
+    const signOuts = this.signOuts;
+    const current = (): StoredAccount => {
+      if (signOuts !== this.signOuts || !this.account) throw new Cancelled();
+      return this.account;
+    };
+    const save = async (account: StoredAccount): Promise<void> => {
+      this.account = account;
+      await this.saveAccount();
+      current();
+    };
+    if (!this.account?.agent || this.account.refreshToken === null) return false;
+    // 控えを送る前に、今のポリシーを読み直す（つながっていなければ、つないでみる）。
+    const status = this.link?.status ?? (this.account.scopeShrink ? ((await this.agentLink()?.open()) ?? null) : null);
+    const memo = current().scopeShrink;
+    const policy = status ? { version: status.policyVersion, ids: status.extensionVaults } : memo && { version: memo.policyVersion, ids: memo.keep };
+    if (!policy || policy.ids.length === 0) return false;
+    const refused = (account: StoredAccount) =>
+      this.shrinkRefused.has(account.serverUrl) || this.shrinkRefused.has(this.shrinkKey(account, policy.version));
+    /** 残す ID を決めて控える。縮めるものが無い・1 つも残らない・サーバが受け付けないなら `null`。 */
+    const plan = async (): Promise<string[] | null> => {
+      const account = current();
+      if (account.refreshToken === null) return null;
+      const keep = account.vaultIds.filter((id) => policy.ids.includes(id));
+      if (keep.length === account.vaultIds.length) {
+        // 一覧が戻っていた
+        if (account.scopeShrink) await save(withoutScopeShrink(account));
+        return null;
+      }
+      if (keep.length === 0 || refused(account)) return null;
+      if (account.scopeShrink?.policyVersion !== policy.version || !sameIds(account.scopeShrink.keep, keep)) {
+        await save({ ...account, scopeShrink: { policyVersion: policy.version, keep } });
+      }
+      return keep;
+    };
+
+    const pending = this.scopeApproval();
+    if (pending) {
+      if (!status || pending.policyVersion === status.policyVersion) return false;
+      const account = current();
+      const kept = account.vaultIds.filter((id) => policy.ids.includes(id));
+      const shrinks = kept.length > 0 && kept.length < account.vaultIds.length && !refused(account);
+      // 範囲にまだ無い Vault が外れたときは、サーバの範囲は減らず、要求が残る。承認されないように取り消す。
+      if (shrinks || pending.scope.some((id) => !policy.ids.includes(id))) {
+        this.cancelScopeRequest();
+        await this.endScopeApproval();
+        await save(withoutScopeChange(current()));
+      }
+    }
+    if ((await plan()) === null) return false;
+    if (this.keyring) {
+      await this.lock(AGENT_POLICY_CHANGED);
+      current();
+    }
+    try {
+      await this.confirmSession();
+    } catch (err) {
+      if (err instanceof Cancelled) throw err;
+      // どちらのセッションが有効か分からないあいだは縮めない。401 で前のセッションに戻ったら、そちらを縮める。
+      if (current().unconfirmed) return false;
+      if (current().refreshToken === null) throw err;
+    }
+    const keep = await plan();
+    if (keep === null) return false;
+    let ids: string[];
+    try {
+      ids = await this.sendShrink(keep);
+    } catch (err) {
+      if (err instanceof Cancelled) throw err;
+      const account = current();
+      if (!(err instanceof ApiError)) return false;
+      if (err.status === 401) throw err;
+      if (err.status === 400 || err.status === 403 || err.status === 404) {
+        this.shrinkRefused.add(err.status === 400 ? this.shrinkKey(account, policy.version) : account.serverUrl);
+        await save(withoutScopeShrink(account));
+      }
+      return false;
+    }
+    const before = current();
+    const removed = before.vaultIds.filter((id) => !ids.includes(id));
+    let account = withoutScopeShrink({
+      ...before,
+      vaultIds: before.vaultIds.filter((id) => ids.includes(id)),
+      agentScope: agentScopeOf(before).filter((id) => (status ? policy.ids.includes(id) : !removed.includes(id))),
+    });
+    if (status && !this.scopeStillNeeded(account, status)) account = withoutScopeChange(account);
+    else if (account.scopeChange) account.scopeChange = { ...account.scopeChange, dropped: status !== null && hasDropped(account, status) };
+    await save(account);
+    return true;
+  }
+
+  /** 縮めたあとも、承認の要る変更が残っているか（取りやめた印は見ない）。 */
+  private scopeStillNeeded(account: StoredAccount, status: AgentStatus): boolean {
+    return this.scopeNotFound === status.policyVersion || scopeChangeNeeded(account, status);
   }
 
   /** 範囲の変更を利用者が取りやめた。始める前でも、承認を待っているあいだでも同じ扱いにする。 */
@@ -1255,15 +1423,25 @@ export class Controller {
 
   /**
    * 範囲の変更を、済まないまま終わらせる（取りやめ・拒否・期限切れ。ADR 0014 の 9-4）。ポリシーから外れた
-   * Vault があれば、前のセッションを失効させる。無ければ、同じポリシーの版のあいだ、前の範囲のまま使えるようにする。
+   * Vault があれば、先に今のセッションの範囲から外し、残りの Vault で使い続けられるようにする。外せなければ、
+   * 前のセッションを失効させる。外れた Vault が無ければ、同じポリシーの版のあいだ、前の範囲のまま使えるようにする。
    */
   private async endScopeChange(notice: string | null): Promise<void> {
     const pending = this.scopeApproval();
     await this.endScopeApproval();
+    let shrunk = false;
+    try {
+      shrunk = await this.shrinkScope();
+    } catch (err) {
+      // ログアウトの割り込みか、セッションが使えなくなった。どちらも、下の確かめで何もせずに終わる。
+      if (!(err instanceof Cancelled || (err instanceof ApiError && err.status === 401))) throw err;
+    }
     const account = this.account;
     if (!account?.agent || account.refreshToken === null) return;
     const mark = account.scopeChange;
     const status = this.link?.status ?? null;
+    // 減らすだけの変更だったので、縮めたことで済んだ。
+    if (shrunk && status && !this.scopeStillNeeded(account, status)) return;
     if (status ? hasDropped(account, status) : mark?.dropped) {
       await this.expireForRelogin(SCOPE_CHANGE_SIGNED_OUT);
       return;
@@ -1273,6 +1451,53 @@ export class Controller {
     this.account = { ...withoutScopeChange(account), ...(version !== undefined && { scopeDeclined: version }) };
     await this.saveAccount();
     if (notice) this.addNotice(notice);
+  }
+
+  /**
+   * 今のセッションの範囲を `keep` に縮める要求を送り、縮めたあとの範囲を返す。
+   *
+   * `ApiClient` はリフレッシュの通信の失敗も 401 にまとめる。裏で送るので、それだけでログアウトにしないよう、
+   * 401 のときはセッションが使えるかを確かめ直す。使えなければログインし直してもらい、401 を投げる。
+   */
+  private async sendShrink(keep: string[]): Promise<string[]> {
+    const api = this.api;
+    const account = this.account;
+    if (!api || !account || account.refreshToken === null) throw new Cancelled();
+    await this.resumeTokens(api, account.refreshToken);
+    const post = async () => {
+      const res = await api.request<{ vault_ids?: unknown }>("POST", "/auth/extension-session/shrink", {
+        body: { keep_vault_ids: keep },
+        signal: AbortSignal.timeout(SHRINK_TIMEOUT_MS),
+      });
+      const ids = res.vault_ids;
+      if (!Array.isArray(ids) || ids.length === 0 || !ids.every((id) => keep.includes(id as string))) {
+        throw new Error("unexpected scope");
+      }
+      return ids as string[];
+    };
+    this.probing = api;
+    try {
+      return await post();
+    } catch (err) {
+      if (api !== this.api) throw new Cancelled();
+      if (!(err instanceof ApiError && err.status === 401)) throw err;
+      const refreshToken = this.account?.refreshToken;
+      if (!refreshToken) throw err;
+      const result = await tryRefresh(account.serverUrl, refreshToken);
+      if (api !== this.api) throw new Cancelled();
+      if (result.kind === "dead") {
+        await this.expireSession(result.revocation);
+        throw err;
+      }
+      if (result.kind === "unknown") {
+        api.restoreTokens({ accessToken: "", refreshToken });
+        throw new TypeError("refresh failed", { cause: err });
+      }
+      api.restoreTokens(result.tokens);
+      return await post();
+    } finally {
+      this.probing = null;
+    }
   }
 
   /** 変更が要ると、ポップアップに出すか（404 で気づいたものを含む）。 */
@@ -1304,7 +1529,7 @@ export class Controller {
     const signsOut = status ? hasDropped(account, status) : (account.scopeChange?.dropped ?? false);
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
-    if (account.scopeDeclined === status.policyVersion) return { state: "declined", signsOut };
+    if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
     if (!this.scopeChangeOffered(status)) return undefined;
     return { state: "needed", signsOut, ...(status.extensionVaults.length === 0 && { empty: true as const }) };
   }
@@ -1314,6 +1539,8 @@ export class Controller {
     await this.confirmSession();
     const { api, status } = await this.connectAgent();
     if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
+    // 減らすだけの変更なら、承認は要らない
+    if ((await this.shrinkScope()) && this.account && !this.scopeStillNeeded(this.account, status)) return;
     await this.changeScope(api, status);
   }
 
@@ -1356,7 +1583,7 @@ export class Controller {
     const missing = scopeMissing(status.policyVersion, requested, res.missing_vault_ids);
     if (res.status === "unchanged") {
       this.account = {
-        ...withoutScopeChange(this.account),
+        ...withoutScopeShrink(withoutScopeChange(this.account)),
         vaultIds: [...res.vault_ids],
         agentScope: requested,
         scopeMissing: missing,
@@ -1488,6 +1715,8 @@ export class Controller {
     try {
       await this.finishAgentApproval(pending, result);
       this.receivedApproval = pendingId;
+      // 待っているあいだに、受け取った範囲の Vault がポリシーから外れていたら縮める（待たない）。
+      this.requestShrink();
     } catch (err) {
       // 前のセッションに戻った（ログインし直さなくても、範囲の変更をやり直せる）
       if (pending.kind === "scopeChange" && this.account?.refreshToken != null && !(err instanceof UserError)) {
@@ -1590,7 +1819,7 @@ export class Controller {
     const account: StoredAccount = {
       kdf: null,
       masterKdf: null,
-      ...(change && this.account ? withoutScopeChange(withoutHeld(this.account)) : null),
+      ...(change && this.account ? withoutScopeShrink(withoutScopeChange(withoutHeld(this.account))) : null),
       ...identity,
       secretKey: null,
       refreshToken: tokens.refreshToken,
@@ -1651,12 +1880,7 @@ export class Controller {
     const api = this.api;
     const account = this.account;
     if (!api || !account?.unconfirmed || account.refreshToken === null) return;
-    if (!api.signedIn) {
-      const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
-      const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
-      if (api !== this.api) throw new Cancelled();
-      api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
-    }
+    await this.resumeTokens(api, account.refreshToken);
     try {
       await api.creatorCheckpoint();
     } catch (err) {
@@ -1681,6 +1905,15 @@ export class Controller {
     if (api !== this.api || !this.account) throw new Cancelled();
     this.account = withoutHeld(this.account);
     await this.saveAccount();
+  }
+
+  /** 起き直したあとなどでクライアントがトークンを持っていなければ、置いてあるトークンを使い始める。 */
+  private async resumeTokens(api: ApiClient, refreshToken: string): Promise<void> {
+    if (api.signedIn) return;
+    const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+    const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+    if (api !== this.api) throw new Cancelled();
+    api.restoreTokens({ accessToken: access, refreshToken });
   }
 
   /** 最初の要求が 401 だった。同じアカウントの控えに戻す。戻せなければ、控えも失効させてログインし直してもらう。 */
@@ -3015,7 +3248,7 @@ export class Controller {
    */
   private async onExpired(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
     // 最初の要求が済んでいないセッションの 401 は、`confirmSession` が控えに戻すかを決める。
-    if (api !== this.api || !this.account || this.account.unconfirmed) return;
+    if (api !== this.api || api === this.probing || !this.account || this.account.unconfirmed) return;
     await this.expireSession(revocation);
   }
 
@@ -3520,11 +3753,6 @@ function noticesFor(states: Map<string, VaultView["state"]>): string[] {
   if (values.includes("rollback")) out.push(ROLLBACK);
   if (values.includes("needsUnlock")) out.push("開けない Vault があります。");
   return out;
-}
-
-/** 今の範囲に、ポリシーから外れた Vault があるか。 */
-function hasDropped(account: StoredAccount, status: AgentStatus): boolean {
-  return account.vaultIds.some((id) => !status.extensionVaults.includes(id));
 }
 
 /**
