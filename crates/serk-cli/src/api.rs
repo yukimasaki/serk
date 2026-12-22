@@ -74,8 +74,8 @@ pub enum ApiError {
 
 /// セッションの保存先。トークンの更新を、同じ状態のフォルダを使うプロセスのあいだで直列にする。
 ///
-/// リフレッシュトークンは 1 回ごとに取り替えられ、使用済みのものを出すとサーバはセッションごと
-/// 失効させる。2 つのプロセスが同じトークンで同時に更新すると、後のほうが正しいセッションまで
+/// リフレッシュトークンは 1 回ごとに取り替えられ、新しい組が使われたあとに前のものを出すと、サーバは
+/// セッションごと失効させる（ADR 0007 の 2-1）。2 つのプロセスが同じトークンで同時に更新すると、後のほうが正しいセッションまで
 /// 失効させてしまうので、ロックの中でセッションを読み直し、ほかのプロセスが更新済みならそれを使う。
 pub trait SessionStore {
     /// プロセス間のロックを取る。戻り値を捨てると外れる。
@@ -1127,9 +1127,13 @@ impl<'a> Authed<'a> {
             self.refreshed = true;
             return Ok(());
         }
-        self.session = self.client.refresh(&self.session)?;
+        // 保存してから使い始める（ADR 0007 の 2-1）。保存できなければ前のトークンのまま残し、次の要求で
+        // 取り直す。保存できていない組を使うと、ディスクのリフレッシュトークンが使用済みになる。
+        let next = self.client.refresh(&self.session)?;
+        store.save_session(&next).map_err(ApiError::Local)?;
+        self.session = next;
         self.refreshed = true;
-        store.save_session(&self.session).map_err(ApiError::Local)
+        Ok(())
     }
 
     fn json<T: for<'de> Deserialize<'de>>(body: &[u8], what: &'static str) -> ApiResult<T> {
