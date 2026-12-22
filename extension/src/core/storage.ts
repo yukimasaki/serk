@@ -106,7 +106,7 @@ export type ScopeChangeMark = {
   policyVersion: number;
   /** 承認の要求の期限（ミリ秒）。 */
   expiresAt: number;
-  /** ポリシーから外れた Vault があるか。取りやめと期限切れのとき、前のセッションを失効させるかを決める。 */
+  /** ポリシーから外れた Vault があるか。取りやめと期限切れのとき、前のセッションを失効させるかを、縮める要求の控えと合わせて決める。 */
   dropped: boolean;
 };
 

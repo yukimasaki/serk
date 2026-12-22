@@ -2824,9 +2824,9 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
             // `late`：終わらせる直前まで届かない（気づいたとき・始めるとき）
             if (late) shrink.faults.push("network", ...(how === "cancelBeforeStart" ? [] : ["network" as const]));
             await policy([loginVault().id, NEW], 2);
-            expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: late });
+            expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
             if (how !== "cancelBeforeStart") {
-              expect((await call(c, { type: "scopeChangeStart" })).view.scopeChange).toEqual({ state: "pending", signsOut: late });
+              expect((await call(c, { type: "scopeChangeStart" })).view.scopeChange).toEqual({ state: "pending", signsOut: false });
               expect(stored().account.scopeChange?.dropped).toBe(late);
             }
             let last = c;
@@ -2866,7 +2866,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           await policy([loginVault().id], 2);
           expect(stored().account.scopeShrink).toEqual({ policyVersion: 2, keep: [loginVault().id] });
           expect(stored().account.vaultIds).toEqual(before.vaultIds);
-          expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: true });
+          expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
           platform.session.closeBrowser();
           platform.connectNative = undefined;
           const c2 = new Controller(platform);
@@ -2892,6 +2892,182 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           expect(scopeCalls(api)).toHaveLength(0);
           await call(c, { type: "logout" });
         }
+      });
+
+      it("サーバに届かないまま取りやめ・期限切れになっても、ログインを残し、ブラウザを開き直しても送り直して、残りの Vault を解錠できる", async () => {
+        const down: Fault[] = ["network", () => json(500, { error: "internal" }), () => new Response("<html></html>", { status: 404 })];
+        for (const fault of down) {
+          for (const how of ["cancelBeforeStart", "cancel", "expired", "closed"] as const) {
+            const name = `${how} ${down.indexOf(fault)}`;
+            const { c, before, shrink, policy } = await ready(both(), expired);
+            const { connectNative } = platform;
+            shrink.faults.push(...Array.from({ length: 50 }, () => fault));
+            await policy([loginVault().id, NEW], 2);
+            if (how !== "cancelBeforeStart") {
+              expect((await call(c, { type: "scopeChangeStart" })).view.scopeChange).toEqual({ state: "pending", signsOut: false });
+            }
+            let last = c;
+            if (how === "expired") await poll(c);
+            else if (how === "closed") {
+              // 期限のあとに PC を起動し、常駐エージェントにもサーバにもつながる前に起きる
+              platform.session.closeBrowser();
+              platform.clock.now = STARTED.expires_at;
+              platform.connectNative = undefined;
+              last = new Controller(platform);
+              await last.start();
+            } else await call(c, { type: "scopeChangeCancel" });
+            await settle();
+            expect(last.view().status, name).toBe("locked");
+            expect(last.view().notices).toEqual(how === "expired" || how === "closed" ? [SCOPE_CHANGE_EXPIRED] : []);
+            expect(revoked(before.sessionId!)).toBe(false);
+            expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
+            const { account } = stored();
+            expect(account).toMatchObject({
+              sessionId: before.sessionId,
+              vaultIds: before.vaultIds,
+              scopeDeclined: 2,
+              scopeShrink: { policyVersion: 2, keep: [loginVault().id] },
+            });
+            expect(account.scopeChange).toBeUndefined();
+            platform.clock.now = 1_000_000;
+            platform.connectNative = connectNative;
+            platform.session.closeBrowser();
+            shrink.faults.length = 0;
+            const c2 = new Controller(platform);
+            await c2.start();
+            await settle();
+            expect(scopeOf(before.sessionId!), name).toEqual([loginVault().id]);
+            expect(stored().account.scopeShrink).toBeUndefined();
+            expect(c2.view().scopeChange).toEqual({ state: "declined", signsOut: false });
+            const res = await call(c2, { type: "unlockAgent" });
+            expect(res.view.status, name).toBe("unlocked");
+            expect(res.view.vaults.map((v) => v.id)).toEqual([loginVault().id]);
+            await call(c2, { type: "logout" });
+          }
+        }
+      });
+
+      it("控えを残して取りやめたあと、つながらないあいだは解錠せず、つながったら縮めてから解錠する", async () => {
+        const { c, agent, before, api, shrink, policy } = await ready(both());
+        const { connectNative } = platform;
+        shrink.faults.push(...Array.from({ length: 50 }, () => "network" as const));
+        await policy([loginVault().id], 2);
+        await call(c, { type: "scopeChangeCancel" });
+        api.respond(() => {
+          throw new TypeError("Failed to fetch");
+        });
+        const refused = async () => {
+          const res = await call(c, { type: "unlockAgent" });
+          expect(res.ok).toBe(false);
+          expect(res.view.status).toBe("locked");
+          expect(agent.received.some((m) => m.type === "unlock")).toBe(false);
+          expect(revoked(before.sessionId!)).toBe(false);
+          expect(stored().account.scopeShrink).toBeDefined();
+        };
+        // サーバにつながらない
+        await refused();
+        // 常駐エージェントにもつながらない
+        platform.connectNative = () => {
+          throw new Error("no host");
+        };
+        agent.drop();
+        await settle();
+        await refused();
+        platform.connectNative = connectNative;
+        shrink.faults.length = 0;
+        const res = await call(c, { type: "unlockAgent" });
+        expect(res.view.status).toBe("unlocked");
+        expect(res.view.vaults.map((v) => v.id)).toEqual([loginVault().id]);
+        expect(scopeOf(before.sessionId!)).toEqual([loginVault().id]);
+      });
+
+      it("未確定のセッションを確定できないまま取りやめても、ログインを残し、確定してから縮める", async () => {
+        const { c, before, shrink, policy } = await ready(both(), (ids) => json(200, issued(ids)));
+        await policy([...both(), NEW], 2);
+        await call(c, { type: "scopeChangeStart" });
+        for (let i = 0; i < 4; i += 1) server.failNext(isCheckpoint, "network");
+        await poll(c);
+        await policy([loginVault().id], 3);
+        expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
+        const res = await call(c, { type: "scopeChangeCancel" });
+        expect(res.view.status).toBe("locked");
+        expect(stored().account).toMatchObject({
+          sessionId: "ext-session-issued",
+          scopeShrink: { policyVersion: 3, keep: [loginVault().id] },
+          unconfirmed: { previous: { sessionId: before.sessionId } },
+        });
+        expect(shrink.calls).toEqual([]);
+        expect(revoked("ext-session-issued") || revoked(before.sessionId!)).toBe(false);
+        await c.onAlarm();
+        await c.onAlarm();
+        expect(shrink.calls).toHaveLength(1);
+        expect(stored().account).toMatchObject({ sessionId: "ext-session-issued", vaultIds: [loginVault().id] });
+        await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+        expect((await call(c, { type: "unlockAgent" })).view.vaults.map((v) => v.id)).toEqual([loginVault().id]);
+      });
+
+      it("控えがあっても、サーバに断られたときと、残す Vault が無くなったときは、取りやめでログアウトにする", async () => {
+        for (const how of ["refused", "empty", "others"] as const) {
+          const { c, before, shrink, policy } = await ready(both());
+          shrink.faults.push("network", () => json(404, { error: "not_found" }));
+          await policy([loginVault().id], 2);
+          expect(stored().account.scopeShrink).toBeDefined();
+          if (how !== "refused") await policy(how === "empty" ? [] : [NEW], 3);
+          // まだ届いていなければ、押すと断られることは分からない
+          expect(c.view().scopeChange?.signsOut).toBe(how !== "refused");
+          const res = await call(c, { type: "scopeChangeCancel" });
+          expect(res.view, how).toMatchObject({ status: "needsLogin", notices: [SCOPE_CHANGE_SIGNED_OUT] });
+          await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+          await call(c, { type: "logout" });
+        }
+      });
+
+      it("終わらせるために縮めているあいだにポリシーがまた変わっても、ログアウトにせず、もう一度縮める", async () => {
+        const [a, b] = both() as [string, string];
+        const extra = [NEW, "vault-2", "vault-3", "vault-4"];
+        // 2 つ目は、縮めるたびに 1 つずつ外れ、繰り返しの上限を超える場合
+        for (const lists of [[[a, b], [a]], [[a, b, ...extra.slice(0, 3)], [a, b, ...extra.slice(0, 2)], [a, b, NEW], [a, b], [a]]]) {
+          for (const id of extra) server.vaults.set(id, { ...server.vaults.get(a)!, id });
+          const from = lists.length === 2 ? [a, b, NEW] : [a, b, ...extra];
+          const { c, agent, before, shrink, policy } = await ready(from);
+          shrink.faults.push("network");
+          await policy(lists[0]!, 2);
+          for (const [i, next] of lists.slice(1).entries()) {
+            shrink.faults.push(() => {
+              // サーバでは縮み、応答が届く前にポリシーが変わる
+              const keep = shrink.calls.at(-1)!;
+              server.sessions.get(before.sessionId!)!.scope = keep;
+              agent.set({ extensionVaults: next, policyVersion: 3 + i });
+              return json(200, { vault_ids: keep });
+            });
+          }
+          const res = await call(c, { type: "scopeChangeCancel" });
+          expect(res.view.status).toBe("locked");
+          await settle();
+          expect(c.view().notices).toEqual([]);
+          expect(revoked(before.sessionId!)).toBe(false);
+          expect(shrink.calls).toHaveLength(lists.length + 1);
+          expect(scopeOf(before.sessionId!)).toEqual([a]);
+          expect(stored().account).toMatchObject({ sessionId: before.sessionId, vaultIds: [a] });
+          expect((await call(c, { type: "unlockAgent" })).view.vaults.map((v) => v.id)).toEqual([a]);
+          await call(c, { type: "logout" });
+        }
+      });
+
+      it("控えを残して終わらせたあとに断られたら、自動では失効させず、変更を始める前と同じ扱いにする", async () => {
+        const { c, agent, before, shrink, policy } = await ready(both());
+        shrink.faults.push("network", "network", () => json(404, { error: "not_found" }));
+        await policy([loginVault().id], 2);
+        await call(c, { type: "scopeChangeCancel" });
+        for (let i = 0; i < 3; i += 1) await c.onAlarm();
+        expect(shrink.calls).toHaveLength(3);
+        expect(stored().account.scopeShrink).toBeUndefined();
+        expect(revoked(before.sessionId!)).toBe(false);
+        expect(c.view()).toMatchObject({ status: "locked", notices: [], scopeChange: { state: "needed", signsOut: true } });
+        // 外れた Vault は開かず、承認に進む
+        expect((await call(c, { type: "unlockAgent" })).view.scopeChange).toEqual({ state: "pending", signsOut: true });
+        expect(agent.received.some((m) => m.type === "unlock")).toBe(false);
+        expect((await call(c, { type: "scopeChangeCancel" })).view.status).toBe("needsLogin");
       });
 
       it("送り直す前にポリシーの一覧が戻っていたら、控えを捨てて送らない", async () => {
@@ -3133,7 +3309,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         expect(c.view().scopeChange?.state).toBe("declined");
         shrink.faults.push("network", "network");
         await policy([loginVault().id], 2);
-        expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: true });
+        expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
         expect((await call(c, { type: "unlockAgent" })).view.scopeChange?.state).toBe("pending");
       });
 
