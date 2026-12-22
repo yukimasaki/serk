@@ -52,9 +52,13 @@ export type StoredAccount = {
   agent?: boolean;
   /**
    * つなぐ形で、ログインのときに常駐エージェントのポリシーが拡張に出すとしていた Vault の ID（このアカウントに無いものを含む）。
-   * ロックの解除のときにポリシーの一覧と比べ、変わっていればログインし直してもらう。
+   * ロックの解除のときにポリシーの一覧と比べ、変わっていれば範囲の変更を始める（`scopeChange.ts`）。
    */
   agentScope?: string[];
+  /** ポリシーの一覧のうち、サーバが「このアカウントに無い」と返した ID。同じポリシーの版のあいだは数えない。 */
+  scopeMissing?: ScopeMissing;
+  /** 常駐サービスが形 2 に対応していなかったので、ログインで範囲から外した公開鍵ラップの Vault の ID。 */
+  scopeUnsupported?: string[];
   /**
    * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
    * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
@@ -78,6 +82,8 @@ export type StoredAccount = {
   /** 最初の要求がまだ成功していないセッションの控え。無ければ確定済み（この欄の無い古い記録も）。 */
   unconfirmed?: UnconfirmedSession;
 };
+
+export type ScopeMissing = { policyVersion: number; ids: string[] };
 
 /**
  * パスキーの承認（ログインと範囲の変更）で受け取り、最初の要求がまだ成功していないセッションの控え
@@ -178,6 +184,8 @@ export type StoredAgentApproval = {
   serverUrl: string;
   email: string;
   scope: string[];
+  /** `scope` を読んだときのポリシーの版。 */
+  policyVersion?: number;
   /** 承認の要求の ID（問い合わせと取り消しで送る）。 */
   pendingId?: string;
   /** 問い合わせと取り消しで送る秘密の値。 */
@@ -200,12 +208,13 @@ export function parseAgentApproval(value: unknown): StoredAgentApproval | null {
   for (const key of ["pendingId", "pollSecret", "userCode", "verificationUri"] as const) {
     if (value[key] !== undefined && typeof value[key] !== "string") return null;
   }
-  for (const key of ["expiresAt", "interval"] as const) {
+  for (const key of ["expiresAt", "interval", "policyVersion"] as const) {
     if (value[key] !== undefined && (typeof value[key] !== "number" || !Number.isFinite(value[key]))) return null;
   }
   // 期限切れの要求は使わない（問い合わせても 410 になるだけ）。
   if (typeof value.expiresAt === "number" && Date.now() >= value.expiresAt) return null;
   const pending: StoredAgentApproval = { serverUrl, email, scope: [...scope] };
+  if (typeof value.policyVersion === "number") pending.policyVersion = value.policyVersion;
   if (typeof value.pendingId === "string") pending.pendingId = value.pendingId;
   if (typeof value.pollSecret === "string") pending.pollSecret = value.pollSecret;
   if (typeof value.userCode === "string") pending.userCode = value.userCode;
@@ -319,6 +328,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
 function isByteArray(value: unknown, length: number): value is number[] {
   return Array.isArray(value) && value.length === length && value.every((b) => Number.isInteger(b) && b >= 0 && b <= 255);
 }
@@ -351,6 +364,11 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   if (a.agentScope !== undefined && (!Array.isArray(a.agentScope) || !a.agentScope.every((id) => typeof id === "string"))) {
     return null;
   }
+  if (a.scopeMissing !== undefined) {
+    if (!isObject(a.scopeMissing) || !Number.isSafeInteger(a.scopeMissing.policyVersion)) return null;
+    if (!isStringArray(a.scopeMissing.ids)) return null;
+  }
+  if (a.scopeUnsupported !== undefined && !isStringArray(a.scopeUnsupported)) return null;
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {

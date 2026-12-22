@@ -74,6 +74,7 @@ import { Autofill, type FillableItem, type ItemSource, type Pages } from "./auto
 import { loginValues } from "./autofill/match";
 import { ChromeKnownStorage } from "./knownStore";
 import type { AgentPasskeyPending, CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
+import { agentScopeOf, sameIds, scopeMissing } from "./scopeChange";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
@@ -859,9 +860,11 @@ export class Controller {
     // （ADR 0014 の 9-2）ので、公開鍵ラップの Vault も範囲に入れる。対応していなければ入れない
     // （古いホストは形 2 の指定を知らない要求を断る。9-5 #10）。
     const v2Supported = supportsTransferV2(status);
-    const onServer = new Set((await listVaults(api)).filter((v) => v2Supported || isSymmetricVaultWrap(v)).map((v) => v.id));
+    const vaults = await listVaults(api);
+    const usable = new Set(vaults.filter((v) => v2Supported || isSymmetricVaultWrap(v)).map((v) => v.id));
+    const onServer = new Set(vaults.map((v) => v.id));
     this.check(epoch);
-    const ids = status.extensionVaults.filter((id) => onServer.has(id)).slice(0, MAX_SCOPE_VAULTS);
+    const ids = status.extensionVaults.filter((id) => usable.has(id)).slice(0, MAX_SCOPE_VAULTS);
     if (ids.length === 0) throw new UserError(AGENT_NO_VAULT);
     const recovery = await this.loadRecoveryNotice(base, this.recoveryForLogin(base));
     this.check(epoch);
@@ -875,6 +878,8 @@ export class Controller {
       vaultIds: ids,
       agent: true,
       agentScope: [...status.extensionVaults],
+      scopeMissing: { policyVersion: status.policyVersion, ids: status.extensionVaults.filter((id) => !onServer.has(id)) },
+      scopeUnsupported: status.extensionVaults.filter((id) => onServer.has(id) && !usable.has(id)),
     };
     const known = await this.knownOf(account);
     this.epoch += 1;
@@ -1193,6 +1198,7 @@ export class Controller {
       serverUrl: url,
       email: address,
       scope: [...status.extensionVaults],
+      policyVersion: status.policyVersion,
       pendingId: started.pending_login_id,
       pollSecret: started.poll_secret,
       userCode: started.user_code,
@@ -1292,6 +1298,9 @@ export class Controller {
       vaultIds: [...issued.vault_ids],
       agent: true,
       agentScope: [...pending.scope],
+      ...(pending.policyVersion !== undefined && {
+        scopeMissing: scopeMissing(pending.policyVersion, pending.scope, issued.missing_vault_ids ?? []),
+      }),
     };
     const known = await this.knownOf(account);
     this.epoch += 1;
@@ -3194,16 +3203,6 @@ function noticesFor(states: Map<string, VaultView["state"]>): string[] {
   if (values.includes("rollback")) out.push(ROLLBACK);
   if (values.includes("needsUnlock")) out.push("開けない Vault があります。");
   return out;
-}
-
-/** ログインのときにポリシーが拡張に出すとしていた Vault（前の版のアカウントは範囲そのもの）。 */
-function agentScopeOf(account: StoredAccount): string[] {
-  return account.agentScope ?? account.vaultIds;
-}
-
-function sameIds(a: string[], b: string[]): boolean {
-  const x = new Set(a);
-  return x.size === new Set(b).size && b.every((id) => x.has(id));
 }
 
 function randomHex(bytes: number): string {
