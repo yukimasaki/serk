@@ -14,7 +14,7 @@ import { browserCreatorPin } from "../wasm/creatorPin";
 import { webAccountKeysKey, webRevisionsKey } from "./accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import type { AccountKeysRecord } from "./knownAccountKeys";
-import { RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD } from "./serverRestore";
+import { ACCOUNT_KEY_SCOPE, RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD } from "./serverRestore";
 import { RESTORED_IN_OTHER_TAB, RESTORE_NOT_SAVED, VaultSession, newSecretKey, registerAccount } from "./session";
 import { emptyPayload } from "./types";
 
@@ -42,7 +42,7 @@ const user = () => server.user(EMAIL);
 const login = (secretKey: string, password = PASSWORD) => VaultSession.login(new ApiClient(), EMAIL, password, secretKey);
 /** ログインの画面から、復元を確認してログインする。 */
 const confirmLogin = (secretKey: string, password = PASSWORD) =>
-  VaultSession.login(new ApiClient(), EMAIL, password, secretKey, undefined, undefined, undefined, undefined, true);
+  VaultSession.login(new ApiClient(), EMAIL, password, secretKey, undefined, undefined, undefined, undefined, ACCOUNT_KEY_SCOPE);
 const keysName = () => webAccountKeysKey(user().accountId);
 const revisionsName = () => webRevisionsKey(user().accountId);
 const keys = () => JSON.parse(localStorage.getItem(keysName()) ?? "null") as Partial<AccountKeysRecord>;
@@ -215,21 +215,52 @@ describe("ログインで止まったとき", () => {
     expect(written).not.toMatch(/access-|refresh-/);
   });
 
-  it("控えを書く途中で止まっても、また止まり、同じ操作をやり直せる", async () => {
+  it("控えを書く途中で失敗したら、書いたものを前の値に戻し、また止まって、同じ操作をやり直せる", async () => {
     const { secretKey, title, oldId } = await restoredAfterRotation();
+    const before = stored();
+    const setItem = Storage.prototype.setItem;
+    const [keysKey, revisionsKey] = [keysName(), revisionsName()];
+    const written: string[] = [];
+    const broken = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === keysKey) throw new Error("quota");
+      written.push(key);
+      setItem.call(this, key, value);
+    });
+    await expect(confirmLogin(secretKey)).rejects.toThrow(RESTORE_NOT_SAVED);
+    // 版の控えを書いたあとで失敗し、書き戻した。
+    expect(written).toEqual([revisionsKey, revisionsKey]);
+    expect(stored()).toEqual(before);
+    broken.mockRestore();
+    await expect(login(secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+    expect(title(await confirmLogin(secretKey))).toBe("古い");
+    expect(keys()).toMatchObject({ current: oldId, resets: 1 });
+  });
+
+  it("開いたままのセッションでも、書く途中で失敗したら、署名鍵の一覧を含めて前に戻り、ロックしない", async () => {
+    const { secretKey, session, vaultId, title } = await account();
+    await session.logout();
+    const newer: CreatorRegistry[] = [];
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, newer);
+    const restore = backupServer(server);
+    server.creatorRegistries.set(EMAIL, newer[0]!);
+    await login(secretKey);
+    restore();
+    const again = await login(secretKey);
+    const before = stored();
     const setItem = Storage.prototype.setItem;
     const name = keysName();
     const broken = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
       if (key === name) throw new Error("quota");
       setItem.call(this, key, value);
     });
-    await expect(confirmLogin(secretKey)).rejects.toThrow(RESTORE_NOT_SAVED);
-    // 版の控えだけが先に書かれている。
-    expect([revisions().resets, keys().resets]).toEqual([1, undefined]);
+    await expect(again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow(RESTORE_NOT_SAVED);
     broken.mockRestore();
-    await expect(login(secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
-    expect(title(await confirmLogin(secretKey))).toBe("古い");
-    expect(keys()).toMatchObject({ current: oldId, resets: 2 });
+    expect(stored()).toEqual(before);
+    await again.sync();
+    expect(again.locked).toBe(false);
+    expect(again.getSnapshot().rolledBack).toEqual({ vaults: 1, items: 0 });
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
+    expect(title(again)).toBe("古い");
   });
 
   it("パスキーだけのログインでは確認できず、止まったアカウントのメールアドレスを添える", async () => {
@@ -258,7 +289,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     expect(title(session)).toBeUndefined();
     expect(session.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
 
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(session.locked).toBe(false);
     expect(title(session)).toBe("古い");
     expect(session.getSnapshot()).toMatchObject({
@@ -283,7 +314,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     const again = await login(secretKey);
     expect(title(again)).toBeUndefined();
     expect(again.getSnapshot().rolledBack).toEqual({ vaults: 1, items: 0 });
-    await again.confirmServerRestore(PASSWORD, secretKey);
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(again)).toBe("古い");
     // 鍵の作り直しの案内は、開き直しても、その Vault をローテーションするまで残る。
     const reopened = await login(secretKey);
@@ -307,7 +338,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     const again = await login(secretKey);
     expect(title(again)).toBeUndefined();
     expect(again.getSnapshot().rolledBack).toEqual({ vaults: 1, items: 0 });
-    await again.confirmServerRestore(PASSWORD, secretKey);
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(again)).toBe("古い");
     expect(pin()?.version).toBe(1);
   });
@@ -322,7 +353,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     await login(secretKey);
     server.creatorRegistries.set(EMAIL, { ...old, mac: newer[0]!.mac });
     const again = await login(secretKey);
-    await again.confirmServerRestore(PASSWORD, secretKey);
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(browserCreatorPin(user().accountId, user().accountKeyId!)?.version).toBe(2);
     expect(title(again)).toBeUndefined();
   });
@@ -332,7 +363,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId);
     for (const key of Object.keys(stored())) if (key.startsWith("serk/creator-pin/")) localStorage.removeItem(key);
     const again = await login(secretKey);
-    await again.confirmServerRestore(PASSWORD, secretKey);
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(browserCreatorPin(user().accountId, user().accountKeyId!)).toBeNull();
     expect(title(again)).toBeUndefined();
     expect(session.item(vaultId, itemId)).toBeDefined();
@@ -352,7 +383,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     server.vaults.get(otherVault)!.wrapped_key = server.vaults.get(vaultId)!.wrapped_key;
     await session.logout();
     const again = await login(secretKey);
-    await again.confirmServerRestore(PASSWORD, secretKey);
+    await again.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(revisions().items[itemKey]![0]).toBe(1);
     expect(revisions().items[`${otherVault}/${otherItem}`]![0]).toBe(2);
     expect(revisions().vaults[otherVault]![0]).toBe(2);
@@ -374,7 +405,7 @@ describe("Vault とアイテムだけが止まったとき", () => {
     // 復元のあとの別の変更で、サーバの変更番号が前の削除の番号を追い越す（アイテムの変更番号は古いまま）。
     server.seq += 100;
     server.vaults.get(vaultId)!.sync_cursor = ++server.seq;
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("2 つ目");
     await session.logout();
     older();
@@ -391,9 +422,9 @@ describe("Vault とアイテムだけが止まったとき", () => {
     restore();
     await session.sync();
     const before = stored();
-    await expect(session.confirmServerRestore("wrong password", secretKey)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
+    await expect(session.confirmServerRestore("wrong password", secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
     server.failNext((_m, path) => path.endsWith("/sync"), "network");
-    await expect(session.confirmServerRestore(PASSWORD, secretKey)).rejects.toThrow();
+    await expect(session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow();
     expect(stored()).toEqual(before);
     expect(session.locked).toBe(false);
     expect(session.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
@@ -418,6 +449,55 @@ describe("Vault とアイテムだけが止まったとき", () => {
   });
 });
 
+describe("画面に出した範囲より重い巻き戻し", () => {
+  const items = { accountKey: false, vaults: 0, creators: false, items: 1 };
+
+  it.each([
+    ["前の Account Key", (s: VaultSession, key: string) => rotateAccountKey(s, key), { accountKey: true }],
+    ["前の世代の Vault の鍵", (s: VaultSession, _key: string, v: string) => s.rotateVaultKey(v), { accountKey: false, vaults: 1 }],
+  ])("確認の途中で%sに戻されたら、控えを書かずに止め、広い範囲を返す", async (_name, rekey, found) => {
+    const { secretKey, session, vaultId, itemId, title } = await account();
+    const older = backupServer(server);
+    await rekey(session, secretKey, vaultId);
+    const restore = backupServer(server);
+    await session.updateItem(vaultId, itemId, payload("新しい"));
+    restore();
+    await session.sync();
+    expect(session.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
+    const before = stored();
+    // 確認の画面を開いたあと、鍵の設定を聞かれてから、答えるまでに戻す。
+    const release = server.hold((_m, path) => path.endsWith("/account/master-kdf"));
+    const stopped = expect(session.confirmServerRestore(PASSWORD, secretKey, items)).rejects.toMatchObject({
+      name: "RestoreScopeError", scope: { items: 1, ...found },
+    });
+    await vi.waitFor(() => expect(server.requests.at(-1)!.path).toContain("/account/master-kdf"));
+    older();
+    release();
+    await stopped;
+    expect(stored()).toEqual(before);
+    await session.confirmServerRestore(PASSWORD, secretKey, { ...items, ...found });
+    expect(title(session)).toBe("古い");
+  });
+
+  it("署名鍵の一覧も同じ", async () => {
+    const { secretKey, session, vaultId, title } = await account();
+    await session.logout();
+    const newer: CreatorRegistry[] = [];
+    await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, newer);
+    const restore = backupServer(server);
+    server.creatorRegistries.set(EMAIL, newer[0]!);
+    const again = await login(secretKey);
+    restore();
+    const before = stored();
+    await expect(again.confirmServerRestore(PASSWORD, secretKey, items)).rejects.toMatchObject({
+      scope: { accountKey: false, creators: true },
+    });
+    expect(stored()).toEqual(before);
+    await again.confirmServerRestore(PASSWORD, secretKey, { ...items, vaults: 1 });
+    expect(title(again)).toBe("古い");
+  });
+});
+
 describe("ロック中", () => {
   it("復元した時点のマスターパスワードで確認でき、そのあとの本人の確かめもそのパスワードになる", async () => {
     const { secretKey, session, title } = await account();
@@ -427,9 +507,9 @@ describe("ロック中", () => {
     restore();
     await expect(session.unlock(NEW_PASSWORD, secretKey)).rejects.toMatchObject({ name: "KeySettingsRolledBackError" });
     const before = stored();
-    await expect(session.confirmServerRestore(NEW_PASSWORD, secretKey)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
+    await expect(session.confirmServerRestore(NEW_PASSWORD, secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
     expect(stored()).toEqual(before);
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(session)).toBe("古い");
     await expect(session.verifyCredentials(NEW_PASSWORD, secretKey)).resolves.toBe(false);
     session.lock();
@@ -445,7 +525,7 @@ describe("ロック中", () => {
     await session.sync();
     expect(session.locked).toBe(true);
     await expect(session.unlock(PASSWORD, secretKey)).rejects.toMatchObject({ name: "KeySettingsRolledBackError" });
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(session)).toBe("古い");
   });
 
@@ -460,7 +540,7 @@ describe("ロック中", () => {
     await byPasskey.sync();
     expect(byPasskey.getSnapshot()).toMatchObject({ locked: true, lockReason: KEY_SETTINGS_ROLLED_BACK });
     await expect(byPasskey.unlockWithPasskey(secretKey)).rejects.toMatchObject({ name: "KeySettingsRolledBackError" });
-    await byPasskey.confirmServerRestore(PASSWORD, secretKey);
+    await byPasskey.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(byPasskey)).toBe("古い");
     byPasskey.lock();
     await byPasskey.unlockWithPasskey(secretKey);
@@ -474,7 +554,7 @@ describe("ロック中", () => {
     restore();
     const before = stored();
     const release = server.hold((_m, path) => path.endsWith("/sync"));
-    const confirming = expect(session.confirmServerRestore(PASSWORD, secretKey)).rejects.toThrow("キャンセル");
+    const confirming = expect(session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow("キャンセル");
     await vi.waitFor(() => expect(server.requests.at(-1)!.path).toContain("/sync"));
     session.lock();
     release();
@@ -587,8 +667,8 @@ describe("版 1 のころのバックアップに戻ったとき", () => {
     await expect(login(secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
     // ロック中は、開いて確かめるものが無いので、前と同じパスワードのときだけ通す。
     session.lock();
-    await expect(session.confirmServerRestore("wrong password", secretKey)).rejects.toThrow(RESTORE_VAULTS_MISSING);
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await expect(session.confirmServerRestore("wrong password", secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow(RESTORE_VAULTS_MISSING);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(session.locked).toBe(false);
     expect((await login(secretKey)).locked).toBe(false);
   });
@@ -597,8 +677,8 @@ describe("版 1 のころのバックアップに戻ったとき", () => {
     const { secretKey, session, title } = await backToV1();
     session.lock();
     await expect(session.unlock(PASSWORD, secretKey)).rejects.toMatchObject({ name: "KeySettingsRolledBackError" });
-    await expect(session.confirmServerRestore("wrong password", secretKey)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
-    await session.confirmServerRestore(PASSWORD, secretKey);
+    await expect(session.confirmServerRestore("wrong password", secretKey, ACCOUNT_KEY_SCOPE)).rejects.toThrow(RESTORE_WRONG_PASSWORD);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect([title(session), session.keyHierarchy]).toEqual(["古い", 1]);
     session.lock();
     await session.unlock(PASSWORD, secretKey);

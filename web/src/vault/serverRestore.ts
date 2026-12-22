@@ -28,6 +28,67 @@ export const RESTORE_VAULTS_MISSING = "サーバに Vault がないため、復�
 /** 確かめているあいだに、ほかのタブか端末が変えた。 */
 export const RESTORE_CONFLICT = "ほかの端末かタブの変更と重なりました。もう一度お試しください。";
 
+/** 画面に出して確認してもらった範囲より、重い巻き戻しが見つかった。 */
+export const RESTORE_SCOPE_WIDER = "表示した内容のほかにも、古いデータが見つかりました。内容を確認して、もう一度お試しください。";
+
+/** 前に確かめたものより古いもの。確認の画面に並べる。 */
+export type RestoreScope = {
+  accountKey: boolean;
+  /** 鍵の世代が古い（か、署名鍵の一覧が古いため開けない）Vault の数。 */
+  vaults: number;
+  /** 署名鍵の一覧が古い。 */
+  creators: boolean;
+  items: number;
+};
+
+/** 鍵の設定で止まったときに出す範囲（Vault とアイテムは、鍵を開くまで分からない）。 */
+export const ACCOUNT_KEY_SCOPE: RestoreScope = { accountKey: true, vaults: 0, creators: false, items: 0 };
+
+/** 確認した範囲より重い巻き戻しを見つけたので、控えを書かずに止めた。`scope` は、次に確認の画面に並べる範囲。 */
+export class RestoreScopeError extends UserError {
+  constructor(readonly scope: RestoreScope) {
+    super(RESTORE_SCOPE_WIDER);
+    this.name = "RestoreScopeError";
+  }
+}
+
+/** 巻き戻しの重さ：アカウントの鍵 ＞ Vault の鍵・署名鍵の一覧 ＞ アイテム。 */
+function severity({ accountKey, vaults, creators, items }: RestoreScope): number {
+  if (accountKey) return 3;
+  if (vaults > 0 || creators) return 2;
+  return items > 0 ? 1 : 0;
+}
+
+/**
+ * 開けて確かめたもの（`server`）と今の控えを比べ、控えが下がるものを数える。サーバの申告は使わない。
+ * `creators` は、MAC を確かめた署名鍵の一覧が、確認値より古いか。
+ */
+export function rolledBackScope(now: LocalRecords, server: VerifiedServer, creators: boolean): RestoreScope {
+  const keys = now.accountKeys;
+  const count = (known: ReadonlyMap<string, Known>, opened: ReadonlyMap<string, Known>) =>
+    [...opened].filter(([key, { revision }]) => revision < (known.get(key)?.revision ?? 0)).length;
+  const backToV1 =
+    server.account === null && !keys.v1Confirmed && (keys.current !== null || keys.pending !== null || keys.retired.length > 0);
+  return {
+    accountKey:
+      backToV1 || accountKeyReplaced(keys, server.account) || (server.pending !== null && keys.retired.includes(server.pending)),
+    vaults: count(now.revisions.vaults, server.vaults),
+    creators,
+    items: count(now.revisions.items, server.items),
+  };
+}
+
+/** `found` に、`shown`（確認の画面に出した範囲）より重いものがあれば止める。数だけの違いでは止めない。 */
+export function ensureScopeShown(shown: RestoreScope, found: RestoreScope): void {
+  if (severity(found) <= severity(shown)) return;
+  throw new RestoreScopeError({
+    accountKey: found.accountKey || shown.accountKey,
+    vaults: Math.max(found.vaults, shown.vaults),
+    creators: found.creators || shown.creators,
+    items: Math.max(found.items, shown.items),
+  });
+}
+
 /** 同期の続きが途中で切れたときに、最初から取り直す回数の上限。 */
 const MAX_RESTARTS = 3;
 
@@ -101,12 +162,16 @@ function rebuildAccountKeys(
   };
 }
 
+/** 捨てた ID に戻ったか、控えの今とも保留とも違う ID になった（古い ID を見ていないブラウザもあるので、戻ったとみなす）。 */
+function accountKeyReplaced(keys: AccountKeysRecord, account: string | null): boolean {
+  if (account === null) return false;
+  return keys.retired.includes(account) || (keys.current !== null && keys.current !== account && keys.pending !== account);
+}
+
 /** 古いものに戻った鍵。前の確認で戻ったまま、まだ作り直していないものも残す。 */
 function revertedKeys(keys: AccountKeysRecord, revisions: RevisionsRecord, server: VerifiedServer): RevertedKeys {
   const { account } = server;
-  const replaced =
-    account !== null &&
-    (keys.retired.includes(account) || (keys.current !== null && keys.current !== account && keys.pending !== account));
+  const replaced = accountKeyReplaced(keys, account);
   const vaults = { ...keys.reverted.vaults };
   for (const [id, { revision }] of server.vaults) {
     if (revision < (revisions.vaults.get(id)?.revision ?? 0)) vaults[id] = revision;

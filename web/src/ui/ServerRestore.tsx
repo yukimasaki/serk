@@ -1,9 +1,9 @@
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { isDeviceAccount, savedSecretKey, useDeviceAccount } from "../lib/deviceAccount";
-import type { RolledBack } from "../vault/session";
+import type { RestoreScope } from "../vault/serverRestore";
 import { AccountBadge, AuthLayout, ErrorMessage, FormTitle, PasswordInput, SecretKeyInput } from "./AuthScreen";
 
 /** 止まった場所に置く、確認の画面への入口。 */
@@ -15,7 +15,7 @@ export const CONFIRM_RESTORE = "サーバの復元を確認";
  */
 export function ServerRestoreForm({
   email,
-  rolledBack,
+  scope,
   initialSecretKey = "",
   busy,
   error,
@@ -23,8 +23,8 @@ export function ServerRestoreForm({
   onCancel,
 }: {
   email: string;
-  /** 前に確かめたものより古いもの（分かる範囲だけ）。 */
-  rolledBack: Partial<RolledBack> & { accountKey: boolean };
+  /** 前に確かめたものより古いもの（分かる範囲だけ）。別の値に替えると、チェックとパスワードを入れ直してもらう。 */
+  scope: RestoreScope;
   initialSecretKey?: string;
   busy: boolean;
   error: string | null;
@@ -41,10 +41,22 @@ export function ServerRestoreForm({
   const [keyError, setKeyError] = useState<string | null>(null);
   const titleId = useId();
   const checkId = useId();
-  const { accountKey, vaults = 0, items = 0 } = rolledBack;
-  const older = [accountKey && "アカウントの鍵", vaults > 0 && `Vault ${vaults} 個`, items > 0 && `アイテム ${items} 個`].filter(
-    (label) => label !== false,
-  );
+  const [asked, setAsked] = useState(scope);
+  if (asked !== scope) {
+    setAsked(scope);
+    setConfirmed(false);
+    setPassword("");
+  }
+  // 開いたときと、範囲を替えて聞き直すときに、見出しへフォーカスを移す（押したボタンは無くなるか、押せなくなる）。
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => titleRef.current?.focus(), [scope]);
+  const { accountKey, vaults, creators, items } = scope;
+  const older = [
+    accountKey && "アカウントの鍵",
+    vaults > 0 && `Vault ${vaults} 個`,
+    creators && "署名鍵の一覧",
+    items > 0 && `アイテム ${items} 個`,
+  ].filter((label) => label !== false);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -61,7 +73,7 @@ export function ServerRestoreForm({
   return (
     <AuthLayout>
       <form className="flex flex-col gap-4" onSubmit={submit} aria-labelledby={titleId}>
-        <FormTitle id={titleId}>サーバの復元を確認</FormTitle>
+        <FormTitle id={titleId} focusRef={titleRef}>サーバの復元を確認</FormTitle>
         <AccountBadge email={email} />
         {older.length > 0 && (
           <section>

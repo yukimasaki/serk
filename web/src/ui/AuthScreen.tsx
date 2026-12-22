@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
   type ReactNode,
+  type Ref,
 } from "react";
 import { Menu } from "@base-ui/react/menu";
 import { Alert } from "@/components/m3e/alert";
@@ -29,6 +30,7 @@ import { PasskeyCancelledError, getPasskey } from "../lib/webauthn";
 import { ACCOUNT_CHANGED } from "../vault/accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "../vault/kdfState";
 import { KeySettingsRolledBackError } from "../vault/knownAccountKeys";
+import { ACCOUNT_KEY_SCOPE } from "../vault/serverRestore";
 import { loadWasm } from "../wasm";
 import {
   AccountChangedError,
@@ -146,9 +148,10 @@ export function AuthLayout({ children, below }: { children: ReactNode; below?: R
   );
 }
 
-export function FormTitle({ id, children }: { id: string; children: ReactNode }) {
+/** `focusRef` を渡すと、画面を切り替えたあとに見出しへフォーカスを移せる。 */
+export function FormTitle({ id, focusRef, children }: { id: string; focusRef?: Ref<HTMLHeadingElement>; children: ReactNode }) {
   return (
-    <h1 id={id} className="mb-6 text-headline-small">
+    <h1 id={id} ref={focusRef} tabIndex={focusRef ? -1 : undefined} className="mb-6 text-headline-small outline-none">
       {children}
     </h1>
   );
@@ -268,12 +271,12 @@ function LoginForm({
    * このメールアドレスと組だった前の `account_id`（［この端末から削除］で消すのは、この ID の記録だけ）。
    */
   const [changed, setChanged] = useState<{ email: string; previousId: string } | null>(null);
+  /** 送信したときに保存していたアカウント（置き換えてよいと確かめたもの）。復元の確認のあとの保存でも、これと照らす。 */
+  const replacing = useRef<string | null>(null);
   /**
    * サーバの鍵の設定が、前に確かめたものより古いので止めた（ADR 0019 の 7-1）。`email` は止まったアカウント、
    * `confirming` は確認の画面を開いているか。
    */
-  /** 送信したときに保存していたアカウント（置き換えてよいと確かめたもの）。復元の確認のあとの保存でも、これと照らす。 */
-  const replacing = useRef<string | null>(null);
   const [rolledBack, setRolledBack] = useState<{ email: string; confirming: boolean } | null>(null);
   const [factor, setFactor] = useState<PendingFactor | null>(null);
   /** パスキーだけのログインで、この端末に保存していない Secret Key を聞いている（ADR 0017 の 4）。 */
@@ -296,7 +299,11 @@ function LoginForm({
       setRolledBack({ email: err.email ?? loginEmail, confirming: false });
       return;
     }
-    if (err instanceof AccountChangedError) setChanged({ email: err.email, previousId: err.previousId });
+    if (err instanceof AccountChangedError) {
+      // 復元の確認の途中なら、確認の画面を閉じて、ログインの画面に理由を出す。
+      setRolledBack(null);
+      setChanged({ email: err.email, previousId: err.previousId });
+    }
     else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfDisabled(true);
     else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
   };
@@ -384,7 +391,7 @@ function LoginForm({
         undefined,
         secondFactor,
         creatorRegistration,
-        confirm,
+        confirm ? ACCOUNT_KEY_SCOPE : null,
       );
       const stored = keep ? await saveDeviceAccount(target, key, expected) : "saved";
       setPassword("");
@@ -490,7 +497,7 @@ function LoginForm({
     return (
       <ServerRestoreForm
         email={rolledBack.email}
-        rolledBack={{ accountKey: true }}
+        scope={ACCOUNT_KEY_SCOPE}
         initialSecretKey={secretKey}
         busy={busy}
         error={error}
@@ -1314,21 +1321,15 @@ export function UnlockScreen({
           ロック中
         </h1>
         <AccountBadge email={session.email} />
-        {lockReason === KEY_SETTINGS_ROLLED_BACK && error === null && (
+        {(lockReason === KEY_SETTINGS_ROLLED_BACK || error === KEY_SETTINGS_ROLLED_BACK) && (
           <ErrorWithAction action={CONFIRM_RESTORE} onAction={onConfirmRestore}>
-            {lockReason}
+            {KEY_SETTINGS_ROLLED_BACK}
           </ErrorWithAction>
         )}
         {lockReason && lockReason !== KEY_SETTINGS_ROLLED_BACK && <InfoMessage>{lockReason}</InfoMessage>}
         <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
         {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
-        {error === KEY_SETTINGS_ROLLED_BACK ? (
-          <ErrorWithAction action={CONFIRM_RESTORE} onAction={onConfirmRestore}>
-            {error}
-          </ErrorWithAction>
-        ) : (
-          error && <ErrorMessage>{error}</ErrorMessage>
-        )}
+        {error && error !== KEY_SETTINGS_ROLLED_BACK && <ErrorMessage>{error}</ErrorMessage>}
         <FormActions
           alt={
             <div className="flex flex-wrap justify-center gap-2">

@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { AccountKeysRecord } from "./knownAccountKeys";
 import type { Known, RevisionsRecord } from "./knownRevisions";
 import {
-  RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, rebuildRecords, type LocalRecords, type VerifiedServer,
+  RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, RestoreScopeError, ensureScopeShown, rebuildRecords,
+  rolledBackScope, type LocalRecords, type VerifiedServer,
 } from "./serverRestore";
 
 const id = (n: number) => n.toString(16).padStart(32, "0");
@@ -146,5 +147,42 @@ describe("古いものに戻った鍵", () => {
   it("作り直さないままもう一度確認しても残す", () => {
     const first = rebuild(local(), server());
     expect(reverted(first, server())).toEqual({ account: id(2), vaults: { v: 1 } });
+  });
+});
+
+describe("確認の画面に出した範囲との比較", () => {
+  const scope = (accountKey: boolean, vaults: number, items: number, creators = false) => ({ accountKey, vaults, creators, items });
+  const current = { account: id(3), vaults: new Map([["v", at(3, 40)]]), items: new Map([["v/a", at(5, 41)]]) };
+
+  it("控えと、開けて確かめたものから数える（開けなかったものは数えない）", () => {
+    expect(rolledBackScope(local(), server(), false)).toEqual(scope(true, 1, 1));
+    expect(rolledBackScope(local(), server(current), false)).toEqual(scope(false, 0, 0));
+    expect(rolledBackScope(local(), server(current), true)).toEqual(scope(false, 0, 0, true));
+  });
+
+  it("捨てた ID、捨てた保留の ID、見たことの無い ID、版 1 は、アカウントの鍵の巻き戻しとみなす", () => {
+    const accountKey = (s: Partial<VerifiedServer>, k = keys()) => rolledBackScope(local(k), server({ ...current, ...s }), false).accountKey;
+    expect([{ account: id(1) }, { pending: id(2) }, { account: id(9) }, { account: null }].map((s) => accountKey(s))).toEqual([
+      true, true, true, true,
+    ]);
+    // 保留だった ID への確定、版 1 に戻ったと確認したあとの版 1、版 2 で使ったことの無いアカウントは、巻き戻しではない。
+    expect(accountKey({ account: id(4) }, keys({ pending: id(4) }))).toBe(false);
+    expect(accountKey({ account: null }, keys({ current: null, v1Confirmed: true }))).toBe(false);
+    expect(accountKey({ account: null }, keys({ current: null, retired: [] }))).toBe(false);
+  });
+
+  it.each([
+    ["アイテムだけ → アカウントの鍵", scope(false, 0, 1), scope(true, 0, 0), true],
+    ["アイテムだけ → Vault の鍵", scope(false, 0, 1), scope(false, 1, 0), true],
+    ["アイテムだけ → 署名鍵の一覧", scope(false, 0, 1), scope(false, 0, 0, true), true],
+    ["Vault の鍵 → アカウントの鍵", scope(false, 1, 0), scope(true, 1, 0), true],
+    ["アイテムの数が増えた", scope(false, 0, 1), scope(false, 0, 9), false],
+    ["Vault の鍵 → 署名鍵の一覧とアイテム", scope(false, 1, 0), scope(false, 3, 9, true), false],
+    ["アカウントの鍵を出してある", scope(true, 0, 0), scope(true, 3, 9, true), false],
+    ["食い違いが無くなった", scope(false, 0, 1), scope(false, 0, 0), false],
+  ])("%s", (_name, shown, found, stops) => {
+    const check = () => ensureScopeShown(shown, found);
+    if (stops) expect(check).toThrow(RestoreScopeError);
+    else expect(check).not.toThrow();
   });
 });

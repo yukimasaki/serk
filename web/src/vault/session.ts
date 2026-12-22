@@ -115,7 +115,10 @@ import {
 } from "./accountRecords";
 import { KeySettingsRolledBackError, KnownAccountKeys, readCheckedMasterState, type CheckedMasterState } from "./knownAccountKeys";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
-import { RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, readServer, rebuildRecords } from "./serverRestore";
+import {
+  RESTORE_CONFLICT, RESTORE_VAULTS_MISSING, RESTORE_WRONG_PASSWORD, ensureScopeShown, readServer, rebuildRecords, rolledBackScope,
+  type RestoreScope,
+} from "./serverRestore";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
 import {
@@ -527,6 +530,7 @@ function rotationCreatorPinKey(accountId: string, pending: string): string {
  * ほかのタブと重なったときは、控えを変えずに例外にする。
  *
  * 控えは、サーバの復元を疑って止まった状態を解くものなので、`readCheckedMasterState` ではなく、照らす前の応答を使う。
+ * `shown` は、確認の画面に出した範囲。確かめた結果に、それより重い巻き戻しがあれば、書かずに `RestoreScopeError`。
  * `authenticated` は、パスワードをほかの方法で確かめてあるか（開くものが 1 つも無いときに要る）。`beforeWrite` は、
  * 書く直前に呼ぶ（取り消されていれば例外を投げる）。
  */
@@ -536,6 +540,7 @@ async function confirmServerState(
   accountId: string | null,
   accountKeys: KnownAccountKeys,
   knownRevisions: KnownRevisions,
+  shown: RestoreScope,
   authenticated: boolean,
   beforeWrite: () => void = () => undefined,
 ): Promise<void> {
@@ -559,19 +564,37 @@ async function confirmServerState(
     }
     beforeWrite();
     // ここから書き終えるまで待たない（ほかの書き込みを挟まない）。
-    const next = rebuildRecords(before, local(), server);
+    const now = local();
+    const next = rebuildRecords(before, now, server);
     if (pin !== null && !sameCreatorPin(knownPin, currentPin())) throw new UserError(RESTORE_CONFLICT);
+    const olderCreators =
+      pin !== null && knownPin !== null && pin.version <= knownPin.version && !sameCreatorPin(pin, knownPin);
+    ensureScopeShown(shown, rolledBackScope(now, server, olderCreators));
+    const undo: (() => void)[] = [];
     try {
-      if (accountId !== null && pin !== null) resetBrowserCreatorPin(pin);
+      if (accountId !== null && pin !== null) undo.push(resetBrowserCreatorPin(pin));
       if (accountId !== null && pending) {
         // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
-        clearBrowserCreatorPins(accountId, pending.id);
-        localStorage.removeItem(rotationCreatorPinKey(accountId, pending.id));
+        undo.push(clearBrowserCreatorPins(accountId, pending.id));
+        const frozenKey = rotationCreatorPinKey(accountId, pending.id);
+        const frozen = localStorage.getItem(frozenKey);
+        if (frozen !== null) {
+          localStorage.removeItem(frozenKey);
+          undo.push(() => localStorage.setItem(frozenKey, frozen));
+        }
       }
-      // Account Key の控えを最後に書く。あいだで止まっても、鍵の設定が食い違ったままなので、また止まってやり直せる。
-      knownRevisions.reset(next.revisions);
+      // Account Key の控えを最後に書く。あいだでタブが閉じても、鍵の設定が食い違ったままなら、また止まってやり直せる。
+      undo.push(knownRevisions.reset(next.revisions));
       accountKeys.reset(next.accountKeys);
     } catch {
+      // 途中まで書いたものを、前の値に書き戻す。
+      for (const restore of undo.reverse()) {
+        try {
+          restore();
+        } catch {
+          // 書き戻せないものは残る（ADR 0019 の 7-1）。ほかの控えは続けて書き戻す。
+        }
+      }
       throw new UserError(RESTORE_NOT_SAVED);
     }
   } finally {
@@ -1312,7 +1335,7 @@ export class VaultSession {
    * そのあと、第 2 段のコストがサーバの目標より低ければ切り替える（ADR 0012 の 4 節）。切り替えられ
    * なくても（この端末で目標のコストを導出できない、など）、今の値のままログインする。
    *
-   * `confirmRestore` は、利用者がサーバの復元を確認したとき（ADR 0019 の 7-1）。控えと照らす前に、サーバの今の
+   * `confirmRestore` は、利用者がサーバの復元を確認したとき（ADR 0019 の 7-1）に、画面に出した範囲。控えと照らす前に、サーバの今の
    * 鍵を開けて控えを作り直す。そのあとは普通のログインと同じく、作り直した控えと照らす。
    */
   static async login(
@@ -1324,7 +1347,7 @@ export class VaultSession {
     client: KeyringClient = keyringClient(),
     secondFactor: SecondFactor = refuseSecondFactor,
     creatorRegistration = false,
-    confirmRestore = false,
+    confirmRestore: RestoreScope | null = null,
   ): Promise<VaultSession> {
     const kdf = await api.kdfParams(email);
     const stage = await deriveFirstStage(client, password, secretKey, kdf);
@@ -1347,8 +1370,11 @@ export class VaultSession {
       try {
         account = await resolveAccount(api, email);
         const { accountKeys, knownRevisions } = openRecords(account);
-        // パスワードは、サーバがログインで確かめた。
-        if (confirmRestore) await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, true);
+        if (confirmRestore) {
+          // パスワードを確かめたのはサーバの申告だが、これが効くのは、控えにもサーバにも Vault の無い版 1（開いて
+          // 確かめるものも、守るものも無い）のときだけ。それ以外は、鍵を開けることで確かめる。
+          await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, confirmRestore, true);
+        }
         const state = await readCheckedMasterState(api, accountKeys);
         const { generation, kdf: masterKdf, account: accountKey, pending } = state;
         const master: MasterState = { generation, kdf: masterKdf, account: accountKey, pending };
@@ -1357,7 +1383,7 @@ export class VaultSession {
         await openAccountKey(keyring, master);
         accountKeys.advance(state, { account: true, pending: true });
         session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest, accountKeys, knownRevisions, state.seen.resets);
-        session.restoreConfirmed = confirmRestore;
+        session.restoreConfirmed = confirmRestore !== null;
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -1901,9 +1927,10 @@ export class VaultSession {
   /**
    * 利用者がサーバの復元を確認した。マスターパスワードでサーバの今の鍵を開けて控えを作り直し、ロックを解除し直す。
    * ロック中でも、開いているとき（一部の Vault かアイテムだけが止まっている）でも呼べる。控えを書くまでに失敗したら、
-   * 控えもこのセッションの状態も変えない。
+   * 控えもこのセッションの状態も変えない。`shown`（確認の画面に出した範囲）より重い巻き戻しが見つかったら、
+   * `RestoreScopeError`。
    */
-  async confirmServerRestore(password: string, secretKey: string): Promise<void> {
+  async confirmServerRestore(password: string, secretKey: string, shown: RestoreScope): Promise<void> {
     if (this.loggedOut) throw new UserError("ログアウトしました。");
     if (this.client.broken) {
       if (this.keyring !== null) this.lock();
@@ -1915,7 +1942,7 @@ export class VaultSession {
     try {
       ({ digest } = await takeAuthKey(stage));
       await confirmServerState(
-        this.api, stage, this.accountId, this.accountKeys, this.knownRevisions, digest === this.authDigest,
+        this.api, stage, this.accountId, this.accountKeys, this.knownRevisions, shown, digest === this.authDigest,
         () => {
           if (epoch !== this.epoch || this.loggedOut) throw new UserError("サーバの復元の確認をキャンセルしました。");
         },

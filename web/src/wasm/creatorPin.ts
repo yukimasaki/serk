@@ -69,17 +69,30 @@ export function browserCreatorPin(accountId: string, accountKeyId: string): Crea
 
 /**
  * サーバの復元の確認（ADR 0019 の 7-1）で、確認値を MAC を確かめた一覧のものに替える。読むときは版の大きい
- * ものを使うので、ほかの版を消す。先に書き、書けなければ何も消さずに例外にする。
+ * ものを使うので、ほかの版を消す。先に書き、書けなければ何も消さずに例外にする。前の確認値に書き戻す関数を返す。
  */
-export function resetBrowserCreatorPin(pin: CreatorRegistryPin): void {
+export function resetBrowserCreatorPin(pin: CreatorRegistryPin): () => void {
+  const undo = undoBrowserPins(pin.account_id, pin.account_key_id);
   const kept = creatorPinStorageKey(pin);
   localStorage.setItem(kept, JSON.stringify(pin));
   for (const key of browserPinKeys(pin.account_id, pin.account_key_id)) if (key !== kept) localStorage.removeItem(key);
+  return undo;
 }
 
-/** この Account Key の確認値を消す。 */
-export function clearBrowserCreatorPins(accountId: string, accountKeyId: string): void {
+/** この Account Key の確認値を消す。前の確認値に書き戻す関数を返す。 */
+export function clearBrowserCreatorPins(accountId: string, accountKeyId: string): () => void {
+  const undo = undoBrowserPins(accountId, accountKeyId);
   for (const key of browserPinKeys(accountId, accountKeyId)) localStorage.removeItem(key);
+  return undo;
+}
+
+/** 今の確認値を控え、そこに書き戻す関数を返す。先に書いてから、あとで足されたものを消す。 */
+function undoBrowserPins(accountId: string, accountKeyId: string): () => void {
+  const before = new Map(browserPinKeys(accountId, accountKeyId).map((key) => [key, localStorage.getItem(key)!]));
+  return () => {
+    for (const [key, value] of before) localStorage.setItem(key, value);
+    for (const key of browserPinKeys(accountId, accountKeyId)) if (!before.has(key)) localStorage.removeItem(key);
+  };
 }
 
 /** 版は追記する。別タブの保存で古い版に戻さない。 */

@@ -13,8 +13,9 @@ import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { ServerRestoreForm } from "./ui/ServerRestore";
 import { VaultScreen } from "./ui/VaultScreen";
 import {
-  ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, describeAuthError, type RolledBack, type VaultSession,
+  ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, describeAuthError, type VaultSession,
 } from "./vault/session";
+import { ACCOUNT_KEY_SCOPE, RestoreScopeError, type RestoreScope } from "./vault/serverRestore";
 
 /**
  * 復旧コードでログインし直す理由。ページの中だけで持ち、保存しない。
@@ -158,7 +159,7 @@ function SignedIn({
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
   /** サーバの復元の確認の画面に出す、古いもの。開いていなければ `null`。確かめるあいだにロックしても閉じない。 */
-  const [restoring, setRestoring] = useState<RestoreTarget | null>(null);
+  const [restoring, setRestoring] = useState<RestoreScope | null>(null);
   const [pairing, setPairing] = useState(() => new URLSearchParams(window.location.search).has("pair-local"));
   const [vaultDeposit, setVaultDeposit] = useState(() => new URLSearchParams(window.location.search).get("local-transfer"));
   const closeVaultDeposit = () => {
@@ -221,14 +222,14 @@ function SignedIn({
     return (
       <SessionRestore
         session={session}
-        rolledBack={restoring}
+        initialScope={restoring}
         onClose={() => setRestoring(null)}
       />
     );
   }
   if (snapshot.locked) {
     return (
-      <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring({ accountKey: true })} />
+      <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
     );
   }
   if (pairing) {
@@ -242,7 +243,7 @@ function SignedIn({
       session={session}
       snapshot={snapshot}
       onLogout={logout}
-      onConfirmRestore={() => setRestoring({ accountKey: false, ...snapshot.rolledBack })}
+      onConfirmRestore={() => setRestoring({ accountKey: false, vaults: 0, creators: false, items: 0, ...snapshot.rolledBack })}
       onRelogin={() => {
         void session.logout().finally(() => onSignedOut(null, "relogin", "error", session.email));
       }}
@@ -264,27 +265,28 @@ function SignedIn({
   );
 }
 
-type RestoreTarget = Partial<RolledBack> & { accountKey: boolean };
-
 /** ログインしたセッション（ロック中を含む）の、サーバの復元の確認。 */
 function SessionRestore({
   session,
-  rolledBack,
+  initialScope,
   onClose,
 }: {
   session: VaultSession;
-  rolledBack: RestoreTarget;
+  initialScope: RestoreScope;
   onClose: () => void;
 }) {
+  const [scope, setScope] = useState(initialScope);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = async (password: string, secretKey: string) => {
     setBusy(true);
     setError(null);
     try {
-      await session.confirmServerRestore(password, secretKey);
+      await session.confirmServerRestore(password, secretKey, scope);
       onClose();
     } catch (err) {
+      // 出した範囲より重い巻き戻しが見つかった。広い範囲を出して、もう一度確認してもらう。
+      if (err instanceof RestoreScopeError) setScope(err.scope);
       setError(describeAuthError(err));
       setBusy(false);
     }
@@ -292,7 +294,7 @@ function SessionRestore({
   return (
     <ServerRestoreForm
       email={session.email}
-      rolledBack={rolledBack}
+      scope={scope}
       busy={busy}
       error={error}
       onSubmit={(password, secretKey) => void submit(password, secretKey)}

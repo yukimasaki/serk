@@ -6,9 +6,11 @@ import { ApiClient } from "../api/client";
 import { saveDeviceAccount } from "../lib/deviceAccount";
 import { resetSettingsForTest } from "../lib/settings";
 import { FakeServer } from "../test/fakeServer";
+import { UnlockScreen } from "./AuthScreen";
 import { backupServer } from "../test/serverBackup";
+import { ACCOUNT_CHANGED } from "../vault/accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "../vault/kdfState";
-import { RESTORE_WRONG_PASSWORD } from "../vault/serverRestore";
+import { RESTORE_SCOPE_WIDER, RESTORE_WRONG_PASSWORD } from "../vault/serverRestore";
 import { RESTORED_IN_OTHER_TAB, VaultSession, newSecretKey, registerAccount } from "../vault/session";
 import { emptyPayload } from "../vault/types";
 
@@ -96,7 +98,7 @@ describe("ログインの画面", () => {
 
     const before = records();
     click(ENTRY);
-    expect(screen.getByRole("heading", { name: ENTRY })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: ENTRY })).toHaveFocus();
     expect(screen.getByRole("listitem")).toHaveTextContent("アカウントの鍵");
     expect(screen.queryByRole("button", { name: /パスキー/ })).toBeNull();
     type("マスターパスワード", PASSWORD);
@@ -112,17 +114,19 @@ describe("ログインの画面", () => {
     expect(records()).toEqual(before);
   });
 
+  // 1 件の中で 4 回ログインを試みるので、既定の 1 秒では足りないことがある。
+  const SLOW = { timeout: 5000 };
   it("違うパスワードなら確認の画面に残り、正しければログインして通知を出す", async () => {
     await restoredAfterRotation();
     render(<App />);
     type("マスターパスワード", PASSWORD);
     click("ログイン");
-    fireEvent.click(await screen.findByRole("button", { name: ENTRY }));
+    fireEvent.click(await screen.findByRole("button", { name: ENTRY }, SLOW));
     await confirm("wrong password");
-    expect(await screen.findByText(RESTORE_WRONG_PASSWORD)).toBeInTheDocument();
+    expect(await screen.findByText(RESTORE_WRONG_PASSWORD, undefined, SLOW)).toBeInTheDocument();
     type("マスターパスワード", PASSWORD);
     click("復元を確認");
-    expect(await screen.findByText("古いタイトル")).toBeInTheDocument();
+    expect(await screen.findByText("古いタイトル", undefined, SLOW)).toBeInTheDocument();
 
     expect(screen.getByText(PASSWORD_NOTICE)).toBeInTheDocument();
     const notice = screen.getByText(KEY_NOTICE).closest("[data-slot=alert]") as HTMLElement;
@@ -136,10 +140,10 @@ describe("ログインの画面", () => {
     render(<App />);
     type("マスターパスワード", PASSWORD);
     click("ログイン");
-    expect(await screen.findByText(KEY_NOTICE)).toBeInTheDocument();
+    expect(await screen.findByText(KEY_NOTICE, undefined, SLOW)).toBeInTheDocument();
     expect(screen.queryByText(PASSWORD_NOTICE)).toBeNull();
     fireEvent.click(button("設定を開く"));
-    expect(await screen.findByRole("heading", { name: "設定" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "設定" }, SLOW)).toBeInTheDocument();
   });
 
   it("止まる理由が違えば、入口を出さない", async () => {
@@ -149,6 +153,19 @@ describe("ログインの画面", () => {
     click("ログイン");
     await screen.findByRole("alert");
     expect(screen.queryByRole("button", { name: ENTRY })).toBeNull();
+  });
+
+  it("確認の途中で前と違うアカウントが返ったら、確認の画面を閉じて理由を出す", async () => {
+    await restoredAfterRotation();
+    render(<App />);
+    type("マスターパスワード", PASSWORD);
+    click("ログイン");
+    fireEvent.click(await screen.findByRole("button", { name: ENTRY }));
+    server.user(EMAIL).accountId = "another-account";
+    await confirm();
+    expect(await screen.findByText(ACCOUNT_CHANGED)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ログイン" })).toBeInTheDocument();
+    expect(button("この端末から削除")).toBeInTheDocument();
   });
 
   it("保存していないアカウントでは、ログインの画面で入れた Secret Key を引き継ぐ", async () => {
@@ -209,6 +226,51 @@ describe("開いているとき・ロック中", () => {
     fireEvent.click(await screen.findByRole("button", { name: ENTRY }));
     await confirm();
     expect(await screen.findByText("古いタイトル")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["アカウントの鍵", async (s: VaultSession, key: string) => {
+      await s.beginAccountKeyRotation(PASSWORD, key, []);
+      await s.continueAccountKeyRotation();
+    }],
+    ["Vault 1 個", (s: VaultSession, _key: string, vaultId: string) => s.rotateVaultKey(vaultId)],
+  ])("確認の途中で%sも古くなったら、一覧に足し、チェックとパスワードから聞き直す", async (label, rekey) => {
+    const { secretKey, session, vaultId, itemId } = await account();
+    const older = backupServer(server);
+    await rekey(session, secretKey, vaultId);
+    const restore = backupServer(server);
+    await session.updateItem(vaultId, itemId, { ...emptyPayload(), title: "新しいタイトル" });
+    await session.logout();
+    restore();
+    render(<App />);
+    type("マスターパスワード", PASSWORD);
+    click("ログイン");
+    fireEvent.click(await screen.findByRole("button", { name: ENTRY }));
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["アイテム 1 個"]);
+    const before = records();
+    older();
+    await confirm();
+    expect(await screen.findByText(RESTORE_SCOPE_WIDER)).toBeInTheDocument();
+    expect(records()).toEqual(before);
+    expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toContain(label);
+    expect(screen.getByRole("checkbox", { name: CHECK })).not.toBeChecked();
+    expect(screen.getByLabelText("マスターパスワード")).toHaveValue("");
+    expect(button("復元を確認")).toBeDisabled();
+    expect(screen.getByRole("heading", { name: ENTRY })).toHaveFocus();
+    await confirm();
+    expect(await screen.findByText("古いタイトル")).toBeInTheDocument();
+  });
+
+  it("巻き戻しでロックしたあと、違うパスワードを入れても入口が残る", async () => {
+    const { session } = await account();
+    session.lock(KEY_SETTINGS_ROLLED_BACK);
+    const onConfirmRestore = vi.fn();
+    render(<UnlockScreen session={session} onLogout={vi.fn()} onConfirmRestore={onConfirmRestore} />);
+    type("マスターパスワード", "wrong password");
+    click("ロックを解除");
+    expect(await screen.findByText("マスターパスワードか Secret Key が正しくありません。")).toBeInTheDocument();
+    click(ENTRY);
+    expect(onConfirmRestore).toHaveBeenCalled();
   });
 
   it("ほかのタブが確認したら、操作を待たずにロックする", async () => {

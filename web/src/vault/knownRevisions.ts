@@ -215,8 +215,13 @@ export class KnownRevisions {
     return copyRevisions(this.record);
   }
 
-  /** サーバの復元の確認で作り直した控えに替える。保存できなければ、手元も変えずに例外にする。 */
-  reset(record: RevisionsRecord): void {
+  /**
+   * サーバの復元の確認で作り直した控えに替える。保存できなければ、手元も変えずに例外にする。
+   * 前の控えに書き戻す関数を返す（続けて書くほかの控えに失敗したとき）。
+   */
+  reset(record: RevisionsRecord): () => void {
+    const before = { record: this.record, lastRaw: this.lastRaw };
+    const stored = this.storageKey ? (this.backing?.getItem(this.storageKey) ?? "") : "";
     const raw = serialize(record);
     if (this.storageKey) {
       this.backing?.setItem(this.storageKey, raw);
@@ -224,6 +229,11 @@ export class KnownRevisions {
     }
     this.record = copyRevisions(record);
     this.dirty = false;
+    return () => {
+      this.record = before.record;
+      this.lastRaw = before.lastRaw;
+      if (this.storageKey) this.backing?.setItem(this.storageKey, stored);
+    };
   }
 
   get(key: string): Known | undefined {
