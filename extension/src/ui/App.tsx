@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/kdfState";
+import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/rollbackText";
 import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";

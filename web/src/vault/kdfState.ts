@@ -50,8 +50,7 @@ export function sameHierarchy(a: MasterState, b: MasterState): boolean {
 const ACCOUNT_KEY_ID = /^[0-9a-f]{32}$/;
 
 export const COST_LOWERED = "サーバが返した鍵導出のコストが、今の値より低くなっています。";
-export const KEY_SETTINGS_ROLLED_BACK =
-  "サーバが返した鍵の設定が、このセッションで確かめたものより古くなっています。サーバの管理者に確かめてください。";
+export { KEY_SETTINGS_ROLLED_BACK } from "./rollbackText";
 
 /**
  * ロック解除で受け取った状態が、ロックの前に確かめた状態からの巻き戻しか（ADR 0017 の 1）。
