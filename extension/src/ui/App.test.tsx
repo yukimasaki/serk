@@ -406,6 +406,81 @@ describe("App", () => {
     });
   });
 
+  describe("つなぐ形への切り替え（ADR 0014 の 9-4）", () => {
+    const pending = {
+      pendingLoginId: "p1",
+      pollSecret: "s1",
+      userCode: "ABCD-EFGH",
+      verificationUri: "https://serk.example.com/login/approve",
+      expiresAt: Date.now() + 60_000,
+      interval: 1,
+    };
+    const SWITCH = "Windows Hello でのロック解除に切り替え";
+    const base = { email: "user@example.com", serverUrl: "https://serk.example.com", secretKeyStored: true };
+
+    it("ロック中も解錠中も今の形の画面に並べて出し、選ぶまで始めない。待っているあいだも今の形で使える", async () => {
+      for (const status of ["locked", "unlocked"] as const) {
+        const b = bridge((req) => ({
+          ok: true,
+          view: view({
+            ...base,
+            status,
+            ...(req.type === "agentSwitchStart"
+              ? { agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } }
+              : { agentSwitch: "available" }),
+          }),
+        }));
+        const { unmount } = render(<App bridge={b} />);
+        const current = status === "locked" ? "ロックを解除" : "ロック";
+        const start = await screen.findByRole("button", { name: SWITCH });
+        expect(screen.getByRole("button", { name: current })).toBeInTheDocument();
+        expect(b.sent.some((r) => r.type === "agentSwitchStart")).toBe(false);
+        fireEvent.click(start);
+        expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
+        expect(screen.getByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: current })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
+        // 選び直しのログインの画面では、切り替えの待ちをログインの待ちとして出さない
+        fireEvent.click(screen.getByRole("button", { name: "Vault を選び直す" }));
+        expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
+        expect(screen.queryByTestId("passkey-code")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+        fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
+        await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeCancel" }));
+        expect(await screen.findByRole("button", { name: SWITCH })).toBeInTheDocument();
+        unmount();
+      }
+    });
+
+    it("常駐エージェントを確かめているあいだは、結果が出るまで読み直す", async () => {
+      let reads = 0;
+      const b = bridge(() => {
+        reads += 1;
+        return { ok: true, view: view({ ...base, status: "locked", ...(reads === 1 ? { agentChecking: true } : { agentSwitch: "available" }) }) };
+      });
+      render(<App bridge={b} />);
+      expect(await screen.findByLabelText("マスターパスワード")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
+      expect(await screen.findByRole("button", { name: SWITCH }, { timeout: 3000 })).toBeInTheDocument();
+      expect(b.sent).toEqual([{ type: "getState" }, { type: "getState" }]);
+    });
+
+    it("セッションが失効していたら、新しいログインの確認コードを出す", async () => {
+      const b = bridge((req) => ({
+        ok: true,
+        view: view(
+          req.type === "agentSwitchStart"
+            ? { ...base, status: "needsLogin", agentPasskeyPending: pending }
+            : { ...base, status: "locked", agentSwitch: "available" },
+        ),
+      }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: SWITCH }));
+      expect(await screen.findByRole("heading", { name: "パスキーの承認" })).toBeInTheDocument();
+      expect(screen.getByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
+    });
+  });
+
   it("選ぶ画面で、選んだ Vault の ID を送る", async () => {
     const b = bridge((req) =>
       req.type === "select"

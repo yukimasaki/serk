@@ -146,7 +146,8 @@ export function App({ bridge }: { bridge: Bridge }) {
   }, [bridge]);
 
   // 裏で同期しているあいだは、終わるまで読み直す（service worker が起きた直後など）。
-  const syncing = view?.syncing ?? false;
+  // つなぐ形に切り替えられるかを確かめているあいだも同じ。
+  const syncing = (view?.syncing ?? false) || (view?.agentChecking ?? false);
   useEffect(() => {
     if (!syncing || busy) return;
     const timer = setTimeout(() => {
@@ -167,6 +168,8 @@ export function App({ bridge }: { bridge: Bridge }) {
   // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
   const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
   const startScopeChange = () => void send({ type: "scopeChangeStart" });
+  // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
+  const agentSwitch = reselect ? undefined : view.agentSwitch;
 
   let body: ReactNode;
   if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
@@ -292,7 +295,25 @@ export function App({ bridge }: { bridge: Bridge }) {
           </button>
         </div>
       )}
+      {agentSwitch === "pending" && (
+        <div className="mb-3">
+          <ScopeChange
+            bridge={bridge}
+            busy={busy}
+            pending={view.agentPasskeyPending ?? null}
+            signsOut={false}
+            onStart={null}
+            onCancel={() => void send({ type: "scopeChangeCancel" })}
+            onPolled={onScopePolled}
+          />
+        </div>
+      )}
       {body}
+      {agentSwitch === "available" && (
+        <button type="button" className={`${subtle} mt-3`} disabled={busy} onClick={() => void send({ type: "agentSwitchStart" })}>
+          Windows Hello でのロック解除に切り替え
+        </button>
+      )}
       {view.agent === null && !busy && (
         <details className="mt-3 text-sm">
           <summary>署名鍵の確認値をインポート</summary>
@@ -530,7 +551,9 @@ function LoginForm(props: {
   const [storeSecretKey, setStoreSecretKey] = useState(true);
   // パスキー承認ログインの待ちと、始めている最中か。閉じたポップアップを開き直したら、
   // service worker が控え（`view.agentPasskeyPending`）から戻した待ちを続ける。
-  const [passkey, setPasskey] = useState<PasskeyPending | null>(() => view.agentPasskeyPending ?? null);
+  const [passkey, setPasskey] = useState<PasskeyPending | null>(() =>
+    view.agentPasskeyPending && !view.agentPasskeyPending.scopeChange ? view.agentPasskeyPending : null,
+  );
   const [startingPasskey, setStartingPasskey] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   // 許可の状態は、それが分かった URL と一緒に持つ（URL を変えたら前の表示を使わない）。
