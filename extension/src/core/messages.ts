@@ -58,7 +58,9 @@ export type Request =
   /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
   | { type: "agentPasskeyPoll"; pendingId: string; pollSecret: string }
   /** 待っている承認を取り消す。 */
-  | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string };
+  | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string }
+  /** 拡張に出す Vault の変更を始める（ADR 0014 の 9-4）。承認が要れば `View.agentPasskeyPending` に待ちが入る。 */
+  | { type: "scopeChangeStart" };
 
 export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
@@ -119,6 +121,8 @@ export type AgentPasskeyPending = {
   expiresAt: number;
   /** 問い合わせの間隔（秒）。 */
   interval: number;
+  /** ログインではなく、拡張に出す Vault の変更の待ち。 */
+  scopeChange?: true;
 };
 
 export type View = {
@@ -213,6 +217,7 @@ export function parseRequest(value: unknown): Request | null {
     case "cancelApproval":
     case "cancelSelect":
     case "unlockAgent":
+    case "scopeChangeStart":
     case "lock":
     case "sync":
     case "logout":

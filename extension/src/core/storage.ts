@@ -59,6 +59,8 @@ export type StoredAccount = {
   scopeMissing?: ScopeMissing;
   /** 常駐サービスが形 2 に対応していなかったので、ログインで範囲から外した公開鍵ラップの Vault の ID。 */
   scopeUnsupported?: string[];
+  /** 範囲の変更の途中であることと、その期限（ADR 0014 の 9-4）。ポーリングの秘密は session にだけ置く。 */
+  scopeChange?: ScopeChangeMark;
   /**
    * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
    * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
@@ -84,6 +86,15 @@ export type StoredAccount = {
 };
 
 export type ScopeMissing = { policyVersion: number; ids: string[] };
+
+export type ScopeChangeMark = {
+  /** 変更を始めたときのポリシーの版。 */
+  policyVersion: number;
+  /** 承認の要求の期限（ミリ秒）。 */
+  expiresAt: number;
+  /** ポリシーから外れた Vault があるか。取りやめと期限切れのとき、前のセッションを失効させるかを決める。 */
+  dropped: boolean;
+};
 
 /**
  * パスキーの承認（ログインと範囲の変更）で受け取り、最初の要求がまだ成功していないセッションの控え
@@ -132,6 +143,13 @@ export function withoutHeld(account: StoredAccount): StoredAccount {
   return out;
 }
 
+/** 範囲の変更の途中の印を外した記録（変更が済んだか、始め直すとき）。 */
+export function withoutScopeChange(account: StoredAccount): StoredAccount {
+  const out = { ...account };
+  delete out.scopeChange;
+  return out;
+}
+
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
 export type StoredUnlock = {
   mode: "standalone";
@@ -174,13 +192,17 @@ export function parseItemOptions(value: unknown): Map<string, ItemOptions> {
 export const LOCAL_REVOCATIONS = "revocations";
 
 /**
- * 承認でのログイン（ADR 0014 の 9-4）で、まだポーリングしていない要求。service worker が止まっても
+ * 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求。service worker が止まっても
  * 続けられるように `chrome.storage.session` に置く（ディスクには書かない）。ポップアップを閉じても、
  * 開き直したときに確認コードの表示と問い合わせを再開できるよう、再開に要る項目も持つ。
  */
 export const SESSION_AGENT_APPROVAL = "agentApproval";
 
 export type StoredAgentApproval = {
+  /** 新しい拡張のログインか、範囲の変更か。 */
+  kind: "login" | "scopeChange";
+  /** 範囲の変更を始めたセッションの ID。今のセッションと違えば、この要求は使わない。 */
+  sessionId?: string | null;
   serverUrl: string;
   email: string;
   scope: string[];
@@ -213,7 +235,11 @@ export function parseAgentApproval(value: unknown): StoredAgentApproval | null {
   }
   // 期限切れの要求は使わない（問い合わせても 410 になるだけ）。
   if (typeof value.expiresAt === "number" && Date.now() >= value.expiresAt) return null;
-  const pending: StoredAgentApproval = { serverUrl, email, scope: [...scope] };
+  // 種類の無い控えは、範囲の変更ができる前の版のもの（ログインだけだった）
+  if (value.kind !== undefined && value.kind !== "login" && value.kind !== "scopeChange") return null;
+  if (value.sessionId !== undefined && value.sessionId !== null && typeof value.sessionId !== "string") return null;
+  const pending: StoredAgentApproval = { kind: value.kind ?? "login", serverUrl, email, scope: [...scope] };
+  if (value.sessionId !== undefined) pending.sessionId = value.sessionId;
   if (typeof value.policyVersion === "number") pending.policyVersion = value.policyVersion;
   if (typeof value.pendingId === "string") pending.pendingId = value.pendingId;
   if (typeof value.pollSecret === "string") pending.pollSecret = value.pollSecret;
@@ -369,6 +395,11 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     if (!isStringArray(a.scopeMissing.ids)) return null;
   }
   if (a.scopeUnsupported !== undefined && !isStringArray(a.scopeUnsupported)) return null;
+  if (a.scopeChange !== undefined) {
+    const mark = a.scopeChange;
+    if (!isObject(mark) || !Number.isSafeInteger(mark.policyVersion) || !Number.isFinite(mark.expiresAt)) return null;
+    if (typeof mark.dropped !== "boolean") return null;
+  }
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {

@@ -19,6 +19,7 @@ import {
   AGENT_UPDATE_REQUIRED,
   AGENT_HELLO_ONLY,
   AGENT_KEY_STALE,
+  AGENT_NO_VAULT,
   AGENT_APPROVAL_NOT_STARTED,
   AGENT_SLOW,
   AGENT_POLICY_CHANGED,
@@ -1356,19 +1357,19 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect((await call(c2, { type: "getState" })).view.agent).toBe("connected");
   });
 
-  it("ポリシーで拡張に出す Vault が変わったら、拡張用のセッションを失効させてログインし直してもらう", async () => {
+  it("ポリシーで拡張に出す Vault が変わっても、拡張用のセッションを失効させず、マスターパスワードでのログインでも反映できる", async () => {
     const agent = agentFor([loginVault().id]);
     const c = new Controller(platform);
     await agentLogin(c);
     agent.set({ extensionVaults: [loginVault().id, secretVault().id], policyVersion: 2 });
     await flush();
+    // 範囲の変更を受け付けないサーバでも、ログアウトさせない
     const res = await call(c, { type: "unlockAgent" });
     expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error).toBe(AGENT_POLICY_CHANGED);
-    expect(res.view.status).toBe("needsLogin");
+    expect(res.view.status).toBe("locked");
     await flush();
     const ext = [...server.sessions.values()].filter((s) => s.email === EMAIL && s.scope !== null);
-    expect(ext.every((s) => s.revoked)).toBe(true);
+    expect(ext.every((s) => !s.revoked)).toBe(true);
     // ログインし直すと、新しい範囲で発行し直す
     await agentLogin(c);
     expect(stored().account.vaultIds.sort()).toEqual([loginVault().id, secretVault().id].sort());
@@ -2125,6 +2126,161 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(stored().account.unconfirmed).toBeUndefined();
       expect(stored().account.refreshToken).toBe("refresh-issued");
       expect(revoked("ext-session-issued")).toBe(false);
+    });
+
+    /** 範囲の変更のテストの共通部分。`agent` のポリシーを変えてから使う。 */
+    type Change = { c: Controller; agent: FakeAgent; before: ReturnType<typeof stored>["account"]; api: ReturnType<typeof approvalApi> };
+    const scopeCalls = (api: Change["api"]) => api.calls.filter((r) => r.path === "/auth/extension-approvals/scope-change");
+
+    /**
+     * サーバの範囲の変更のふり。アカウントにある Vault で範囲を組み、今の範囲と同じなら `unchanged` を返す。
+     * `poll` は問い合わせの応答（無ければ承認待ち）。
+     */
+    function scopeChangeApi(poll: (vaultIds: string[]) => globalThis.Response | null = () => null) {
+      const api = approvalApi();
+      let scope: string[] = [];
+      api.respond((path, body) => {
+        if (path === "/auth/extension-approvals/scope-change") {
+          const asked = body.vault_ids as string[];
+          scope = asked.filter((id) => server.vaults.has(id));
+          const missing_vault_ids = asked.filter((id) => !server.vaults.has(id));
+          if (scope.length === 0) return json(400, { error: "empty_scope" });
+          const current = server.sessions.get(stored().account.sessionId!)!.scope!;
+          const unchanged = [...current].sort().join() === [...scope].sort().join();
+          return json(200, unchanged
+            ? { status: "unchanged", vault_ids: scope, missing_vault_ids }
+            : { ...STARTED, status: "pending", vault_ids: scope, missing_vault_ids });
+        }
+        if (path === "/auth/extension-approvals/poll") return poll(scope) ?? json(202, { status: "pending" });
+        if (path === "/auth/extension-approvals/cancel") return new Response(null, { status: 204 });
+        return null;
+      });
+      return api;
+    }
+
+    /** `from` を範囲にしてログインしたあと、ポリシーを `to` に変える。 */
+    async function changed(from: string[], to: string[], poll?: (vaultIds: string[]) => globalThis.Response | null): Promise<Change> {
+      const agent = agentFor(from);
+      const c = new Controller(platform);
+      await agentLogin(c);
+      await flush();
+      const before = stored().account;
+      const api = scopeChangeApi(poll);
+      agent.set({ extensionVaults: to, policyVersion: 2 });
+      await flush();
+      return { c, agent, before, api };
+    }
+
+    describe("範囲の変更の開始", () => {
+      it("解錠しようとしたら、セッションを失効させずに今のセッションで変更を始め、確認コードを出す", async () => {
+        const both = [loginVault().id, secretVault().id];
+        const { c, agent, before, api } = await changed([loginVault().id], both);
+        const res = await call(c, { type: "unlockAgent" });
+        expect(res.ok).toBe(true);
+        expect(res.view.status).toBe("locked");
+        expect(res.view.agentPasskeyPending).toMatchObject({ userCode: "ABCD-EFGH", scopeChange: true });
+        expect(scopeCalls(api)).toEqual([
+          { path: "/auth/extension-approvals/scope-change", body: { extension_id: "test-extension", vault_ids: both } },
+        ]);
+        expect(agent.received.some((m) => m.type === "unlock")).toBe(false);
+        // 前のセッションと範囲は、承認が済むまで変えない
+        const { account } = stored();
+        expect(account.sessionId).toBe(before.sessionId);
+        expect(account.vaultIds).toEqual(before.vaultIds);
+        expect(account.scopeChange).toEqual({ policyVersion: 2, expiresAt: STARTED.expires_at, dropped: false });
+        expect(revoked(before.sessionId!)).toBe(false);
+        // ポーリングの秘密は session にだけ置く
+        expect(platform.session.read(SESSION_AGENT_APPROVAL)).toMatchObject({ kind: "scopeChange", pollSecret: "poll-secret-1" });
+        expect(JSON.stringify([...platform.local.values])).not.toContain("poll-secret-1");
+      });
+
+      it("解錠中にポリシーから Vault が外れたら、承認を待たずに鍵と平文を捨てる", async () => {
+        const agent = agentFor([loginVault().id, secretVault().id]);
+        const c = new Controller(platform);
+        await agentLogin(c);
+        expect((await call(c, { type: "unlockAgent" })).view.items).toHaveLength(2);
+        const api = scopeChangeApi();
+        agent.set({ extensionVaults: [loginVault().id], policyVersion: 2 });
+        await flush();
+        expect(c.view().status).toBe("locked");
+        expect(c.view().notices).toEqual([AGENT_POLICY_CHANGED]);
+        expect(c.view().items).toEqual([]);
+        expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+        // まだ何も選んでいないので、要求は作らない
+        expect(scopeCalls(api)).toHaveLength(0);
+        expect(c.view().agentPasskeyPending).toBeUndefined();
+        await call(c, { type: "scopeChangeStart" });
+        expect(c.view().agentPasskeyPending?.scopeChange).toBe(true);
+        expect(stored().account.scopeChange?.dropped).toBe(true);
+      });
+
+      it("無い ID が増えただけなら、承認を求めずにそのまま解錠し、同じポリシーの版では聞き直さない（9-5 #30）", async () => {
+        const list = [loginVault().id, "vault-of-another-account"];
+        const { c, agent, before, api } = await changed([loginVault().id], list);
+        expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+        expect(stored().account).toMatchObject({
+          sessionId: before.sessionId,
+          vaultIds: [loginVault().id],
+          agentScope: list,
+          scopeMissing: { policyVersion: 2, ids: ["vault-of-another-account"] },
+        });
+        expect(stored().account.scopeChange).toBeUndefined();
+        await call(c, { type: "lock" });
+        expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+        expect(scopeCalls(api)).toHaveLength(1);
+        // ポリシーの版が変わったら、また数える
+        agent.set({ policyVersion: 3 });
+        await flush();
+        expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+        expect(scopeCalls(api)).toHaveLength(2);
+        expect(stored().account.scopeMissing?.policyVersion).toBe(3);
+      });
+
+      it("ポリシーの一覧が控えと同じでも、範囲に無い Vault があれば変更を始める（9-5 #30）", async () => {
+        const both = [loginVault().id, secretVault().id];
+        const { before } = await changed([loginVault().id], [loginVault().id]);
+        // 前の版でログインした記録：公開鍵ラップの Vault を範囲から外し、一覧は全件を控えていた
+        await platform.local.set({ [LOCAL_ACCOUNT]: { ...before, agentScope: both, scopeMissing: undefined } });
+        agentFor(both);
+        const c = new Controller(platform);
+        await call(c, { type: "unlockAgent" });
+        expect(c.view().agentPasskeyPending?.scopeChange).toBe(true);
+      });
+
+      it("範囲の Vault が 404 で、ポリシーに残っていれば変更を始める", async () => {
+        const agent = agentFor([loginVault().id, secretVault().id]);
+        const c = new Controller(platform);
+        await agentLogin(c);
+        const { sessionId } = stored().account;
+        const api = scopeChangeApi();
+        server.vaults.delete(secretVault().id);
+        await call(c, { type: "unlockAgent" });
+        expect(scopeCalls(api)).toHaveLength(1);
+        expect(c.view().agentPasskeyPending?.scopeChange).toBe(true);
+        expect(agent.received.some((m) => m.type === "unlock")).toBe(false);
+        expect(stored().account.scopeMissing).toEqual({ policyVersion: 1, ids: [secretVault().id] });
+        expect(revoked(sessionId!)).toBe(false);
+      });
+
+      it("拡張に出す Vault が 1 つも残らなければ、前のセッションを失効させる", async () => {
+        const { c, before, api } = await changed([loginVault().id], []);
+        const res = await call(c, { type: "unlockAgent" });
+        expect(res.ok).toBe(false);
+        if (!res.ok) expect(res.error).toBe(AGENT_NO_VAULT);
+        expect(res.view.status).toBe("needsLogin");
+        expect(scopeCalls(api)).toHaveLength(0);
+        await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      });
+
+      it("変更を待っているあいだにログアウトしたら、待ちも消す", async () => {
+        const { c, before } = await changed([loginVault().id], [loginVault().id, secretVault().id]);
+        await call(c, { type: "scopeChangeStart" });
+        const res = await call(c, { type: "logout" });
+        expect(res.view.agentPasskeyPending).toBeUndefined();
+        expect(platform.session.read(SESSION_AGENT_APPROVAL)).toBeUndefined();
+        expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+        expect(revoked(before.sessionId!)).toBe(true);
+      });
     });
 
     it("Account Key の ID の控えは、承認で記録を作り直しても残る", async () => {
