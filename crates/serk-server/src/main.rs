@@ -26,6 +26,25 @@ enum Command {
         #[command(subcommand)]
         action: InviteAction,
     },
+    /// セッションを管理する（DB に直接書く。ADR 0007 の 2-2）。
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// すべてのアカウントのセッションを失効させ、済んでいないログインを取り消す。DB をバックアップから
+    /// 復元したあと、サーバを起動する前に実行する。
+    RevokeAll {
+        /// 確認せずに実行する。
+        #[arg(long)]
+        yes: bool,
+        /// 足りない migration を先に当てる（古い版のバックアップを復元したとき）。サーバを止めて使う。
+        #[arg(long)]
+        apply_migrations: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -106,7 +125,77 @@ async fn main() -> anyhow::Result<()> {
                 .context("データベースを開けません")?;
             invite(&config, &pool, action).await
         }
+        Some(Command::Session {
+            action:
+                SessionAction::RevokeAll {
+                    yes,
+                    apply_migrations,
+                },
+        }) => {
+            let url = &config.database_url;
+            let pool = if apply_migrations {
+                db::connect_restored(url).await
+            } else {
+                db::connect_existing(url).await
+            }
+            .context(
+                "データベースを開けません（古い版のバックアップを復元したときは、サーバを止めて --apply-migrations を付けてください）",
+            )?;
+            revoke_all_sessions(&pool, yes, apply_migrations).await
+        }
     }
+}
+
+/// `serk-server session revoke-all`（ADR 0007 の 2-2）。
+async fn revoke_all_sessions(
+    pool: &sqlx::SqlitePool,
+    yes: bool,
+    apply_migrations: bool,
+) -> anyhow::Result<()> {
+    let active = db::count_active_sessions(pool).await?;
+    println!("失効していないセッション：{active}");
+    if !yes {
+        if apply_migrations {
+            println!(
+                "足りない migration を当てます。当てると、前の版の serk-server では起動できません。"
+            );
+        }
+        print!(
+            "すべてのアカウントのセッションを失効させます。全員がログインし直しになります。続けますか？ [y/N]："
+        );
+        std::io::Write::flush(&mut std::io::stdout())?;
+        let mut typed = String::new();
+        std::io::stdin()
+            .read_line(&mut typed)
+            .context("入力を読めませんでした")?;
+        if !matches!(typed.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            anyhow::bail!("取りやめました。何も変えていません");
+        }
+    }
+    if apply_migrations {
+        db::migrate(pool)
+            .await
+            .context("migration を当てられません")?;
+    }
+    let revoked = db::revoke_all_sessions(pool).await?;
+    println!("失効させたセッション：{}", revoked.sessions);
+    println!("取り消したログイン・承認・復旧：{}", revoked.pending);
+    println!();
+    println!("復元したときは、次も復元の時点に戻っています。利用者に見直しを案内してください。");
+    println!("  パスキーと復旧コード（削除・使用したもの）、復旧キー、マスターパスワード");
+    let now = db::now_ms();
+    match serk_server::api::invites::list(pool).await {
+        Ok(rows) => {
+            let unused = rows
+                .iter()
+                .filter(|row| row.used_at.is_none() && row.expires_at > now)
+                .count();
+            println!("  未使用の招待：{unused}（serk-server invite list で確かめてください）");
+        }
+        // 失効は済んでいるので、失敗にしない。
+        Err(err) => eprintln!("招待の一覧を読めませんでした：{err}"),
+    }
+    Ok(())
 }
 
 /// `serk-server invite create|list|revoke`（ADR 0016 の 1-2）。

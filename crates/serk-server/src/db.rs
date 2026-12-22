@@ -45,6 +45,13 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 /// 作らない）、当たっていない migration があっても当てずに止める（動いているサーバより新しい版の
 /// バイナリで、サーバが動いたまま migration をかけない）。インメモリ DB は開かない。
 pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let pool = open_existing(database_url).await?;
+    ensure_migrated(&pool).await?;
+    Ok(pool)
+}
+
+/// 既にある serk-server の DB のファイルを開く。無ければ作らずに止める。migration の過不足は見ない。
+async fn open_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let DbTarget::File(mut file) = DbTarget::parse(database_url)? else {
         return Err(config_error(
             "インメモリ DB は、管理のコマンドでは開けません（サーバのプロセスの中にしか無いため）",
@@ -57,13 +64,55 @@ pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Er
             file.path.display()
         )));
     }
+    ensure_serk_database(&file).await?;
     file.prepare().map_err(sqlx::Error::Io)?;
     let pool = SqlitePoolOptions::new()
         .connect_with(file.options())
         .await?;
     restrict_permissions(&file.path, false).map_err(sqlx::Error::Io)?;
-    ensure_migrated(&pool).await?;
     Ok(pool)
+}
+
+/// 復元した DB を、作らずに、migration も当てずに開く（サーバを起動する前の管理のコマンド用）。
+///
+/// 古い版の DB も開ける。足りない migration は [`migrate`] で当てる。空のファイルや、serk-server の
+/// ものではない DB なら、何も書かずに止める。
+pub async fn connect_restored(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    open_existing(database_url).await
+}
+
+/// 足りない migration を当てる。サーバを止めているときだけ使う。
+///
+/// 中身が違う migration や、このバイナリが知らない（新しい版のサーバの）migration が当たっていれば、
+/// 何も当てずに止める。
+pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    MIGRATOR.run(pool).await.map_err(Into::into)
+}
+
+/// DB のファイルが serk-server のものか（migration の記録があるか）を、何も書かずに確かめる。
+///
+/// ふだんの接続は WAL への切り替えと権限の変更でファイルを書くので、その前に別の接続で見る。
+async fn ensure_serk_database(file: &FileDb) -> Result<(), sqlx::Error> {
+    use sqlx::{ConnectOptions as _, Connection as _};
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&file.path)
+        .create_if_missing(false)
+        .connect()
+        .await?;
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    conn.close().await?;
+    if found == 0 {
+        return Err(config_error(&format!(
+            "serk-server の DB ではありません：{}（SERK_DATABASE_URL を確かめてください）",
+            file.path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// DB に当たっている migration が、このバイナリの migration と過不足なく同じかを確かめる。
@@ -1133,6 +1182,55 @@ pub async fn delete_confirmed_account(
     tx.commit().await?;
     checkpoint_if_pending(pool, "アカウントの削除", CheckpointMode::Startup, false).await?;
     Ok(true)
+}
+
+/// すべてのログインを無効にした結果（[`revoke_all_sessions`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedAll {
+    /// 失効させたセッションの数。
+    pub sessions: u64,
+    /// 取り消した、済んでいないログイン・承認・復旧の数。
+    pub pending: u64,
+}
+
+/// 失効していないセッションの数（期限の切れたものも数える）。
+pub async fn count_active_sessions(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM sessions WHERE revoked_at IS NULL")
+        .fetch_one(pool)
+        .await
+}
+
+/// すべてのアカウントのセッションを失効させ、済んでいないログインを取り消す（ADR 0007 の 2-2）。
+///
+/// DB をバックアップから復元すると、そのあとに失効させたセッションも、使用済みのリフレッシュトークンも
+/// 使えるものとして戻る。種類（WebUI・CLI・拡張）を問わず、`sessions` テーブルの行をすべて失効させる。
+/// 済んでいないログインも、承認の済んだものからセッションを受け取れるので、同じトランザクションで消す。
+/// アカウント・パスキー・Vault には触れない。
+pub async fn revoke_all_sessions(pool: &SqlitePool) -> Result<RevokedAll, sqlx::Error> {
+    let mut tx = begin_write(pool).await?;
+    let sessions = sqlx::query("UPDATE sessions SET revoked_at = ? WHERE revoked_at IS NULL")
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let mut pending = 0;
+    for delete in [
+        "DELETE FROM pending_logins",
+        "DELETE FROM cli_approval_requests",
+        "DELETE FROM extension_approval_requests",
+        "DELETE FROM recovery_attempts",
+    ] {
+        pending += sqlx::query(delete).execute(&mut *tx).await?.rows_affected();
+    }
+    // パスキーの確認の途中のチャレンジ。取り消した数には入れない（それだけではログインにならないため）。
+    for delete in [
+        "DELETE FROM webauthn_challenges",
+        "DELETE FROM passkey_unlock_challenges",
+    ] {
+        sqlx::query(delete).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(RevokedAll { sessions, pending })
 }
 
 /// 現在時刻（UNIX エポックからのミリ秒）。

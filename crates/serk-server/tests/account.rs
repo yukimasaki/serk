@@ -1201,10 +1201,7 @@ async fn deleting_the_highest_id_without_a_record_does_not_reuse_it() {
 
 #[tokio::test]
 async fn admin_connection_neither_creates_nor_migrates() {
-    let mut tag = [0u8; 8];
-    getrandom::getrandom(&mut tag).unwrap();
-    let dir = std::env::temp_dir().join(format!("serk-admin-{}", URL_SAFE_NO_PAD.encode(tag)));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("serk-admin");
     let path = dir.join("serk.db");
     let url = format!("sqlite://{}?mode=rwc", path.display());
 
@@ -1250,6 +1247,202 @@ async fn admin_connection_neither_creates_nor_migrates() {
     .unwrap();
     assert!(db::ensure_migrated(&pool).await.is_err());
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// テスト用の、使い捨てのフォルダ。
+fn temp_dir(prefix: &str) -> std::path::PathBuf {
+    let mut tag = [0u8; 8];
+    getrandom::getrandom(&mut tag).unwrap();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}", URL_SAFE_NO_PAD.encode(tag)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// バックアップから復元すると、失効させたセッションが使えるようになる。全セッションの失効を流すと、
+/// 復元の前に失効させたものも、そうでないものも使えなくなり、データとログインは残る（#350）。
+#[tokio::test]
+async fn revoking_all_sessions_after_a_restore_keeps_lost_devices_out() {
+    let dir = temp_dir("serk-restore");
+    let url = |name: &str| format!("sqlite://{}?mode=rwc", dir.join(name).display());
+    let refresh = async |app: &TestApp, token: &str| {
+        let body = json!({ "refresh_token": token });
+        app.call(Method::POST, "/api/v1/auth/refresh", None, Some(body))
+            .await
+            .status
+    };
+    let get = async |app: &TestApp, uri: &str, token: &str| {
+        app.call(Method::GET, uri, Some(token), None).await.status
+    };
+
+    let pool = db::connect(&url("serk.db")).await.unwrap();
+    let app = start(&pool, None).await;
+    let alice = Client::new("alice@example.com");
+    let bob = Client::new("bob@example.com");
+    register(&app, &alice, None).await;
+    register(&app, &bob, None).await;
+    let lost = login_with(&app, &alice, OLD_PASSWORD).await.body;
+    let (lost_access, lost_refresh) = (
+        lost["access_token"].as_str().unwrap(),
+        lost["refresh_token"].as_str().unwrap(),
+    );
+    let other = login(&app, &bob).await;
+    create_vault(&app, lost_access, &alice.master_v1(OLD_PASSWORD), "v", 0).await;
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = 'alice@example.com'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO pending_logins (id, user_id, poll_secret_hash, user_code_hash, status,
+                                     created_at, expires_at)
+         VALUES ('p', ?1, x'01', x'01', 'approved', 0, 9999999999999)",
+        "INSERT INTO cli_approval_requests (id, poll_secret_hash, user_code_hash,
+             expected_email_hash, device_name, created_at, expires_at, user_id, credential_id,
+             auth_epoch)
+         VALUES ('c', x'01', x'01', x'01', 'cli', 0, 9999999999999, ?1, 1, 0)",
+        "INSERT INTO extension_approval_requests (id, kind, poll_secret_hash, user_code_hash,
+             expected_email_hash, device_name, extension_id, requested_vault_ids, created_at,
+             expires_at, user_id, credential_id, auth_epoch)
+         VALUES ('e', 'login', x'01', x'01', x'01', 'ext', 'x', '[]', 0, 9999999999999, ?1, 1, 0)",
+        "INSERT INTO recovery_attempts (id, user_id, secret_hash, recovery_key_id,
+             account_key_id, auth_epoch, second_factor_required, device_name, created_at,
+             expires_at)
+         VALUES ('r', ?1, x'01', 'r', 'a', 0, 0, 'web', 0, 9999999999999)",
+        "INSERT INTO webauthn_challenges (id, user_id, session_id, purpose, state, expires_at)
+         SELECT 'w', ?1, id, 'step_up', '{}', 9999999999999 FROM sessions WHERE user_id = ?1",
+        "INSERT INTO passkey_unlock_challenges (id, state, created_at, expires_at)
+         SELECT 'u', '{}', 0, 9999999999999 WHERE ?1 > 0",
+    ] {
+        sqlx::query(sql).bind(uid).execute(&pool).await.unwrap();
+    }
+
+    // バックアップを取ったあとに、なくした端末のセッションを失効させる。
+    sqlx::query("VACUUM INTO ?")
+        .bind(dir.join("backup.db").to_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let logout = app
+        .call(Method::POST, "/api/v1/auth/logout", Some(lost_access), None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT, "{}", logout.raw);
+    assert_eq!(refresh(&app, lost_refresh).await, StatusCode::UNAUTHORIZED);
+    pool.close().await;
+
+    // 復元しただけでは、また使える。
+    let pool = db::connect_existing(&url("backup.db")).await.unwrap();
+    let app = start(&pool, None).await;
+    assert_eq!(
+        get(&app, "/api/v1/vaults/v", lost_access).await,
+        StatusCode::OK
+    );
+    assert_eq!(db::count_active_sessions(&pool).await.unwrap(), 2);
+
+    let revoked = db::revoke_all_sessions(&pool).await.unwrap();
+    assert_eq!(
+        revoked,
+        db::RevokedAll {
+            sessions: 2,
+            pending: 4
+        }
+    );
+    assert_eq!(db::count_active_sessions(&pool).await.unwrap(), 0);
+    for token in [lost_access, other.as_str()] {
+        assert_eq!(
+            get(&app, "/api/v1/account", token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(refresh(&app, lost_refresh).await, StatusCode::UNAUTHORIZED);
+    let challenges: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM webauthn_challenges)
+              + (SELECT count(*) FROM passkey_unlock_challenges)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(challenges, 0);
+    // もう一度流しても、何も起きない。
+    assert_eq!(
+        db::revoke_all_sessions(&pool).await.unwrap(),
+        db::RevokedAll {
+            sessions: 0,
+            pending: 0
+        }
+    );
+    // アカウントとデータは残り、ログインし直せる。
+    let again = login(&app, &alice).await;
+    assert_eq!(get(&app, "/api/v1/vaults/v", &again).await, StatusCode::OK);
+
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 復元した古い版の DB は、開いただけでは変えず、`migrate` で足りない migration を当てる。新しい版の DB
+/// には当てない。serk-server のものではないファイルには、何も書かない（#350）。
+#[tokio::test]
+async fn restored_databases_can_be_migrated_before_the_server_starts() {
+    let dir = temp_dir("serk-restore-old");
+    let url = |name: &str| format!("sqlite://{}?mode=rwc", dir.join(name).display());
+
+    // 無ければ作らない。空のファイルと、ほかのアプリの DB は、中身も権限も変えない。
+    assert!(db::connect_restored(&url("none.db")).await.is_err());
+    assert!(!dir.join("none.db").exists());
+    std::fs::write(dir.join("empty.db"), b"").unwrap();
+    let other = SqlitePool::connect(&url("other.db")).await.unwrap();
+    sqlx::query("CREATE TABLE notes (body TEXT)")
+        .execute(&other)
+        .await
+        .unwrap();
+    other.close().await;
+    for name in ["empty.db", "other.db"] {
+        let path = dir.join(name);
+        let before = (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert!(db::connect_restored(&url(name)).await.is_err(), "{name}");
+        assert!(db::connect_existing(&url(name)).await.is_err(), "{name}");
+        let after = (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert_eq!(before, after, "{name}");
+    }
+
+    // 0024 が当たっていない DB。
+    let url = url("serk.db");
+    db::connect(&url).await.unwrap().close().await;
+    let pool = SqlitePool::connect(&url).await.unwrap();
+    for sql in [
+        "DROP INDEX sessions_previous_refresh_token",
+        "ALTER TABLE sessions DROP COLUMN previous_refresh_token_hash",
+        "ALTER TABLE sessions DROP COLUMN previous_refresh_expires_at",
+        "DELETE FROM _sqlx_migrations WHERE version >= 24",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    assert!(db::connect_existing(&url).await.is_err());
+    let pool = db::connect_restored(&url).await.unwrap();
+    assert_eq!(db::count_active_sessions(&pool).await.unwrap(), 0);
+    assert!(db::ensure_migrated(&pool).await.is_err());
+    db::migrate(&pool).await.unwrap();
+    db::ensure_migrated(&pool).await.unwrap();
+    db::revoke_all_sessions(&pool).await.unwrap();
+
+    // このバイナリが知らない migration が当たっていれば止める。
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum,
+                                       execution_time)
+         VALUES (99999, 'newer', CURRENT_TIMESTAMP, 1, x'00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(db::migrate(&pool).await.is_err());
+
+    pool.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
