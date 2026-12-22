@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAccount } from "./storage";
+import { forRevocation, heldAccounts, parseAccount } from "./storage";
 
 const KDF = { memory_kib: 64, iterations: 1, parallelism: 1, salt: "AAAAAAAAAAAAAAAAAAAAAA" };
 
@@ -42,5 +42,29 @@ describe("parseAccount", () => {
 
   it("agent の型が真偽以外なら読まない", () => {
     expect(parseAccount(account({ agent: "yes", kdf: null }))).toBeNull();
+  });
+
+  it("控えの欄（unconfirmed）の無い古い記録は、確定済みとして読む", () => {
+    const parsed = parseAccount(account());
+    expect(parsed).not.toBeNull();
+    expect(parsed!.unconfirmed).toBeUndefined();
+  });
+
+  it("控えの中のアカウントも、同じ形の確かめに通す", () => {
+    const agent = { agent: true, kdf: null };
+    expect(parseAccount(account({ ...agent, unconfirmed: { previous: null } }))?.unconfirmed).toEqual({ previous: null });
+    expect(parseAccount(account({ ...agent, unconfirmed: { previous: account() } }))?.unconfirmed?.previous?.kdf).toEqual(KDF);
+    expect(parseAccount(account({ ...agent, unconfirmed: { previous: account({ kdf: null }) } }))).toBeNull();
+    expect(parseAccount(account({ ...agent, unconfirmed: {} }))).toBeNull();
+    expect(parseAccount(account({ ...agent, unconfirmed: "x" }))).toBeNull();
+  });
+
+  it("失効させるためだけの控えには、どの段の Secret Key も残さない", () => {
+    const secretKey = Array(16).fill(1);
+    const inner = account({ secretKey, sessionId: "s1" });
+    const outer = parseAccount(account({ agent: true, kdf: null, sessionId: "s2", unconfirmed: { previous: inner } }))!;
+    const held = forRevocation(outer);
+    expect(heldAccounts(held).map((a) => [a.sessionId, a.secretKey])).toEqual([["s1", null]]);
+    expect(outer.unconfirmed?.previous?.secretKey).toEqual(secretKey);
   });
 });

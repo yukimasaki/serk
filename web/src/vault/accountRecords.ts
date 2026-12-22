@@ -92,7 +92,7 @@ function emailKey(email: string): string {
 /**
  * ログインのあとに、このアカウントの記録をどう扱うかを決める。
  *
- * @param info `GET /account` の応答（古いサーバでは `null`）
+ * @param info `GET /account` か、拡張の承認の応答（古いサーバでは `null`）
  * @param legacy メールアドレスの鍵の古い記録が、このメールアドレスにある（`this`）、ほかのメールアドレスに
  *   だけある（`other`）、無い（`none`）
  */
@@ -100,7 +100,7 @@ export function checkAccount(
   store: RecordStorage,
   markersKey: string,
   email: string,
-  info: AccountInfo | null,
+  info: Pick<AccountInfo, "account_id"> | null,
   legacy: "this" | "other" | "none",
 ): AccountCheck {
   const markers = readMarkers(store, markersKey);

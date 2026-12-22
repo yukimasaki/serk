@@ -1794,20 +1794,33 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     interval: 5,
   };
 
-  const issued = (vaultIds: string[]) => ({
-    session_id: "ext-session",
-    token_type: "Bearer",
-    access_token: "access-issued",
-    access_expires_at: 2_000_000,
-    refresh_token: "refresh-issued",
-    refresh_expires_at: 3_000_000,
-    account_id: server.user(EMAIL).accountId,
-    email: EMAIL,
-    vault_ids: vaultIds,
-    missing_vault_ids: [],
-    recovery_used_at: null,
-    recovery_used_device: null,
-  });
+  /** 承認で発行したセッションの応答。最初の要求に答えられるよう、フェイクのサーバにもセッションを登録する。 */
+  const issued = (vaultIds: string[], name = "issued") => {
+    const sessionId = `ext-session-${name}`;
+    const access = `access-${name}`;
+    const refresh = `refresh-${name}`;
+    server.sessions.set(sessionId, { email: EMAIL, scope: vaultIds, revoked: false });
+    server.access.add(access);
+    server.refresh.set(refresh, true);
+    for (const token of [access, refresh]) {
+      server["tokenOwner"].set(token, EMAIL);
+      server["tokenSession"].set(token, sessionId);
+    }
+    return {
+      session_id: sessionId,
+      token_type: "Bearer",
+      access_token: access,
+      access_expires_at: 2_000_000,
+      refresh_token: refresh,
+      refresh_expires_at: 3_000_000,
+      account_id: server.user(EMAIL).accountId,
+      email: EMAIL,
+      vault_ids: vaultIds,
+      missing_vault_ids: [],
+      recovery_used_at: null,
+      recovery_used_device: null,
+    };
+  };
 
   it("パスキーの承認でログインを始め、承認されたら kdf を持たないアカウントを保存する（ADR 0014 の 9-4）", async () => {
     const agent = agentFor([loginVault().id, secretVault().id]);
@@ -2059,6 +2072,236 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const expired = await call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
     expect(expired.ok).toBe(true);
     if (expired.ok) expect(expired.agentPasskeyPollStatus).toBe("expired");
+  });
+
+  describe("承認で発行したセッションの最初の要求と、前のセッションの控え（ADR 0014 の 9-4）", () => {
+    beforeEach(() => {
+      // 承認の API を持つサーバは `GET /account` も持つ
+      server.accountApi = true;
+    });
+
+    const isCheckpoint = (_: string, path: string) => path.endsWith("/account/creator-keys/checkpoint");
+    const isRefresh = (_: string, path: string) => path.endsWith("/auth/refresh");
+    const revoked = (id: string) => server.sessions.get(id)!.revoked;
+
+    /** 承認でログインする。`result` は問い合わせの応答（発行されたセッション）。 */
+    async function approve(c: Controller, result: () => Record<string, unknown>): Promise<Response> {
+      const approval = approvalApi();
+      approval.respond((path) => {
+        if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+        if (path === "/auth/extension-approvals/poll") return json(200, result());
+        return null;
+      });
+      const started = await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email: EMAIL, extensionId: "test-extension" });
+      expect(started.ok).toBe(true);
+      return call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
+    }
+
+    /** マスターパスワードでログインしたつなぐ形から始める。返すのは前のアカウントの記録。 */
+    async function signedInAgent(): Promise<{ c: Controller; before: ReturnType<typeof stored>["account"] }> {
+      agentFor([loginVault().id]);
+      const c = new Controller(platform);
+      await agentLogin(c);
+      await flush();
+      return { c, before: stored().account };
+    }
+
+    it("最初の要求が成功してから、旧セッションを失効させる", async () => {
+      const { c, before } = await signedInAgent();
+      server.requests.length = 0;
+      const release = server.hold(isCheckpoint);
+      const polling = approve(c, () => issued([loginVault().id]));
+      await vi.waitFor(() => expect(server.requests.some((r) => isCheckpoint(r.method, r.path))).toBe(true));
+      await flush();
+      // 応答が届くまでは、新しいセッションを保存し、旧セッションを控えに残す
+      expect(stored().account.sessionId).toBe("ext-session-issued");
+      expect(stored().account.unconfirmed?.previous).toEqual(before);
+      expect(revoked(before.sessionId!)).toBe(false);
+      expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined();
+      release();
+      const res = await polling;
+      expect(res.ok && res.agentPasskeyPollStatus).toBe("issued");
+      await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      expect(stored().account.unconfirmed).toBeUndefined();
+      expect(stored().account.refreshToken).toBe("refresh-issued");
+      expect(revoked("ext-session-issued")).toBe(false);
+    });
+
+    it("最初の要求が通信の失敗なら両方を残し、次に送り直して成功したら旧セッションを失効させる", async () => {
+      const { c, before } = await signedInAgent();
+      server.failNext(isCheckpoint, "network");
+      const res = await approve(c, () => issued([loginVault().id]));
+      expect(res.ok && res.agentPasskeyPollStatus).toBe("issued");
+      expect(stored().account.sessionId).toBe("ext-session-issued");
+      expect(stored().account.unconfirmed?.previous?.sessionId).toBe(before.sessionId);
+      expect(revoked(before.sessionId!)).toBe(false);
+      expect((await call(c, { type: "getState" })).view.status).toBe("locked");
+      await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      expect(stored().account.unconfirmed).toBeUndefined();
+      expect(stored().account.sessionId).toBe("ext-session-issued");
+    });
+
+    it("解錠のときも、最初の要求を先に送り直す", async () => {
+      const { c, before } = await signedInAgent();
+      server.failNext(isCheckpoint, "server");
+      await approve(c, () => issued([loginVault().id]));
+      expect(revoked(before.sessionId!)).toBe(false);
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      expect(stored().account.unconfirmed).toBeUndefined();
+    });
+
+    it("最初の要求が 401 なら旧セッションに戻る", async () => {
+      const { c, before } = await signedInAgent();
+      const res = await approve(c, () => {
+        const result = issued([loginVault().id]);
+        server.sessions.get(result.session_id)!.revoked = true;
+        return result;
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toBe(SESSION_EXPIRED);
+      expect(stored().account).toEqual(before);
+      expect(revoked(before.sessionId!)).toBe(false);
+      // 旧セッションのまま解錠できる
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    });
+
+    it("アクセストークンが切れていて、リフレッシュが通信の失敗だったときは、旧セッションに戻さない", async () => {
+      const { c, before } = await signedInAgent();
+      server.failNext(isRefresh, "network");
+      server.failNext(isRefresh, "network");
+      await approve(c, () => {
+        const result = issued([loginVault().id]);
+        server.access.delete(result.access_token);
+        return result;
+      });
+      expect(stored().account.sessionId).toBe("ext-session-issued");
+      expect(stored().account.refreshToken).toBe("refresh-issued");
+      expect(stored().account.unconfirmed?.previous?.sessionId).toBe(before.sessionId);
+      await call(c, { type: "getState" });
+      await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+      expect(stored().account.sessionId).toBe("ext-session-issued");
+      expect(stored().account.unconfirmed).toBeUndefined();
+    });
+
+    it("保存の直後に service worker が止まって起き直しても、続きから進む", async () => {
+      for (const alive of [true, false]) {
+        const { c, before } = await signedInAgent();
+        const name = alive ? "alive" : "dead";
+        server.failNext(isCheckpoint, "network");
+        await approve(c, () => issued([loginVault().id], name));
+        expect(stored().account.unconfirmed?.previous?.sessionId).toBe(before.sessionId);
+        if (!alive) server.sessions.get(`ext-session-${name}`)!.revoked = true;
+        // ブラウザを閉じて起き直す（アクセストークンも消える）
+        platform.session.closeBrowser();
+        const c2 = new Controller(platform);
+        await c2.start();
+        await vi.waitFor(() => expect(stored().account.unconfirmed).toBeUndefined());
+        await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(alive));
+        expect(stored().account.sessionId).toBe(alive ? `ext-session-${name}` : before.sessionId);
+        expect((await call(c2, { type: "getState" })).view.status).toBe("locked");
+      }
+    });
+
+    it("旧セッションが別のアカウントのものなら、401 でも戻さずに失効させる", async () => {
+      for (const alive of [true, false]) {
+        const { c, before } = await signedInAgent();
+        // 置いてある記録を、同じサーバの別のアカウントのものに変える
+        await platform.local.set({ [LOCAL_ACCOUNT]: { ...before, email: "other@example.com", accountId: "acct-other" } });
+        const c2 = new Controller(platform);
+        await c2.start();
+        const res = await approve(c2, () => {
+          const result = issued([loginVault().id], alive ? "alive" : "dead");
+          if (!alive) server.sessions.get(result.session_id)!.revoked = true;
+          return result;
+        });
+        expect(res.ok).toBe(alive);
+        await vi.waitFor(() => expect(revoked(before.sessionId!)).toBe(true));
+        expect(res.view.status).toBe(alive ? "locked" : "needsLogin");
+        expect(stored().account.email).toBe(EMAIL);
+        expect(stored().account.unconfirmed).toBeUndefined();
+        await call(c, { type: "logout" });
+      }
+    });
+
+    it("ログアウトと別のログインでは、控えのセッションも失効させて消す", async () => {
+      for (const next of ["logout", "login"] as const) {
+        const { c, before } = await signedInAgent();
+        server.failNext(isCheckpoint, "network");
+        await approve(c, () => issued([loginVault().id], next));
+        expect(revoked(before.sessionId!)).toBe(false);
+        if (next === "logout") await call(c, { type: "logout" });
+        else await agentLogin(c);
+        await vi.waitFor(() => {
+          expect(revoked(before.sessionId!)).toBe(true);
+          expect(revoked(`ext-session-${next}`)).toBe(true);
+        });
+        if (next === "logout") expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+        else expect(stored().account.unconfirmed).toBeUndefined();
+      }
+    });
+
+    it("確定しないまま次の承認が済んだら、成功のあとに前の 2 つのセッションを失効させる", async () => {
+      const { c, before } = await signedInAgent();
+      server.failNext(isCheckpoint, "network");
+      await approve(c, () => issued([loginVault().id], "first"));
+      server.failNext(isCheckpoint, "network");
+      await approve(c, () => issued([loginVault().id], "second"));
+      expect(revoked(before.sessionId!)).toBe(false);
+      expect(revoked("ext-session-first")).toBe(false);
+      await call(c, { type: "getState" });
+      await vi.waitFor(() => {
+        expect(revoked(before.sessionId!)).toBe(true);
+        expect(revoked("ext-session-first")).toBe(true);
+      });
+      expect(stored().account.sessionId).toBe("ext-session-second");
+      expect(stored().account.unconfirmed).toBeUndefined();
+    });
+
+    it("アカウントが違えば確認を出し、発行されたセッションを失効させて、前のアカウントを変えない", async () => {
+      const { c } = await signedInAgent();
+      // 初回の同期でアカウントの印を残す
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      const before = stored().account;
+      const res = await approve(c, () => ({ ...issued([loginVault().id]), account_id: "acct-recreated" }));
+      // ポップアップが問い合わせをやめて表示を替えるよう、待ちが終わったことも返す
+      expect(res.ok && res.agentPasskeyPollStatus).toBe("issued");
+      expect(res.view.accountChanged).toEqual({ email: EMAIL, previousId: before.accountId });
+      expect(res.view.status).toBe("unlocked");
+      expect(res.view.agentPasskeyPending).toBeUndefined();
+      expect(stored().account).toEqual(before);
+      await vi.waitFor(() => expect(revoked("ext-session-issued")).toBe(true));
+      expect(revoked(before.sessionId!)).toBe(false);
+    });
+
+    it("承認でのログインでも、最初の同期のあとにアカウントの印を残す", async () => {
+      agentFor([loginVault().id]);
+      const c = new Controller(platform);
+      await approve(c, () => issued([loginVault().id]));
+      expect(platform.local.read(`accounts:${BASE}`)).toBeUndefined();
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      expect(String(platform.local.read(`accounts:${BASE}`))).toContain(server.user(EMAIL).accountId);
+    });
+
+    it("要求した範囲の外の Vault の ID が返ったら、発行されたセッションを失効させて止める", async () => {
+      const { c, before } = await signedInAgent();
+      const res = await approve(c, () => issued([loginVault().id, secretVault().id]));
+      expect(res.ok).toBe(false);
+      expect(res.view.status).toBe("locked");
+      expect(stored().account).toEqual(before);
+      await vi.waitFor(() => expect(revoked("ext-session-issued")).toBe(true));
+      expect(revoked(before.sessionId!)).toBe(false);
+    });
+
+    it("マスターパスワードでログインしたつなぐ形でも、セッションの確認で master-kdf を呼ばない", async () => {
+      const { c, before } = await signedInAgent();
+      expect(before.kdf).not.toBeNull();
+      server.requests.length = 0;
+      await call(c, { type: "getState" });
+      const paths = server.requests.map((r) => r.path);
+      expect(paths).toContain("/api/v1/account/creator-keys/checkpoint");
+      expect(paths).not.toContain("/api/v1/account/master-kdf");
+    });
   });
 });
 
