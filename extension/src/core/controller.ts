@@ -91,6 +91,7 @@ import {
   accountKeyIdsKey,
   accountKnownKey,
   accountMarkersKey,
+  asAgentAccount,
   forRevocation,
   heldAccounts,
   knownKey,
@@ -182,6 +183,8 @@ export const APPROVAL_WAIT_MS = 15 * 60 * 1000;
 const MAX_APPROVAL_INTERVAL_SECS = 25;
 /** ロック中にポップアップを開いたとき、セッションの確かめを繰り返さない間隔（ポップアップの読み直しのため）。 */
 const SESSION_CHECK_INTERVAL_MS = 10_000;
+/** ポップアップを開いたとき、つなげなかった常駐エージェントにつなぎ直さない間隔（ポップアップの読み直しのため）。 */
+const AGENT_CHECK_INTERVAL_MS = 10_000;
 /** パスワードの入力欄を出す前に、セッションの確かめを待つ時間。 */
 const SESSION_CHECK_WAIT_MS = 3_000;
 /** サーバの間隔が読めないときの間隔（秒。RFC 8628 の既定）。 */
@@ -491,6 +494,10 @@ export class Controller {
   private itemOptions = new Map<string, ItemOptions>();
   /** 常駐エージェントとのつなぎ（つなぐ形のアカウントと、ログインのときだけ開く）。 */
   private link: AgentLink | null = null;
+  /** 拡張だけで解錠する形で、つなぐ形に切り替えられるかを確かめている最中か（`checkAgent`）。 */
+  private agentChecking = false;
+  /** `checkAgent` で最後につないだ時刻。 */
+  private lastAgentCheck = Number.NEGATIVE_INFINITY;
   /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
   private agentFingerprint: string | null = null;
   /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
@@ -663,7 +670,8 @@ export class Controller {
     }
     if (this.keyring && (await this.lockIfDue())) {
       // 期限を過ぎていた。ロックしたうえで要求を続ける（ロックの解除などはロック中でもできる）。
-    } else if (this.keyring && req.type !== "lock" && req.type !== "logout") {
+    } else if (this.keyring && req.type !== "lock" && req.type !== "logout" && req.type !== "agentPasskeyPoll") {
+      // 承認の問い合わせはポップアップが自動で送るので、操作に数えない（切り替えの承認は解錠中にも待つ）。
       await this.touch();
     }
     try {
@@ -674,6 +682,7 @@ export class Controller {
       switch (req.type) {
         case "getState":
           this.retryRecoveryNotice();
+          if (this.platform.now() - this.lastAgentCheck >= AGENT_CHECK_INTERVAL_MS) this.checkAgent();
           if (this.keyring && this.pendingSyncs === 0 && this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
             this.requestSync();
           } else if (this.status() === "locked" && this.pendingSyncs === 0) {
@@ -707,6 +716,7 @@ export class Controller {
           await this.enqueue(() => this.forgetChangedAccount(req.previousId));
           break;
         case "unlock":
+          this.checkAgent();
           await this.enqueue(() => this.unlock(req.password, req.secretKey));
           break;
         case "unlockAgent":
@@ -714,6 +724,9 @@ export class Controller {
           break;
         case "scopeChangeStart":
           await this.enqueue(() => this.requestScopeChange());
+          break;
+        case "agentSwitchStart":
+          await this.enqueue(() => this.startAgentSwitch());
           break;
         case "scopeChangeCancel":
           await this.enqueue(() => this.cancelScopeChange());
@@ -856,6 +869,7 @@ export class Controller {
   private async onAgentStatus(status: AgentStatus): Promise<void> {
     await this.lockOnAgentChange(status);
     this.requestShrink();
+    this.reviewAgentSwitch(status);
   }
 
   private async lockOnAgentChange(status: AgentStatus): Promise<void> {
@@ -1412,6 +1426,12 @@ export class Controller {
 
   /** 範囲の変更を利用者が取りやめた。始める前でも、承認を待っているあいだでも同じ扱いにする。 */
   private async cancelScopeChange(): Promise<void> {
+    if (this.account && !this.account.agent) {
+      // つなぐ形への切り替え：アカウントの記録は変えていないので、待ちを消すだけで元の形に戻る。
+      this.cancelScopeRequest();
+      await this.endScopeApproval();
+      return;
+    }
     // 変更が済んだあとに届いた取りやめでは、何もしない。
     const status = this.link?.status ?? null;
     if (!this.scopeApproval() && !this.account?.scopeChange && !(status && this.scopeChangeOffered(status))) return;
@@ -1642,6 +1662,155 @@ export class Controller {
     throw new UserError(AGENT_NO_VAULT);
   }
 
+  // ---- 拡張だけで解錠する形からの切り替え（ADR 0014 の 9-4） ----
+
+  /**
+   * 拡張だけで解錠する形のとき、常駐エージェントにつないでポリシーの一覧を読む（待たない。結果は
+   * `view().agentSwitch` に出る）。つなげなければ、今の形のまま何も変えない。
+   */
+  private checkAgent(): void {
+    const status = this.status();
+    if ((status !== "locked" && status !== "unlocked") || this.account?.agent) return;
+    if (this.agentChecking || this.link?.connected) return;
+    const link = this.agentLink();
+    if (!link) return;
+    this.agentChecking = true;
+    this.lastAgentCheck = this.platform.now();
+    void link.open().finally(() => {
+      this.agentChecking = false;
+    });
+  }
+
+  /**
+   * 拡張だけで解錠する形で、常駐エージェントの状態が届いた。一覧が空なら、つなぎを閉じる。承認を待っている
+   * 切り替えの Vault が一覧から外れていれば、その要求を取り消す。鍵・範囲・セッションには触れない。
+   */
+  private reviewAgentSwitch(status: AgentStatus): void {
+    if (!this.account || this.account.agent) return;
+    const outdated = () =>
+      !!this.account && !this.account.agent && !!this.scopeApproval()?.scope.some((id) => !status.extensionVaults.includes(id));
+    if (outdated()) {
+      void this.enqueue(async () => {
+        if (!outdated()) return;
+        this.cancelScopeRequest();
+        await this.endScopeApproval();
+        this.addNotice(AGENT_POLICY_CHANGED);
+      }).catch(() => undefined);
+    }
+    if (status.extensionVaults.length === 0) this.link?.close();
+  }
+
+  /** ポップアップに出す、つなぐ形への切り替えの状態。 */
+  private agentSwitchView(): View["agentSwitch"] {
+    const state = this.status();
+    const account = this.account;
+    if ((state !== "locked" && state !== "unlocked") || !account || account.agent) return undefined;
+    if (this.scopeApproval()) return "pending";
+    const status = this.link?.status;
+    if (!status) return undefined;
+    // 一覧がどれも別のアカウントの Vault だと分かっていれば、同じポリシーの版のあいだは案内しない。
+    const missing = account.scopeMissing?.policyVersion === status.policyVersion ? account.scopeMissing.ids : [];
+    return status.extensionVaults.some((id) => !missing.includes(id)) ? "available" : undefined;
+  }
+
+  /**
+   * 利用者が、つなぐ形への切り替えを選んだ。今のセッションで範囲の変更の要求を作る。承認を待つあいだは、鍵も
+   * アカウントの記録も変えない（やめたときに、何も戻さずに今の形で使い続けられるようにするため）。
+   *
+   * - 承認が要る：待ちを控える。受け取りは範囲の変更と同じ（`finishAgentApproval`）
+   * - サーバが「範囲は変わらない」と返した：承認は要らず、今のセッションのまま切り替える
+   * - セッションが失効していた：承認での新しいログインを始める
+   */
+  private async startAgentSwitch(): Promise<void> {
+    const account = this.account;
+    if (!account || account.agent || account.refreshToken === null || this.scopeApproval()) return;
+    const signOuts = this.signOuts;
+    const status = (await this.agentLink()?.open()) ?? null;
+    if (!status) throw new UserError(AGENT_UNAVAILABLE);
+    const api = this.api;
+    if (signOuts !== this.signOuts || !api || !this.account?.refreshToken) throw new Cancelled();
+    if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
+    await this.resumeTokens(api, this.account.refreshToken);
+    await this.ensureMigrated(this.account, api);
+    const requested = [...status.extensionVaults];
+    let res: ExtensionApprovalScopeChangeResponse;
+    try {
+      res = await this.requestKeepingSession(api, () =>
+        api.extensionApprovalScopeChange({ extension_id: this.platform.extensionId, vault_ids: requested }),
+      );
+    } catch (err) {
+      if (signOuts !== this.signOuts || !this.account) throw new Cancelled();
+      if (!(err instanceof ApiError)) throw err;
+      if (err.status === 401 && this.account.refreshToken === null) {
+        await this.startAgentPasskeyLogin(account.serverUrl, account.email, this.platform.extensionId);
+        return;
+      }
+      if (err.status === 400 && err.code === "empty_scope") {
+        // 一覧の Vault は、どれもこのアカウントに無い。控えて、同じポリシーの版では案内しない。
+        this.account = { ...this.account, scopeMissing: { policyVersion: status.policyVersion, ids: requested } };
+        await this.saveAccount();
+        throw new UserError(AGENT_NO_VAULT);
+      }
+      if (err.status === 404 || err.code === "passkey_not_configured") throw new UserError(APPROVAL_UNSUPPORTED);
+      throw err;
+    }
+    if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
+    if (!res.vault_ids.every((id) => requested.includes(id))) throw new Error("scope exceeds the request");
+    if (res.status !== "unchanged") {
+      const { serverUrl, email, sessionId } = this.account;
+      await this.saveAgentApproval({
+        kind: "scopeChange",
+        sessionId,
+        serverUrl,
+        email,
+        scope: requested,
+        policyVersion: status.policyVersion,
+        ...approvalOf(serverUrl, res),
+      });
+      return;
+    }
+    // 今のセッションで要求が通ったので、最初の要求を待つセッションは無い。鍵を消してから記録を替える
+    // （あいだで止まっても、Secret Key の残った今の形でロックしているだけになる）。
+    await this.lock(null);
+    if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
+    this.account = {
+      ...asAgentAccount(this.account),
+      vaultIds: [...res.vault_ids],
+      agentScope: requested,
+      scopeMissing: scopeMissing(status.policyVersion, requested, res.missing_vault_ids),
+    };
+    await this.saveAccount();
+  }
+
+  /**
+   * 今のセッションで要求を送る。`ApiClient` はリフレッシュの通信の失敗も 401 にまとめるので、401 のときは
+   * セッションが使えるかを確かめ直し、失効していたときだけログインし直しにして 401 を投げる。
+   */
+  private async requestKeepingSession<T>(api: ApiClient, send: () => Promise<T>): Promise<T> {
+    this.probing = api;
+    try {
+      return await send();
+    } catch (err) {
+      if (api !== this.api) throw new Cancelled();
+      const account = this.account;
+      if (!(err instanceof ApiError && err.status === 401) || !account?.refreshToken) throw err;
+      const result = await tryRefresh(account.serverUrl, account.refreshToken);
+      if (api !== this.api) throw new Cancelled();
+      if (result.kind === "dead") {
+        await this.expireSession(result.revocation);
+        throw err;
+      }
+      if (result.kind === "unknown") {
+        api.restoreTokens({ accessToken: "", refreshToken: account.refreshToken });
+        throw new TypeError("refresh failed", { cause: err });
+      }
+      api.restoreTokens(result.tokens);
+      return await send();
+    } finally {
+      this.probing = null;
+    }
+  }
+
   /** 待っている範囲の変更の要求。始めたセッションが今のセッションでなければ `null`（使わない）。 */
   private scopeApproval(): StoredAgentApproval | null {
     const pending = this.agentApproval;
@@ -1706,8 +1875,13 @@ export class Controller {
     } catch (err) {
       // 期限切れ・拒否・取り消し（410）なら、待つのをやめる
       if (err instanceof ApiError && err.status === 410) {
-        if (pending.kind === "scopeChange") await this.endScopeChange(SCOPE_CHANGE_EXPIRED);
-        else await this.endAgentApproval();
+        if (pending.kind === "scopeChange" && this.account?.agent) {
+          await this.endScopeChange(SCOPE_CHANGE_EXPIRED);
+        } else {
+          await this.endAgentApproval();
+          // つなぐ形への切り替え：今の形のまま使い続ける。
+          if (pending.kind === "scopeChange") this.addNotice(SCOPE_CHANGE_EXPIRED);
+        }
       }
       // 発行済み（409）：前の応答が失われた。トークンは 1 回しか渡されないので、始めからやり直してもらう
       // （前のセッションは有効なまま。ADR 0014 の 9-5 #32）
@@ -1805,6 +1979,9 @@ export class Controller {
    *
    * 範囲の変更では、今のアカウントの記録のうちセッションと範囲だけを替える。確認に外れても、発行されたセッションに
    * 失効（`/auth/logout`）を送らない。サーバがそれを最初の要求とみなし、前のセッションを失効させるため。
+   *
+   * 拡張だけで解錠する形から替わるときも同じ。前の記録は Secret Key ごと控えに置くので、最初の要求が 401 なら
+   * マスターパスワードで解錠できる形に戻り、成功すれば控えと一緒に Secret Key が消える。
    */
   private async finishAgentApproval(pending: StoredAgentApproval, issued: ExtensionApprovalIssued): Promise<void> {
     const { serverUrl } = pending;
@@ -1827,7 +2004,7 @@ export class Controller {
     const account: StoredAccount = {
       kdf: null,
       masterKdf: null,
-      ...(change && this.account ? withoutScopeShrink(withoutScopeChange(withoutHeld(this.account))) : null),
+      ...(change && this.account ? asAgentAccount(withoutScopeShrink(withoutScopeChange(withoutHeld(this.account)))) : null),
       ...identity,
       secretKey: null,
       refreshToken: tokens.refreshToken,
@@ -1861,8 +2038,10 @@ export class Controller {
     const prev = this.account && withoutScopeChange(limitHeld(this.account).kept);
     const same = sameAccount(prev, identity);
     account.masterKdf = same?.masterKdf ?? null;
+    // セッションの無い記録は控えない。ただし、拡張だけで解錠する形なら、確定する前に Secret Key を失わないように控える。
+    const hold = prev !== null && (prev.refreshToken !== null || (same !== null && !prev.agent));
     account.unconfirmed = {
-      previous: prev === null || prev.refreshToken === null ? null : same ? prev : forRevocation(prev),
+      previous: !hold ? null : same ? prev : forRevocation(prev),
       ...(change && { scopeChange: true as const }),
     };
     this.api?.clearTokens();
@@ -1928,7 +2107,7 @@ export class Controller {
   private async rejectSession(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
     const account = this.account;
     const previous = account?.unconfirmed?.previous ?? null;
-    if (!account || !previous || previous.refreshToken === null || !sameAccount(previous, account)) {
+    if (!account || !previous || !sameAccount(previous, account) || (previous.refreshToken === null && previous.agent)) {
       await this.expireSession(revocation);
       return;
     }
@@ -1937,8 +2116,14 @@ export class Controller {
     if (api !== this.api) throw new Cancelled();
     this.epoch += 1;
     this.resetUnlocked();
-    this.adoptAccount(previous, known, { accessToken: "", refreshToken: previous.refreshToken }, recovery);
-    if (!previous.agent) this.link?.close();
+    const { refreshToken } = previous;
+    this.adoptAccount(previous, known, refreshToken === null ? null : { accessToken: "", refreshToken }, recovery);
+    if (refreshToken === null) this.addNotice(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
+    if (!previous.agent) {
+      this.link?.close();
+      // 次にポップアップを開いたときに、切り替えをもう一度案内できるようにする。
+      this.lastAgentCheck = Number.NEGATIVE_INFINITY;
+    }
     // 戻したセッションも、次にポップアップを開いたときに確かめる。
     this.lastSessionCheck = Number.NEGATIVE_INFINITY;
     await this.saveAccount();
@@ -2137,6 +2322,8 @@ export class Controller {
         : null,
       agentPasskeyPending: this.agentPasskeyPending(),
       scopeChange: this.scopeChangeView(),
+      agentSwitch: this.agentSwitchView(),
+      ...(this.agentChecking && { agentChecking: true as const }),
     };
   }
 
@@ -2706,8 +2893,11 @@ export class Controller {
     throw new Cancelled();
   }
 
-  /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
-  private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens, recovery: AccountRecoveryNotice | null): void {
+  /**
+   * アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。`tokens` は、使える
+   * セッションの無い記録に戻すときだけ `null`。
+   */
+  private adoptAccount(account: StoredAccount, known: OpenedKnown, tokens: SessionTokens | null, recovery: AccountRecoveryNotice | null): void {
     this.account = account;
     this.scopeNotFound = null;
     this.recovery = recovery;
@@ -2719,7 +2909,7 @@ export class Controller {
     }
     this.api = this.makeApi(account);
     // トークンを置く（`persistTokens` がアクセストークンを session に、アカウントを local に書く）。
-    this.api.restoreTokens(tokens);
+    if (tokens) this.api.restoreTokens(tokens);
   }
 
   /** 選ぶ画面を閉じ、開いた鍵を捨てる。返す Promise は、普通のセッションのログアウトを待つ。 */

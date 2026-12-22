@@ -117,7 +117,7 @@ export type ScopeChangeMark = {
 export type UnconfirmedSession = {
   /**
    * 置き換える前のアカウントの記録（トークン・セッションの ID・範囲・鍵導出のパラメータ）。使えるセッションが
-   * 無かったら `null`。別のアカウントのものは戻さず、失効させるためだけに持つ（Secret Key は外して置く）。
+   * 無かったら `null`。ただし、拡張だけで解錠する形の記録は、セッションが無くても Secret Key を失わないように持つ。別のアカウントのものは戻さず、失効させるためだけに持つ（Secret Key は外して置く）。
    * 確定しないまま次の承認が済んだときは、この記録も控えを持つ。
    */
   previous: StoredAccount | null;
@@ -167,6 +167,17 @@ export function withoutScopeChange(account: StoredAccount): StoredAccount {
   const out = { ...account };
   delete out.scopeChange;
   delete out.scopeDeclined;
+  return out;
+}
+
+/**
+ * 拡張だけで解錠する形の記録を、つなぐ形にする（ADR 0014 の 9-4「拡張だけで解錠する形からの切り替え」）。
+ * つなぐ形で使わない Secret Key と、公開鍵ラップの Vault を拡張の中で開くための鍵の記録を外す。
+ */
+export function asAgentAccount(account: StoredAccount): StoredAccount {
+  const out: StoredAccount = { ...account, secretKey: null, agent: true };
+  delete out.accountEncryption;
+  delete out.creatorRegistry;
   return out;
 }
 
