@@ -33,7 +33,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       setMessage(null);
       try {
         const res = await bridge.send(req);
-        if (req.type === "unlockAgent") pollingAgent.current = false;
+        if (req.type === "unlockAgent" || req.type === "agentSwitchStart") pollingAgent.current = false;
         if (res.ok && res.acknowledgedRecoveryNotice && req.type === "acknowledgeRecoveryNotice") {
           setAcknowledgedRecovery((ids) => new Set(ids).add(req.id));
         }
@@ -58,7 +58,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   const showsFingerprint = view?.agentFingerprint != null;
   // 2 段階認証の承認を待っているあいだも、承認されたか（Vault を選ぶ画面になったか）を読み直す。
   const approving = view?.status === "approving";
-  const polling = waitingAgent || showsFingerprint || approving;
+  // つなぐ形への切り替えの前に、鍵を受け取れるかを試しているあいだも同じ（開き直したポップアップにも結果を出す）。
+  const trying = view?.agentSwitch === "trying";
+  const polling = waitingAgent || showsFingerprint || approving || trying;
   useEffect(() => {
     if (!polling) return;
     let active = true;
@@ -78,11 +80,11 @@ export function App({ bridge }: { bridge: Bridge }) {
       clearInterval(timer);
     };
   }, [bridge, polling, waitingAgent]);
-  const unlockAgent = useCallback(async () => {
+  const askAgent = useCallback(async (type: "unlockAgent" | "agentSwitchStart") => {
     pollingAgent.current = true;
     setWaitingAgent(true);
     try {
-      await send({ type: "unlockAgent" });
+      await send({ type });
     } finally {
       pollingAgent.current = false;
       setWaitingAgent(false);
@@ -221,7 +223,7 @@ export function App({ bridge }: { bridge: Bridge }) {
             onPolled={onScopePolled}
           />
         ) : view.agent !== null ? (
-          <AgentUnlock view={view} busy={busy} onUnlock={() => void unlockAgent()} />
+          <AgentUnlock view={view} busy={busy} onUnlock={() => void askAgent("unlockAgent")} />
         ) : (
           <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
         )}
@@ -252,7 +254,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           send={send}
           sendFull={sendFull}
           onReselect={() => setReselect(true)}
-          onUnlockAgent={() => void unlockAgent()}
+          onUnlockAgent={() => void askAgent("unlockAgent")}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
         />
       </>
@@ -317,8 +319,22 @@ export function App({ bridge }: { bridge: Bridge }) {
         </div>
       )}
       {body}
+      {agentSwitch === "trying" && view.agentFingerprint && (
+        <div className="mt-3">
+          <Fingerprint value={view.agentFingerprint} />
+        </div>
+      )}
       {agentSwitch === "available" && (
-        <AgentSwitch busy={busy} secretKeyStored={view.secretKeyStored} onStart={() => void send({ type: "agentSwitchStart" })} />
+        <AgentSwitch busy={busy} secretKeyStored={view.secretKeyStored} onStart={() => void askAgent("agentSwitchStart")} />
+      )}
+      {agentSwitch === "confirm" && (
+        <AgentSwitchConfirm
+          busy={busy}
+          secretKeyStored={view.secretKeyStored}
+          unopened={view.agentSwitchUnopened ?? []}
+          onStart={() => void send({ type: "agentSwitchContinue" })}
+          onCancel={() => void send({ type: "scopeChangeCancel" })}
+        />
       )}
       {view.agent === null && !busy && (
         <details className="mt-3 text-sm">
@@ -565,24 +581,50 @@ function AgentSwitch(props: { busy: boolean; secretKeyStored: boolean; onStart: 
     );
   }
   return (
+    <AgentSwitchConfirm
+      busy={props.busy}
+      secretKeyStored={props.secretKeyStored}
+      unopened={[]}
+      onStart={() => {
+        setConfirming(false);
+        props.onStart();
+      }}
+      onCancel={() => setConfirming(false)}
+    />
+  );
+}
+
+/** 切り替えの確認。Windows Hello で試したあとは、開けなかった Vault（`unopened`）も出す。 */
+function AgentSwitchConfirm(props: {
+  busy: boolean;
+  secretKeyStored: boolean;
+  unopened: NonNullable<View["agentSwitchUnopened"]>;
+  onStart: () => void;
+  onCancel: () => void;
+}) {
+  return (
     <section className="mt-3" aria-labelledby="agent-switch-title">
       <h2 id="agent-switch-title" className="mb-2 text-sm font-semibold">
         Windows Hello でのロック解除に切り替え
       </h2>
+      {props.unopened.length > 0 && (
+        <div className="mb-2 text-sm">
+          <p>Windows Hello で開けない Vault</p>
+          <ul className="list-disc pl-5">
+            {props.unopened.map((v) => (
+              <li key={v.id} className="break-all">
+                {v.name ?? v.id}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {props.secretKeyStored && <p className="mb-2 text-sm">保存した Secret Key を削除します</p>}
       <div className="flex gap-2">
-        <button
-          type="button"
-          className={button}
-          disabled={props.busy}
-          onClick={() => {
-            setConfirming(false);
-            props.onStart();
-          }}
-        >
+        <button type="button" className={button} disabled={props.busy} onClick={props.onStart}>
           切り替え
         </button>
-        <button type="button" className={subtle} disabled={props.busy} onClick={() => setConfirming(false)}>
+        <button type="button" className={subtle} disabled={props.busy} onClick={props.onCancel}>
           キャンセル
         </button>
       </div>
@@ -875,6 +917,17 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
   );
 }
 
+/** 承認の画面と見比べる、受取先の指紋（#135）。 */
+function Fingerprint({ value }: { value: string }) {
+  return (
+    <div className="mb-2 text-sm" role="status">
+      <p className="text-xs text-gray-600">受取先の指紋</p>
+      <p className="font-mono">{value}</p>
+      <p className="mt-1">承認の画面と同じ指紋のときだけ［解錠］を押してください</p>
+    </div>
+  );
+}
+
 /** 常駐エージェント（Windows Hello）でのロックの解除（ADR 0014 の 6）。 */
 function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void }) {
   const connected = props.view.agent === "connected";
@@ -883,13 +936,7 @@ function AgentUnlock(props: { view: View; busy: boolean; onUnlock: () => void })
     <div aria-label="ロックを解除">
       <p className="mb-2 text-sm">{props.view.email}</p>
       <p className="mb-2 text-sm">{connected ? "常駐エージェントに接続中" : "常駐エージェントに未接続"}</p>
-      {fingerprint && (
-        <div className="mb-2 text-sm" role="status">
-          <p className="text-xs text-gray-600">受取先の指紋</p>
-          <p className="font-mono">{fingerprint}</p>
-          <p className="mt-1">承認の画面と同じ指紋のときだけ［解錠］を押してください</p>
-        </div>
-      )}
+      {fingerprint && <Fingerprint value={fingerprint} />}
       <button className={button} type="button" disabled={props.busy} onClick={props.onUnlock}>
         Windows Hello でロックを解除
       </button>

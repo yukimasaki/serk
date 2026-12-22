@@ -28,7 +28,7 @@ function view(patch: Partial<View>): View {
   };
 }
 
-function bridge(responses: (req: Request) => Response): Bridge & { sent: Request[]; hosts: string[] } {
+function bridge(responses: (req: Request) => Response | Promise<Response>): Bridge & { sent: Request[]; hosts: string[] } {
   const sent: Request[] = [];
   const hosts: string[] = [];
   return {
@@ -499,6 +499,55 @@ describe("App", () => {
       fireEvent.click(await screen.findByRole("button", { name: SWITCH }));
       expect(screen.getByRole("button", { name: "切り替え" })).toBeInTheDocument();
       expect(screen.queryByText(/Secret Key を削除/)).toBeNull();
+    });
+
+    it("試しているあいだは指紋を出し、開けない Vault があれば、名前（読めなければ ID）を出して続けるかを選んでもらう", async () => {
+      const available = view({ ...base, status: "locked", agentSwitch: "available" });
+      const confirm = view({ ...base, status: "locked", agentSwitch: "confirm", agentSwitchUnopened: [{ id: "v1", name: "本番" }, { id: "v2", name: null }] });
+      let finish: (res: Response) => void = () => {};
+      let trying = false;
+      const b = bridge((req) => {
+        if (req.type === "agentSwitchStart") {
+          trying = true;
+          return new Promise<Response>((r) => (finish = r));
+        }
+        if (req.type === "agentSwitchContinue") return { ok: true, view: view({ ...base, status: "locked", agent: "connected" }) };
+        if (req.type === "scopeChangeCancel") return { ok: true, view: available };
+        return { ok: true, view: trying ? { ...available, agentSwitch: "trying", agentFingerprint: "d19b f3f0 8278 2c87" } : available };
+      });
+      render(<App bridge={b} />);
+      const begin = async () => {
+        fireEvent.click(await screen.findByRole("button", { name: SWITCH }));
+        fireEvent.click(screen.getByRole("button", { name: "切り替え" }));
+        expect(await screen.findByText("d19b f3f0 8278 2c87")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
+        trying = false;
+        finish({ ok: true, view: confirm });
+        expect(await screen.findByText("Windows Hello で開けない Vault")).toBeInTheDocument();
+      };
+      await begin();
+      expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["本番", "v2"]);
+      expect(screen.getByText("保存した Secret Key を削除します")).toBeInTheDocument();
+      expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeCancel" }));
+      expect(b.sent).not.toContainEqual({ type: "agentSwitchContinue" });
+      await begin();
+      fireEvent.click(screen.getByRole("button", { name: "切り替え" }));
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" })).toBeInTheDocument();
+      expect(b.sent).toContainEqual({ type: "agentSwitchContinue" });
+    });
+
+    it("試しているあいだに開き直したポップアップも、結果が出るまで読み直す", async () => {
+      let reads = 0;
+      const b = bridge(() => {
+        reads += 1;
+        return { ok: true, view: view({ ...base, status: "locked", ...(reads < 3 ? { agentSwitch: "trying" } : { agentSwitch: "available" }) }) };
+      });
+      render(<App bridge={b} />);
+      expect(await screen.findByLabelText("マスターパスワード")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
+      expect(await screen.findByRole("button", { name: SWITCH }, { timeout: 3000 })).toBeInTheDocument();
     });
 
     it("待っているあいだの問い合わせが成功しても、ほかの操作のエラーを消さず、問い合わせのエラーだけを消す", async () => {
