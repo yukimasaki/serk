@@ -176,6 +176,8 @@ export class FakeServer {
   /** 有効なアクセストークンと、リフレッシュトークン（使用済みは false）。 */
   access = new Set<string>();
   refresh = new Map<string, boolean>();
+  /** セッションの ID → 1 つ前のリフレッシュトークン（新しい組が使われるまで。ADR 0007 の 2-1）。 */
+  private previousRefresh = new Map<string, string>();
   requests: { method: string; path: string; headers: Record<string, string>; body: unknown }[] = [];
   private tokenCounter = 0;
   /** セッション（ID ごと）。`scope` は拡張用のセッションの範囲の Vault の ID（普通のセッションは `null`）。 */
@@ -456,19 +458,28 @@ export class FakeServer {
     }
     if (path === "/auth/refresh" && method === "POST") {
       const token = String(b.refresh_token);
-      if (this.refresh.get(token) === false) {
+      const known = this.tokenSession.get(token);
+      const reissue =
+        known !== undefined && this.previousRefresh.get(known) === token && this.sessions.get(known)?.revoked === false;
+      if (reissue) {
+        // 新しい組がまだ使われていないので、1 つ前のトークンでもう一度発行する。先に渡した組は無効にする。
+        for (const [other, valid] of this.refresh) {
+          if (valid && this.tokenSession.get(other) === known) this.refresh.set(other, false);
+        }
+      } else if (this.refresh.get(token) === false) {
         // 実物と同じく、使用済みのリフレッシュトークンを出されたら、そのセッションごと失効させる。
         const reused = this.sessions.get(this.tokenSession.get(token)!);
         if (reused) reused.revoked = true;
         return json(401, { error: "unauthorized" });
       }
-      if (this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
+      if (!reissue && this.refresh.get(token) !== true) return json(401, { error: "unauthorized" });
       const sessionId = this.tokenSession.get(token)!;
       const refreshed = this.sessions.get(sessionId);
       if (refreshed?.revokedReason) return json(401, { error: "session_revoked", ...refreshed.revokedReason });
       if (refreshed?.revoked) return json(401, { error: "unauthorized" });
       this.refresh.set(token, false);
-      this.access.clear();
+      this.previousRefresh.set(sessionId, token);
+      for (const access of this.access) if (this.tokenSession.get(access) === sessionId) this.access.delete(access);
       // リフレッシュでは同じセッションの行を更新するので、範囲は変わらない。
       return json(200, this.issueTokens(this.tokenOwner.get(token)!, sessionId));
     }
@@ -478,6 +489,7 @@ export class FakeServer {
     const session = this.sessions.get(this.tokenSession.get(auth)!)!;
     if (session.revokedReason) return json(401, { error: "session_revoked", ...session.revokedReason });
     if (session.revoked) return json(401, { error: "unauthorized" });
+    this.previousRefresh.delete(this.tokenSession.get(auth)!);
     const user = this.user(this.tokenOwner.get(auth)!);
 
     if (path === "/account/passkeys" && method === "GET") {
