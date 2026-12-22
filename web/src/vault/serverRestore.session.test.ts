@@ -362,26 +362,25 @@ describe("Vault とアイテムだけが止まったとき", () => {
     expect(later.getSnapshot().rolledBack).toEqual({ vaults: 1, items: 1 });
   });
 
-  it("バックアップのあとに消したアイテムと Vault も、確認のあとは巻き戻しに気づける", async () => {
-    const { secretKey, session, vaultId, itemId, title, itemKey } = await account();
+  it("バックアップのあとに消した Vault も、確認のあとに控えた版が前の削除の記録で消えず、巻き戻しに気づける", async () => {
+    const { secretKey, session, vaultId, itemId, itemKey } = await account();
+    const older = backupServer(server);
+    await session.updateItem(vaultId, itemId, payload("2 つ目"));
     const restore = backupServer(server);
-    await session.purgeItem(vaultId, itemId);
     await session.deleteVault(await session.vaultDeletionTarget(vaultId));
     await session.sync();
     expect(revisions().removed.vaults[vaultId]).toBeGreaterThan(0);
     restore();
-    // 復元のあとに、サーバの変更番号が、前の削除の番号を追い越す。
+    // 復元のあとの別の変更で、サーバの変更番号が前の削除の番号を追い越す（アイテムの変更番号は古いまま）。
     server.seq += 100;
-    server.items.get(itemKey)!.version = ++server.seq;
-    server.seq += 1;
+    server.vaults.get(vaultId)!.sync_cursor = ++server.seq;
     await session.confirmServerRestore(PASSWORD, secretKey);
-    expect(title(session)).toBe("古い");
-    const back = backupServer(server);
-    await session.updateItem(vaultId, itemId, payload("新しい"));
+    expect(session.item(vaultId, itemId)?.payload?.title).toBe("2 つ目");
     await session.logout();
-    back();
+    older();
     const again = await login(secretKey);
-    expect(title(again)).toBeUndefined();
+    expect(revisions().items[itemKey]![0]).toBe(2);
+    expect(again.item(vaultId, itemId)?.payload).toBeNull();
     expect(again.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
   });
 

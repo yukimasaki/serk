@@ -534,7 +534,7 @@ describe("KnownAccountKeys", () => {
       const [one, two] = [tab(), tab()];
       see(one, state(2));
       const seen = two.snapshot();
-      one.reset(record(1, 1, [2]));
+      one.reset(record(1, 2, [1]));
       const before = localStorage.getItem(webAccountKeysKey("a"));
       two.advance({ ...state(3), seen }, both);
       expect(localStorage.getItem(webAccountKeysKey("a"))).toBe(before);
