@@ -107,6 +107,11 @@ export type UnconfirmedSession = {
    * 確定しないまま次の承認が済んだときは、この記録も控えを持つ。
    */
   previous: StoredAccount | null;
+  /**
+   * 範囲の変更で発行されたセッション。最初の要求（`/auth/logout` を含む）で、サーバが前のセッションを失効させる
+   * ので、前のセッションを残したまま失効を送らない（期限切れを待つ）。
+   */
+  scopeChange?: true;
 };
 
 /** 控えにある、前のセッションの記録（新しい順）。 */
@@ -132,7 +137,7 @@ export function limitHeld(account: StoredAccount): { kept: StoredAccount; droppe
 /** 別のアカウントの記録を、失効させるためだけに控えに置く形にする（どの段の Secret Key も外す）。 */
 export function forRevocation(account: StoredAccount): StoredAccount {
   const out: StoredAccount = { ...account, secretKey: null };
-  if (out.unconfirmed?.previous) out.unconfirmed = { previous: forRevocation(out.unconfirmed.previous) };
+  if (out.unconfirmed?.previous) out.unconfirmed = { ...out.unconfirmed, previous: forRevocation(out.unconfirmed.previous) };
   return out;
 }
 
@@ -413,6 +418,7 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   }
   if (a.unconfirmed !== undefined) {
     if (!isObject(a.unconfirmed)) return null;
+    if (a.unconfirmed.scopeChange !== undefined && a.unconfirmed.scopeChange !== true) return null;
     const { previous } = a.unconfirmed;
     if (previous !== null) {
       if (depth >= MAX_HELD_DEPTH) return null;

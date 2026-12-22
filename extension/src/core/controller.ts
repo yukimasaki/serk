@@ -238,6 +238,8 @@ export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してくだ
 export const PASSWORD_UNLOCK_UNAVAILABLE = "マスターパスワードではロックを解除できません。ログインし直してください。";
 /** 承認の待ちが無い（取り消したあと、または別の要求を始めたあと）。 */
 export const AGENT_APPROVAL_NOT_STARTED = "承認の待ちがありません。ログインを始め直してください。";
+/** 承認は済んだが、発行されたセッションを受け取れなかった・使えなかった。 */
+export const APPROVAL_LOST = "承認の結果を受け取れませんでした。もう一度お試しください。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
@@ -1339,7 +1341,8 @@ export class Controller {
    */
   async pollAgentPasskeyLogin(pendingId: string, pollSecret: string): Promise<"pending" | "issued"> {
     const pending = await this.agentApprovalContext();
-    if (!pending) throw new UserError(AGENT_APPROVAL_NOT_STARTED);
+    // 前の要求を出したままのポップアップから届いても、今の要求の待ちを終わらせない。
+    if (!pending || pending.pendingId !== pendingId) throw new UserError(AGENT_APPROVAL_NOT_STARTED);
     const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
     let result: ExtensionApprovalPollResult;
     try {
@@ -1347,11 +1350,25 @@ export class Controller {
     } catch (err) {
       // 期限切れ・拒否・取り消し（410）なら、待つのをやめる
       if (err instanceof ApiError && err.status === 410) await this.endAgentApproval();
+      // 発行済み（409）：前の応答が失われた。トークンは 1 回しか渡されないので、始めからやり直してもらう
+      // （前のセッションは有効なまま。ADR 0014 の 9-5 #32）
+      if (err instanceof ApiError && err.status === 409) {
+        await this.endAgentApproval();
+        throw new UserError(APPROVAL_LOST);
+      }
+      // 間隔より早い問い合わせ（ポップアップを開き直した直後など）は、次の間隔で問い合わせ直す
+      if (err instanceof ApiError && err.status === 429) return "pending";
       throw err;
     }
     if (!("access_token" in result)) return "pending";
     try {
       await this.finishAgentApproval(pending, result);
+    } catch (err) {
+      // 前のセッションに戻った（ログインし直さなくても、範囲の変更をやり直せる）
+      if (pending.kind === "scopeChange" && this.account?.refreshToken != null && !(err instanceof UserError)) {
+        throw new UserError(APPROVAL_LOST);
+      }
+      throw err;
     } finally {
       // 承認は済んだ（発行されたセッションは取り直せない）。続きで失敗しても、待ちの控えは残さない。
       await this.endAgentApproval();
@@ -1397,26 +1414,33 @@ export class Controller {
    * 第 2 段の控えがあれば、コストの下限の確かめのために残す。
    *
    * 前のセッションは控えに置き、最初の要求が成功してから失効させる（`confirmSession`）。
+   *
+   * 範囲の変更では、今のアカウントの記録のうちセッションと範囲だけを替える。確認に外れても、発行されたセッションに
+   * 失効（`/auth/logout`）を送らない。サーバがそれを最初の要求とみなし、前のセッションを失効させるため。
    */
   private async finishAgentApproval(pending: StoredAgentApproval, issued: ExtensionApprovalIssued): Promise<void> {
     const { serverUrl } = pending;
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
     const signOuts = this.signOuts;
+    const change = pending.kind === "scopeChange";
     try {
+      // 範囲の変更は、要求したセッションのアカウントのままのはず
+      if (change && this.account?.accountId !== issued.account_id) throw new Error("account changed");
       if (!issued.vault_ids.every((id) => pending.scope.includes(id))) throw new Error("scope exceeds the request");
       // 入力したメールアドレスでも照らす（承認のあとにメールアドレスが変わると、応答の値と違う）。
       await this.verifyAccount(serverUrl, pending.email, issued, this.account);
       if (issued.email !== pending.email) await this.verifyAccount(serverUrl, issued.email, issued, this.account);
     } catch (err) {
-      await this.discardSession(serverUrl, null, tokens, true, false);
+      if (!change) await this.discardSession(serverUrl, null, tokens, true, false);
       throw err;
     }
     const identity = { serverUrl, email: issued.email, accountId: issued.account_id };
     const recovery = await this.loadRecoveryNotice(identity, recoveryEventOf(issued));
     const account: StoredAccount = {
-      ...identity,
       kdf: null,
       masterKdf: null,
+      ...(change && this.account ? withoutScopeChange(withoutHeld(this.account)) : null),
+      ...identity,
       secretKey: null,
       refreshToken: tokens.refreshToken,
       sessionId: issued.session_id,
@@ -1435,17 +1459,23 @@ export class Controller {
     this.notices = [];
     // 確定しない承認が続いて控えが深くなりすぎたら、外す段の失効を、新しい記録の保存より先に記録する。
     for (const old of this.account ? limitHeld(this.account).dropped : []) {
-      if (old.refreshToken !== null) {
+      if (old.refreshToken !== null && !old.unconfirmed?.scopeChange) {
         await this.discardSession(old.serverUrl, null, { accessToken: "", refreshToken: old.refreshToken }, true, false);
       }
     }
-    if (signOuts !== this.signOuts) await this.dropIssued(serverUrl, tokens);
+    if (signOuts !== this.signOuts) {
+      // 範囲の変更なら、ログアウトで前のセッションが失効したので、発行されたセッションも使えない
+      if (change) throw new Cancelled();
+      await this.dropIssued(serverUrl, tokens);
+    }
     // 控えに置くのは入れ替える直前の記録（ここまでの await のあいだに、トークンが取り替わりうる）。
-    const prev = this.account && limitHeld(this.account).kept;
+    // 変更の途中の印は残さない（要求は済んだ。戻ったときは、始めからやり直せる）。
+    const prev = this.account && withoutScopeChange(limitHeld(this.account).kept);
     const same = sameAccount(prev, identity);
     account.masterKdf = same?.masterKdf ?? null;
     account.unconfirmed = {
       previous: prev === null || prev.refreshToken === null ? null : same ? prev : forRevocation(prev),
+      ...(change && { scopeChange: true as const }),
     };
     this.api?.clearTokens();
     this.adoptAccount(account, known, tokens, recovery);
