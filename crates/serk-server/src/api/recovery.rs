@@ -26,6 +26,7 @@ use super::passkeys::{
     passkey_count, recovery_code_hash, reserve_second_factor_attempt, reset_second_factor_failures,
     start_authentication, verify_assertion,
 };
+use super::prf::validate_wrap_format;
 use super::{ApiJson, ClientCredential, SecretJson, SecretJsonResponse};
 use crate::AppState;
 use crate::db::{self, now_ms};
@@ -36,10 +37,11 @@ const PENDING_TTL_MS: i64 = 30 * 60 * 1000;
 const ATTEMPT_TTL_MS: i64 = 10 * 60 * 1000;
 const PENDING_COLUMNS_CLEAR: &str = "recovery_pending_wrapped_account_key = NULL,
     recovery_pending_key_id = NULL, recovery_pending_account_key_id = NULL,
-    recovery_pending_verifier = NULL, recovery_pending_expires_at = NULL";
+    recovery_pending_verifier = NULL, recovery_pending_expires_at = NULL,
+    recovery_pending_wrap_format = NULL";
 const ACTIVE_COLUMNS_CLEAR: &str = "recovery_wrapped_account_key = NULL,
     recovery_key_id = NULL, recovery_account_key_id = NULL, recovery_verifier = NULL,
-    recovery_created_at = NULL";
+    recovery_created_at = NULL, recovery_wrap_format = NULL";
 const SECOND_FACTOR_FAILED: ApiError = ApiError::Forbidden("second_factor_failed");
 
 fn verifier(public_id: &[u8], auth_key: &[u8]) -> [u8; 32] {
@@ -74,12 +76,15 @@ pub struct KeyStatus {
     recovery_key_id: Option<String>,
     recovery_created_at: Option<i64>,
     recovery_used_at: Option<i64>,
+    /// ラップの形式の番号。復旧キーがあって `None` なら v1 で、作り直しが要る（3）。
+    recovery_wrap_format: Option<i64>,
 }
 
 pub async fn status(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<KeyStatus>> {
     require_full_session(&user)?;
     let row = sqlx::query_as(
-        "SELECT recovery_key_id, recovery_created_at, recovery_used_at FROM users WHERE id = ?",
+        "SELECT recovery_key_id, recovery_created_at, recovery_used_at, recovery_wrap_format
+         FROM users WHERE id = ?",
     )
     .bind(user.user_id)
     .fetch_optional(&state.pool)
@@ -96,6 +101,8 @@ pub struct PendingKey {
     expected_recovery_key_id: Option<String>,
     recovery_key_id: String,
     recovery_wrapped_account_key: String,
+    /// ラップの形式の番号。省略したら NULL にする（前の番号を残さない）。
+    wrap_format: Option<i64>,
     account_key_id: String,
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
     recovery_auth_key: Zeroizing<String>,
@@ -125,6 +132,7 @@ pub async fn put(
         wrapped_account_key: Some(&req.recovery_wrapped_account_key),
     }
     .validate()?;
+    validate_wrap_format(req.wrap_format)?;
     let auth_key = decode_auth_key(&req.recovery_auth_key)
         .map_err(|_| ApiError::BadRequest("invalid_recovery_auth_key"))?;
     let mut tx = begin_reauthenticated(&state, &user, &req.current_auth_key).await?;
@@ -158,13 +166,15 @@ pub async fn put(
     sqlx::query(
         "UPDATE users SET recovery_pending_key_id = ?, recovery_pending_wrapped_account_key = ?,
                           recovery_pending_account_key_id = ?, recovery_pending_verifier = ?,
-                          recovery_pending_expires_at = ? WHERE id = ?",
+                          recovery_pending_expires_at = ?, recovery_pending_wrap_format = ?
+         WHERE id = ?",
     )
     .bind(&req.recovery_key_id)
     .bind(&req.recovery_wrapped_account_key)
     .bind(&req.account_key_id)
     .bind(hash.as_slice())
     .bind(now_ms() + PENDING_TTL_MS)
+    .bind(req.wrap_format)
     .bind(user.user_id)
     .execute(&mut *tx)
     .await?;
@@ -194,6 +204,7 @@ pub async fn confirm(
              recovery_wrapped_account_key = recovery_pending_wrapped_account_key,
              recovery_account_key_id = recovery_pending_account_key_id,
              recovery_verifier = recovery_pending_verifier, recovery_created_at = ?,
+             recovery_wrap_format = recovery_pending_wrap_format,
              {PENDING_COLUMNS_CLEAR}
          WHERE id = ? AND recovery_pending_key_id = ? AND recovery_pending_expires_at > ?
            AND account_key_id = recovery_pending_account_key_id AND key_hierarchy = 2
