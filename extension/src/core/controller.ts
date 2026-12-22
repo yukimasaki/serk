@@ -2964,7 +2964,8 @@ export class Controller {
     const account = this.selecting?.account ?? this.account;
     const live = this.selecting ? this.selecting.older : this.liveRestoreScope();
     const offer = this.restoreOffer ?? (live && account && { ...account, scope: live, storeSecretKey: account.secretKey !== null });
-    if (!offer) return undefined;
+    // つなぐ形の記録があるあいだは、マスターパスワードで入り直した選ぶ画面でも出さない。
+    if (!offer || (this.account?.agent && sameLoginName(this.account, offer))) return undefined;
     const { serverUrl, email, scope, storeSecretKey } = offer;
     const secretKeyStored = !!account && sameLoginName(account, offer) && account.secretKey !== null;
     return { serverUrl, email, scope, storeSecretKey, secretKeyStored };

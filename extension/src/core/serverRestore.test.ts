@@ -912,6 +912,22 @@ describe("確認できない形", () => {
     expect(controls()).toEqual(before);
   });
 
+  it("つなぐ形の記録があれば、常駐エージェントが無いときのログインで Vault が古くても、入口を出さない", async () => {
+    await seed();
+    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
+    platform.connectNative = agent.connect;
+    const c = new Controller(platform);
+    await call(c, loginRequest({ reselect: false }));
+    await platform.local.set({ [knownName()]: JSON.stringify({ v: 1, items: {}, vaults: { [other().id]: [9, 1] } }) });
+    agent.unavailable = true;
+    agent.drop();
+    const again = new Controller(platform);
+    const res = await call(again, loginRequest());
+    expect(res.view.status).toBe("selecting");
+    expect(res.view.candidates.map((v) => v.id)).toEqual([chosen().id]);
+    expect(res.view.restore).toBeUndefined();
+  });
+
   it("拡張だけの形で確認したら、常駐エージェントがあっても、つなぐ形に替えない", async () => {
     const { c } = await stopped();
     const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
