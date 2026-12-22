@@ -86,6 +86,11 @@ export function App({ bridge }: { bridge: Bridge }) {
     }
   }, [send]);
 
+  const onScopePolled = useCallback((res: Response | null) => {
+    setError(!res ? "拡張と通信できません。" : res.ok ? null : res.error);
+    if (res) setView(res.view);
+  }, []);
+
   // 解錠しているあいだ、開いているタブの候補を求める（ポップアップを開いたとき・解錠したとき）。
   const unlocked = view?.status === "unlocked";
   // アイテムの設定を変えると、service worker は候補を捨てるので、出し直す。
@@ -159,6 +164,10 @@ export function App({ bridge }: { bridge: Bridge }) {
     if (await send(req)) setReselect(false);
   };
 
+  // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
+  const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
+  const startScopeChange = () => void send({ type: "scopeChangeStart" });
+
   let body: ReactNode;
   if (view.status === "signedOut" || view.status === "needsLogin" || reselect) {
     body = (
@@ -193,12 +202,27 @@ export function App({ bridge }: { bridge: Bridge }) {
   } else if (view.status === "locked") {
     body = (
       <>
-        {view.agent !== null ? (
+        {scopeChange && scopeChange.state !== "declined" ? (
+          <ScopeChange
+            bridge={bridge}
+            busy={busy}
+            pending={view.agentPasskeyPending ?? null}
+            signsOut={scopeChange.signsOut}
+            onStart={scopeChange.empty ? null : startScopeChange}
+            onCancel={() => void send({ type: "scopeChangeCancel" })}
+            onPolled={onScopePolled}
+          />
+        ) : view.agent !== null ? (
           <AgentUnlock view={view} busy={busy} onUnlock={() => void unlockAgent()} />
         ) : (
           <UnlockForm view={view} busy={busy} onSubmit={(password, secretKey) => void send({ type: "unlock", password, secretKey })} />
         )}
         <div className="mt-3 flex gap-2">
+          {scopeChange?.state === "declined" && (
+            <button type="button" className={subtle} disabled={busy} onClick={startScopeChange}>
+              拡張に出す Vault を変更
+            </button>
+          )}
           {view.agent === null && (
             <button type="button" className={subtle} disabled={busy} onClick={() => setReselect(true)}>
               Vault を選び直す
@@ -381,6 +405,108 @@ function ApprovalWait(props: {
   );
 }
 
+/**
+ * パスキーの承認（ログインと、拡張に出す Vault の変更）を待っているあいだ、サーバの間隔で問い合わせる。
+ * `pending` が替わるか無くなるまで続け、アンマウントしたらタイマーを必ず消す。`onPolled` は変わらない関数を渡す。
+ */
+function usePasskeyPoll(
+  bridge: Bridge,
+  pending: AgentPasskeyPending | null,
+  onPolled: (res: Response | null, pendingId: string) => void,
+): void {
+  const pendingId = pending?.pendingLoginId;
+  const pollSecret = pending?.pollSecret;
+  const interval = pending?.interval ?? 0;
+  useEffect(() => {
+    if (pendingId === undefined || pollSecret === undefined) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      timer = setTimeout(poll, Math.max(1, interval) * 1000);
+    };
+    const poll = () => {
+      void bridge
+        .send({ type: "agentPasskeyPoll", pendingId, pollSecret })
+        .catch(() => null)
+        .then((res) => {
+          if (!active) return;
+          // 待ちが終わっていれば、`onPolled` のあとの描き直しでこのタイマーを消す。
+          schedule();
+          onPolled(res, pendingId);
+        });
+    };
+    schedule();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [bridge, pendingId, pollSecret, interval, onPolled]);
+}
+
+/** パスキーの承認を待つあいだの表示：確認コードと、承認の画面へのリンク（自動では開かない）。 */
+function PasskeyWait(props: { pending: AgentPasskeyPending; cancelLabel: string; busy?: boolean; onCancel: () => void }) {
+  const { pending } = props;
+  return (
+    <>
+      <p className="text-xs text-gray-600">承認の画面のコード</p>
+      <p className="mb-2 font-mono text-lg" data-testid="passkey-code">
+        {pending.userCode}
+      </p>
+      <p className="mb-2 text-sm" role="status">
+        承認を待っています…
+      </p>
+      <div className="flex gap-2">
+        {pending.verificationUri !== "" && (
+          <a className={`${subtle} inline-block`} href={pending.verificationUri} target="_blank" rel="noreferrer">
+            承認の画面を開く
+          </a>
+        )}
+        <button type="button" className={subtle} disabled={props.busy} onClick={props.onCancel}>
+          {props.cancelLabel}
+        </button>
+      </div>
+    </>
+  );
+}
+
+/** 拡張に出す Vault の変更（ADR 0014 の 9-4）。見出しは、承認の画面とそろえる。 */
+function ScopeChange(props: {
+  bridge: Bridge;
+  busy: boolean;
+  pending: AgentPasskeyPending | null;
+  /** 取りやめるとログアウトする（ポリシーから外れた Vault がある）。 */
+  signsOut: boolean;
+  /** 出す Vault が無く、承認を始められなければ `null`。 */
+  onStart: (() => void) | null;
+  onCancel: () => void;
+  onPolled: (res: Response | null) => void;
+}) {
+  const { pending, busy } = props;
+  usePasskeyPoll(props.bridge, pending, props.onPolled);
+  const cancelLabel = props.signsOut ? "キャンセルしてログアウト" : "キャンセル";
+  return (
+    <section aria-labelledby="scope-change-title">
+      <h2 id="scope-change-title" className="mb-2 text-sm font-semibold">
+        拡張に出す Vault の変更
+      </h2>
+      {pending ? (
+        <PasskeyWait pending={pending} cancelLabel={cancelLabel} busy={busy} onCancel={props.onCancel} />
+      ) : (
+        <div className="flex gap-2">
+          {props.onStart && (
+            <button type="button" className={button} disabled={busy} onClick={props.onStart}>
+              承認を開始
+            </button>
+          )}
+          <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
+            {cancelLabel}
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** パスキー承認ログインの待ち（`agentPasskeyStart` の応答と、開き直したときの `view.agentPasskeyPending`）。 */
 type PasskeyPending = AgentPasskeyPending;
 
@@ -473,44 +599,32 @@ function LoginForm(props: {
     });
   };
 
-  // 待っているあいだ、承認されたか（issued）・期限が切れたか（expired）を問い合わせる。
-  // アンマウントしたらタイマーを必ず消す。
-  useEffect(() => {
-    if (!passkey) return;
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = () => {
-      bridge
-        .send({ type: "agentPasskeyPoll", pendingId: passkey.pendingLoginId, pollSecret: passkey.pollSecret })
-        .then(
-          (res) => {
-            if (!active) return;
-            if (!res.ok) {
-              setPasskey(null);
-              setPasskeyError(res.error);
-            } else if (res.agentPasskeyPollStatus === "issued") {
-              setPasskey(null);
-              onView(res.view);
-            } else if (res.agentPasskeyPollStatus === "expired") {
-              setPasskey(null);
-              setPasskeyError("承認の期限が切れました。もう一度お試しください。");
-            } else {
-              timer = setTimeout(poll, Math.max(1, passkey.interval) * 1000);
-            }
-          },
-          () => {
-            if (!active) return;
-            setPasskey(null);
-            setPasskeyError("拡張と通信できません。");
-          },
-        );
-    };
-    timer = setTimeout(poll, Math.max(1, passkey.interval) * 1000);
-    return () => {
-      active = false;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [passkey, bridge, onView]);
+  // 待っているあいだの問い合わせの結果。承認された（issued）・期限が切れた（expired）・待ちが無くなったら、待つのをやめる。
+  const onPolled = useCallback(
+    (res: Response | null, pendingId: string) => {
+      if (!res) {
+        setPasskey(null);
+        setPasskeyError("拡張と通信できません。");
+      } else if (!res.ok) {
+        setPasskeyError(res.error);
+        // 通信の失敗などでは、待ちは続いている。
+        if (res.view.agentPasskeyPending?.pendingLoginId === pendingId) return;
+        setPasskey(null);
+        // 前のセッションに戻したときなど、service worker の状態が変わっている。ポップアップもその表示に替える。
+        onView(res.view);
+      } else if (res.agentPasskeyPollStatus === "issued") {
+        setPasskey(null);
+        onView(res.view);
+      } else if (res.agentPasskeyPollStatus === "expired") {
+        setPasskey(null);
+        setPasskeyError("承認の期限が切れました。もう一度お試しください。");
+      } else {
+        setPasskeyError(null);
+      }
+    },
+    [onView],
+  );
+  usePasskeyPoll(bridge, passkey, onPolled);
 
   // 待つのをやめ、サーバの要求も取り消す（送れなくても手元の待ちはやめる）。
   const cancelPasskey = () => {
@@ -529,23 +643,12 @@ function LoginForm(props: {
         <h2 id="passkey-title" className="mb-2 text-sm font-semibold">
           パスキーの承認
         </h2>
-        <p className="text-xs text-gray-600">承認の画面のコード</p>
-        <p className="mb-2 font-mono text-lg" data-testid="passkey-code">
-          {passkey.userCode}
-        </p>
-        <p className="mb-2 text-sm" role="status">
-          承認を待っています…
-        </p>
-        <div className="flex gap-2">
-          {passkey.verificationUri !== "" && (
-            <a className={`${subtle} inline-block`} href={passkey.verificationUri} target="_blank" rel="noreferrer">
-              承認の画面を開く
-            </a>
-          )}
-          <button type="button" className={subtle} onClick={cancelPasskey}>
-            キャンセル
-          </button>
-        </div>
+        {passkeyError && (
+          <p className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="alert">
+            {passkeyError}
+          </p>
+        )}
+        <PasskeyWait pending={passkey} cancelLabel="キャンセル" onCancel={cancelPasskey} />
       </section>
     );
   }

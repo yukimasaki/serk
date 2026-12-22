@@ -108,7 +108,7 @@ export function parseStatus(m: Record<string, unknown>): AgentStatus | null {
 }
 
 /** 常駐サービスが形 2 の受け渡しに対応しているか（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
-export function supportsTransferV2(status: AgentStatus): boolean {
+export function supportsTransferV2(status: Pick<AgentStatus, "transferFormats">): boolean {
   return status.transferFormats.includes(2);
 }
 

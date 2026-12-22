@@ -43,6 +43,8 @@ describe("parseRequest", () => {
 
   it("要求の形を保つ（余計なフィールドは落とす）", () => {
     expect(parseRequest({ type: "lock", extra: 1 })).toEqual({ type: "lock" });
+    expect(parseRequest({ type: "scopeChangeStart", extra: 1 })).toEqual({ type: "scopeChangeStart" });
+    expect(parseRequest({ type: "scopeChangeCancel", extra: 1 })).toEqual({ type: "scopeChangeCancel" });
     expect(parseRequest({ type: "acknowledgeRecoveryNotice", id: "event", extra: true }))
       .toEqual({ type: "acknowledgeRecoveryNotice", id: "event" });
     expect(parseRequest({ type: "select", vaultIds: ["a"] })).toEqual({ type: "select", vaultIds: ["a"] });

@@ -274,6 +274,21 @@ describe("App", () => {
       expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
     });
 
+    it("問い合わせが失敗して前のセッションに戻ったら、戻したあとの表示に替える", async () => {
+      const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+      const b = bridge((req) =>
+        req.type === "agentPasskeyStart"
+          ? { ok: true, view: view({}), agentPasskeyStarted: started }
+          : req.type === "agentPasskeyPoll"
+            ? { ok: false, error: "セッションの期限が切れました。ログインし直してください。", view: locked }
+            : { ok: true, view: view({}) },
+      );
+      await openPasskey(b);
+      // エラーだけを出してログインの画面のままにせず、前のセッション（ロック中）の表示にする。
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.queryByTestId("passkey-code")).toBeNull();
+    });
+
     it("開き直しても、待っている承認の確認コードを出して問い合わせを再開する", async () => {
       const b = bridge((req) =>
         req.type === "agentPasskeyPoll"
@@ -318,6 +333,76 @@ describe("App", () => {
       render(<App bridge={b} />);
       expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
       expect(screen.queryByRole("link", { name: "承認の画面を開く" })).toBeNull();
+    });
+  });
+
+  describe("拡張に出す Vault の変更（ADR 0014 の 9-4）", () => {
+    const pending = {
+      pendingLoginId: "pending-1",
+      pollSecret: "poll-secret-1",
+      userCode: "ABCD-EFGH",
+      verificationUri: "https://serk.example.com/login/approve",
+      expiresAt: Date.now() + 60_000,
+      interval: 1,
+      scopeChange: true as const,
+    };
+    const locked = (patch: Partial<View> = {}) => view({ status: "locked", email: "user@example.com", agent: "connected", ...patch });
+    const needed = locked({ scopeChange: { state: "needed", signsOut: false } });
+    const waiting = locked({ scopeChange: { state: "pending", signsOut: false }, agentPasskeyPending: pending });
+
+    it("ロックの画面で選ぶまで始めず、始めたら確認コードとリンクを出す。承認の画面は自動で開かない", async () => {
+      const open = vi.spyOn(window, "open").mockReturnValue(null);
+      const b = bridge((req) => ({ ok: true, view: req.type === "scopeChangeStart" ? waiting : needed }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Windows Hello でロックを解除" })).toBeNull();
+      expect(b.sent).toEqual([{ type: "getState" }]);
+      fireEvent.click(screen.getByRole("button", { name: "承認を開始" }));
+      expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
+      expect(screen.getByRole("link", { name: "承認の画面を開く" })).toHaveAttribute("href", pending.verificationUri);
+      expect(open).not.toHaveBeenCalled();
+      expect(b.sent.some((r) => r.type === "openApproval")).toBe(false);
+      open.mockRestore();
+    });
+
+    it("承認されたら、ロックを解除する画面に替わる。通信の失敗では待ち続ける", async () => {
+      let polls = 0;
+      const b = bridge((req) => {
+        if (req.type !== "agentPasskeyPoll") return { ok: true, view: waiting };
+        polls += 1;
+        return polls === 1
+          ? { ok: false, error: "サーバに接続できません。", view: waiting }
+          : { ok: true, view: locked(), agentPasskeyPollStatus: "issued" };
+      });
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("alert", {}, { timeout: 3000 })).toHaveTextContent("サーバに接続できません。");
+      expect(screen.getByTestId("passkey-code")).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("取りやめたあとは、ロックを解除でき、変更も始め直せる", async () => {
+      const declined = locked({ scopeChange: { state: "declined", signsOut: false } });
+      const b = bridge((req) => ({ ok: true, view: req.type === "scopeChangeCancel" ? declined : req.type === "scopeChangeStart" ? waiting : needed }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "拡張に出す Vault を変更" }));
+      expect(await screen.findByTestId("passkey-code")).toBeInTheDocument();
+    });
+
+    it("一覧が空なら、［承認を開始］を出さない", async () => {
+      const b = bridge(() => ({ ok: true, view: locked({ scopeChange: { state: "needed", signsOut: true, empty: true } }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("button", { name: "キャンセルしてログアウト" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "承認を開始" })).toBeNull();
+    });
+
+    it("取りやめるとログアウトするときは、ボタンに示す", async () => {
+      const b = bridge(() => ({ ok: true, view: { ...waiting, scopeChange: { state: "pending", signsOut: true } } }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "キャンセルしてログアウト" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeCancel" }));
     });
   });
 

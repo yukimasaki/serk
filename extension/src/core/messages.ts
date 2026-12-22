@@ -58,7 +58,11 @@ export type Request =
   /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
   | { type: "agentPasskeyPoll"; pendingId: string; pollSecret: string }
   /** 待っている承認を取り消す。 */
-  | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string };
+  | { type: "agentPasskeyCancel"; pendingId: string; pollSecret: string }
+  /** 拡張に出す Vault の変更を始める（ADR 0014 の 9-4）。承認が要れば `View.agentPasskeyPending` に待ちが入る。 */
+  | { type: "scopeChangeStart" }
+  /** 拡張に出す Vault の変更を取りやめる（始める前でも、承認を待っているあいだでも）。 */
+  | { type: "scopeChangeCancel" };
 
 export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
@@ -119,6 +123,8 @@ export type AgentPasskeyPending = {
   expiresAt: number;
   /** 問い合わせの間隔（秒）。 */
   interval: number;
+  /** ログインではなく、拡張に出す Vault の変更の待ち。 */
+  scopeChange?: true;
 };
 
 export type View = {
@@ -159,6 +165,12 @@ export type View = {
   accountChanged: { email: string; previousId: string } | null;
   /** 続けているパスキー承認ログインの待ち（期限内のものだけ）。 */
   agentPasskeyPending?: AgentPasskeyPending;
+  /**
+   * 拡張に出す Vault の変更（ADR 0014 の 9-4。ロック中だけ）。`needed` は変更が要る、`pending` は承認を待っている、
+   * `declined` は取りやめて前の範囲のまま使っている。`signsOut` は、取りやめるとログアウトするか（ポリシーから
+   * 外れた Vault があるので、前のセッションを失効させる）。`empty` は、ポリシーの一覧が空で、承認を始められない。
+   */
+  scopeChange?: { state: "needed" | "pending" | "declined"; signsOut: boolean; empty?: true };
 };
 
 export type Response =
@@ -213,6 +225,8 @@ export function parseRequest(value: unknown): Request | null {
     case "cancelApproval":
     case "cancelSelect":
     case "unlockAgent":
+    case "scopeChangeStart":
+    case "scopeChangeCancel":
     case "lock":
     case "sync":
     case "logout":
