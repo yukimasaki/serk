@@ -12,3 +12,14 @@ export function Field({ label, children }: { label: string; children: ReactNode 
     </label>
   );
 }
+
+/** 承認の画面と見比べる、受取先の指紋（#135）。 */
+export function Fingerprint({ value }: { value: string }) {
+  return (
+    <div className="mb-2 text-sm" role="status">
+      <p className="text-xs text-gray-600">受取先の指紋</p>
+      <p className="font-mono">{value}</p>
+      <p className="mt-1">承認の画面と同じ指紋のときだけ［解錠］を押してください</p>
+    </div>
+  );
+}

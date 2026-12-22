@@ -1,5 +1,6 @@
 /**
- * サーバを古いバックアップから復元したあとの、復元の確認（ADR 0019 の 7-1、#339）。拡張だけで解錠する形。
+ * サーバを古いバックアップから復元したあとの、復元の確認（ADR 0019 の 7-1、#339）。拡張だけで解錠する形（つなぐ形は
+ * `agentRestore.test.ts`）。
  *
  * 暗号は本物（serk-wasm）、サーバと `chrome.storage` はモック。service worker の起き直しは、新しい `Controller` でまねる。
  */
@@ -1284,28 +1285,6 @@ describe("service worker が止まったとき", () => {
 });
 
 describe("確認できない形", () => {
-  it("常駐エージェントにつなぐ形では、入口を出さず、確認の要求も断る", async () => {
-    await seed();
-    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
-    platform.connectNative = agent.connect;
-    const c = new Controller(platform);
-    await call(c, loginRequest({ reselect: false }));
-    await call(c, { type: "unlockAgent" });
-    expect(titles(c)).toEqual(["古い"]);
-    const restore = backupServer(server);
-    await update("新しい");
-    await call(c, { type: "sync" });
-    restore();
-    await call(c, { type: "sync" });
-    expect(c.view().notices).toContain(ROLLBACK);
-    expect(c.view().restore).toBeUndefined();
-    const before = controls();
-    const res = await call(c, { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request);
-    expect(res).toMatchObject({ ok: false, error: AGENT_HELLO_ONLY });
-    expect(res.view.restore).toBeUndefined();
-    expect(controls()).toEqual(before);
-  });
-
   it("つなぐ形の記録があれば、常駐エージェントが無いときのログインで Vault が古くても、入口を出さない", async () => {
     await seed();
     const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
@@ -1320,6 +1299,11 @@ describe("確認できない形", () => {
     expect(res.view.status).toBe("selecting");
     expect(res.view.candidates.map((v) => v.id)).toEqual([chosen().id]);
     expect(res.view.restore).toBeUndefined();
+    // 拡張だけの形の確認で、つなぐ形の記録を書き換えない。
+    const before = controls();
+    const direct = await call(again, { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request);
+    expect(direct).toMatchObject({ ok: false, error: AGENT_HELLO_ONLY });
+    expect(controls()).toEqual(before);
   });
 
   it("拡張だけの形で確認したら、常駐エージェントがあっても、つなぐ形に替えない", async () => {

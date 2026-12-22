@@ -1,9 +1,9 @@
 /** サーバの復元の確認（ADR 0019 の 7-1、#339）。文言と流れは WebUI（`web/src/ui/ServerRestore.tsx`）とそろえる。 */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { ConfirmRestoreRequest, View } from "../core/messages";
-import { Field, button, input, subtle } from "./parts";
+import { Field, Fingerprint, button, input, subtle } from "./parts";
 
-/** 止まった場所に置く、確認の画面への入口。`reason` は、ほかに理由（エラー）を出していなければ真。 */
+/** 止まった場所に置く、確認の画面への入口。`reason` は、古いことを言うエラーをほかに出していなければ真。 */
 export function RestoreEntry(props: { busy: boolean; reason: boolean; onOpen: () => void }) {
   return (
     <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800">
@@ -21,6 +21,8 @@ export function RestoreForm(props: {
   /** ログインの画面で入れた Secret Key（保存していないとき）。 */
   initialSecretKey: string;
   busy: boolean;
+  /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋。 */
+  fingerprint: string | null;
   onSubmit: (req: ConfirmRestoreRequest) => void;
   onCancel: () => void;
 }) {
@@ -88,6 +90,7 @@ export function RestoreForm(props: {
           <input className={input} spellCheck={false} type="password" value={secretKey} disabled={busy} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required />
         </Field>
       )}
+      {props.fingerprint && <Fingerprint value={props.fingerprint} />}
       <div className="flex flex-wrap gap-2">
         <button type="submit" className={button} disabled={busy || !confirmed}>
           {busy ? "確認中…" : "復元を確認"}

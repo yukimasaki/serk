@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
+import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/rollbackText";
 import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
 import { RestoreEntry, RestoreForm, RestoredNotices } from "./ServerRestore";
 import type { Bridge } from "./bridge";
-import { Field, button, input, subtle } from "./parts";
+import { Field, Fingerprint, button, input, subtle } from "./parts";
 
 /** 承認を待つあいだに状態を読み直す間隔。 */
 const AGENT_POLL_MS = 500;
@@ -36,7 +37,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       setMessage(null);
       try {
         const res = await bridge.send(req);
-        if (req.type === "unlockAgent" || req.type === "agentSwitchStart") pollingAgent.current = false;
+        if (req.type === "unlockAgent" || req.type === "agentSwitchStart" || req.type === "confirmRestore") pollingAgent.current = false;
         if (res.ok && res.acknowledgedRecoveryNotice && req.type === "acknowledgeRecoveryNotice") {
           setAcknowledgedRecovery((ids) => new Set(ids).add(req.id));
         }
@@ -83,11 +84,11 @@ export function App({ bridge }: { bridge: Bridge }) {
       clearInterval(timer);
     };
   }, [bridge, polling, waitingAgent]);
-  const askAgent = useCallback(async (type: "unlockAgent" | "agentSwitchStart") => {
+  const askAgent = useCallback(async (req: Request) => {
     pollingAgent.current = true;
     setWaitingAgent(true);
     try {
-      await send({ type });
+      return await send(req);
     } finally {
       pollingAgent.current = false;
       setWaitingAgent(false);
@@ -185,6 +186,11 @@ export function App({ bridge }: { bridge: Bridge }) {
   // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
   const agentSwitch = reselect || (restoring && restore) ? undefined : view.agentSwitch;
 
+  // 解錠中に始めた復元の確認の途中で、ポップアップを開き直した。ロックの画面と、要ロック解除の Vault があるときは、
+  // `AgentUnlock` が指紋を出す。
+  const confirmingRestore =
+    restore !== undefined && !restoring && view.status === "unlocked" && !view.vaults.some((v) => v.state === "needsUnlock");
+
   let body: ReactNode;
   if (restoring && restore) {
     body = (
@@ -192,8 +198,9 @@ export function App({ bridge }: { bridge: Bridge }) {
         restore={restore}
         initialSecretKey={typedKey}
         busy={busy}
+        fingerprint={view.agentFingerprint}
         onSubmit={(req) =>
-          void send(req).then((ok) => {
+          void (view.agent !== null ? askAgent(req) : send(req)).then((ok) => {
             if (!ok) return;
             setRestoring(false);
             setReselect(false);
@@ -249,7 +256,7 @@ export function App({ bridge }: { bridge: Bridge }) {
             onPolled={onScopePolled}
           />
         ) : view.agent !== null ? (
-          <AgentUnlock view={view} busy={busy} onUnlock={() => void askAgent("unlockAgent")} />
+          <AgentUnlock view={view} busy={busy} onUnlock={() => void askAgent({ type: "unlockAgent" })} />
         ) : (
           <UnlockForm view={view} busy={busy} onSubmit={unlock} />
         )}
@@ -281,7 +288,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           sendFull={sendFull}
           onReselect={() => setReselect(true)}
           onUnlock={unlock}
-          onUnlockAgent={() => void askAgent("unlockAgent")}
+          onUnlockAgent={() => void askAgent({ type: "unlockAgent" })}
           onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
         />
       </>
@@ -347,15 +354,15 @@ export function App({ bridge }: { bridge: Bridge }) {
           />
         </div>
       )}
-      {restore && !restoring && <RestoreEntry busy={busy} reason={error === null} onOpen={() => { setError(null); setRestoring(true); }} />}
+      {restore && !restoring && <RestoreEntry busy={busy} reason={error !== KEY_SETTINGS_ROLLED_BACK} onOpen={() => { setError(null); setRestoring(true); }} />}
       {body}
-      {agentSwitch === "trying" && view.agentFingerprint && (
+      {(agentSwitch === "trying" || confirmingRestore) && view.agentFingerprint && (
         <div className="mt-3">
           <Fingerprint value={view.agentFingerprint} />
         </div>
       )}
       {agentSwitch === "available" && (
-        <AgentSwitch busy={busy} secretKeyStored={view.secretKeyStored} onStart={() => void askAgent("agentSwitchStart")} />
+        <AgentSwitch busy={busy} secretKeyStored={view.secretKeyStored} onStart={() => void askAgent({ type: "agentSwitchStart" })} />
       )}
       {agentSwitch === "confirm" && (
         <AgentSwitchConfirm
@@ -935,17 +942,6 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
         </button>
       </div>
     </form>
-  );
-}
-
-/** 承認の画面と見比べる、受取先の指紋（#135）。 */
-function Fingerprint({ value }: { value: string }) {
-  return (
-    <div className="mb-2 text-sm" role="status">
-      <p className="text-xs text-gray-600">受取先の指紋</p>
-      <p className="font-mono">{value}</p>
-      <p className="mt-1">承認の画面と同じ指紋のときだけ［解錠］を押してください</p>
-    </div>
   );
 }
 

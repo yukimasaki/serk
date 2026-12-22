@@ -186,7 +186,7 @@ export type View = {
   accountChanged: { email: string; previousId: string } | null;
   /**
    * サーバの状態が控えより古くて止まっているとき（ADR 0019 の 7-1）、復元の確認の画面に渡すもの。食い違いが
-   * 無ければ無い。常駐エージェントにつなぐ形では、まだ確認できないので出さない。
+   * 無ければ無い。常駐エージェントにつなぐ形では、解錠中と、Windows Hello での解錠で止まったときだけ出す。
    */
   restore?: {
     serverUrl: string;
