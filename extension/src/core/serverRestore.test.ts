@@ -24,7 +24,7 @@ import { creatorPinPrefix } from "@web/wasm/creatorPin";
 import { FakeAgent } from "../test/fakeAgent";
 import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
-import { AGENT_HELLO_ONLY, Controller, RESTORE_NOT_SAVED, ROLLBACK, SESSION_EXPIRED } from "./controller";
+import { AGENT_HELLO_ONLY, Controller, RESTORE_DISCARDED, RESTORE_NOT_SAVED, ROLLBACK, SESSION_EXPIRED } from "./controller";
 import { ChromeKnownStorage, WriteQueue } from "./knownStore";
 import { parseRequest, type Request, type Response } from "./messages";
 import { heldAccounts, parseAccount, type StoredAccount } from "./storage";
@@ -292,8 +292,12 @@ describe("鍵の設定で止まったとき", () => {
     restore();
     expect(await unlock(c)).toMatchObject({ ok: false, error: COST_LOWERED, view: { restore: { scope: ACCOUNT_KEY_SCOPE } } });
     expect(await call(c, loginRequest())).toMatchObject({ ok: false, error: COST_LOWERED, view: { restore: { scope: ACCOUNT_KEY_SCOPE } } });
-    expect((await confirm(c)).view.status).toBe("unlocked");
+    // 控えを書いたあとの続きが止まっても、下がったコストの記録で、普通にロックを解除できる。
+    let kdfReads = 0;
+    server.failNext((_m, path) => path.endsWith("/account/master-kdf") && ++kdfReads > 1, "network");
+    expect((await confirm(c)).ok).toBe(false);
     expect(record().masterKdf).toEqual(user().masterKdf);
+    expect((await unlock(c)).view.status).toBe("unlocked");
   });
 
   it("作り直しの途中のバックアップに戻ったら、保留の鍵も確かめて控え、その一覧の確認値を外す", async () => {
@@ -542,13 +546,20 @@ describe("署名鍵の一覧が戻ったとき", () => {
     // アイテムだけを出して聞いたのなら、受け入れない。
     expect(await confirm(c, { shown: ITEMS })).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER });
     expect(record().accountEncryption?.last_generation).toBe(2);
-    expect((await confirm(c)).view.status).toBe("unlocked");
+    // 続きが止まっても、確認で読んだ世代が下限として残る。
+    let kdfReads = 0;
+    server.failNext((_m, path) => path.endsWith("/account/master-kdf") && ++kdfReads > 1, "network");
+    expect((await confirm(c)).ok).toBe(false);
+    expect(keys().resets).toBe(1);
+    expect(record().accountEncryption).toEqual(server.accountEncryption.get(EMAIL));
+    expect((await call(c, loginRequest({ reselect: false }))).view.status).toBe("unlocked");
     expect(titles(c)).toEqual(["古い"]);
   });
 
   it("アイテムだけを出して聞いたら、前の一覧は受け入れない", async () => {
     const { c } = await rolledBack();
     await call(c, { type: "lock" });
+    expect((await unlock(c)).view.restore?.scope).toMatchObject({ creators: true });
     const before = controls();
     const res = await call(c, { ...loginRequest(), type: "confirmRestore", shown: ITEMS } as Request);
     expect(res).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER, view: { restore: { scope: { creators: true } } } });
@@ -678,6 +689,305 @@ describe("画面に出した範囲より重い巻き戻し", () => {
     });
     expect(res).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER, view: { restore: { scope: { accountKey: true } } } });
     expect(platform.local.read(keysName())).toBeUndefined();
+  });
+});
+
+describe("確認が 1 回失敗したあとの、比べる相手", () => {
+  /**
+   * 別の端末が `rekey` で鍵を替えたあと、拡張が選ぶ画面まで進んだところ。拡張の保存した控えは、替える前のまま。Vault が
+   * 1 つ古い世代で届くので、選ぶ画面に「Vault 1 個」の入口が出ている。
+   */
+  async function selecting(rekey: () => Promise<unknown>, password: string, loggedOut: boolean) {
+    await seed();
+    const c = new Controller(platform);
+    await signIn(c);
+    const older = backupServer(server);
+    await rekey();
+    if (loggedOut) await call(c, { type: "logout" });
+    else await call(c, { type: "lock" });
+    const revisions = known();
+    revisions.vaults[other().id] = [9, 1];
+    await platform.local.set({ [knownName()]: JSON.stringify(revisions) });
+    const again = new Controller(platform);
+    const res = await call(again, loginRequest({ password }));
+    expect(res.view).toMatchObject({ status: "selecting", restore: { scope: { accountKey: false, vaults: 1 } } });
+    const generation = user().masterGeneration;
+    /** 替える前の状態に戻し、世代の番号は今のものを名乗る。 */
+    const rollBack = () => {
+      older();
+      user().masterGeneration = generation;
+    };
+    return { c: again, rollBack };
+  }
+  const SHOWN = { accountKey: false, vaults: 1, creators: false, items: 0 };
+  const attempt = (c: Controller, password: string) =>
+    call(c, { ...loginRequest({ password }), type: "confirmRestore", shown: SHOWN } as Request);
+  const isLogin = (_m: string, path: string) => path.endsWith("/auth/login");
+
+  const failures: [string, (c: Controller, password: string) => Promise<unknown>][] = [
+    ["違うパスワード", (c) => attempt(c, "wrong password")],
+    ["500", (c, password) => {
+      server.failNext(isLogin, "server");
+      return attempt(c, password);
+    }],
+    ["通信の失敗", (c, password) => {
+      server.failNext((_m, path) => path.endsWith("/sync"), "network");
+      return attempt(c, password);
+    }],
+    ["確認の途中のロック", async (c, password) => {
+      const release = server.hold((_m, path) => path.endsWith("/sync"));
+      const reached = requested("/sync");
+      const confirming = attempt(c, password);
+      await reached;
+      await c.lock(null);
+      release();
+      return confirming;
+    }],
+    ["2 段階認証の承認の取りやめ", async (c, password) => {
+      server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+      platform.openTab = async () => undefined;
+      expect((await attempt(c, password)).view.status).toBe("approving");
+      await call(c, { type: "cancelApproval" });
+      server.recoveryCodes.clear();
+      return { ok: false };
+    }],
+    ["2 段階認証の承認の期限切れ", async (c, password) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
+      platform.openTab = async () => undefined;
+      await attempt(c, password);
+      server.dropPendingLogins();
+      await vi.advanceTimersByTimeAsync(3000);
+      vi.useRealTimers();
+      expect(c.view().status).not.toBe("approving");
+      server.recoveryCodes.clear();
+      return { ok: false };
+    }],
+  ];
+  const rekeys: [string, () => Promise<unknown>, string][] = [
+    ["前の Account Key", rotateAccountKey, PASSWORD],
+    ["変える前のマスターパスワード", () => replaceMaster(NEW_PASSWORD), NEW_PASSWORD],
+  ];
+  const cases = failures.flatMap(([failure, fail]) => rekeys.map(([name, rekey, password]) => ({ failure, fail, name, rekey, password })));
+
+  it.each(cases)("$failure のあとの 2 回目で $name に戻されたら、聞き直す", async ({ fail, rekey, password }) => {
+    for (const loggedOut of [true, false]) {
+      server = new FakeServer();
+      Object.assign(server, { accountApi: true, keyHierarchyV2: true, kdfTarget: { memory_kib: 128, iterations: 1, parallelism: 1 } });
+      server.install();
+      platform = fakePlatform();
+      const { c, rollBack } = await selecting(rekey, password, loggedOut);
+      expect(await fail(c, password)).toMatchObject({ ok: false });
+      const before = controls();
+      rollBack();
+      expect(await attempt(c, PASSWORD)).toMatchObject({
+        ok: false, error: RESTORE_SCOPE_WIDER, view: { restore: { scope: { accountKey: true } } },
+      });
+      expect(controls()).toEqual(before);
+      // 広げた範囲で確認し直すと通り、比べる相手も捨てる。
+      expect((await confirm(c)).ok).toBe(true);
+      expect((c as unknown as { openedKeys: unknown[] }).openedKeys).toEqual([]);
+    }
+  });
+
+  it("失敗のあとも鍵が替わっていなければ、範囲を広げずに通る", async () => {
+    const { c } = await selecting(rotateAccountKey, PASSWORD, false);
+    await attempt(c, "wrong password");
+    expect((await attempt(c, PASSWORD)).ok).toBe(true);
+  });
+
+  it("失敗のあとに普通のログインで前の鍵を開いても、比べる相手は弱くならない", async () => {
+    const { c, rollBack } = await selecting(rotateAccountKey, PASSWORD, true);
+    await attempt(c, "wrong password");
+    rollBack();
+    expect((await call(c, loginRequest())).view.restore?.scope).toMatchObject({ accountKey: false });
+    expect(await attempt(c, PASSWORD)).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER });
+  });
+
+  it("失敗のあとに普通のロックの解除で新しいパスワードを確かめたら、それとも比べる", async () => {
+    const { c } = await olderItem();
+    await confirm(c, { password: "wrong password" });
+    const old = structuredClone(user());
+    await replaceMaster(NEW_PASSWORD);
+    await call(c, { type: "lock" });
+    await unlock(c, NEW_PASSWORD);
+    expect(c.view().restore?.scope).toEqual(ITEMS);
+    Object.assign(user(), old, { masterGeneration: user().masterGeneration });
+    expect(await confirm(c)).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER, view: { restore: { scope: { accountKey: true } } } });
+  });
+
+  it("失敗のあとに前の鍵で普通にログインし終えても、前に開いた Account Key と比べ、通したら再生成を案内する", async () => {
+    const { rollBack } = await selecting(rotateAccountKey, PASSWORD, true);
+    // Account Key の ID の控えが無い拡張で、新しい鍵だけを見たあと、前の鍵のまま使い始めた。
+    await platform.local.remove([keysName()]);
+    const c = new Controller(platform);
+    await call(c, loginRequest());
+    await attempt(c, "wrong password");
+    rollBack();
+    await platform.local.set({ [knownName()]: JSON.stringify({ v: 1, items: {}, vaults: { [other().id]: [9, 1] } }) });
+    await signIn(c);
+    expect((await call(c, loginRequest())).view.restore?.scope).toEqual(SHOWN);
+    expect(await attempt(c, PASSWORD)).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER });
+    expect((await confirm(c)).view.restored).toMatchObject({ accountKey: true });
+  });
+
+  it("ロックの解除から始めた確認でも、2 回目に比べる相手は弱くならない", async () => {
+    const { c, older } = await olderItem(() => replaceMaster(NEW_PASSWORD), NEW_PASSWORD);
+    expect((await confirm(c, { password: "wrong password" })).ok).toBe(false);
+    const generation = user().masterGeneration;
+    older();
+    user().masterGeneration = generation;
+    const before = controls();
+    expect(await confirm(c, { password: PASSWORD, shown: ITEMS })).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER });
+    expect(controls()).toEqual(before);
+  });
+
+  it("確認の画面を開いたままロックで選ぶ画面が閉じても、比べる相手が残る", async () => {
+    const { c, rollBack } = await selecting(rotateAccountKey, PASSWORD, true);
+    await c.lock(null);
+    rollBack();
+    // 入口は無くなったので、軽い段の確認は受け付けない。
+    expect(await attempt(c, PASSWORD)).toMatchObject({ ok: false, error: RESTORE_DISCARDED });
+    await call(c, loginRequest());
+    expect(await attempt(c, PASSWORD)).toMatchObject({ ok: false, error: RESTORE_SCOPE_WIDER });
+  });
+
+  it("service worker が止まったら、軽い段の確認は受け付けず、普通のログインからやり直しになる", async () => {
+    const { rollBack } = await selecting(rotateAccountKey, PASSWORD, false);
+    rollBack();
+    const before = controls();
+    const again = new Controller(platform);
+    expect(await attempt(again, PASSWORD)).toMatchObject({ ok: false, error: RESTORE_DISCARDED, view: { status: "locked" } });
+    expect(again.view().restore).toBeUndefined();
+    expect(controls()).toEqual(before);
+    expect((await call(again, loginRequest())).view.status).toBe("selecting");
+  });
+
+  it("service worker が止まっても、アカウントの鍵の段と、解錠中に見つかる食い違いは、そのまま確認できる", async () => {
+    const { c } = await olderItem();
+    const { scope } = c.view().restore!;
+    const again = new Controller(platform);
+    const send = (shown: RestoreScope) => call(again, { ...loginRequest({ secretKey: null }), type: "confirmRestore", shown } as Request);
+    expect((await send(scope)).ok).toBe(true);
+    expect((await call(new Controller(platform), { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request)).ok).toBe(true);
+  });
+
+  it("比べる相手に、Secret Key・トークンを入れない。ログアウトで捨てる", async () => {
+    const { c } = await selecting(rotateAccountKey, PASSWORD, false);
+    await attempt(c, "wrong password");
+    const held = () => (c as unknown as { openedKeys: object[] }).openedKeys;
+    expect(held().length).toBeGreaterThan(0);
+    for (const o of held()) {
+      expect(Object.keys(o).sort()).toEqual([
+        "accountId", "accountKeyId", "email", "masterKdf", "pendingAccountKeyId", "resets", "retiredAccountKeyIds", "reverted", "serverUrl", "v1Confirmed",
+      ]);
+    }
+    await call(c, { type: "logout" });
+    expect(held()).toEqual([]);
+    // 選ぶ画面を開いたままのログアウトでも残さない。
+    await call(c, loginRequest());
+    expect(c.view().restore).toBeDefined();
+    await call(c, { type: "logout" });
+    expect(held()).toEqual([]);
+  });
+});
+
+describe("アカウントの取り違え", () => {
+  /** 別のアカウントにログインしたことにする（モックサーバの Vault は 1 アカウント分なので、`account_id` とメールアドレスを替える）。 */
+  function becomeOther() {
+    const mine = user();
+    server.users.set("other@example.com", { ...structuredClone(mine), email: "other@example.com", accountId: "acct-other" });
+    return { email: "other@example.com" };
+  }
+
+  it("確認したあとの案内は、閉じずに別のアカウントへログインしても出ない", async () => {
+    const { c } = await olderItem();
+    await confirm(c);
+    expect(c.view().restored).toMatchObject({ confirmed: true });
+    const who = becomeOther();
+    expect((await call(c, loginRequest(who))).view.status).toBe("selecting");
+    expect((await call(c, { type: "select", vaultIds: [chosen().id] })).view).toMatchObject({ status: "unlocked", email: who.email });
+    expect(c.view().restored).toBeUndefined();
+    const again = new Controller(platform);
+    expect((await call(again, { type: "getState" })).view.restored).toBeUndefined();
+  });
+
+  it("控えの保存を待つあいだにログアウトしたら、次のログインで案内を出さない", async () => {
+    const { c } = await olderItem();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const reached = new Promise<void>((r) => {
+      platform.local.beforeSet = async (key) => {
+        if (key !== keysName()) return;
+        platform.local.beforeSet = null;
+        r();
+        await gate;
+      };
+    });
+    const confirming = confirm(c);
+    await reached;
+    const leaving = call(c, { type: "logout" });
+    release();
+    await Promise.all([confirming, leaving]);
+    expect(platform.session.read("restoreConfirmed")).toBeUndefined();
+    await signIn(c);
+    expect(c.view().restored).toBeUndefined();
+  });
+
+  it("解錠中の同期は、ログインで止まった入口を消さない", async () => {
+    const { c, restoreOld } = await rotated();
+    await unlock(c);
+    const who = becomeOther();
+    await platform.local.set({ [`accountKeys:${BASE}|acct-other`]: { accountKeyId: null, pendingAccountKeyId: null, retiredAccountKeyIds: [user().accountKeyId] } });
+    expect((await call(c, loginRequest(who))).view).toMatchObject({ status: "unlocked", restore: { email: who.email, scope: ACCOUNT_KEY_SCOPE } });
+    expect((await call(c, { type: "sync" })).ok).toBe(true);
+    expect(c.view().restore).toMatchObject({ email: who.email });
+    void restoreOld;
+  });
+
+  it("解錠中の食い違いから広げた範囲は、食い違いが無くなった同期で消える", async () => {
+    const { c } = await olderItem();
+    server.failNext((_m, path) => path.endsWith("/auth/login"), "network");
+    await confirm(c);
+    expect(c.view().restore).toBeDefined();
+    await update("新しい");
+    await call(c, { type: "sync" });
+    expect(c.view().restore).toBeUndefined();
+  });
+
+  it("`account_id` を控えていない古い記録でも、確認が通ったら同じエラーに戻らず、その記録は書き換えない", async () => {
+    await seed();
+    const c = new Controller(platform);
+    await signIn(c);
+    const restore = backupServer(server);
+    await replaceMaster(PASSWORD, { memory_kib: 256, iterations: 1, parallelism: 1 });
+    await call(c, { type: "lock" });
+    await unlock(c);
+    await call(c, { type: "lock" });
+    const { accountId, ...legacy } = platform.local.read("account") as StoredAccount;
+    expect(accountId).toBe(user().accountId);
+    await platform.local.set({ account: legacy });
+    restore();
+    const again = new Controller(platform);
+    expect(await call(again, loginRequest())).toMatchObject({ ok: false, error: COST_LOWERED });
+    const res = await confirm(again);
+    expect(res).toMatchObject({ ok: true, view: { status: "selecting" } });
+    // どのアカウントのものか確かめられない記録なので、選び終えるまで触らない。
+    expect(record().masterKdf).toEqual(legacy.masterKdf);
+    expect(record().resets).toBeUndefined();
+    await call(again, { type: "select", vaultIds: [chosen().id] });
+    expect(titles(again)).toEqual(["古い"]);
+    expect(record()).toMatchObject({ accountId, masterKdf: user().masterKdf });
+  });
+
+  it("確認のあとの続きでも、確かめたものよりコストが下がれば止まる", async () => {
+    const { c } = await stopped();
+    await call(c, { type: "logout" });
+    await call(c, loginRequest());
+    platform.local.beforeSet = async (key) => {
+      if (key === keysName()) await replaceMaster(PASSWORD, { memory_kib: 64, iterations: 1, parallelism: 1 });
+    };
+    expect(await confirm(c)).toMatchObject({ ok: false, error: COST_LOWERED });
   });
 });
 
@@ -1041,6 +1351,7 @@ describe("2 段階認証のアカウント", () => {
   it("承認のあとに重い巻き戻しが見つかったら、開き直したポップアップにも理由と広げた範囲を出す", async () => {
     const { c, restoreOld } = await rotated();
     restoreOld();
+    await unlock(c);
     server.recoveryCodes.set(EMAIL, new Set(["AAAA-BBBB-CCCC-DDDD"]));
     const before = controls();
     await call(c, { ...loginRequest(), type: "confirmRestore", shown: ITEMS } as Request);
