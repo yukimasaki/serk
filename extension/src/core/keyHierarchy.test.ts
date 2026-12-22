@@ -150,6 +150,55 @@ describe("版 2 で使ったあとの、版 1 の応答", () => {
     expect((await signIn(c)).view.items.map((i) => i.title)).toEqual(["Example"]);
   });
 
+  /** 版 2 のアカウントでログインし、サーバが返す鍵の状態を版 1 に替える・戻す関数を返す。 */
+  async function signedInV2() {
+    // 版 2 を持つサーバは `GET /account` も持つ（控えは `account_id` ごとに置く）。
+    server.accountApi = true;
+    await seed(2);
+    const user = server.user(EMAIL);
+    const { keyHierarchy, accountKeyId, wrappedAccountKey } = user;
+    const key = `accountKeys:${BASE}|${user.accountId}`;
+    const c = new Controller(platform);
+    await signIn(c);
+    return {
+      c, key, user,
+      downgrade: () => Object.assign(user, { keyHierarchy: 1, accountKeyId: null, wrappedAccountKey: null }),
+      restore: () => Object.assign(user, { keyHierarchy, accountKeyId, wrappedAccountKey }),
+    };
+  }
+
+  it("ログアウトしたあとのログインでも断り、正しい応答に戻ればログインできる", async () => {
+    const { c, key, downgrade, restore } = await signedInV2();
+    const before = platform.local.read(key);
+    await call(c, { type: "logout" });
+    expect(platform.local.read("account")).toBeUndefined();
+    downgrade();
+    expect(await call(c, loginRequest())).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+    expect(platform.local.read(key)).toEqual(before);
+    restore();
+    expect((await signIn(c)).view.status).toBe("unlocked");
+  });
+
+  it("アカウントの記録にだけ ID を控えていた前の版からも、起動のときに控えを移す", async () => {
+    const { key, downgrade } = await signedInV2();
+    await platform.local.remove([key]);
+    const c = new Controller(platform);
+    await c.start();
+    await call(c, { type: "logout" });
+    downgrade();
+    expect(await call(c, loginRequest())).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+  });
+
+  it("［この端末から削除］で、前のアカウントの控えも消す", async () => {
+    const { c, key, user } = await signedInV2();
+    expect(platform.local.read(key)).toMatchObject({ accountKeyId: user.accountKeyId });
+    const previousId = user.accountId;
+    user.accountId = "acct-recreated";
+    await call(c, loginRequest());
+    expect((await call(c, { type: "forgetChangedAccount", previousId })).ok).toBe(true);
+    expect(platform.local.read(key)).toBeUndefined();
+  });
+
   it("今の ID が無く、捨てた ID か保留の ID だけがあっても断る。控えが無ければ受け付ける", () => {
     const v1 = { generation: 1, kdf: null, account: null };
     const none = { accountKeyId: null, pendingAccountKeyId: null, retiredAccountKeyIds: [] };
@@ -207,6 +256,23 @@ describe("Account Key の作り直し（ADR 0019）", () => {
     const relogin = await call(c, loginRequest());
     expect(relogin).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
     expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+
+  it("捨てた古い Account Key の出し直しは、ログアウトしたあとのログインでも受け付けない", async () => {
+    server.accountApi = true;
+    await seed(2);
+    const user = server.user(EMAIL);
+    const old = { accountKeyId: user.accountKeyId, wrappedAccountKey: user.wrappedAccountKey };
+    const c = new Controller(platform);
+    await signIn(c);
+    await seeded.other.beginAccountKeyRotation();
+    for (const v of seeded.vaults) await seeded.other.rotate(v.id);
+    await seeded.other.finalizeAccountKeyRotation();
+    await signIn(c);
+    await call(c, { type: "logout" });
+
+    Object.assign(user, old);
+    expect(await call(c, loginRequest())).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
   });
 
   it("取りやめた保留の Account Key を、サーバが出し直しても受け付けない", async () => {

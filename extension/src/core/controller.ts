@@ -54,7 +54,7 @@ import {
   readMasterState,
   type MasterState,
 } from "@web/vault/kdfState";
-import { trackAccountKeys } from "./accountKeys";
+import { accountKeyIdsOf, parseAccountKeyIds, trackAccountKeys, type AccountKeyIds } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type Field, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -86,6 +86,7 @@ import {
   SESSION_AGENT_APPROVAL,
   SESSION_LAST_ACTIVE,
   SESSION_UNLOCK,
+  accountKeyIdsKey,
   accountKnownKey,
   accountMarkersKey,
   forRevocation,
@@ -510,6 +511,8 @@ export class Controller {
     // つなぐ形なら、ホストを起こしておく（Port を開いておくと、service worker が止められない。状態は後で届く）
     if (this.account?.agent) void this.agentLink()?.open();
     if (this.account) {
+      // Account Key の ID を、アカウントの記録にだけ控えていた前の版から移す。書けなくても起動は続ける。
+      await local.set(accountKeysEntry(this.account)).catch(() => undefined);
       this.recovery = await this.loadRecoveryNotice(this.account);
       await this.openKnown(this.account);
       this.api = this.makeApi(this.account);
@@ -1710,7 +1713,8 @@ export class Controller {
         return;
       }
       // 前に見て使われなくなった Account Key（作り直しで捨てた・取りやめた ID）は受け付けない（ADR 0019）。
-      const accountKeys = trackAccountKeys(same, master);
+      const accountKeys = trackAccountKeys(await this.seenAccountKeys(identity, same), master);
+      this.check(epoch);
       if (accountKeys === null) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       keyring = buildKeyring(stage, master.kdf);
       // 鍵の階層の版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。Account Key は、
@@ -1801,6 +1805,7 @@ export class Controller {
     const { serverUrl, email, previousId } = changed;
     const markersKey = accountMarkersKey(serverUrl);
     const knownKeyName = accountKnownKey(serverUrl, previousId);
+    const accountKeysName = accountKeyIdsKey(serverUrl, previousId);
     const isTarget = (a: StoredAccount | null) => !!a && a.serverUrl === serverUrl && a.accountId === previousId;
     let pending: Revocation | null = null;
     try {
@@ -1819,11 +1824,13 @@ export class Controller {
         email,
         previousId,
         knownKeyName,
+        accountKeysName,
       );
       const markers = values.get(markersKey);
       if (markers !== undefined) await this.platform.local.set({ [markersKey]: markers });
-      // 基準は、ほかのメールアドレスがこの ID を指していないときだけ消す（`forgetChangedPair` が消すと決めた）。
-      if (removed.has(knownKeyName)) await this.platform.local.remove([knownKeyName]);
+      // 基準と Account Key の ID の控えは、ほかのメールアドレスがこの ID を指していないときだけ消す
+      // （`forgetChangedPair` が消すと決めた）。
+      if (removed.size > 0) await this.platform.local.remove([...removed]);
 
       // 置いているアカウントがその ID なら、ログアウトと同じ形で消す。メモリに無くても（前の試みの途中で失敗した）、
       // 保存領域に残っていれば消す。失効の要求を記録してから、アカウントを消す（あいだで止まってもトークンを失わない）。
@@ -2170,7 +2177,8 @@ export class Controller {
       if (account.masterKdf !== null && (master.kdf === null || !atLeast(master.kdf, account.masterKdf))) {
         throw new UserError(COST_LOWERED);
       }
-      const accountKeys = trackAccountKeys(account, master);
+      const accountKeys = trackAccountKeys(await this.seenAccountKeys(account, account), master);
+      this.check(epoch);
       if (accountKeys === null) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       temp = buildKeyring(stage, master.kdf);
       // 版 2：今の世代の Master Key で包んだ Account Key を開く。ロックの解除ではサーバに Auth Key を
@@ -2668,7 +2676,17 @@ export class Controller {
 
   private async saveAccount(): Promise<void> {
     await this.persisting.catch(() => undefined);
-    if (this.account) await this.platform.local.set({ [LOCAL_ACCOUNT]: this.account });
+    if (this.account) await this.platform.local.set({ [LOCAL_ACCOUNT]: this.account, ...accountKeysEntry(this.account) });
+  }
+
+  /** 前に見た Account Key の ID。ログアウトのあとも残る控えを先に見て、無ければ `record`（アカウントの記録）を使う。 */
+  private async seenAccountKeys(
+    { serverUrl, accountId }: Pick<StoredAccount, "serverUrl" | "accountId">,
+    record: StoredAccount | null,
+  ): Promise<AccountKeyIds | null> {
+    if (typeof accountId !== "string") return record;
+    const key = accountKeyIdsKey(serverUrl, accountId);
+    return parseAccountKeyIds((await this.platform.local.get([key]))[key]) ?? record;
   }
 
   /** 鍵束の Vault Key を `chrome.storage.session` に写す。写したあとにロックされていたら消す。 */
@@ -2951,6 +2969,14 @@ async function tryRefresh(
   } catch {
     return { kind: "unknown" };
   }
+}
+
+/** アカウントの記録にある Account Key の ID を、控えの置き場所に書く形にする。ID が無ければ空（控えを消さない）。 */
+function accountKeysEntry(account: StoredAccount): Record<string, unknown> {
+  const ids = accountKeyIdsOf(account);
+  return ids !== null && typeof account.accountId === "string"
+    ? { [accountKeyIdsKey(account.serverUrl, account.accountId)]: ids }
+    : {};
 }
 
 /** 置いてある鍵の配列をゼロで埋める（`chrome.storage` から読んだ・写したもの）。 */

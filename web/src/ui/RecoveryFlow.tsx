@@ -202,7 +202,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
         discard();
         clearFields();
         setStep({ kind: "relogin", completed });
-        setError(completed ? null : RECOVERY_OUTCOME_UNKNOWN);
+        setError(completed ? err.reason : RECOVERY_OUTCOME_UNKNOWN);
         setBusy(false);
       } else if (err instanceof ApiError && err.code === "second_factor_failed") {
         restart("2 段階認証をやり直してください。");
