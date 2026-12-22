@@ -80,7 +80,6 @@ import {
   SALT_BYTES,
   UserError,
   isCost,
-  readMasterState,
   sameHierarchy,
   isKeySettingsRollback,
   HIERARCHY_UNSUPPORTED,
@@ -102,10 +101,12 @@ import {
   recordAccount,
   renameAccount,
   webLegacyRecords,
+  webAccountKeysKey,
   webRevisionsKey,
   webStorage,
   type RecordStorage,
 } from "./accountRecords";
+import { KeySettingsRolledBackError, KnownAccountKeys, readCheckedMasterState, type CheckedMasterState } from "./knownAccountKeys";
 import { KnownRevisions, storageKey, type Known } from "./knownRevisions";
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
@@ -820,7 +821,25 @@ export async function recoveryAuthKey(credentials: RecoveryCredentials): Promise
   }
 }
 
-export async function openRecoveryKey(credentials: RecoveryCredentials, material: RecoveryMaterial, signal: AbortSignal): Promise<{ keyring: RemoteKeyring; client: KeyringClient }> {
+/**
+ * 復旧キーで開く Account Key が、このメールアドレスで前に使ったアカウントの、捨てた Account Key なら断る。
+ * 応答に `account_id` が無いので、メールアドレスから引く。控えが無ければ確かめずに進める。
+ */
+function refuseRetiredRecovery(email: string, material: RecoveryMaterial): void {
+  const accountId = pairedAccountId(records(), WEB_MARKERS_KEY, email);
+  if (accountId !== null && new KnownAccountKeys(accountId, records()).isRetired(material.account_key_id)) {
+    throw new KeySettingsRolledBackError();
+  }
+}
+
+/** `email` は復旧するアカウントのメールアドレス。鍵を開く前に、捨てた Account Key でないかを控えと照らすのに使う。 */
+export async function openRecoveryKey(
+  credentials: RecoveryCredentials,
+  material: RecoveryMaterial,
+  signal: AbortSignal,
+  email: string,
+): Promise<{ keyring: RemoteKeyring; client: KeyringClient }> {
+  refuseRetiredRecovery(email, material);
   await loadWasm();
   const { recovery, secret } = parseRecoveryKeys(credentials);
   let keyring: RemoteKeyring | undefined;
@@ -927,7 +946,8 @@ export async function forgetChangedAccount(email: string, previousId: string): P
   try {
     const store = records();
     paired = pairedAccountId(store, WEB_MARKERS_KEY, email);
-    forgetChangedPair(store, WEB_MARKERS_KEY, email, previousId, webRevisionsKey(previousId));
+    forgetChangedPair(store, WEB_MARKERS_KEY, email, previousId, webRevisionsKey(previousId),
+      webAccountKeysKey(previousId));
   } catch {
     return "failed";
   }
@@ -1067,10 +1087,10 @@ export class VaultSession {
   /** ローテーション中の Vault（同じ Vault のローテーションを重ねない）。 */
   private readonly rotating = new Set<string>();
   /**
-   * このセッションで見て、今は使われていない Account Key の ID（作り直しの確定で置き換わった古い ID、
-   * 取りやめた保留の ID）。サーバがこれを今か保留の鍵として出し直しても受け付けない（ADR 0019）。
+   * 見た Account Key の ID の控え。使われなくなった ID（作り直しの確定で置き換わった古い ID、取りやめた
+   * 保留の ID）を、サーバが今か保留の鍵として出し直しても受け付けない（ADR 0019、`knownAccountKeys.ts`）。
    */
-  private readonly retiredAccountKeys = new Set<string>();
+  private readonly accountKeys: KnownAccountKeys;
   /** 作り直しの確定を送り、まだ結果を確かめていない保留の Account Key の ID。 */
   private finalizingAccountKey: string | null = null;
   /** 作り直しを進めている（このセッションで 1 つずつにする）。 */
@@ -1123,8 +1143,10 @@ export class VaultSession {
     keyring: RemoteKeyring,
     master: MasterState,
     authDigest: string | null,
+    accountKeys: KnownAccountKeys,
     passkey: PasskeyLock | null = null,
   ) {
+    this.accountKeys = accountKeys;
     this.api = api;
     this.currentEmail = account.email;
     this.accountId = account.accountId;
@@ -1180,12 +1202,15 @@ export class VaultSession {
       if (!api.signedIn) throw new UserError("ログインをキャンセルしました。");
       try {
         account = await resolveAccount(api, email);
-        const { generation, kdf: masterKdf, account: accountKey, pending } = await readMasterState(api);
+        const accountKeys = new KnownAccountKeys(account.accountId, records());
+        const state = await readCheckedMasterState(api, accountKeys);
+        const { generation, kdf: masterKdf, account: accountKey, pending } = state;
         const master: MasterState = { generation, kdf: masterKdf, account: accountKey, pending };
         keyring = await stage.keyring(masterArgs(masterKdf));
         // 版 2 では、Vault Key を開く前に Account Key を開く（ADR 0017 の 1）。
         await openAccountKey(keyring, master);
-        session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest);
+        accountKeys.advance(state, { account: true, pending: true });
+        session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest, accountKeys);
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -1249,6 +1274,8 @@ export class VaultSession {
         candidate = await stage.keyring(masterArgs(kdf));
         const wrapped = await keyring.wrapAccountKeyFor(candidate);
         signal.throwIfAborted();
+        // 鍵を開いてから新しいパスワードを決めるまでに、ほかのタブが作り直したかもしれない。送る前に照らし直す。
+        refuseRetiredRecovery(email, material);
         try {
           const result = await completeRecovery(api, {
             ...ref,
@@ -1264,11 +1291,15 @@ export class VaultSession {
           // 前の版の記録から作り直す・このブラウザで初めてのアカウントは、確かめずに始める。前と違うアカウント
           // （`changed`）は `AccountChangedError` で止める（ADR 0016 の 3-3）。
           const account = await resolveAccount(api, email);
-          const master = await readMasterState(api);
+          const accountKeys = new KnownAccountKeys(account.accountId, records());
+          const master = await readCheckedMasterState(api, accountKeys);
           if (master.generation !== result.master_key_generation || master.account?.id !== material.account_key_id ||
               master.account.wrapped !== wrapped) throw new UserError(ACCOUNT_KEY_CONFLICT);
+          // このラップは復旧キーで開いた鍵から作ったもので、ID を確かめたことにならない。控えは進めない。
           await openAccountKey(candidate, master);
-          const session = new VaultSession(api, account, material.kdf, client, null, candidate, master, digest);
+          const session = new VaultSession(
+            api, account, material.kdf, client, null, candidate, master, digest, accountKeys,
+          );
           await session.sync();
           signal.throwIfAborted();
           recordResolved(account);
@@ -1340,6 +1371,16 @@ export class VaultSession {
           ? savedSecretKey(result.email)
           : null;
       const secretKey = saved ?? (await askSecretKeyOrWipe(askSecretKey, result.email, prf));
+      // 鍵を開く前に、捨てた Account Key でないかを控えと照らす。PRF のラップでは ID を確かめられないので、
+      // 開けても控えは進めない。
+      account = await resolveAccount(api, result.email);
+      const accountKeys = new KnownAccountKeys(account.accountId, records());
+      const state = await readCheckedMasterState(api, accountKeys);
+      if (accountKeys.isRetired(result.prf_account_key_id)) throw new KeySettingsRolledBackError();
+      // PRF で開く Account Key が、アカウントの今の Account Key か。
+      if (state.account === null || state.account.id !== result.prf_account_key_id) {
+        throw new UserError(KEY_SETTINGS_CHANGED);
+      }
       keyring = await openWithPrf(
         client,
         prf,
@@ -1348,12 +1389,6 @@ export class VaultSession {
         result.prf_account_key_id,
         result.prf_wrapped_account_key,
       );
-      account = await resolveAccount(api, result.email);
-      const state = await readMasterState(api);
-      // PRF で開いた Account Key が、アカウントの今の Account Key か。
-      if (state.account === null || state.account.id !== result.prf_account_key_id) {
-        throw new UserError(KEY_SETTINGS_CHANGED);
-      }
       const master: MasterState = { generation: state.generation, kdf: state.kdf, account: state.account };
       const lock: PasskeyLock = {
         id: result.passkey_id,
@@ -1362,7 +1397,7 @@ export class VaultSession {
         accountKeyId: result.prf_account_key_id,
         wrapped: result.prf_wrapped_account_key,
       };
-      session = new VaultSession(api, account, result.kdf, client, null, keyring, master, null, lock);
+      session = new VaultSession(api, account, result.kdf, client, null, keyring, master, null, accountKeys, lock);
     } catch (err) {
       wipeBytes(prf);
       keyring?.free();
@@ -1435,8 +1470,8 @@ export class VaultSession {
       // 手で入れた Secret Key を、保存したものより先に使う（保存したものが古いとき）。
       const secret = secretKey ?? savedSecretKey(this.currentEmail);
       if (secret === null) throw new UserError("Secret Key を入力してください。");
-      keyring = await openWithPrf(this.client, prf, secret, lock.credentialId, lock.accountKeyId, lock.wrapped);
-      const state = await readMasterState(this.api);
+      // 鍵を開く前に、サーバの今の状態を確かめる。
+      const state = await this.readMaster();
       if (isKeySettingsRollback(this.master, state)) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       // ロックのあいだに Account Key が作り直された・作り直しが始まった（どちらも PRF のラップは消えている。
       // 作り直しのあいだは、保留の Account Key で切り替えた Vault を PRF の鍵束では開けない。ADR 0019 の 5）。
@@ -1444,6 +1479,8 @@ export class VaultSession {
         if (this.passkey === lock) this.passkey = null;
         throw new UserError(KEY_SETTINGS_CHANGED);
       }
+      if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
+      keyring = await openWithPrf(this.client, prf, secret, lock.credentialId, lock.accountKeyId, lock.wrapped);
       master = { generation: state.generation, kdf: state.kdf, account: state.account };
       if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
     } catch (err) {
@@ -1467,7 +1504,7 @@ export class VaultSession {
    */
   private async matchesPassword(stage: RemoteFirstStage, digest: string): Promise<boolean> {
     if (this.authDigest !== null) return digest === this.authDigest;
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (state.account === null || state.account.id !== this.master.account?.id) return false;
     const probe = await stage.keyring(masterArgs(state.kdf));
     try {
@@ -1478,6 +1515,7 @@ export class VaultSession {
     } finally {
       probe.free();
     }
+    this.accountKeys.advance(state, { account: true, pending: false });
     this.authDigest = digest;
     return true;
   }
@@ -1977,7 +2015,7 @@ export class VaultSession {
         });
         let committed: { generation: number; masterKdf: MasterKdf; keyring: RemoteKeyring } | null = null;
         try {
-          const state = await readMasterState(this.api);
+          const state = await this.readMaster();
           if (epoch !== this.epoch) throw cancelled();
           if (state.generation !== this.master.generation) {
             if (round + 1 >= PASSWORD_CHANGE_ROUNDS) throw new UserError("ほかの端末の変更と重なりました。もう一度お試しください。");
@@ -2151,7 +2189,8 @@ export class VaultSession {
     }
     const email = this.currentEmail;
     this.abandon();
-    forgetAccount(records(), WEB_MARKERS_KEY, accountId, webRevisionsKey(accountId));
+    forgetAccount(records(), WEB_MARKERS_KEY, accountId, webRevisionsKey(accountId),
+      webAccountKeysKey(accountId));
     await forgetDeviceAccount(email);
   }
 
@@ -2193,21 +2232,21 @@ export class VaultSession {
       if (!(await this.matchesPassword(stage, digest))) {
         throw new UserError("マスターパスワードか Secret Key が正しくありません。");
       }
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       // ロックの前に確かめたコストより低い第 2 段は受け付けない（目標は上がるだけ）。
       if (this.master.kdf !== null && (state.kdf === null || !atLeast(state.kdf, this.master.kdf))) {
         throw new UserError(COST_LOWERED);
       }
       // 版 2 から版 1 への巻き戻し・Account Key の ID の変更・世代の巻き戻しは受け付けない（CLI の
       // `reconcile` と同じ。古いラップで古い Master Key の Vault を開かせない）。
-      // このセッションで捨てた・取りやめた Account Key を、新しい鍵として受け付けない（ADR 0019）。
-      if (isKeySettingsRollback(this.master, state) || this.usesRetiredAccountKey(state)) {
+      if (isKeySettingsRollback(this.master, state)) {
         throw new UserError(KEY_SETTINGS_ROLLED_BACK);
       }
       master = { generation: state.generation, kdf: state.kdf, account: state.account, pending: state.pending };
       keyring = await stage.keyring(masterArgs(master.kdf));
       // 版 2 では、今の世代の Master Key で包んだ Account Key を開く（ADR 0017 の 5）。
       await openAccountKey(keyring, master);
+      this.accountKeys.advance(state, { account: true, pending: true });
       if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
     } catch (err) {
       keyring?.free();
@@ -2217,7 +2256,7 @@ export class VaultSession {
     this.stage = stage;
     this.keyring = keyring;
     this.keyringViaPrf = false;
-    this.retireAccountKeys(this.master, master);
+    this.accountKeys.retireInSession(this.master, master);
     this.master = master;
     this.lockReason = null;
     this.emit();
@@ -2448,6 +2487,10 @@ export class VaultSession {
     if (!this.syncing) {
       const epoch = this.epoch;
       const run: Promise<void> = this.runSync(epoch)
+        .catch((err: unknown) => {
+          if (!(err instanceof KeySettingsRolledBackError)) throw err;
+          this.lockOnRollback(epoch);
+        })
         .then(
           () => this.setSyncFailed(epoch, false),
           (err: unknown) => {
@@ -2462,6 +2505,11 @@ export class VaultSession {
       this.syncing = run;
     }
     return this.syncing;
+  }
+
+  /** 同期・切り替えのあいだに、サーバが捨てた Account Key を出し直した。ロックして理由を出す。 */
+  private lockOnRollback(epoch: number): void {
+    if (epoch === this.epoch && this.keyring !== null) this.lock(KEY_SETTINGS_ROLLED_BACK);
   }
 
   /**
@@ -2560,7 +2608,7 @@ export class VaultSession {
     if (this.keyringViaPrf) {
       // PRF で開いた鍵束は Master Key を持たず、Vault Key を Account Key で開く。Account Key が同じなら、
       // 世代（ほかの端末のパスワードの変更・第 2 段の切り替え）だけを追いかけて同期を続ける。
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (epoch !== this.epoch) return false;
       if (state.generation <= this.master.generation) return true;
       if (!sameHierarchy(state, this.master)) {
@@ -2577,7 +2625,7 @@ export class VaultSession {
       this.lock(KEY_SETTINGS_CHANGED);
       return false;
     }
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (epoch !== this.epoch) return false;
     if (state.generation <= this.master.generation) return true;
     // 同じセッションのあいだに、サーバが第 2 段のコストを下げることは無い（目標は上がるだけ）。
@@ -2590,7 +2638,7 @@ export class VaultSession {
     // 変わるので、Master Key だけを入れ替えても開けない。ほかの端末の版 2 への切り替えなら、手元の
     // 第 1 段から Account Key を開いて追従する。それ以外はロックし、ロック解除で開き直す。
     if (!sameHierarchy(state, this.master)) {
-      if (this.master.account === null && state.account !== null && !this.usesRetiredAccountKey(state)) {
+      if (this.master.account === null && state.account !== null) {
         return this.followKeyHierarchySwitch(epoch, stage, state);
       }
       this.lock(KEY_SETTINGS_CHANGED);
@@ -2605,6 +2653,7 @@ export class VaultSession {
       // 同じ ID のものなので、入れ替えるのは Master Key だけ。
       try {
         await openAccountKey(candidate, next);
+        this.accountKeys.advance(state, { account: true, pending: false });
       } catch (err) {
         // 待つあいだにロックされ、候補の鍵束を捨てた。
         if (epoch !== this.epoch) return false;
@@ -3428,6 +3477,7 @@ export class VaultSession {
       // 切り替えは次のログイン・ロック解除でやり直す。サーバは、確定しなかった切り替えで何も
       // 変えない（ADR 0012 の 5 節）ので、今の Master Key のまま開ける。
       failure = err;
+      if (err instanceof KeySettingsRolledBackError) this.lockOnRollback(epoch);
     }
     // 認証が切れた（トークンを更新できなかった）なら、切り替えの失敗ではない。切り替えのあとの同期
     // （失敗を握りつぶす）で切れたときも含め、鍵と平文を捨てて伝える（ログインは失敗にする）。
@@ -3450,7 +3500,7 @@ export class VaultSession {
     for (let round = 0; round < MASTER_KDF_ROUNDS; round++) {
       const stage = this.stage;
       if (epoch !== this.epoch || !stage) return;
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (epoch !== this.epoch) return;
       if (state.generation !== this.master.generation) {
         // 手元が古い（ほかの端末が切り替えた）。同期で新しい世代に追従し、切り替えで進んだ Vault の
@@ -3776,19 +3826,9 @@ export class VaultSession {
     return this.master.account === null ? 1 : 2;
   }
 
-  /**
-   * `prev` から `next` に移るときに、使われなくなった Account Key の ID（確定で置き換わった古い ID、
-   * 取りやめた保留の ID）を、このセッションで受け付けない ID として覚える。
-   */
-  private retireAccountKeys(prev: MasterState, next: MasterState): void {
-    for (const id of [prev.account?.id, prev.pending?.id]) {
-      if (id && id !== next.account?.id && id !== next.pending?.id) this.retiredAccountKeys.add(id);
-    }
-  }
-
-  /** サーバの状態が、このセッションで捨てた・取りやめた Account Key を今か保留として出しているか。 */
-  private usesRetiredAccountKey(state: MasterState): boolean {
-    return [state.account?.id, state.pending?.id].some((id) => id != null && this.retiredAccountKeys.has(id));
+  /** サーバの鍵の状態を読み、捨てた Account Key を出し直していないかを控えと照らす。 */
+  private readMaster(): Promise<CheckedMasterState> {
+    return readCheckedMasterState(this.api, this.accountKeys);
   }
 
   /**
@@ -3811,7 +3851,7 @@ export class VaultSession {
       const stage = this.stage;
       if (epoch !== this.epoch || !stage) return true;
       if (this.master.account !== null) return false;
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (epoch !== this.epoch) return true;
       if (state.generation !== this.master.generation || state.account !== null) {
         // 手元が古い（ほかの端末が第 2 段か版を切り替えた）。同期で追従してから比べ直す。
@@ -3864,7 +3904,7 @@ export class VaultSession {
   private async switchKeyHierarchy(
     epoch: number,
     stage: RemoteFirstStage,
-    state: MasterState,
+    state: CheckedMasterState,
     masterKdf: MasterKdf,
   ): Promise<"switched" | "skip" | "stop" | "retry"> {
     const reuse = state.kdf !== null && sameMasterKdf(state.kdf, masterKdf);
@@ -3909,7 +3949,7 @@ export class VaultSession {
         // 結果が分からない。サーバの今の Account Key が保留の ID なら確定している。違えば確定していない。
         let now: MasterState;
         try {
-          now = await readMasterState(this.api);
+          now = await this.readMaster();
         } catch {
           // 確かめられない。保留を捨ててロックし、ロック解除でサーバの今の状態から開き直す。
           if (epoch === this.epoch && this.keyring !== null) this.lock(KEY_SETTINGS_CHANGED);
@@ -3931,12 +3971,13 @@ export class VaultSession {
         }
         await keyring.commitAccountKey(id);
         committed = true;
+        this.accountKeys.advance({ ...next, seen: state.seen }, { account: true, pending: true });
         if (candidate !== null) {
           adopted = true;
           await keyring.adoptMaster(candidate);
         }
         return () => {
-          this.retireAccountKeys(this.master, next);
+          this.accountKeys.retireInSession(this.master, next);
           this.master = next;
         };
       });
@@ -4031,7 +4072,7 @@ export class VaultSession {
    * 鍵束の Master Key を入れ替えて Account Key を入れる。Vault Key は変わらないので、開いてある鍵は使える。
    * 自分の切り替えの応答より先に同期で気づいたときは、鍵束の保留の Account Key を確定に移す。
    */
-  private async followKeyHierarchySwitch(epoch: number, stage: RemoteFirstStage, state: MasterState): Promise<boolean> {
+  private async followKeyHierarchySwitch(epoch: number, stage: RemoteFirstStage, state: CheckedMasterState): Promise<boolean> {
     const account = state.account!;
     const next: MasterState = { generation: state.generation, kdf: state.kdf, account, pending: state.pending ?? null };
     const candidate = await stage.keyring(masterArgs(state.kdf));
@@ -4040,6 +4081,7 @@ export class VaultSession {
     try {
       try {
         await openAccountKey(candidate, next);
+        this.accountKeys.advance(state, { account: true, pending: true });
       } catch (err) {
         if (epoch !== this.epoch) return false;
         throw err;
@@ -4054,7 +4096,7 @@ export class VaultSession {
         if (mine !== account.id) await keyring.unlockAccountKey(account.id, account.wrapped);
         if (next.pending) await keyring.unlockNextAccountKey(next.pending.id, next.pending.wrapped);
         return () => {
-          this.retireAccountKeys(this.master, next);
+          this.accountKeys.retireInSession(this.master, next);
           this.master = next;
         };
       });
@@ -4082,7 +4124,7 @@ export class VaultSession {
   async accountKeyRotationState(): Promise<AccountKeyRotationState | null> {
     const epoch = this.epoch;
     this.requireKeyring();
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (epoch !== this.epoch) throw new UserError("ロックされています。");
     if (!state.pending) {
       if (this.master.pending) {
@@ -4153,7 +4195,7 @@ export class VaultSession {
         throw new UserError("公開鍵ラップの署名を確認できません。");
       }
     }
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (epoch !== this.epoch) throw new UserError("ロックされています。");
     if (state.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
     if (state.generation !== this.master.generation || !sameHierarchy(state, this.master)) {
@@ -4237,7 +4279,7 @@ export class VaultSession {
     let candidate: RemoteKeyring | null = null;
     try {
       const { encoded, digest } = await takeAuthKey(stage);
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (epoch !== this.epoch) throw new UserError("ロックされています。");
       const account = state.account;
       if (account === null || account.id !== this.master.account?.id) throw new UserError(ACCOUNT_KEY_CONFLICT);
@@ -4249,6 +4291,7 @@ export class VaultSession {
         await this.exclusive(epoch, async (keyring) => {
           await keyring.adoptMasterVerified(source, account.wrapped);
           adopted = true;
+          this.accountKeys.advance(state, { account: true, pending: false });
           return () => {
             this.keyringViaPrf = false;
             this.authDigest = digest;
@@ -4296,7 +4339,7 @@ export class VaultSession {
     const epoch = this.epoch;
     const sent = this.finalizingAccountKey;
     if (sent !== null) {
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (state.account?.id === sent) {
         await this.finishAccountKeyRotation(epoch, state);
         return;
@@ -4308,7 +4351,7 @@ export class VaultSession {
       const expected = this.master.pending?.id ?? null;
       await this.syncing?.catch(() => undefined);
       await this.sync();
-      const state = await readMasterState(this.api);
+      const state = await this.readMaster();
       if (epoch !== this.epoch) throw new UserError("ロックされています。");
       const pending = state.pending;
       if (!pending) {
@@ -4339,7 +4382,7 @@ export class VaultSession {
         if (epoch !== this.epoch) throw new UserError("ロックされています。");
         if (this.master.account?.id === pending.id) {
           // 同期が、ほかの端末の確定に追従した。
-          await this.finishAccountKeyRotation(epoch, await readMasterState(this.api));
+          await this.finishAccountKeyRotation(epoch, await this.readMaster());
           return;
         }
         if (this.master.pending?.id !== pending.id) throw new UserError(ACCOUNT_KEY_ROTATION_ABORTED);
@@ -4373,9 +4416,9 @@ export class VaultSession {
           this.finalizingAccountKey = null;
           throw err;
         }
-        let now: MasterState;
+        let now: CheckedMasterState;
         try {
-          now = await readMasterState(this.api);
+          now = await this.readMaster();
         } catch {
           throw new UserError(ACCOUNT_KEY_FINALIZE_UNKNOWN);
         }
@@ -4386,7 +4429,7 @@ export class VaultSession {
         await this.finishAccountKeyRotation(epoch, now);
         return;
       }
-      await this.finishAccountKeyRotation(epoch, await readMasterState(this.api));
+      await this.finishAccountKeyRotation(epoch, await this.readMaster());
       return;
     }
     throw new UserError(ACCOUNT_KEY_CONFLICT);
@@ -4416,7 +4459,7 @@ export class VaultSession {
   }
 
   /** 作り直しの確定のあと：サーバの今の Account Key を確かめて受け付け、同期し直す。 */
-  private async finishAccountKeyRotation(epoch: number, state: MasterState): Promise<void> {
+  private async finishAccountKeyRotation(epoch: number, state: CheckedMasterState): Promise<void> {
     if (!(await this.adoptFinalizedAccountKey(epoch, state))) {
       if (epoch !== this.epoch) throw new UserError("ロックされています。");
       throw new UserError(ACCOUNT_KEY_FINALIZE_UNKNOWN);
@@ -4428,11 +4471,11 @@ export class VaultSession {
   /**
    * 作り直しの確定を受け付ける（自分の確定・ほかの端末の確定）。サーバの今の Account Key が、鍵束の保留の
    * Account Key と同じ ID で、そのラップを今の Master Key で開けて同じ鍵のときだけ、保留を今に移す。
-   * 古い Account Key は、このセッションで受け付けない ID として覚える。受け付けたら `true`。
+   * 古い Account Key は、受け付けない ID として控える。受け付けたら `true`。
    */
-  private async adoptFinalizedAccountKey(epoch: number, state: MasterState): Promise<boolean> {
+  private async adoptFinalizedAccountKey(epoch: number, state: CheckedMasterState): Promise<boolean> {
     const account = state.account;
-    if (account === null || this.usesRetiredAccountKey(state)) return false;
+    if (account === null || this.accountKeys.rejects(state)) return false;
     let accepted = false;
     await this.exclusive(epoch, async (keyring) => {
       if (state.generation < this.master.generation) return () => undefined;
@@ -4442,11 +4485,12 @@ export class VaultSession {
         } catch {
           return () => undefined;
         }
+        this.accountKeys.advance(state, { account: true, pending: false }, this.master.account?.id ?? null);
       }
       accepted = true;
       const next: MasterState = { generation: state.generation, kdf: state.kdf, account, pending: null };
       return () => {
-        this.retireAccountKeys(this.master, next);
+        this.accountKeys.retireInSession(this.master, next);
         this.master = next;
       };
     });
@@ -4459,7 +4503,7 @@ export class VaultSession {
    */
   private async followAccountKeyRotation(epoch: number): Promise<boolean | null> {
     const pending = this.master.pending!;
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (epoch !== this.epoch) return false;
     if (state.generation <= this.master.generation) return true;
     if (state.account?.id !== pending.id || !sameMasterKdf(state.kdf, this.master.kdf)) return null;
@@ -4472,9 +4516,9 @@ export class VaultSession {
    * サーバの保留の Account Key を、今の Master Key で開いて鍵束に入れる（ADR 0019 の 2 の確かめ）。
    * このセッションで捨てた・取りやめた ID なら断る。鍵束に別の保留の鍵があれば捨てる。
    */
-  private async ensureNextAccountKey(epoch: number, state: MasterState): Promise<void> {
+  private async ensureNextAccountKey(epoch: number, state: CheckedMasterState): Promise<void> {
     const pending = state.pending!;
-    if (this.usesRetiredAccountKey(state)) throw new UserError(KEY_SETTINGS_ROLLED_BACK);
+    if (this.accountKeys.rejects(state)) throw new KeySettingsRolledBackError();
     if (!sameHierarchy(state, this.master)) {
       await this.syncAfterChange();
       throw new UserError(ACCOUNT_KEY_CONFLICT);
@@ -4489,9 +4533,10 @@ export class VaultSession {
         return () => undefined;
       }
       opened = true;
+      this.accountKeys.advance(state, { account: false, pending: true });
       const next: MasterState = { ...this.master, pending };
       return () => {
-        this.retireAccountKeys(this.master, next);
+        this.accountKeys.retireInSession(this.master, next);
         this.master = next;
       };
     });
@@ -4506,7 +4551,7 @@ export class VaultSession {
   private async followAccountKeyAbort(epoch: number): Promise<void> {
     const pending = this.master.pending;
     if (!pending) return;
-    const state = await readMasterState(this.api);
+    const state = await this.readMaster();
     if (epoch !== this.epoch || state.pending || state.account?.id === pending.id) return;
     if (this.master.pending?.id !== pending.id) return;
     await this.dropNextAccountKey(epoch);
@@ -4518,7 +4563,7 @@ export class VaultSession {
       await keyring.discardNextAccountKey();
       const next: MasterState = { ...this.master, pending: null };
       return () => {
-        this.retireAccountKeys(this.master, next);
+        this.accountKeys.retireInSession(this.master, next);
         this.master = next;
       };
     });
@@ -4544,6 +4589,7 @@ export class VaultSession {
       await this.accountKeyRotationState();
       return;
     }
+    this.accountKeys.retire(pending.id);
     await this.dropNextAccountKey(epoch);
   }
 }

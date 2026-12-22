@@ -251,7 +251,7 @@ describe("公開鍵ラップの Vault を持つアカウントの復旧", () => 
     const started = await startRecovery(api, EMAIL, await recoveryAuthKey(keys), "test", signal);
     if (started.kind !== "verified") throw new Error("2 つ目の要素は無いはず");
     const { ref, material } = started;
-    const opened = await openRecoveryKey(keys, material, signal);
+    const opened = await openRecoveryKey(keys, material, signal, EMAIL);
     return VaultSession.recover(api, {
       email: EMAIL, password: NEW_PASSWORD, secretKey: s.secretKey, ref, material, opened, signal,
     });
