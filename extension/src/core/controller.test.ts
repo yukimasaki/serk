@@ -2252,6 +2252,23 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       }
     });
 
+    it("別のログインでは、控えのセッションの失効を、新しい記録の保存より先に記録する", async () => {
+      const { c } = await signedInAgent();
+      server.failNext(isCheckpoint, "network");
+      await approve(c, () => issued([loginVault().id], "held"));
+      expect(stored().account.unconfirmed).toBeDefined();
+      // 前の流れの書き込みを終わらせてから、ログインの書き込みだけを見る。
+      await new Promise((r) => setTimeout(r, 0));
+      platform.local.log.length = 0;
+      await agentLogin(c);
+      const revocation = platform.local.log.indexOf(`set:${LOCAL_REVOCATIONS}`);
+      const saved = platform.local.log.indexOf(`set:${LOCAL_ACCOUNT}`);
+      expect(revocation).toBeGreaterThanOrEqual(0);
+      expect(saved).toBeGreaterThanOrEqual(0);
+      // 控えの失効を記録してから新しい記録を保存する（あいだで止まっても控えを失わない）。
+      expect(revocation).toBeLessThan(saved);
+    });
+
     it("確定しないまま次の承認が済んだら、成功のあとに前の 2 つのセッションを失効させる", async () => {
       const { c, before } = await signedInAgent();
       server.failNext(isCheckpoint, "network");

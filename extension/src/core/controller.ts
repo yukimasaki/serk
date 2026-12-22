@@ -875,11 +875,12 @@ export class Controller {
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
+    // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
+    await this.discardHeld(prev);
     this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
     if (!same && prev !== null) {
       await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
     }
-    await this.discardHeld(prev);
     await this.saveAccount();
   }
 
@@ -2073,8 +2074,9 @@ export class Controller {
         this.platform.clearLockSchedule();
         await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
       }
-      this.adoptAccount(account, sel.known, tokens, recovery);
+      // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
       await this.discardHeld(prev);
+      this.adoptAccount(account, sel.known, tokens, recovery);
       await this.saveAccount();
       if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
       return;
@@ -2100,10 +2102,11 @@ export class Controller {
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
+    // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
+    await this.discardHeld(prev);
     this.adoptAccount(account, sel.known, tokens, recovery);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
-    await this.discardHeld(prev);
 
     await this.saveAccount();
     await this.persistKeys(mine);
