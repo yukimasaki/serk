@@ -5348,3 +5348,352 @@ async fn maintenance_caps_tombstones_of_existing_accounts() {
         0
     );
 }
+
+// ---------------------------------------------------------------------------
+// トークンの取り替えの応答が失われたとき（ADR 0007 の 2-1、#343）
+// ---------------------------------------------------------------------------
+
+/// 登録してログインし、最初のトークンの組を返す。
+async fn first_tokens(app: &TestApp, email: &str) -> Value {
+    let c = new_client(email);
+    register(app, &c).await;
+    login(app, &c).await
+}
+
+/// アクセストークンで Vault の一覧を読む。
+async fn read_with(app: &TestApp, tokens: &Value) -> Res {
+    let token = tokens["access_token"].as_str().unwrap();
+    app.call(Method::GET, "/api/v1/vaults", Some(token), None, None)
+        .await
+}
+
+/// リフレッシュが成功することを確かめ、新しい組を返す。
+async fn refreshed(app: &TestApp, tokens: &Value) -> Value {
+    let res = refresh_with(app, &tokens["refresh_token"]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    res.body
+}
+
+/// `sessions` テーブルの「1 つ前」のリフレッシュトークンが残っているか。
+async fn has_previous(app: &TestApp, tokens: &Value) -> bool {
+    sqlx::query_scalar("SELECT previous_refresh_token_hash IS NOT NULL FROM sessions WHERE id = ?")
+        .bind(tokens["session_id"].as_str().unwrap())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+}
+
+/// 接続が複数あるファイル DB のアプリ。書き込みのロックの待ちを確かめるのに使う
+/// （インメモリ DB は接続が 1 本なので、要求が並ばない）。
+async fn file_app(label: &str) -> (TestApp, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "serk-server-{label}-{}-{}",
+        std::process::id(),
+        db::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pool = db::connect(&format!("sqlite://{}?mode=rwc", dir.join("s.db").display()))
+        .await
+        .unwrap();
+    let state = AppState::new(pool.clone(), Settings::for_tests())
+        .await
+        .unwrap();
+    let app = TestApp {
+        router: router(state),
+        pool,
+    };
+    (app, dir)
+}
+
+/// 応答を受け取れなくても、手元の古いリフレッシュトークンで取り直せる。2 回続けて失っても同じ。
+/// 有効な組はいつも 1 つで、新しい組を使ったあとに古いものを出せば、今までどおり失効させる。
+#[tokio::test]
+async fn a_lost_refresh_response_can_be_retried_until_the_new_tokens_are_used() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "lost@example.com").await;
+    let lost1 = refreshed(&app, &t1).await;
+    let lost2 = refreshed(&app, &t1).await;
+    let t2 = refreshed(&app, &t1).await;
+    assert_eq!(t2["session_id"], t1["session_id"]);
+
+    // 無効にした組のアクセストークンは 401。それだけでは、セッションは失効しない。
+    for dead in [&t1, &lost1, &lost2] {
+        assert_eq!(read_with(&app, dead).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(has_previous(&app, &t2).await);
+    assert_eq!(read_with(&app, &t2).await.status, StatusCode::OK);
+    assert!(!has_previous(&app, &t2).await);
+
+    // 新しいアクセストークンを使ったあとの古いリフレッシュトークンは、盗用とみなす。
+    let res = refresh_with(&app, &t1["refresh_token"]).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(res.body["error"], "unauthorized");
+    assert_eq!(read_with(&app, &t2).await.status, StatusCode::UNAUTHORIZED);
+}
+
+/// 新しいリフレッシュトークンを使ったあとも、2 つ前のものを出せば失効させる。
+#[tokio::test]
+async fn using_the_new_refresh_token_ends_the_retry_of_the_old_one() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "next@example.com").await;
+    let t2 = refreshed(&app, &t1).await;
+    let t3 = refreshed(&app, &t2).await;
+    assert_eq!(
+        refresh_with(&app, &t1["refresh_token"]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(read_with(&app, &t3).await.status, StatusCode::UNAUTHORIZED);
+}
+
+/// 発行し直しで無効にした組のリフレッシュトークンが出されたら、セッションを失効させる。
+#[tokio::test]
+async fn a_refresh_token_replaced_by_a_retry_revokes_the_session() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "replaced@example.com").await;
+    let replaced = refreshed(&app, &t1).await;
+    let t2 = refreshed(&app, &t1).await;
+    assert_eq!(
+        refresh_with(&app, &replaced["refresh_token"]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(read_with(&app, &t2).await.status, StatusCode::UNAUTHORIZED);
+    // 失効したセッションでは、「1 つ前」も使えない。
+    assert_eq!(
+        refresh_with(&app, &t1["refresh_token"]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// 「1 つ前」は、元のトークンの期限を過ぎたら使えない（期限は延びない）。新しい組はそのまま使える。
+#[tokio::test]
+async fn an_expired_previous_refresh_token_is_refused() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "expired@example.com").await;
+    let t2 = refreshed(&app, &t1).await;
+    let expires: i64 = sqlx::query_scalar("SELECT previous_refresh_expires_at FROM sessions")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(json!(expires), t1["refresh_expires_at"]);
+    for statement in [
+        "UPDATE sessions SET previous_refresh_expires_at = 1",
+        "UPDATE used_refresh_tokens SET expires_at = 1",
+    ] {
+        sqlx::query(statement).execute(&app.pool).await.unwrap();
+    }
+    assert_eq!(
+        refresh_with(&app, &t1["refresh_token"]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(read_with(&app, &t2).await.status, StatusCode::OK);
+}
+
+/// 「1 つ前」のハッシュは、今のリフレッシュトークンのハッシュと同じにならず、索引で引く。
+#[tokio::test]
+async fn the_previous_refresh_token_is_indexed_and_differs_from_the_current_one() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "index@example.com").await;
+    let mut latest = t1.clone();
+    // 発行し直し 2 回、続けてふだんの取り替え 1 回。
+    for from in [&t1, &t1, &t1] {
+        latest = refreshed(&app, from).await;
+        assert_distinct(&app).await;
+    }
+    refreshed(&app, &latest).await;
+    assert_distinct(&app).await;
+
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE previous_refresh_token_hash = ?",
+    )
+    .bind(vec![0u8; 32])
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert!(
+        plan[0].3.contains("sessions_previous_refresh_token"),
+        "{plan:?}"
+    );
+}
+
+async fn assert_distinct(app: &TestApp) {
+    let distinct: Option<bool> = sqlx::query_scalar(
+        "SELECT previous_refresh_token_hash <> refresh_token_hash FROM sessions",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(distinct, Some(true));
+}
+
+/// 拡張用のセッションでも取り直せる。範囲の外で 403 になった要求でも、新しい組が届いたことは分かるので、
+/// 「1 つ前」を消す。
+#[tokio::test]
+async fn a_forbidden_request_still_proves_that_the_new_tokens_arrived() {
+    let app = app().await;
+    let (c, token) = signup(&app, "forbidden@example.com").await;
+    create_vault(&app, &c, &token, "a").await;
+    let t1 = issue_extension(&app, &token, &["a"], None).await.body;
+    refreshed(&app, &t1).await;
+    let t2 = refreshed(&app, &t1).await;
+    let access = t2["access_token"].as_str().unwrap();
+    let read = async || {
+        app.call(Method::GET, "/api/v1/vaults/a", Some(access), None, None)
+            .await
+            .status
+    };
+
+    let res = app
+        .call(Method::GET, "/api/v1/vaults", Some(access), None, None)
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert!(!has_previous(&app, &t2).await);
+    assert_eq!(read().await, StatusCode::OK);
+    assert_eq!(
+        refresh_with(&app, &t1["refresh_token"]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(read().await, StatusCode::UNAUTHORIZED);
+}
+
+/// 「1 つ前」を消せなかったら、その要求を通さない。
+#[tokio::test]
+async fn a_request_fails_when_the_previous_refresh_token_cannot_be_cleared() {
+    let app = app().await;
+    let t1 = first_tokens(&app, "write-error@example.com").await;
+    let t2 = refreshed(&app, &t1).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_clear BEFORE UPDATE OF previous_refresh_token_hash ON sessions
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let res = read_with(&app, &t2).await;
+    assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", res.raw);
+    assert!(has_previous(&app, &t2).await);
+    sqlx::query("DROP TRIGGER refuse_clear")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(read_with(&app, &t2).await.status, StatusCode::OK);
+}
+
+/// 取り替えの直後に並んで届いた要求は、どれも通る。書き込みのロックを外から持ち、どの要求も
+/// 「1 つ前」がある行を読んでから、ロックを待つ形にする。
+/// 「1 つ前」が無いふだんの要求は書き込みを起こさないので、ロックを待たない。
+#[tokio::test]
+async fn parallel_first_requests_all_pass_and_later_ones_do_not_write() {
+    let (app, dir) = file_app("parallel-first").await;
+    let t1 = first_tokens(&app, "parallel@example.com").await;
+    let t2 = refreshed(&app, &t1).await;
+
+    let lock = db::begin_write(&app.pool).await.unwrap();
+    let requests: Vec<_> = (0..4)
+        .map(|_| {
+            let (app, tokens) = (app.clone(), t2.clone());
+            tokio::spawn(async move { read_with(&app, &tokens).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(requests.iter().all(|r| !r.is_finished()));
+    lock.rollback().await.unwrap();
+    for request in requests {
+        let res = request.await.unwrap();
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    }
+    assert!(!has_previous(&app, &t2).await);
+
+    // ロックを持ったままでも、すぐに通る（待つなら、ロックを離すまで終わらない）。
+    let lock = db::begin_write(&app.pool).await.unwrap();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), read_with(&app, &t2))
+        .await
+        .expect("ふだんの要求が、書き込みのロックを待っています");
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    lock.rollback().await.unwrap();
+
+    app.pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 発行し直しと、新しいアクセストークンの最初の要求が重なっても、通るのは片方だけ。
+#[tokio::test]
+async fn a_retry_and_the_first_request_never_both_pass() {
+    let (app, dir) = file_app("retry-race").await;
+    for i in 0..6 {
+        let t1 = first_tokens(&app, &format!("race{i}@example.com")).await;
+        let t2 = refreshed(&app, &t1).await;
+        // 両方を書き込みのロックの前で待たせてから、一度に放す（先に取る側は決まらない）。
+        let lock = db::begin_write(&app.pool).await.unwrap();
+        let first = tokio::spawn({
+            let (app, tokens) = (app.clone(), t2.clone());
+            async move { read_with(&app, &tokens).await }
+        });
+        let retry = tokio::spawn({
+            let (app, tokens) = (app.clone(), t1.clone());
+            async move { refresh_with(&app, &tokens["refresh_token"]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        lock.rollback().await.unwrap();
+        let (first, retry) = (first.await.unwrap(), retry.await.unwrap());
+        match (first.status, retry.status) {
+            // 最初の要求が先：古いリフレッシュトークンは盗用とみなし、セッションを失効させる。
+            (StatusCode::OK, StatusCode::UNAUTHORIZED) => {
+                assert_eq!(read_with(&app, &t2).await.status, StatusCode::UNAUTHORIZED);
+            }
+            // 発行し直しが先：前の組のアクセストークンは使えず、新しい組だけが使える。
+            (StatusCode::UNAUTHORIZED, StatusCode::OK) => {
+                assert_eq!(read_with(&app, &retry.body).await.status, StatusCode::OK);
+            }
+            other => panic!("片方だけが通るはず：{other:?}"),
+        }
+    }
+    app.pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 同じリフレッシュトークンで 2 つの要求が同時に出ると、両方に組を返すが、使えるのは後に処理した
+/// ほうだけ。先に処理したほうの組は使えず、そのリフレッシュトークンを出すとセッションが失効する
+/// （ADR 0007 の 2-1 の「残ること」）。
+#[tokio::test]
+async fn parallel_refreshes_with_the_same_token_leave_one_usable_pair() {
+    let (app, dir) = file_app("same-refresh").await;
+    let t1 = first_tokens(&app, "same@example.com").await;
+    let lock = db::begin_write(&app.pool).await.unwrap();
+    let requests: Vec<_> = (0..2)
+        .map(|_| {
+            let (app, tokens) = (app.clone(), t1.clone());
+            tokio::spawn(async move { refresh_with(&app, &tokens["refresh_token"]).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    lock.rollback().await.unwrap();
+    // 両方の応答を受け取ってから使う（先に使うと、もう一方は使用済みのトークンの再提示になる）。
+    let mut responses = Vec::new();
+    for request in requests {
+        responses.push(request.await.unwrap());
+    }
+    let mut usable = Vec::new();
+    let mut replaced = Vec::new();
+    for res in responses {
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        match read_with(&app, &res.body).await.status {
+            StatusCode::OK => usable.push(res.body),
+            StatusCode::UNAUTHORIZED => replaced.push(res.body),
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!((usable.len(), replaced.len()), (1, 1));
+
+    assert_eq!(
+        refresh_with(&app, &replaced[0]["refresh_token"])
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read_with(&app, &usable[0]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    app.pool.close().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
