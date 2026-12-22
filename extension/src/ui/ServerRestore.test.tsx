@@ -148,6 +148,52 @@ describe("確認の画面", () => {
   });
 });
 
+describe("常駐エージェントにつなぐ形", () => {
+  const agentView = (patch: Partial<View> = {}) =>
+    view({ agent: "connected", secretKeyStored: false, restore: restore(ITEMS, { secretKeyStored: false, storeSecretKey: false }), ...patch });
+
+  it("Secret Key も入れてもらい、Windows Hello を待つあいだは受取先の指紋を出す。失敗したら画面に残る", async () => {
+    let answer: (res: Response) => void = () => undefined;
+    let current = agentView();
+    const sent: Request[] = [];
+    const bridge: Bridge = {
+      send: async (req) => {
+        sent.push(req);
+        if (req.type !== "confirmRestore") return { ok: true, view: current };
+        current = agentView({ agentFingerprint: "ABCD-EFGH" });
+        return new Promise((resolve) => (answer = resolve));
+      },
+      requestHost: async () => true, hasHost: async () => true, activeTab: async () => null, close: () => undefined,
+    };
+    render(<App bridge={bridge} />);
+    fireEvent.click(await screen.findByRole("button", ENTRY));
+    await fill();
+    fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: "CCCCC" } });
+    fireEvent.click(submit());
+    expect(await screen.findByText("ABCD-EFGH")).toBeInTheDocument();
+    expect(screen.getByRole("form", ENTRY)).toBeInTheDocument();
+    expect(sent.find((r) => r.type === "confirmRestore")).toMatchObject({ secretKey: "CCCCC", storeSecretKey: false, shown: ITEMS });
+    current = agentView();
+    answer({ ok: false, error: "承認されませんでした。", view: current });
+    expect(await screen.findByText("承認されませんでした。")).toBeInTheDocument();
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(screen.queryByText("ABCD-EFGH")).not.toBeInTheDocument();
+    expect(screen.getByLabelText(CHECK)).toBeChecked();
+  });
+
+  it.each(["locked", "unlocked"] as const)("待つあいだに開き直したポップアップ（%s）にも、指紋を 1 つ出す", async (status) => {
+    open(agentView({ status, agentFingerprint: "ABCD-EFGH" }));
+    expect(await screen.findAllByText("ABCD-EFGH")).toHaveLength(1);
+    expect(screen.getByRole("button", ENTRY)).toBeInTheDocument();
+  });
+
+  it("解錠し直しの欄が出ているときも、指紋を重ねて出さない", async () => {
+    const vaults = [{ id: "v", name: "開発", sensitive: false, itemCount: 0, state: "needsUnlock" as const }];
+    open(agentView({ status: "unlocked", vaults, agentFingerprint: "ABCD-EFGH" }));
+    expect(await screen.findAllByText("ABCD-EFGH")).toHaveLength(1);
+  });
+});
+
 describe("確認したあとの案内", () => {
   it("マスターパスワードの案内は閉じられ、鍵の作り直しの案内は WebUI へのリンクと一緒に残る", async () => {
     const restored = { confirmed: true, accountKey: true, vaults: 1 };
