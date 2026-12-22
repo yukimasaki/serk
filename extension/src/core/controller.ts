@@ -2951,9 +2951,9 @@ export class Controller {
     this.restoreOffer = { serverUrl: who.serverUrl, email: who.email, scope, storeSecretKey: Boolean(who.secretKey) };
   }
 
-  /** 解錠しているあいだに見つけた、控えより古いもの。 */
+  /** 解錠しているあいだに見つけた、控えより古いもの（つなぐ形で出さないことは `restoreView` が決める）。 */
   private liveRestoreScope(): RestoreScope | null {
-    if (!this.keyring || this.account?.agent) return null;
+    if (!this.keyring) return null;
     const vaults = [...this.vaultStates.values()].filter((s) => s === "rollback").length;
     if (vaults === 0 && !this.olderCreators && this.olderItems.size === 0) return null;
     return { accountKey: false, vaults, creators: this.olderCreators, items: this.olderItems.size };

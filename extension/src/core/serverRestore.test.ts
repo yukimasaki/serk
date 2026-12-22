@@ -25,6 +25,7 @@ import { FakeAgent } from "../test/fakeAgent";
 import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
 import { AGENT_HELLO_ONLY, Controller, RESTORE_NOT_SAVED, ROLLBACK, SESSION_EXPIRED } from "./controller";
+import { ChromeKnownStorage, WriteQueue } from "./knownStore";
 import { parseRequest, type Request, type Response } from "./messages";
 import { heldAccounts, parseAccount, type StoredAccount } from "./storage";
 
@@ -509,9 +510,26 @@ describe("署名鍵の一覧が戻ったとき", () => {
     const { c } = await publicVault();
     await platform.local.remove([pinName()]);
     await call(c, { type: "lock" });
-    await call(c, { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request);
+    const res = await call(c, { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request);
+    expect(res).toMatchObject({ ok: true, view: { status: "selecting" } });
     expect(platform.local.read(pinName())).toBeUndefined();
     expect(c.holdsVaultKey(chosen().id)).toBe(false);
+  });
+
+  it("保存の直後に止まっても、記録に残った新しい一覧で確認値を進めない", async () => {
+    const { c, newer } = await rolledBack();
+    await call(c, { type: "lock" });
+    const internals = c as unknown as { account: StoredAccount };
+    internals.account = { ...internals.account, creatorRegistry: newer };
+    let kdfReads = 0;
+    server.hold((_m, path) => path.endsWith("/account/master-kdf") && ++kdfReads > 1);
+    void call(c, { ...loginRequest(), type: "confirmRestore", shown: ACCOUNT_KEY_SCOPE } as Request);
+    await vi.waitFor(() => expect(pinVersion()).toBe(1));
+    const again = new Controller(platform);
+    expect((await unlock(again)).ok).toBe(false);
+    expect(pinVersion()).toBe(1);
+    await signIn(again);
+    expect(titles(again)).toEqual(["古い"]);
   });
 
   it("控えた公開鍵の世代が古くなったときも入口が出て、確認すると開ける", async () => {
@@ -800,6 +818,47 @@ describe("ほかの書き込みとの排他", () => {
     expect(titles(c)).toEqual(["古い"]);
   });
 
+  it("書き込みの順番を待っているあいだにロックしたら、控えを変えない", async () => {
+    const { c } = await stopped();
+    const before = controls();
+    let release!: () => void;
+    void (c as unknown as { persist(w: () => Promise<void>): Promise<void> }).persist(() => new Promise((r) => (release = r)));
+    const synced = requested("/sync");
+    const confirming = confirm(c);
+    await synced;
+    await new Promise((r) => setTimeout(r, 20));
+    await c.lock(null);
+    release();
+    expect((await confirming).ok).toBe(false);
+    expect(controls()).toEqual(before);
+  });
+
+  it("確かめているあいだに並んだ基準の書き写しは、確認の保存より先に済ませる", async () => {
+    const { c, oldId, newId } = await stopped();
+    const stale = platform.local.read(knownName());
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const go = server.hold((_m, path) => path.endsWith("/sync"));
+    const synced = requested("/sync");
+    const confirming = confirm(c);
+    await synced;
+    const { writes } = c as unknown as { writes: WriteQueue };
+    const late = writes.run(() => gate.then(() => platform.local.set({ [knownName()]: stale })));
+    go();
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await Promise.all([late, confirming]);
+    expectRebuilt(oldId, newId);
+  });
+
+  it("基準は、並んでいる書き写しが済んでから読む", async () => {
+    const writes = new WriteQueue();
+    const first = await ChromeKnownStorage.open(platform.local, "known:x", writes);
+    platform.local.beforeSet = () => new Promise((r) => setTimeout(r, 10));
+    first.setItem("known:x", "新しい");
+    expect((await ChromeKnownStorage.open(platform.local, "known:x", writes)).getItem("known:x")).toBe("新しい");
+  });
+
   it("確かめているあいだにロックしたら、控えを変えない", async () => {
     const { c } = await stopped();
     const before = controls();
@@ -862,6 +921,17 @@ describe("service worker が止まったとき", () => {
       expect((await unlock(again)).ok).toBe(true);
       expect(idsOf(record())).toEqual(after.keys);
     }
+  });
+
+  it("前のセッションの古い記録に戻しても、番号の大きい控えを上書きしない", async () => {
+    const { c } = await stopped();
+    const old = record();
+    await confirm(c);
+    const after = keys();
+    const internals = c as unknown as { api: ApiClient; restoreHeld(api: ApiClient, held: StoredAccount, reason: string): Promise<void> };
+    await internals.restoreHeld(internals.api, old, SESSION_EXPIRED);
+    expect(keys()).toEqual(after);
+    expect(idsOf(record())).toEqual(after);
   });
 
   it("確定前のセッションの控えの中の記録も、同じアカウントのものだけを何段でも書き換える", async () => {
