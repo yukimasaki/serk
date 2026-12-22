@@ -53,7 +53,8 @@ describe("parseAccount", () => {
   it("範囲を縮める要求の控えは、形が違えばその項目だけを捨て、記録は読む", () => {
     const scopeShrink = { policyVersion: 2, keep: ["v1"] };
     expect(parseAccount(account({ scopeShrink }))?.scopeShrink).toEqual(scopeShrink);
-    for (const bad of [null, {}, { keep: ["v1"] }, { policyVersion: 2, keep: [] }, { policyVersion: 2, keep: [1] }, { policyVersion: 0.5, keep: ["v1"] }]) {
+    expect(parseAccount(account({ scopeShrink: { ...scopeShrink, declined: true } }))?.scopeShrink).toEqual({ ...scopeShrink, declined: true });
+    for (const bad of [{ ...scopeShrink, declined: "yes" }, null, {}, { keep: ["v1"] }, { policyVersion: 2, keep: [] }, { policyVersion: 2, keep: [1] }, { policyVersion: 0.5, keep: ["v1"] }]) {
       expect(parseAccount(account({ scopeShrink: bad }))).toEqual(account());
       const held = account({ agent: true, unconfirmed: { previous: account({ scopeShrink: bad }) } });
       expect(parseAccount(held)?.unconfirmed?.previous).toEqual(account());

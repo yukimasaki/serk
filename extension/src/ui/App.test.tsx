@@ -391,6 +391,33 @@ describe("App", () => {
       expect(await screen.findByTestId("passkey-code")).toBeInTheDocument();
     });
 
+    it("サーバに届かないまま取りやめたら、接続できないことと［再試行］を出し、済んだら解錠の画面に替える", async () => {
+      const unsent = locked({ scopeChange: { state: "unsent", signsOut: false } });
+      let tries = 0;
+      const b = bridge((req) => {
+        if (req.type === "getState") return { ok: true, view: needed };
+        if (req.type === "scopeShrinkRetry") {
+          tries += 1;
+          return tries === 1 ? { ok: false, error: "再試行に失敗しました。", view: unsent } : { ok: true, view: locked() };
+        }
+        return { ok: true, view: unsent };
+      });
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
+      const retry = await screen.findByRole("button", { name: "再試行" });
+      expect(screen.getByRole("status")).toHaveTextContent("サーバに接続できません");
+      for (const name of ["承認を開始", "キャンセル", "Windows Hello でロックを解除"]) {
+        expect(screen.queryByRole("button", { name })).toBeNull();
+      }
+      expect(screen.getByRole("button", { name: "ログアウト" })).toBeInTheDocument();
+      fireEvent.click(retry);
+      expect(await screen.findByRole("alert")).toHaveTextContent("再試行に失敗しました。");
+      fireEvent.click(await screen.findByRole("button", { name: "再試行" }));
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" })).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByText("サーバに接続できません")).toBeNull();
+    });
+
     it("一覧が空なら、［承認を開始］を出さない", async () => {
       const b = bridge(() => ({ ok: true, view: locked({ scopeChange: { state: "needed", signsOut: true, empty: true } }) }));
       render(<App bridge={b} />);

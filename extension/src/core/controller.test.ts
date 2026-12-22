@@ -38,6 +38,7 @@ import {
   SCOPE_CHANGE_EXPIRED,
   SCOPE_CHANGE_SIGNED_OUT,
   SELECTING_TIMEOUT_MS,
+  SHRINK_RETRY_FAILED,
   SESSION_EXPIRED,
   TOTP_NOT_FOUND,
   VAULT_KEY_REWRAP,
@@ -2989,6 +2990,132 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         expect(res.view.status).toBe("unlocked");
         expect(res.view.vaults.map((v) => v.id)).toEqual([loginVault().id]);
         expect(scopeOf(before.sessionId!)).toEqual([loginVault().id]);
+      });
+
+      describe("届かないまま取りやめたあとの再試行（#346）", () => {
+        const unsent = { state: "unsent", signsOut: false };
+        const retry = (c: Controller) => call(c, { type: "scopeShrinkRetry" });
+
+        /** サーバに届かないまま、ポリシーから Vault を外し、変更を終わらせる。`to` はポリシーの一覧。 */
+        async function offline(to: string[], how: "cancel" | "expired" = "cancel") {
+          const change = await ready(both(), expired);
+          const { c, shrink, policy } = change;
+          shrink.faults.push(...Array.from({ length: 50 }, () => "network" as const));
+          await policy(to, 2);
+          // 取りやめる前は、今までどおり変更を始められる
+          expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
+          if (how === "expired") {
+            await call(c, { type: "scopeChangeStart" });
+            await poll(c);
+          } else {
+            const res = await call(c, { type: "scopeChangeCancel" });
+            expect(res.view.scopeChange).toEqual(unsent);
+          }
+          expect(c.view().scopeChange).toEqual(unsent);
+          return change;
+        }
+
+        it("取りやめ・期限切れのあとは届いていないことを出し、再試行が済んだら、残りの Vault を解錠できる", async () => {
+          for (const how of ["cancel", "expired"] as const) {
+            for (const added of [false, true]) {
+              const { c, agent, before, api, shrink } = await offline(added ? [loginVault().id, NEW] : [loginVault().id], how);
+              // まだ届かない：そのことを返し、何も変えない
+              const kept = stored().account;
+              expect(await retry(c)).toMatchObject({ ok: false, error: SHRINK_RETRY_FAILED, view: { status: "locked", scopeChange: unsent } });
+              expect(stored().account).toEqual(kept);
+              expect(revoked(before.sessionId!)).toBe(false);
+              expect((await call(c, { type: "unlockAgent" })).view.status).toBe("locked");
+              expect(agent.received.some((m) => m.type === "unlock")).toBe(false);
+              await call(c, { type: "scopeChangeCancel" });
+
+              shrink.faults.length = 0;
+              const started = scopeCalls(api).length;
+              const res = await retry(c);
+              expect(res.ok).toBe(true);
+              expect(res.view.status).toBe("locked");
+              expect(res.view.scopeChange).toEqual(added ? { state: "declined", signsOut: false } : undefined);
+              expect(scopeOf(before.sessionId!)).toEqual([loginVault().id]);
+              // 再試行では、承認を求めない
+              expect(scopeCalls(api)).toHaveLength(started);
+              const unlocked = await call(c, { type: "unlockAgent" });
+              expect(unlocked.view.vaults.map((v) => v.id)).toEqual([loginVault().id]);
+              expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+              await call(c, { type: "logout" });
+            }
+          }
+        });
+
+        it("起き直しても表示を続け、何も押さなくても、接続できれば定期の確認で片付く。そのあとの再試行は何もしない", async () => {
+          const { before, shrink } = await offline([loginVault().id]);
+          const c = new Controller(platform);
+          await c.start();
+          await settle();
+          expect(c.view().scopeChange).toEqual(unsent);
+          shrink.faults.length = 0;
+          await c.onAlarm();
+          expect(c.view().scopeChange).toBeUndefined();
+          expect(scopeOf(before.sessionId!)).toEqual([loginVault().id]);
+          const sent = shrink.calls.length;
+          expect((await retry(c)).ok).toBe(true);
+          expect(shrink.calls).toHaveLength(sent);
+        });
+
+        it("前の版が書いた控え（取りやめた印が無い）も読み、もう一度取りやめると、届いていないことを出す", async () => {
+          const { shrink } = await offline([loginVault().id]);
+          const { account } = stored();
+          await platform.local.set({ [LOCAL_ACCOUNT]: { ...account, scopeShrink: { policyVersion: 2, keep: [loginVault().id] } } });
+          const c = new Controller(platform);
+          await c.start();
+          await settle();
+          expect(c.view().scopeChange).toEqual({ state: "needed", signsOut: false });
+          expect((await call(c, { type: "scopeChangeCancel" })).view.scopeChange).toEqual(unsent);
+          shrink.faults.length = 0;
+          expect((await retry(c)).view.scopeChange).toBeUndefined();
+        });
+
+        it("再試行がサーバに断られても、それだけではログアウトにせず、取りやめるとログアウトすることを出す", async () => {
+          const { c, before, shrink } = await offline([loginVault().id]);
+          shrink.faults.splice(0, 50, () => json(404, { error: "not_found" }));
+          const res = await retry(c);
+          expect(res.ok).toBe(true);
+          expect(res.view).toMatchObject({ status: "locked", scopeChange: { state: "needed", signsOut: true } });
+          await settle();
+          expect(revoked(before.sessionId!)).toBe(false);
+          expect(stored().account.sessionId).toBe(before.sessionId);
+        });
+
+        it("ポリシーの一覧がまた変わったら、その一覧に合わせた表示に替える", async () => {
+          for (const [to, expected] of [
+            [both(), undefined],
+            [[], { state: "needed", signsOut: true, empty: true }],
+            [[NEW], { state: "needed", signsOut: true }],
+          ] as const) {
+            const { c, before, policy } = await offline([loginVault().id]);
+            await policy([...to], 3);
+            expect(c.view().scopeChange).toEqual(expected);
+            // 前の表示のまま押されても、ログアウトにも、エラーにもしない
+            const res = await retry(c);
+            expect(res.ok).toBe(true);
+            expect(res.view.scopeChange).toEqual(expected);
+            expect(revoked(before.sessionId!)).toBe(false);
+            await call(c, { type: "logout" });
+          }
+        });
+
+        it("再試行を送っているあいだにログアウトしたら、アカウントを戻さない", async () => {
+          const { c, shrink } = await offline([loginVault().id]);
+          shrink.faults.length = 0;
+          let release = () => {};
+          shrink.gate = new Promise<void>((r) => (release = r));
+          const sent = shrink.calls.length;
+          const retrying = retry(c);
+          await vi.waitFor(() => expect(shrink.calls.length).toBeGreaterThan(sent));
+          await call(c, { type: "logout" });
+          release();
+          expect((await retrying).ok).toBe(false);
+          expect(c.view().status).toBe("signedOut");
+          expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+        });
       });
 
       it("未確定のセッションを確定できないまま取りやめても、ログインを残し、確定してから縮める", async () => {

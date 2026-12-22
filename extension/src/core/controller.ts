@@ -254,6 +254,8 @@ export const APPROVAL_LOST = "承認の結果を受け取れませんでした�
 export const SCOPE_CHANGE_EXPIRED = "拡張に出す Vault の変更が拒否されたか、有効期限が切れました。";
 /** 範囲の変更が済まず、ポリシーから外れた Vault があるので、前のセッションを失効させた。 */
 export const SCOPE_CHANGE_SIGNED_OUT = "拡張に出す Vault の変更が完了しなかったため、ログアウトしました。";
+/** ［再試行］で送り直した、範囲を縮める要求が、まだサーバに届かない。 */
+export const SHRINK_RETRY_FAILED = "再試行に失敗しました。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
@@ -749,6 +751,9 @@ export class Controller {
           break;
         case "scopeChangeCancel":
           await this.enqueue(() => this.cancelScopeChange());
+          break;
+        case "scopeShrinkRetry":
+          await this.enqueue(() => this.retryShrink());
           break;
         case "lock":
           await this.lock(null);
@@ -1298,6 +1303,16 @@ export class Controller {
     return account.scopeDeclined === status.policyVersion && !hasDropped(account, status);
   }
 
+  /**
+   * このポリシーの版の変更を、外れた Vault を範囲から外す要求がサーバに届かないまま、取りやめたか期限が切れたか。
+   * 控えが使えない（断られた・残す Vault が無い）ときは偽。
+   */
+  private shrinkUnsent(account: StoredAccount, status: AgentStatus): boolean {
+    const memo = account.scopeShrink;
+    if (!memo?.declined || memo.policyVersion !== status.policyVersion) return false;
+    return hasDropped(account, status) && !this.endingSignsOut(account, status);
+  }
+
   /** 範囲を縮める要求の、セッションとポリシーの版の組（`shrinkRefused`）。 */
   private shrinkKey(account: StoredAccount, policyVersion: number): string {
     return `${account.sessionId}|${policyVersion}`;
@@ -1458,6 +1473,17 @@ export class Controller {
     await this.endScopeChange(null);
   }
 
+  /**
+   * 利用者が［再試行］を押した。届いていない縮める要求を、今すぐ送り直す。変更を終わらせる処理（`endScopeChange`）は
+   * 通さないので、断られても、それだけではログアウトにならない（取りやめるとログアウトすることを、画面に出す）。
+   */
+  private async retryShrink(): Promise<void> {
+    if (!this.account?.scopeShrink) return;
+    await this.shrinkScope();
+    const status = this.link?.status ?? null;
+    if (this.account && status && this.shrinkUnsent(this.account, status)) throw new UserError(SHRINK_RETRY_FAILED);
+  }
+
   /** 待っている範囲の変更の要求を、サーバから消す（待たない。届かなくても、要求は期限で消える）。 */
   private cancelScopeRequest(): void {
     const pending = this.scopeApproval();
@@ -1502,7 +1528,12 @@ export class Controller {
     }
     // 待っているあいだにポリシーがまた変わっていたら、取りやめたのは待っていた版だけにする
     const version = pending?.policyVersion ?? status?.policyVersion ?? mark?.policyVersion;
-    this.account = { ...withoutScopeChange(account), ...(version !== undefined && { scopeDeclined: version }) };
+    const memo = account.scopeShrink;
+    this.account = {
+      ...withoutScopeChange(account),
+      ...(version !== undefined && { scopeDeclined: version }),
+      ...(memo && memo.policyVersion === version && { scopeShrink: { ...memo, declined: true as const } }),
+    };
     await this.saveAccount();
     if (notice) this.addNotice(notice);
   }
@@ -1603,6 +1634,7 @@ export class Controller {
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
+    if (this.shrinkUnsent(account, status)) return { state: "unsent", signsOut };
     if (!this.scopeChangeOffered(status)) return undefined;
     return { state: "needed", signsOut, ...(status.extensionVaults.length === 0 && { empty: true as const }) };
   }
