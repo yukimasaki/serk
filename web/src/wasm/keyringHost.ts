@@ -321,6 +321,18 @@ export class KeyringHost {
           return null;
         }
       }
+      case "confirm_creator_registry": {
+        // 確認済みの版と比べずに MAC だけを確かめ、一覧の確認値を返す（サーバの復元の確認。ADR 0019 の 7-1）。
+        // 確認値は MAC を付け直した写しから作り、照らすのは渡された一覧の MAC。写しの MAC は外に出さない。
+        const [accountId, registry] = args as [string, CreatorRegistry];
+        try {
+          const json = JSON.stringify(registry);
+          const [, pin] = JSON.parse(keyring.authenticate_creator_registry(json)) as [CreatorRegistry, CreatorRegistryPin];
+          return keyring.verify_creator_registry(accountId, json, JSON.stringify(pin));
+        } catch {
+          return null;
+        }
+      }
       case "open_public_vault": {
         const [vaultId, epoch, wrapped, recipient, registry, pin] = args as [
           string, number, string, PublicVaultRecipient, CreatorRegistry, CreatorRegistryPin,

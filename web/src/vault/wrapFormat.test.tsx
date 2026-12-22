@@ -207,7 +207,7 @@ describe("v2 のラップ", () => {
 
 function Screen({ session }: { session: VaultSession }) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
-  return <VaultScreen session={session} snapshot={snapshot} onLogout={vi.fn()} />;
+  return <VaultScreen session={session} snapshot={snapshot} onLogout={vi.fn()} onConfirmRestore={vi.fn()} />;
 }
 
 async function closeSettings(session: VaultSession) {

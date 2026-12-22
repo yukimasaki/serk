@@ -12,7 +12,7 @@ import { FakeServer } from "../test/fakeServer";
 import { RemoteKeyring } from "../wasm/remoteKeyring";
 import { WEB_MARKERS_KEY, recordAccount, webAccountKeysKey, webRevisionsKey } from "./accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK, type MasterState } from "./kdfState";
-import { KnownAccountKeys, MAX_RETIRED_ACCOUNT_KEYS, readCheckedMasterState } from "./knownAccountKeys";
+import { KnownAccountKeys, MAX_RETIRED_ACCOUNT_KEYS, readCheckedMasterState, type AccountKeysRecord } from "./knownAccountKeys";
 import {
   PRF_UNOPENED, VaultSession, forgetChangedAccount, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
 } from "./session";
@@ -479,6 +479,100 @@ describe("KnownAccountKeys", () => {
     see(tab("a"), state(1));
     see(tab("a"), state(2));
     expect(tab("b").isRetired(id(1))).toBe(false);
+  });
+
+  describe("確認の番号（#339）", () => {
+    const record = (resets: number, current: number, retired: number[]): AccountKeysRecord => ({
+      resets, current: id(current), pending: null, retired: retired.map(id), v1Confirmed: false,
+      reverted: { account: null, vaults: {} },
+    });
+    const ids = (keys: KnownAccountKeys) => {
+      const { resets, current, retired } = keys.read();
+      return { resets, current, retired };
+    };
+
+    it("番号の無い、今までの控えは 0 と読み、番号が 0 のあいだは今までの形で書く", () => {
+      localStorage.setItem(webAccountKeysKey("a"), JSON.stringify({ v: 1, current: id(1), pending: null, retired: [] }));
+      const keys = tab();
+      expect(ids(keys)).toEqual({ resets: 0, current: id(1), retired: [] });
+      see(keys, state(2));
+      expect(JSON.parse(localStorage.getItem(webAccountKeysKey("a"))!)).toEqual({
+        v: 1, current: id(2), pending: null, retired: [id(1)],
+      });
+    });
+
+    it("大きい番号を読んだら、手元の控えと、このセッションだけで断る ID を捨てて、読んだものに替える", () => {
+      const [one, two] = [tab(), tab()];
+      see(two, state(2));
+      two.retireInSession(state(1), state(2));
+      expect(two.isRetired(id(1))).toBe(true);
+      one.reset(record(1, 1, [2]));
+      expect([1, 2].map((n) => two.isRetired(id(n)))).toEqual([false, true]);
+      two.retire(id(3));
+      expect(ids(tab())).toEqual({ resets: 1, current: id(1), retired: [id(2), id(3)] });
+    });
+
+    it("小さい番号は合わせずに捨て、次の保存で手元のものに替える", () => {
+      const keys = tab();
+      keys.reset(record(2, 1, [2]));
+      const mine = localStorage.getItem(webAccountKeysKey("a"));
+      localStorage.setItem(webAccountKeysKey("a"), JSON.stringify({ v: 1, current: id(2), pending: null, retired: [id(1)] }));
+      expect(ids(keys)).toEqual({ resets: 2, current: id(1), retired: [id(2)] });
+      see(keys, state(1));
+      expect(localStorage.getItem(webAccountKeysKey("a"))).toBe(mine);
+    });
+
+    it("同じ番号は、捨てた ID を合わせる", () => {
+      const [one, two] = [tab(), tab()];
+      one.reset(record(1, 1, [2]));
+      two.reset(record(1, 1, [3]));
+      see(one, state(1));
+      expect(ids(tab())).toEqual({ resets: 1, current: id(1), retired: [id(3), id(2)] });
+    });
+
+    it("サーバに聞いたあとにほかのタブが復元を確認したら、前の応答で控えを進めない", () => {
+      const [one, two] = [tab(), tab()];
+      see(one, state(2));
+      const seen = two.snapshot();
+      one.reset(record(1, 2, [1]));
+      const before = localStorage.getItem(webAccountKeysKey("a"));
+      two.advance({ ...state(3), seen }, both);
+      expect(localStorage.getItem(webAccountKeysKey("a"))).toBe(before);
+    });
+
+    it("応答を待つあいだにほかのタブが復元を確認したら、読み直す", async () => {
+      const one = tab();
+      see(one, state(1));
+      let answered = false;
+      const api = masterKdfApi([id(1), id(1)], () => {
+        if (!answered) one.reset(record(1, 1, [2]));
+        answered = true;
+      });
+      const checked = await readCheckedMasterState(api, tab());
+      expect(checked.seen.resets).toBe(1);
+      expect(api.masterKdf).toHaveBeenCalledTimes(2);
+    });
+
+    it("版 1 に戻ったと確認した印は、版 2 の Account Key を確かめたら消え、ほかのタブの印でも戻らない", async () => {
+      const [one, two] = [tab(), tab()];
+      const confirmed = { ...record(1, 1, [1, 2]), current: null, v1Confirmed: true };
+      one.reset(confirmed);
+      two.snapshot();
+      await expect(readCheckedMasterState(masterKdfApi([null]), two)).resolves.toMatchObject({ account: null });
+      see(one, state(3));
+      two.retire(id(4));
+      await expect(readCheckedMasterState(masterKdfApi([null]), tab())).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+    });
+
+    it("控えを保存できなければ、手元の控えも変えない", () => {
+      const keys = tab();
+      see(keys, state(2));
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new Error("quota");
+      });
+      expect(() => keys.reset(record(1, 1, [2]))).toThrow("quota");
+      expect(ids(keys)).toEqual({ resets: 0, current: id(2), retired: [] });
+    });
   });
 
   it("捨てた ID は上限まで控え、古いものから外す", () => {

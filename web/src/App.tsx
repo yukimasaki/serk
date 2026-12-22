@@ -10,8 +10,12 @@ import { ForgotPassword } from "./ui/ForgotPassword";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { LocalTransferScreen } from "./ui/LocalTransferScreen";
 import { RecoveryFlow } from "./ui/RecoveryFlow";
+import { ServerRestoreForm } from "./ui/ServerRestore";
 import { VaultScreen } from "./ui/VaultScreen";
-import { ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, type VaultSession } from "./vault/session";
+import {
+  ACCOUNT_KEY_ROTATION_OUTCOME_UNKNOWN, PASSWORD_OUTCOME_UNKNOWN, describeAuthError, type VaultSession,
+} from "./vault/session";
+import { ACCOUNT_KEY_SCOPE, RestoreScopeError, type RestoreScope } from "./vault/serverRestore";
 
 /**
  * 復旧コードでログインし直す理由。ページの中だけで持ち、保存しない。
@@ -154,6 +158,8 @@ function SignedIn({
 }) {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const { autoLockMinutes } = useSettings();
+  /** サーバの復元の確認の画面に出す、古いもの。開いていなければ `null`。確かめるあいだにロックしても閉じない。 */
+  const [restoring, setRestoring] = useState<RestoreScope | null>(null);
   const [pairing, setPairing] = useState(() => new URLSearchParams(window.location.search).has("pair-local"));
   const [vaultDeposit, setVaultDeposit] = useState(() => new URLSearchParams(window.location.search).get("local-transfer"));
   const closeVaultDeposit = () => {
@@ -206,8 +212,25 @@ function SignedIn({
       }),
     [session, onSignedOut],
   );
+  // ほかのタブがサーバの復元を確認したら、このタブの古い鍵を捨てる（ADR 0019 の 7-1）。
+  useEffect(() => {
+    const onStorage = () => session.lockIfRestoredElsewhere();
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [session]);
+  if (restoring) {
+    return (
+      <SessionRestore
+        session={session}
+        initialScope={restoring}
+        onClose={() => setRestoring(null)}
+      />
+    );
+  }
   if (snapshot.locked) {
-    return <UnlockScreen session={session} onLogout={logout} />;
+    return (
+      <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
+    );
   }
   if (pairing) {
     return <LocalPairingScreen session={session} onClose={closePairing} replace={new URLSearchParams(window.location.search).get("pair-local") === "replace"} />;
@@ -220,6 +243,7 @@ function SignedIn({
       session={session}
       snapshot={snapshot}
       onLogout={logout}
+      onConfirmRestore={() => setRestoring({ accountKey: false, vaults: 0, creators: false, items: 0, ...snapshot.rolledBack })}
       onRelogin={() => {
         void session.logout().finally(() => onSignedOut(null, "relogin", "error", session.email));
       }}
@@ -237,6 +261,44 @@ function SignedIn({
           onSignedOut(null);
         },
       }}
+    />
+  );
+}
+
+/** ログインしたセッション（ロック中を含む）の、サーバの復元の確認。 */
+function SessionRestore({
+  session,
+  initialScope,
+  onClose,
+}: {
+  session: VaultSession;
+  initialScope: RestoreScope;
+  onClose: () => void;
+}) {
+  const [scope, setScope] = useState(initialScope);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (password: string, secretKey: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await session.confirmServerRestore(password, secretKey, scope);
+      onClose();
+    } catch (err) {
+      // 出した範囲より重い巻き戻しが見つかった。広い範囲を出して、もう一度確認してもらう。
+      if (err instanceof RestoreScopeError) setScope(err.scope);
+      setError(describeAuthError(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <ServerRestoreForm
+      email={session.email}
+      scope={scope}
+      busy={busy}
+      error={error}
+      onSubmit={(password, secretKey) => void submit(password, secretKey)}
+      onCancel={onClose}
     />
   );
 }

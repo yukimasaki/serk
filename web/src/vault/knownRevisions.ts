@@ -13,7 +13,12 @@
  *
  * ブラウザ拡張（`extension/`）も同じ決まりで使う。拡張は localStorage の代わりに、`chrome.storage.local`
  * に書き写す `KnownStorage` を渡す（ADR 0014 の 2）。
+ *
+ * サーバの復元の確認（ADR 0019 の 7-1）でだけ、版と鍵の世代を下げる（`reset`）。確認の番号（`resets`）の違う
+ * 控えどうしは合わせない。
  */
+import { readResets, syncByResets } from "./resets";
+
 
 /** 基準を置く場所（localStorage と同じ読み書き）。 */
 export type KnownStorage = Pick<Storage, "getItem" | "setItem">;
@@ -39,6 +44,18 @@ type Stored = {
   vaults?: Record<string, [number, number]>;
   /** 当てた削除の記録（キー → 削除の変更番号）。タブ間で共有し、削除より前の確認結果を戻さない。 */
   removed?: { items: Record<string, number>; vaults: Record<string, number> };
+  /** 確認の番号（無ければ 0）。 */
+  resets?: number;
+};
+
+/** 控えの中身。`items` は `Vault の ID/アイテムの ID`、`vaults` は Vault の ID（`revision` は鍵の世代）で引く。 */
+export type RevisionsRecord = {
+  resets: number;
+  items: Map<string, Known>;
+  vaults: Map<string, Known>;
+  /** 当てた削除の記録（キー → 削除の変更番号）。 */
+  removedItems: Map<string, number>;
+  removedVaults: Map<string, number>;
 };
 
 /** タブ間で共有する削除の記録の件数の上限（古い削除の変更番号のものから捨てる）。 */
@@ -64,16 +81,116 @@ function vaultOf(key: string): string {
   return key.slice(0, key.indexOf("/"));
 }
 
+function emptyRecord(): RevisionsRecord {
+  return { resets: 0, items: new Map(), vaults: new Map(), removedItems: new Map(), removedVaults: new Map() };
+}
+
+/** 保存した値を読む。壊れていれば空の控え（一度も同期していない端末と同じ扱い）。 */
+function parseRecord(raw: string | null): RevisionsRecord {
+  const out = emptyRecord();
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(raw) as Stored;
+    if (parsed.v !== 1 || typeof parsed.items !== "object" || parsed.items === null) return out;
+    out.resets = readResets(parsed.resets);
+    const read = (entries: Record<string, unknown>, into: Map<string, Known>, isKey: (k: string) => boolean) => {
+      for (const [key, value] of Object.entries(entries)) {
+        if (!Array.isArray(value) || value.length !== 2) continue;
+        const [revision, seq] = value as unknown[];
+        if (Number.isSafeInteger(revision) && Number.isSafeInteger(seq) && isKey(key)) {
+          into.set(key, { revision: revision as number, seq: seq as number });
+        }
+      }
+    };
+    read(parsed.items, out.items, (k) => k.includes("/"));
+    if (typeof parsed.vaults === "object" && parsed.vaults !== null) {
+      read(parsed.vaults, out.vaults, (k) => k.length > 0 && !k.includes("/"));
+    }
+    const readRemoved = (entries: unknown, into: Map<string, number>) => {
+      if (typeof entries !== "object" || entries === null) return;
+      for (const [key, seq] of Object.entries(entries)) {
+        if (Number.isSafeInteger(seq)) into.set(key, Math.max(into.get(key) ?? -1, seq as number));
+      }
+    };
+    readRemoved(parsed.removed?.items, out.removedItems);
+    readRemoved(parsed.removed?.vaults, out.removedVaults);
+    applyRemoved(out);
+  } catch {
+    // 途中まで読めたものを使う。
+  }
+  return out;
+}
+
+/** 削除の記録より前に確かめたものを消す（Vault の削除は、その中のアイテムにも当たる）。 */
+function applyRemoved(record: RevisionsRecord): void {
+  for (const [key, k] of record.items) {
+    const removedAt = Math.max(record.removedItems.get(key) ?? -1, record.removedVaults.get(vaultOf(key)) ?? -1);
+    if (k.seq < removedAt) record.items.delete(key);
+  }
+  for (const [id, k] of record.vaults) {
+    if (k.seq < (record.removedVaults.get(id) ?? -1)) record.vaults.delete(id);
+  }
+}
+
+/**
+ * 同じ確認の番号の控えを合わせる（`mine` に入れて返す）。
+ *
+ * 削除の記録は両方を合わせ、自分の分にもほかのタブの分にも当ててから、大きいほうを残す。
+ * 古いスナップショットで上書きして、ほかのタブが進めた版番号や鍵の世代を下げないため。
+ * 削除をまだ同期していないタブが持つ、削除より前の確認結果を戻さないため。
+ */
+function mergeRecords(mine: RevisionsRecord, theirs: RevisionsRecord): RevisionsRecord {
+  const mergeRemoved = (into: Map<string, number>, other: Map<string, number>) => {
+    for (const [key, seq] of other) into.set(key, Math.max(into.get(key) ?? -1, seq));
+  };
+  mergeRemoved(mine.removedItems, theirs.removedItems);
+  mergeRemoved(mine.removedVaults, theirs.removedVaults);
+  applyRemoved(mine);
+  const other = { ...theirs, removedItems: mine.removedItems, removedVaults: mine.removedVaults };
+  applyRemoved(other);
+  const merge = (into: Map<string, Known>, from: Map<string, Known>) => {
+    for (const [key, t] of from) {
+      const m = into.get(key);
+      into.set(key, { revision: Math.max(m?.revision ?? 0, t.revision), seq: Math.max(m?.seq ?? 0, t.seq) });
+    }
+  };
+  merge(mine.items, other.items);
+  merge(mine.vaults, other.vaults);
+  return mine;
+}
+
+/** 控えの写し（元の控えを書き換えても変わらない）。 */
+export function copyRevisions(record: RevisionsRecord): RevisionsRecord {
+  return {
+    resets: record.resets,
+    items: new Map(record.items),
+    vaults: new Map(record.vaults),
+    removedItems: new Map(record.removedItems),
+    removedVaults: new Map(record.removedVaults),
+  };
+}
+
+/** 削除の記録を上限までに減らす（古い削除の変更番号のものから捨てる）。 */
+function trimmed(removed: Map<string, number>): Record<string, number> {
+  return dict([...removed.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_REMOVED));
+}
+
+function serialize(record: RevisionsRecord): string {
+  const entries = (known: Map<string, Known>) =>
+    dict([...known].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
+  return JSON.stringify({
+    v: 1,
+    items: entries(record.items),
+    vaults: entries(record.vaults),
+    removed: { items: trimmed(record.removedItems), vaults: trimmed(record.removedVaults) },
+    ...(record.resets > 0 ? { resets: record.resets } : {}),
+  } satisfies Stored);
+}
+
 export class KnownRevisions {
-  private readonly map = new Map<string, Known>();
-  /** Vault の ID → 確認済みの鍵の世代（`revision` に鍵の世代を入れる）。 */
-  private readonly vaults = new Map<string, Known>();
+  private record = emptyRecord();
   private readonly storageKey: string | null;
   private readonly backing: KnownStorage | null;
-
-  /** 当てた削除の記録（キー → 削除の変更番号）。このタブのものと、ほかのタブが保存したもの。 */
-  private readonly removedItems = new Map<string, number>();
-  private readonly removedVaults = new Map<string, number>();
   /** 最後に読んだか書いた localStorage の値（変わっていなければ読み直さない）。 */
   private lastRaw: string | null = null;
   /** `batch` の中では保存を後にまとめる。 */
@@ -87,8 +204,40 @@ export class KnownRevisions {
     this.load();
   }
 
+  /** 確認の番号。`refresh` か保存で、ほかのタブの大きい番号を取り込むと進む。 */
+  get resets(): number {
+    return this.record.resets;
+  }
+
+  /** ほかのタブが保存したものを取り込んだ、今の控えの写し。 */
+  snapshot(): RevisionsRecord {
+    this.refresh();
+    return copyRevisions(this.record);
+  }
+
+  /**
+   * サーバの復元の確認で作り直した控えに替える。保存できなければ、手元も変えずに例外にする。
+   * 前の控えに書き戻す関数を返す（続けて書くほかの控えに失敗したとき）。
+   */
+  reset(record: RevisionsRecord): () => void {
+    const before = { record: this.record, lastRaw: this.lastRaw };
+    const stored = this.storageKey ? (this.backing?.getItem(this.storageKey) ?? "") : "";
+    const raw = serialize(record);
+    if (this.storageKey) {
+      this.backing?.setItem(this.storageKey, raw);
+      this.lastRaw = raw;
+    }
+    this.record = copyRevisions(record);
+    this.dirty = false;
+    return () => {
+      this.record = before.record;
+      this.lastRaw = before.lastRaw;
+      if (this.storageKey) this.backing?.setItem(this.storageKey, stored);
+    };
+  }
+
   get(key: string): Known | undefined {
-    return this.map.get(key);
+    return this.record.items.get(key);
   }
 
   /**
@@ -126,9 +275,9 @@ export class KnownRevisions {
 
   /** 復号できた版番号を足す（下げない）。 */
   note(key: string, revision: number, seq: number): void {
-    const prev = this.map.get(key);
+    const prev = this.record.items.get(key);
     if (prev && prev.revision >= revision && prev.seq >= seq) return;
-    this.map.set(key, {
+    this.record.items.set(key, {
       revision: Math.max(prev?.revision ?? 0, revision),
       seq: Math.max(prev?.seq ?? 0, seq),
     });
@@ -142,9 +291,9 @@ export class KnownRevisions {
    * 前に確かめたものを、あとで合わせたときに戻さないため。
    */
   forget(key: string, changeSeq: number): void {
-    const known = this.map.get(key);
-    if (known && known.seq < changeSeq) this.map.delete(key);
-    if ((this.removedItems.get(key) ?? -1) < changeSeq) this.removedItems.set(key, changeSeq);
+    const known = this.record.items.get(key);
+    if (known && known.seq < changeSeq) this.record.items.delete(key);
+    if ((this.record.removedItems.get(key) ?? -1) < changeSeq) this.record.removedItems.set(key, changeSeq);
     this.save();
   }
 
@@ -153,19 +302,19 @@ export class KnownRevisions {
    * 分からない）。削除の記録はこのあとの同期で届き、`forget` でほかのタブと共有する。
    */
   dropLocal(key: string): void {
-    if (this.map.delete(key)) this.save();
+    if (this.record.items.delete(key)) this.save();
   }
 
   /** 確認済みの鍵の世代。 */
   getVault(vaultId: string): Known | undefined {
-    return this.vaults.get(vaultId);
+    return this.record.vaults.get(vaultId);
   }
 
   /** 鍵を取り出せた（AAD の検証を通った）鍵の世代を足す（下げない）。 */
   noteVault(vaultId: string, keyEpoch: number, seq: number): void {
-    const prev = this.vaults.get(vaultId);
+    const prev = this.record.vaults.get(vaultId);
     if (prev && prev.revision >= keyEpoch && prev.seq >= seq) return;
-    this.vaults.set(vaultId, {
+    this.record.vaults.set(vaultId, {
       revision: Math.max(prev?.revision ?? 0, keyEpoch),
       seq: Math.max(prev?.seq ?? 0, seq),
     });
@@ -177,14 +326,14 @@ export class KnownRevisions {
    * 削除の記録は残してほかのタブと共有する（`forget` と同じ理由）。
    */
   forgetVault(vaultId: string, changeSeq: number): void {
-    if ((this.removedVaults.get(vaultId) ?? -1) < changeSeq) this.removedVaults.set(vaultId, changeSeq);
-    this.applyRemoved();
+    if ((this.record.removedVaults.get(vaultId) ?? -1) < changeSeq) this.record.removedVaults.set(vaultId, changeSeq);
+    applyRemoved(this.record);
     this.save();
   }
 
   /** 削除の記録を当てたあとの基準（`deleted` はアイテム・Vault の `change_seq`）。 */
   after(key: string, deletedItem: number | undefined, deletedVault: number | undefined): Known | undefined {
-    const known = this.map.get(key);
+    const known = this.record.items.get(key);
     if (!known) return undefined;
     const removedAt = Math.max(deletedItem ?? -1, deletedVault ?? -1);
     return known.seq < removedAt ? undefined : known;
@@ -192,85 +341,25 @@ export class KnownRevisions {
 
   private load(): void {
     if (!this.storageKey) return;
+    let raw: string | null = null;
     try {
-      const raw = this.backing?.getItem(this.storageKey);
-      if (!raw) return;
-      this.lastRaw = raw;
-      const parsed = JSON.parse(raw) as Stored;
-      if (parsed.v !== 1 || typeof parsed.items !== "object" || parsed.items === null) return;
-      const read = (entries: Record<string, unknown>, into: Map<string, Known>, isKey: (k: string) => boolean) => {
-        for (const [key, value] of Object.entries(entries)) {
-          if (!Array.isArray(value) || value.length !== 2) continue;
-          const [revision, seq] = value as unknown[];
-          if (Number.isSafeInteger(revision) && Number.isSafeInteger(seq) && isKey(key)) {
-            into.set(key, { revision: revision as number, seq: seq as number });
-          }
-        }
-      };
-      read(parsed.items, this.map, (k) => k.includes("/"));
-      if (typeof parsed.vaults === "object" && parsed.vaults !== null) {
-        read(parsed.vaults, this.vaults, (k) => k.length > 0 && !k.includes("/"));
-      }
-      const readRemoved = (entries: unknown, into: Map<string, number>) => {
-        if (typeof entries !== "object" || entries === null) return;
-        for (const [key, seq] of Object.entries(entries)) {
-          if (Number.isSafeInteger(seq)) into.set(key, Math.max(into.get(key) ?? -1, seq as number));
-        }
-      };
-      readRemoved(parsed.removed?.items, this.removedItems);
-      readRemoved(parsed.removed?.vaults, this.removedVaults);
-      this.applyRemoved();
+      raw = this.backing?.getItem(this.storageKey) ?? null;
     } catch {
-      // 壊れていれば読まない（一度も同期していない端末と同じ扱い）。
+      // 読めなければ、一度も同期していない端末と同じ扱いにする。
     }
+    if (raw) this.lastRaw = raw;
+    this.record = parseRecord(raw);
   }
 
-  /** 削除の記録より前に確かめたものを消す（Vault の削除は、その中のアイテムにも当たる）。 */
-  private applyRemoved(): void {
-    for (const [key, k] of this.map) {
-      const removedAt = Math.max(this.removedItems.get(key) ?? -1, this.removedVaults.get(vaultOf(key)) ?? -1);
-      if (k.seq < removedAt) this.map.delete(key);
-    }
-    for (const [id, k] of this.vaults) {
-      if (k.seq < (this.removedVaults.get(id) ?? -1)) this.vaults.delete(id);
-    }
-  }
-
-  /**
-   * 保存する前に、ほかのタブが保存したものを取り込む。
-   *
-   * 削除の記録は両方を合わせ、自分の分にもほかのタブの分にも当ててから、大きいほうを残す。
-   * 古いスナップショットで上書きして、ほかのタブが進めた版番号や鍵の世代を下げないため。
-   * 削除をまだ同期していないタブが持つ、削除より前の確認結果を戻さないため。
-   */
+  /** ほかのタブが保存したものを取り込む（番号の決まりは `syncByResets`、同じ番号なら `mergeRecords`）。 */
   private mergeStored(): void {
-    const theirs = new KnownRevisions(this.storageKey, this.backing);
-    for (const [key, seq] of theirs.removedItems) {
-      this.removedItems.set(key, Math.max(this.removedItems.get(key) ?? -1, seq));
+    let raw: string | null;
+    try {
+      raw = this.storageKey ? (this.backing?.getItem(this.storageKey) ?? null) : null;
+    } catch {
+      return;
     }
-    for (const [key, seq] of theirs.removedVaults) {
-      this.removedVaults.set(key, Math.max(this.removedVaults.get(key) ?? -1, seq));
-    }
-    this.applyRemoved();
-    theirs.removedItems.clear();
-    theirs.removedVaults.clear();
-    for (const [key, seq] of this.removedItems) theirs.removedItems.set(key, seq);
-    for (const [key, seq] of this.removedVaults) theirs.removedVaults.set(key, seq);
-    theirs.applyRemoved();
-    const merge = (mine: Map<string, Known>, other: Map<string, Known>) => {
-      for (const [key, t] of other) {
-        const m = mine.get(key);
-        mine.set(key, { revision: Math.max(m?.revision ?? 0, t.revision), seq: Math.max(m?.seq ?? 0, t.seq) });
-      }
-    };
-    merge(this.map, theirs.map);
-    merge(this.vaults, theirs.vaults);
-  }
-
-  /** 削除の記録を上限までに減らす（古い削除の変更番号のものから捨てる）。 */
-  private static trimmed(removed: Map<string, number>): Record<string, number> {
-    const entries = [...removed.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_REMOVED);
-    return dict(entries);
+    this.record = syncByResets(this.record, parseRecord(raw), mergeRecords);
   }
 
   private save(): void {
@@ -280,14 +369,8 @@ export class KnownRevisions {
       return;
     }
     this.mergeStored();
-    const items = dict([...this.map].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
-    const vaults = dict([...this.vaults].map(([key, { revision, seq }]) => [key, [revision, seq] as [number, number]]));
     try {
-      const removed = {
-        items: KnownRevisions.trimmed(this.removedItems),
-        vaults: KnownRevisions.trimmed(this.removedVaults),
-      };
-      const raw = JSON.stringify({ v: 1, items, vaults, removed } satisfies Stored);
+      const raw = serialize(this.record);
       this.backing?.setItem(this.storageKey, raw);
       this.lastRaw = raw;
     } catch {
