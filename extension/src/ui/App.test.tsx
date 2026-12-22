@@ -496,7 +496,7 @@ describe("App", () => {
         expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
         trying = false;
         finish({ ok: true, view: confirm });
-        expect(await screen.findByText("切り替えると開けなくなる Vault")).toBeInTheDocument();
+        expect(await screen.findByText("Windows Hello で開けない Vault")).toBeInTheDocument();
       };
       await begin();
       expect(screen.getAllByRole("listitem").map((li) => li.textContent)).toEqual(["本番", "v2"]);

@@ -241,6 +241,9 @@ export const LOCKED_AGENT = "常駐エージェントがロックされたため
 export const AGENT_DISCONNECTED = "常駐エージェントとの接続が切れたため、ロックしました。";
 export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。";
 export const AGENT_UNAVAILABLE = "常駐エージェントに接続できません。Windows の serk のサービスが実行中か確認してください。";
+/** 切り替えの前に試した結果が、つなぎが切れたか、解錠したか、拡張が起き直したので残っていない。 */
+export const AGENT_SWITCH_DISCARDED = "切り替えの確認が無効になりました。もう一度お試しください。";
+const CANCELLED_BY_LOCK = "ロックされたため、取り消しました。";
 export const AGENT_LOCKED_DURING_APPROVAL = "承認のあいだに常駐エージェントがロックされました。";
 export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を実行してください。";
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
@@ -453,7 +456,7 @@ function totpField(payload: ItemPayload): Field | null {
 /** 利用者に出す文にする。秘密の値やサーバ・WASM の内部の文は出さない。 */
 export function describeError(err: unknown, context: "login" | "other" = "other"): string {
   if (err instanceof UserError) return err.message;
-  if (err instanceof Cancelled) return "ロックされたため、取り消しました。";
+  if (err instanceof Cancelled) return CANCELLED_BY_LOCK;
   if (err instanceof ApiError) {
     switch (err.status) {
       case 401:
@@ -565,6 +568,8 @@ export class Controller {
   private agentSwitching = false;
   /** 切り替えの前に試した結果（鍵は入れない）。 */
   private agentSwitchTrial: AgentSwitchTrial | null = null;
+  /** 試した結果を捨てた理由（続けようとしたときに出す）。 */
+  private agentSwitchDiscarded: string | null = null;
   /** `checkAgent` で最後につないだ時刻。 */
   private lastAgentCheck = Number.NEGATIVE_INFINITY;
   /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
@@ -939,7 +944,7 @@ export class Controller {
    * 外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
    */
   private async onAgentStatus(status: AgentStatus): Promise<void> {
-    if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) this.agentSwitchTrial = null;
+    if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) this.discardSwitchTrial(AGENT_POLICY_CHANGED);
     await this.lockOnAgentChange(status);
     this.requestShrink();
     this.reviewAgentSwitch();
@@ -958,7 +963,7 @@ export class Controller {
 
   /** つなぎが切れた。つなぐ形で解錠していたらロックする。つなぎ直しただけでは解錠しない。 */
   private async onAgentDisconnect(): Promise<void> {
-    this.agentSwitchTrial = null;
+    this.discardSwitchTrial(AGENT_SWITCH_DISCARDED);
     if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
   }
 
@@ -1530,7 +1535,7 @@ export class Controller {
   private async cancelScopeChange(): Promise<void> {
     if (this.account && !this.account.agent) {
       // つなぐ形への切り替え：アカウントの記録は変えていないので、試した結果と待ちを消すだけで元の形に戻る。
-      this.agentSwitchTrial = null;
+      this.clearSwitchTrial();
       this.cancelScopeRequest();
       await this.endScopeApproval();
       return;
@@ -1858,7 +1863,7 @@ export class Controller {
    * - 承認が要る：待ちを控える。受け取りは範囲の変更と同じ（`finishAgentApproval`）
    * - サーバが「範囲は変わらない」と返した：承認は要らず、今のセッションのまま切り替える
    * - セッションが失効していた：承認での新しいログインを始める
-   * - 送っているあいだに、求めた Vault がポリシーから外れた：始めずに知らせる
+   * - 試しているか送っているあいだに、ポリシーの版が変わったか、つなぎが切れた：始めずに知らせる
    */
   private async startAgentSwitch(accepted: boolean): Promise<void> {
     if (this.agentSwitching) return;
@@ -1873,21 +1878,24 @@ export class Controller {
 
   /**
    * 切り替える前に、今の範囲とポリシーの一覧の両方にある Vault の鍵を、Windows Hello で受け取れるかを試す。照合は
-   * 解錠と同じ。受け取った鍵は、開けるかを見たらここで消す。拡張の状態と保存したものは変えない。両方にある Vault が
-   * 無ければ試せないので `null` を返す。
+   * 解錠と同じ。受け取った鍵は、開けるかを見たらここで消す。拡張の状態と保存したものは変えない。サーバに無い（404）
+   * Vault は、今の形でも開けないので試さない。試す Vault が無ければ `null` を返す。
    */
   private async tryAgentKeys(api: ApiClient, link: AgentLink, status: AgentStatus, epoch: number): Promise<AgentSwitchTrial | null> {
     const account = this.account!;
-    const ids = account.vaultIds.filter((id) => status.extensionVaults.includes(id));
-    if (ids.length === 0) return null;
+    const shared = account.vaultIds.filter((id) => status.extensionVaults.includes(id));
+    if (shared.length === 0) return null;
     const { known } = await this.knownOf(account);
     this.check(epoch);
     const req = await this.requestKeepingSession(api, async () => {
-      const read = await this.readAgentVaults(api, account, known, status, ids, epoch);
+      const read = await this.readAgentVaults(api, account, known, status, shared, epoch);
       await this.readAgentCheckpoint(api, read, epoch);
       return read;
     });
     this.check(epoch);
+    for (const id of req.notFound) req.states.delete(id);
+    const ids = shared.filter((id) => !req.notFound.includes(id));
+    if (ids.length === 0) return null;
     let stale = false;
     if (req.refs.length > 0) {
       let received: ReceivedAgentKeys;
@@ -1917,6 +1925,19 @@ export class Controller {
     };
   }
 
+  /** 試した結果を捨て、続けようとしたときに出す理由を残す。結果が無ければ何もしない。 */
+  private discardSwitchTrial(reason: string): void {
+    if (!this.agentSwitchTrial) return;
+    this.agentSwitchTrial = null;
+    this.agentSwitchDiscarded = reason;
+  }
+
+  /** 試した結果を、理由も残さずに消す（始め直す・取りやめた・要求を作れた）。 */
+  private clearSwitchTrial(): void {
+    this.agentSwitchTrial = null;
+    this.agentSwitchDiscarded = null;
+  }
+
   /** 切り替えを始めたときのポリシーのままか。変わったか、つなぎが切れて分からなければ投げる。 */
   private checkSwitchPolicy(status: AgentStatus): void {
     const current = this.link?.status;
@@ -1930,8 +1951,8 @@ export class Controller {
     const account = this.account;
     if (!account || account.agent || account.refreshToken === null || this.scopeApproval()) return;
     // 続けるかを聞いているあいだに、ロックやポリシーの変化で結果を捨てていた。始めからやり直してもらう
-    if (accepted && !this.agentSwitchTrial?.opened) return;
-    if (!accepted) this.agentSwitchTrial = null;
+    if (accepted && !this.agentSwitchTrial?.opened) throw new UserError(this.agentSwitchDiscarded ?? AGENT_SWITCH_DISCARDED);
+    if (!accepted) this.clearSwitchTrial();
     const signOuts = this.signOuts;
     const epoch = this.epoch;
     const link = this.agentLink();
@@ -1947,8 +1968,8 @@ export class Controller {
     const requested = [...status.extensionVaults];
     let res: ExtensionApprovalScopeChangeResponse;
     try {
+      this.check(epoch);
       if (!accepted) {
-        this.check(epoch);
         const trial = await this.tryAgentKeys(api, link, status, epoch);
         if (trial && trial.unopened.length > 0) {
           this.agentSwitchTrial = trial;
@@ -1956,7 +1977,7 @@ export class Controller {
           throw new UserError(trial.notices.includes(AGENT_KEY_STALE) ? AGENT_KEY_STALE : NO_VAULT);
         }
       } else if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) {
-        throw new UserError(AGENT_POLICY_CHANGED);
+        throw new UserError(this.agentSwitchDiscarded ?? AGENT_SWITCH_DISCARDED);
       }
       res = await this.requestKeepingSession(api, () =>
         api.extensionApprovalScopeChange({ extension_id: this.platform.extensionId, vault_ids: requested }),
@@ -1997,7 +2018,7 @@ export class Controller {
         policyVersion: status.policyVersion,
         ...approvalOf(serverUrl, res),
       });
-      this.agentSwitchTrial = null;
+      this.clearSwitchTrial();
       return;
     }
     // 今のセッションで要求が通ったので、最初の要求を待つセッションは無い。鍵を消してから記録を替える
@@ -3554,6 +3575,7 @@ export class Controller {
   /** 鍵束をゼロ化し、`chrome.storage.session` の鍵を消し、平文を捨てる。 */
   async lock(reason: string | null): Promise<void> {
     this.epoch += 1;
+    this.discardSwitchTrial(CANCELLED_BY_LOCK);
     this.resetUnlocked();
     // 選ぶ画面の鍵はすぐ捨てる。普通のセッションのログアウトは、鍵を消すのを待たせない。
     void this.cancelSelecting();
@@ -3572,7 +3594,7 @@ export class Controller {
       this.keyring = null;
     }
     this.agentSession = null;
-    this.agentSwitchTrial = null;
+    this.discardSwitchTrial(AGENT_SWITCH_DISCARDED);
     this.keyEpochs = new Map();
     this.publicWraps = new Map();
     this.agentV2Vaults = new Map();

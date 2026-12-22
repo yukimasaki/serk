@@ -590,7 +590,7 @@ function AgentSwitchConfirm(props: {
       </h2>
       {props.unopened.length > 0 && (
         <div className="mb-2 text-sm">
-          <p>切り替えると開けなくなる Vault</p>
+          <p>Windows Hello で開けない Vault</p>
           <ul className="list-disc pl-5">
             {props.unopened.map((v) => (
               <li key={v.id} className="break-all">

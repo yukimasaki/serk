@@ -184,10 +184,10 @@ export type View = {
    * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替え（ADR 0014 の 9-4）。`available` は切り替え
    * られる（ポリシーに拡張に出す Vault がある）、`trying` は Windows Hello で鍵を受け取れるかを試している、`confirm` は
    * 一部の Vault（`agentSwitchUnopened`）を開けなかったので、続けるかを選んでもらう、`pending` は承認を待っている。
-   * どれでも、今の形のまま使える。
+   * どれでも今の形のまま使えるが、`trying` のあいだは、ロックの解除と同期が、試し終わるまで待たされる。
    */
   agentSwitch?: "available" | "trying" | "confirm" | "pending";
-  /** 切り替えると開けなくなる Vault（`confirm` のときだけ）。名前はロック中なら `null`。 */
+  /** Windows Hello で鍵を試して、開けなかった Vault（`confirm` のときだけ）。名前はロック中なら `null`。 */
   agentSwitchUnopened?: { id: string; name: string | null }[];
   /** 切り替えられるかを、裏で常駐エージェントに確かめている。終わるまでポップアップが読み直す。 */
   agentChecking?: true;
