@@ -479,6 +479,25 @@ describe("画面に出した範囲より重い巻き戻し", () => {
     expect(title(session)).toBe("古い");
   });
 
+  it("変える前のマスターパスワードに戻されたときも、アカウントの鍵の巻き戻しとして止める", async () => {
+    const { secretKey, session, vaultId, itemId, title } = await account();
+    const older = backupServer(server);
+    await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
+    const restore = backupServer(server);
+    await session.updateItem(vaultId, itemId, payload("新しい"));
+    restore();
+    await session.sync();
+    expect(session.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
+    const before = stored();
+    older();
+    await expect(session.confirmServerRestore(PASSWORD, secretKey, items)).rejects.toMatchObject({
+      name: "RestoreScopeError", scope: { accountKey: true, vaults: 0, items: 1 },
+    });
+    expect(stored()).toEqual(before);
+    await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
+    expect(title(session)).toBe("古い");
+  });
+
   it("署名鍵の一覧も同じ", async () => {
     const { secretKey, session, vaultId, title } = await account();
     await session.logout();
