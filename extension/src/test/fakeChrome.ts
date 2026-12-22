@@ -26,9 +26,10 @@ export class FakeArea implements RestrictableArea {
   }
 
   async set(items: Record<string, unknown>): Promise<void> {
-    for (const [key, value] of Object.entries(items)) {
-      const raw = JSON.stringify(value);
-      if (this.beforeSet) await this.beforeSet(key);
+    // 本物と同じく、1 回の `set` の値はまとめて入る（途中まで書いた状態は残らない）。
+    const raws = Object.entries(items).map(([key, value]) => [key, JSON.stringify(value)] as const);
+    for (const [key] of raws) if (this.beforeSet) await this.beforeSet(key);
+    for (const [key, raw] of raws) {
       this.values.set(key, raw);
       this.log.push(`set:${key}`);
     }

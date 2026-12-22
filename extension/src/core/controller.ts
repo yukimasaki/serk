@@ -56,7 +56,7 @@ import {
   readMasterState,
   type MasterState,
 } from "@web/vault/kdfState";
-import { accountKeyIdsOf, parseAccountKeyIds, trackAccountKeys, type AccountKeyIds } from "./accountKeys";
+import { accountKeyIdsOf, mergeAccountKeys, parseAccountKeyIds, trackAccountKeys, type AccountKeyFields } from "./accountKeys";
 import { KnownRevisions } from "@web/vault/knownRevisions";
 import { isSensitiveVault, type Field, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -75,7 +75,7 @@ import {
 } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
 import { loginValues } from "./autofill/match";
-import { ChromeKnownStorage } from "./knownStore";
+import { ChromeKnownStorage, WriteQueue } from "./knownStore";
 import type { AgentPasskeyPending, CandidateView, ItemView, LoginRequest, Request, Response, Status, VaultView, View } from "./messages";
 import { agentScopeOf, hasDropped, sameIds, scopeChangeNeeded, scopeMissing } from "./scopeChange";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
@@ -556,7 +556,10 @@ export class Controller {
    */
   private signOuts = 0;
   private queue: Promise<unknown> = Promise.resolve();
+  /** アカウントの記録の書き込みの列（`persist`）。中から `writes` に並べることはあるが、逆はしない。 */
   private persisting: Promise<unknown> = Promise.resolve();
+  /** 確認済みの基準の書き写しの列。 */
+  private readonly writes = new WriteQueue();
   /** 失効させるセッションの一覧の読み書きを順にする。 */
   private revoking: Promise<unknown> = Promise.resolve();
   /** 失効させる普通のセッション（メモリの中だけ）。 */
@@ -634,7 +637,8 @@ export class Controller {
     // つなぐ形なら、ホストを起こしておく（Port を開いておくと、service worker が止められない。状態は後で届く）
     if (this.account?.agent) void this.agentLink()?.open();
     if (this.account) {
-      // Account Key の ID を、アカウントの記録にだけ控えていた前の版から移す。書けなくても起動は続ける。
+      // Account Key の ID の控えを、2 か所でそろえる（記録にだけ控えていた前の版から移すときも）。書けなくても起動は続ける。
+      this.account = await this.withSeenAccountKeys(this.account);
       await local.set(accountKeysEntry(this.account)).catch(() => undefined);
       this.recovery = await this.loadRecoveryNotice(this.account);
       await this.openKnown(this.account);
@@ -2373,7 +2377,8 @@ export class Controller {
   }
 
   /** 控えの記録に戻す。そのセッションが無ければ、`expired` を出してログインし直してもらう。 */
-  private async restoreHeld(api: ApiClient | null, previous: StoredAccount, expired: string): Promise<void> {
+  private async restoreHeld(api: ApiClient | null, held: StoredAccount, expired: string): Promise<void> {
+    const previous = await this.withSeenAccountKeys(held);
     const recovery = await this.loadRecoveryNotice(previous);
     const known = await this.knownOf(previous);
     if (api !== this.api) throw new Cancelled();
@@ -2418,7 +2423,7 @@ export class Controller {
     // 前の確認の印を持ち越さない（2 つ目のメールアドレスの確認で止まったとき、後の同期が記録しない）。
     this.pendingRecord = null;
     const markersKey = accountMarkersKey(serverUrl);
-    const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+    const store = await ChromeKnownStorage.open(this.platform.local, markersKey, this.writes);
     const legacyKey = knownKey(serverUrl, email);
     const got = await this.platform.local.get([legacyKey]);
     // メールアドレスの鍵の古い記録。ほかのメールアドレスのものは、前のアカウントのものだけを見る。
@@ -3475,7 +3480,7 @@ export class Controller {
     if (pending && pending.serverUrl === account.serverUrl && pending.accountId === account.accountId) {
       this.pendingRecord = null;
       const markersKey = accountMarkersKey(pending.serverUrl);
-      const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
+      const store = await ChromeKnownStorage.open(this.platform.local, markersKey, this.writes);
       recordAccount(store, markersKey, pending.email, pending.accountId);
       await store.flush();
     }
@@ -3735,22 +3740,28 @@ export class Controller {
     // 待っているあいだのログアウトと保存が、新しいトークンを使えるように、記録は先に替える。
     this.account = { ...this.account, refreshToken: tokens.refreshToken };
     const account = this.account;
-    this.persisting = this.persisting
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await this.platform.local.set({ [LOCAL_ACCOUNT]: account });
-        } catch (err) {
-          // `ApiClient` は前のトークンを使い続けるので、記録も戻す。
-          if (api === this.api && this.account?.refreshToken === tokens.refreshToken) {
-            this.account = { ...this.account, refreshToken: before };
-          }
-          throw err;
+    return this.persist(async () => {
+      // 待っているあいだにサーバの復元が確認されたら、作り直した控えのほうを書く（前の控えを書き戻さない）。
+      const latest = api === this.api ? this.account : null;
+      try {
+        await this.platform.local.set({ [LOCAL_ACCOUNT]: latest ? { ...latest, refreshToken: tokens.refreshToken } : account });
+      } catch (err) {
+        // `ApiClient` は前のトークンを使い続けるので、記録も戻す。
+        if (api === this.api && this.account?.refreshToken === tokens.refreshToken) {
+          this.account = { ...this.account, refreshToken: before };
         }
-        // 置けなくても、起き直したあとにリフレッシュトークンで取り直せる。
-        await this.platform.session.set({ [SESSION_ACCESS_TOKEN]: tokens.accessToken }).catch(() => undefined);
-      });
-    return this.persisting.then(() => undefined);
+        throw err;
+      }
+      // 置けなくても、起き直したあとにリフレッシュトークンで取り直せる。
+      await this.platform.session.set({ [SESSION_ACCESS_TOKEN]: tokens.accessToken }).catch(() => undefined);
+    });
+  }
+
+  /** アカウントの記録の書き込みを、頼まれた順に 1 つずつ行う。ログアウトは、記録を消す前にこの列を待つ。 */
+  private persist<T>(write: () => Promise<T>): Promise<T> {
+    const run = this.persisting.catch(() => undefined).then(write);
+    this.persisting = run.catch(() => undefined);
+    return run;
   }
 
   /**
@@ -3778,18 +3789,27 @@ export class Controller {
   }
 
   private async saveAccount(): Promise<void> {
-    await this.persisting.catch(() => undefined);
-    if (this.account) await this.platform.local.set({ [LOCAL_ACCOUNT]: this.account, ...accountKeysEntry(this.account) });
+    await this.persist(async () => {
+      if (this.account) await this.platform.local.set({ [LOCAL_ACCOUNT]: this.account, ...accountKeysEntry(this.account) });
+    });
   }
 
-  /** 前に見た Account Key の ID。ログアウトのあとも残る控えを先に見て、無ければ `record`（アカウントの記録）を使う。 */
+  /** 前に見た Account Key の ID。ログアウトのあとも残る控えと、`record`（アカウントの記録）を合わせる。 */
   private async seenAccountKeys(
     { serverUrl, accountId }: Pick<StoredAccount, "serverUrl" | "accountId">,
     record: StoredAccount | null,
-  ): Promise<AccountKeyIds | null> {
-    if (typeof accountId !== "string") return record;
+  ): Promise<AccountKeyFields | null> {
+    if (typeof accountId !== "string") return mergeAccountKeys(null, record);
     const key = accountKeyIdsKey(serverUrl, accountId);
-    return parseAccountKeyIds((await this.platform.local.get([key]))[key]) ?? record;
+    return mergeAccountKeys(parseAccountKeyIds((await this.platform.local.get([key]))[key]), record);
+  }
+
+  /**
+   * 記録の Account Key の ID を、別に置いた控えと合わせる。古い記録を使い始めるときに通し、次の保存で新しい控えを
+   * 上書きしないようにする。記録が ID を持たなければ（つなぐ形）変えない。
+   */
+  private async withSeenAccountKeys(account: StoredAccount): Promise<StoredAccount> {
+    return accountKeyIdsOf(account) === null ? account : { ...account, ...(await this.seenAccountKeys(account, account)) };
   }
 
   /** 鍵束の Vault Key を `chrome.storage.session` に写す。写したあとにロックされていたら消す。 */
@@ -3834,7 +3854,7 @@ export class Controller {
     if (this.known && this.knownStore && this.knownKeyName === key) {
       return { key, store: this.knownStore, known: this.known };
     }
-    const store = await ChromeKnownStorage.open(this.platform.local, key);
+    const store = await ChromeKnownStorage.open(this.platform.local, key, this.writes);
     return { key, store, known: new KnownRevisions(key, store) };
   }
 
