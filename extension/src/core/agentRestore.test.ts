@@ -726,6 +726,20 @@ describe("確認したあとの案内", () => {
   });
 });
 
+it("別の端末でメールアドレスを変えたあとも、記録の鍵導出のパラメータで確かめられる", async () => {
+  const { c } = await stopped("アイテム");
+  // 前のメールアドレスには、サーバがダミーのソルトを返す（ADR 0016 の 3-2）。
+  const handle = globalThis.fetch;
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const res = await handle(url, init);
+    if (!url.endsWith("/auth/kdf-params")) return res;
+    return new Response(JSON.stringify({ ...((await res.json()) as object), salt: toBase64Url(new Uint8Array(16).fill(9)) }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  expect(titles(c)).toEqual([]);
+  expect((await confirm(c)).ok).toBe(true);
+  expect(titles(c)).toEqual(["古い"]);
+});
+
 describe("確認できないとき", () => {
   it("パスキーの承認でログインした拡張は、マスターパスワードでのログインを案内する", async () => {
     const { c } = await stopped("アイテム");

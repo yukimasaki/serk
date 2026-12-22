@@ -3283,7 +3283,9 @@ export class Controller {
 
       const master = await readAgentMaster(api);
       if (master.account === null) throw new UserError(RESTORE_AGENT_V1);
-      const kdf = await api.kdfParams(account.email);
+      // 第 1 段のソルトとコストは変わらない（ADR 0016 の 2-1）。別の端末でメールアドレスを変えたあとは、サーバに聞くと
+      // ダミーが返るので、記録の値を使う。承認でログインした記録だけは持っていない。
+      const kdf = account.kdf ?? (await api.kdfParams(account.email));
       this.check(epoch);
       checkMasterPassword(password, secretKey, kdf, master);
 

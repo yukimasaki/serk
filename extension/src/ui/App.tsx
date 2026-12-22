@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
+import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/kdfState";
 import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { AUTO_LOCK_CHOICES } from "../core/storage";
@@ -353,7 +354,7 @@ export function App({ bridge }: { bridge: Bridge }) {
           />
         </div>
       )}
-      {restore && !restoring && <RestoreEntry busy={busy} reason={error === null} onOpen={() => { setError(null); setRestoring(true); }} />}
+      {restore && !restoring && <RestoreEntry busy={busy} reason={error !== KEY_SETTINGS_ROLLED_BACK} onOpen={() => { setError(null); setRestoring(true); }} />}
       {body}
       {(agentSwitch === "trying" || confirmingRestore) && view.agentFingerprint && (
         <div className="mt-3">

@@ -50,8 +50,18 @@ describe("入口", () => {
     fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
     const entry = await screen.findByRole("button", ENTRY);
     expect(screen.getByText(KEY_SETTINGS_ROLLED_BACK)).toBeInTheDocument();
+    expect(screen.queryByText("サーバのデータが、前回の確認より古くなっています")).not.toBeInTheDocument();
     expect(entry.className).not.toContain("bg-gray-900");
     expect(screen.getByRole("button", { name: "ロックを解除" }).className).toContain("bg-gray-900");
+  });
+
+  it("Vault を 1 つも開けずに止まったときは、エラーと並べて、サーバのデータが古いことも出す", async () => {
+    const locked = view({ agent: "connected" });
+    open(locked, () => ({ ok: false, error: "開ける Vault がありません。", view: view({ agent: "connected", restore: restore() }) }));
+    fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
+    expect(await screen.findByText("サーバのデータが、前回の確認より古くなっています")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("開ける Vault がありません。");
+    expect(screen.getByRole("button", ENTRY)).toBeInTheDocument();
   });
 
   it.each<[string, Partial<View>]>([

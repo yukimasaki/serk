@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import type { ConfirmRestoreRequest, View } from "../core/messages";
 import { Field, Fingerprint, button, input, subtle } from "./parts";
 
-/** 止まった場所に置く、確認の画面への入口。`reason` は、ほかに理由（エラー）を出していなければ真。 */
+/** 止まった場所に置く、確認の画面への入口。`reason` は、古いことを言うエラーをほかに出していなければ真。 */
 export function RestoreEntry(props: { busy: boolean; reason: boolean; onOpen: () => void }) {
   return (
     <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800">
