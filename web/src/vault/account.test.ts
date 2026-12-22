@@ -3,7 +3,7 @@
  * メールアドレスの変更、アカウントの削除。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClient } from "../api/client";
+import { ApiClient, RefreshUnavailableError } from "../api/client";
 import { getDeviceAccount, saveDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { FakeServer } from "../test/fakeServer";
 import { loadWasm } from "../wasm";
@@ -329,6 +329,31 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
     expect(api.signedIn).toBe(false);
     // サーバでは確定していたので、新しいパスワードで入れる。
     await VaultSession.login(new ApiClient(), EMAIL, NEW_PASSWORD, secretKey);
+  });
+
+  it("トークンを取り替えられずに送れなかっただけなら、鍵もログインも残し、もう一度送れる", async () => {
+    server.kdfTarget = TARGET;
+    for (const kind of ["network", "server", "after"] as const) {
+      const { session, secretKey, api } = await signUp();
+      await session.createVault("v");
+      const isChange = (m: string, p: string) => m === "POST" && p.endsWith("/account/password");
+      const release = server.hold(isChange);
+      const sent = () => server.requests.filter((r) => isChange(r.method, r.path)).length;
+      const before = sent();
+      const changing = session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
+      await vi.waitFor(() => expect(sent()).toBe(before + 1));
+      server.expireAccessTokens();
+      server.failNext((_m, p) => p === "/api/v1/auth/refresh", kind);
+      release();
+      await expect(changing, kind).rejects.toBeInstanceOf(RefreshUnavailableError);
+      expect(session.locked).toBe(false);
+      expect(session.abandonedReason).toBeNull();
+      expect(api.signedIn).toBe(true);
+      await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
+      server.users.clear();
+      server.vaults.clear();
+      localStorage.clear();
+    }
   });
 
   it("パスキーのあるアカウントは step-up してから送る", async () => {

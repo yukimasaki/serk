@@ -25,6 +25,7 @@ import {
   ApiClient,
   ApiError,
   MalformedResponseError,
+  RefreshUnavailableError,
   type AccountInfo,
   type KdfCost,
   type KdfParams,
@@ -998,8 +999,12 @@ export const DELETE_OUTCOME_UNKNOWN = "削除できたか確認できません";
 /** パスキーで確かめられず、削除に要る step-up ができない（ADR 0016 の 5-1）。 */
 export const DELETE_NEEDS_RECOVERY = "パスキーで確認できませんでした";
 
-/** 結果が分からない失敗か（送ったあとの通信の切断、5xx）。 */
+/**
+ * 結果が分からない失敗か（送ったあとの通信の切断、5xx）。トークンを取り替えられなかっただけなら、要求は 401 で
+ * 断られていて実行されていないので、含めない（鍵とログインを捨てない）。
+ */
 function outcomeUnknown(err: unknown): boolean {
+  if (err instanceof RefreshUnavailableError) return false;
   if (err instanceof ApiError) return err.status >= 500;
   return err instanceof TypeError || err instanceof MalformedResponseError;
 }
