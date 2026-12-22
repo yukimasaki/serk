@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { ACCOUNT_CHANGED, WEB_MARKERS_KEY } from "../vault/accountRecords";
+import { ACCOUNT_CHANGED, WEB_MARKERS_KEY, webAccountKeysKey } from "../vault/accountRecords";
+import { KEY_SETTINGS_ROLLED_BACK } from "../vault/kdfState";
 import { generate_key_id, KdfFirstStage, parse_recovery_key, parse_secret_key } from "../wasm";
+import { RemoteKeyring } from "../wasm/remoteKeyring";
 import { RecoveryFlow } from "./RecoveryFlow";
 
 const recoveryKey = "RK-6DQ5F-Q5UUW-LIO6D-JLJFT-YLI6B-4";
@@ -142,6 +144,25 @@ it("再設定のあと、前と違うアカウントなら同期せずに止め�
   await vi.waitFor(() => expect(screen.queryByText(ACCOUNT_CHANGED)).not.toBeInTheDocument());
   expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain("previous");
   expect(screen.getByRole("button", { name: "ログインに戻る" })).toBeEnabled();
+});
+
+it("前に捨てたアカウントの鍵なら、復旧キーで開く前に断る", async () => {
+  const fixture = recoveryFixture();
+  const recordKey = webAccountKeysKey("account");
+  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["account"], pairs: { "recovery@example.com": "account" } }));
+  localStorage.setItem(recordKey, JSON.stringify({ v: 1, current: null, pending: null, retired: [fixture.account_key_id] }));
+  vi.stubGlobal("fetch", recoveryFetch(fixture));
+  const open = vi.spyOn(RemoteKeyring.prototype, "unlockAccountKeyWithRecovery");
+  try {
+    render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+    enterKeys();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(KEY_SETTINGS_ROLLED_BACK);
+    expect(open).not.toHaveBeenCalled();
+  } finally {
+    open.mockRestore();
+    localStorage.removeItem(recordKey);
+  }
 });
 
 it("確定時に復旧コードが無効になったら、復旧キーの入力からやり直す", async () => {

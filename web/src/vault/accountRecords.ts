@@ -144,18 +144,27 @@ export function renameAccount(
 }
 
 /**
- * アカウントを削除した（削除の 204 を受け取った）。そのアカウントの印と、確認済みの基準を消す。
+ * アカウントを削除した（削除の 204 を受け取った）。そのアカウントの印と、確認済みの基準を消す。`recordKeys` は、
+ * 一緒に消すほかの控え（WebUI の Account Key の ID の控え）の置き場所。
  * 削除が済んだか分からないときは呼ばない（基準は、アカウントが残っていたときの巻き戻しの検出に要る）。
  */
-export function forgetAccount(store: RecordStorage, markersKey: string, accountId: string, revisionsKey: string): void {
+export function forgetAccount(
+  store: RecordStorage,
+  markersKey: string,
+  accountId: string,
+  revisionsKey: string,
+  ...recordKeys: string[]
+): void {
   const markers = readMarkers(store, markersKey);
   markers.ids = markers.ids.filter((id) => id !== accountId);
   for (const [email, id] of Object.entries(markers.pairs)) {
     if (id === accountId) delete markers.pairs[email];
   }
   writeMarkers(store, markersKey, markers);
-  if (store.removeItem) store.removeItem(revisionsKey);
-  else store.setItem(revisionsKey, "");
+  for (const key of [revisionsKey, ...recordKeys]) {
+    if (store.removeItem) store.removeItem(key);
+    else store.setItem(key, "");
+  }
 }
 
 /**
@@ -169,6 +178,7 @@ export function forgetChangedPair(
   email: string,
   accountId: string,
   revisionsKey: string,
+  ...recordKeys: string[]
 ): void {
   const markers = readMarkers(store, markersKey);
   if (markers.pairs[emailKey(email)] === accountId) {
@@ -176,7 +186,7 @@ export function forgetChangedPair(
     writeMarkers(store, markersKey, markers);
   }
   if (Object.values(markers.pairs).includes(accountId)) return;
-  forgetAccount(store, markersKey, accountId, revisionsKey);
+  forgetAccount(store, markersKey, accountId, revisionsKey, ...recordKeys);
 }
 
 // ---- WebUI の置き場所（localStorage。配信元と同じ origin のサーバにつなぐので、サーバごとに分かれる） ----
@@ -189,6 +199,11 @@ const WEB_REVISIONS_PREFIX = "serk.accountRevisions.";
 /** WebUI の、`account_id` を鍵にした確認済みの基準の置き場所。 */
 export function webRevisionsKey(accountId: string): string {
   return WEB_REVISIONS_PREFIX + accountId;
+}
+
+/** WebUI の、Account Key の ID の控え（`knownAccountKeys.ts`）の置き場所。 */
+export function webAccountKeysKey(accountId: string): string {
+  return "serk.accountKeys." + accountId;
 }
 
 /** WebUI の、メールアドレスを鍵にした古い記録の接頭辞（`knownRevisions.ts` の `storageKey`）。 */

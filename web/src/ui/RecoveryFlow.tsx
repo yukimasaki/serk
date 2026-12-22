@@ -95,7 +95,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
   }, []);
 
   const open = async (ref: RecoveryAttempt, material: RecoveryMaterial, signal: AbortSignal) => {
-    const keyring = await openRecoveryKey({ recoveryKey, secretKey }, material, signal);
+    const keyring = await openRecoveryKey({ recoveryKey, secretKey }, material, signal, email.trim());
     opened.current = keyring;
     setRecoveryKey("");
     setCode("");
