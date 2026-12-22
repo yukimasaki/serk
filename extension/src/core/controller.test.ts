@@ -2927,6 +2927,58 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         }
       });
 
+      it("プロキシなどが返した 400・403・404 では、API が無いとみなさず、控えを残して送り直す", async () => {
+        for (const status of [400, 403, 404]) {
+          const { c, before, shrink, policy } = await ready(both());
+          shrink.faults.push(() => new Response("<html></html>", { status, headers: { "Content-Type": "text/html" } }));
+          await policy([loginVault().id], 2);
+          expect(stored().account.scopeShrink, `${status}`).toEqual({ policyVersion: 2, keep: [loginVault().id] });
+          await c.onAlarm();
+          expect(shrink.calls).toHaveLength(2);
+          expect(stored().account).toMatchObject({ sessionId: before.sessionId, vaultIds: [loginVault().id] });
+          await call(c, { type: "logout" });
+        }
+      });
+
+      it("外れた Vault がポリシーに戻っていたら、期限が切れてもログアウトにしない", async () => {
+        const noApi = () => json(404, { error: "not_found" });
+        for (const [name, faults] of [["控えあり", ["network", "network"]], ["控えなし", [noApi]]] as [string, Fault[]][]) {
+          for (const when of ["待っているあいだ", "起き直したあと", "期限のあと"]) {
+            const { c, agent, before, shrink, policy } = await ready(both());
+            shrink.faults.push(...faults);
+            await policy([loginVault().id, NEW], 2);
+            await call(c, { type: "scopeChangeStart" });
+            expect(stored().account.scopeChange?.dropped).toBe(true);
+            const back = { extensionVaults: [...both(), NEW], policyVersion: 3 };
+            if (when === "待っているあいだ") {
+              agent.set(back);
+              await settle();
+              expect(c.view().agentPasskeyPending).toBeDefined();
+            }
+            platform.session.closeBrowser();
+            if (when === "起き直したあと") {
+              agent.set(back);
+              await new Controller(platform).start();
+              await settle();
+              platform.session.closeBrowser();
+            }
+            // 期限のあとに起きる。ほかの場合は、常駐エージェントの状態が届かない
+            platform.clock.now = STARTED.expires_at;
+            if (when === "期限のあと") agent.set(back);
+            else platform.connectNative = undefined;
+            const last = new Controller(platform);
+            await last.start();
+            await settle();
+            expect(last.view().status, `${name} ${when}`).toBe("locked");
+            expect(stored().account).toMatchObject({ sessionId: before.sessionId, vaultIds: before.vaultIds });
+            expect(stored().account.scopeChange).toBeUndefined();
+            expect(revoked(before.sessionId!)).toBe(false);
+            platform.clock.now = 1_000_000;
+            await call(last, { type: "logout" });
+          }
+        }
+      });
+
       it("残す Vault が 1 つも無ければ、ロック中に一覧が空で届いても、セッションも範囲も変えない", async () => {
         for (const [list, version] of [[[], 0], [["vault-of-another-account"], 2]] as [string[], number][]) {
           const { c, before, shrink, policy } = await ready(both());

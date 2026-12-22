@@ -400,9 +400,15 @@ export function parseAccount(value: unknown): StoredAccount | null {
   return parseAccountAt(value, 0);
 }
 
+function isScopeShrink(value: unknown): value is ScopeShrink {
+  return isObject(value) && Number.isSafeInteger(value.policyVersion) && isStringArray(value.keep) && value.keep.length > 0;
+}
+
 function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   if (!isObject(value)) return null;
-  const a = value;
+  const a = { ...value };
+  // 範囲を縮める要求の控えは、失っても作り直せる。形が違えば、この項目だけを捨てる
+  if (!isScopeShrink(a.scopeShrink)) delete a.scopeShrink;
   if (typeof a.serverUrl !== "string" || typeof a.email !== "string") return null;
   if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
   // つなぐ形（承認でのログイン）は鍵導出のパラメータを持たない。持たない（null）のを許すのは、つなぐ形だけ
@@ -428,10 +434,6 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     if (typeof mark.dropped !== "boolean") return null;
   }
   if (a.scopeDeclined !== undefined && !Number.isSafeInteger(a.scopeDeclined)) return null;
-  if (a.scopeShrink !== undefined) {
-    if (!isObject(a.scopeShrink) || !Number.isSafeInteger(a.scopeShrink.policyVersion)) return null;
-    if (!isStringArray(a.scopeShrink.keep) || a.scopeShrink.keep.length === 0) return null;
-  }
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {
@@ -449,7 +451,9 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     const { previous } = a.unconfirmed;
     if (previous !== null) {
       if (depth >= MAX_HELD_DEPTH) return null;
-      if (parseAccountAt(previous, depth + 1) === null) return null;
+      const parsed = parseAccountAt(previous, depth + 1);
+      if (parsed === null) return null;
+      a.unconfirmed = { ...a.unconfirmed, previous: parsed };
     }
   }
   return a as unknown as StoredAccount;

@@ -1277,6 +1277,7 @@ export class Controller {
     if (account.scopeShrink) return true;
     const status = this.link?.status ?? null;
     if (!status) return false;
+    if (account.scopeChange?.dropped) return true;
     const pending = this.scopeApproval();
     return hasDropped(account, status) || (pending !== null && pending.policyVersion !== status.policyVersion);
   }
@@ -1320,8 +1321,9 @@ export class Controller {
       current();
     };
     if (!this.account?.agent || this.account.refreshToken === null) return false;
-    // 控えを送る前に、今のポリシーを読み直す（つながっていなければ、つないでみる）。
-    const status = this.link?.status ?? (this.account.scopeShrink ? ((await this.agentLink()?.open()) ?? null) : null);
+    // 控えと「外れた Vault がある」の印は、今のポリシーを読み直してから使う（つながっていなければ、つないでみる）。
+    const reread = this.account.scopeShrink !== undefined || this.account.scopeChange?.dropped === true;
+    const status = this.link?.status ?? (reread ? ((await this.agentLink()?.open()) ?? null) : null);
     const memo = current().scopeShrink;
     const policy = status ? { version: status.policyVersion, ids: status.extensionVaults } : memo && { version: memo.policyVersion, ids: memo.keep };
     if (!policy || policy.ids.length === 0) return false;
@@ -1333,8 +1335,11 @@ export class Controller {
       if (account.refreshToken === null) return null;
       const keep = account.vaultIds.filter((id) => policy.ids.includes(id));
       if (keep.length === account.vaultIds.length) {
-        // 一覧が戻っていた
-        if (account.scopeShrink) await save(withoutScopeShrink(account));
+        // 一覧が戻っていた。変更の途中の印も今の一覧に合わせる（期限が切れたときに、失効させないため）。
+        const mark = account.scopeChange;
+        if (account.scopeShrink || mark?.dropped) {
+          await save({ ...withoutScopeShrink(account), ...(mark && { scopeChange: { ...mark, dropped: false } }) });
+        }
         return null;
       }
       if (keep.length === 0 || refused(account)) return null;
@@ -1380,8 +1385,9 @@ export class Controller {
       const account = current();
       if (!(err instanceof ApiError)) return false;
       if (err.status === 401) throw err;
-      if (err.status === 400 || err.status === 403 || err.status === 404) {
-        this.shrinkRefused.add(err.status === 400 ? this.shrinkKey(account, policy.version) : account.serverUrl);
+      const kind = shrinkRefusal(err);
+      if (kind !== null) {
+        this.shrinkRefused.add(kind === "request" ? this.shrinkKey(account, policy.version) : account.serverUrl);
         await save(withoutScopeShrink(account));
       }
       return false;
@@ -1456,8 +1462,10 @@ export class Controller {
   /**
    * 今のセッションの範囲を `keep` に縮める要求を送り、縮めたあとの範囲を返す。
    *
-   * `ApiClient` はリフレッシュの通信の失敗も 401 にまとめる。裏で送るので、それだけでログアウトにしないよう、
-   * 401 のときはセッションが使えるかを確かめ直す。使えなければログインし直してもらい、401 を投げる。
+   * `ApiClient` は、リフレッシュがサーバに届かなかったときも 401 にまとめる。裏で送るので、それだけでログアウトに
+   * しないよう、401 のときはセッションが使えるかを確かめ直す。使えなければログインし直してもらい、401 を投げる。
+   * リフレッシュが届いて応答だけが失われたときは救えない（確かめ直しで使用済みのトークンを出すことになり、サーバが
+   * セッションを失効させる）。
    */
   private async sendShrink(keep: string[]): Promise<string[]> {
     const api = this.api;
@@ -3770,6 +3778,18 @@ function approvalOf(serverUrl: string, started: ExtensionApprovalStarted) {
       ? Math.min(MAX_APPROVAL_INTERVAL_SECS, Math.max(1, started.interval))
       : DEFAULT_APPROVAL_INTERVAL_SECS,
   };
+}
+
+/**
+ * 範囲を縮める要求を、serk-server が断ったか。`server` は API を使えない（route が無い `not_found` か、拡張用の
+ * セッションに許していない `out_of_scope`）、`request` は残す ID を受け付けない。プロキシなどが返した
+ * 400・403・404 は本文のエラーの名前が違うので `null`（通信の失敗と同じに扱い、送り直す）。
+ */
+function shrinkRefusal(err: ApiError): "server" | "request" | null {
+  if (err.status === 404 && err.code === "not_found") return "server";
+  if (err.status === 403 && err.code === "out_of_scope") return "server";
+  if (err.status === 400 && (err.code === "empty_scope" || err.code === "invalid_vault_ids")) return "request";
+  return null;
 }
 
 function randomHex(bytes: number): string {
