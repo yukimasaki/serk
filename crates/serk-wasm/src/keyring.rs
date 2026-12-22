@@ -6,6 +6,8 @@
 //!   取り出したら鍵束の中のコピーは消す
 //! - ロックとログアウトでは [`Keyring::clear`] を呼んでから `free()` する。どちらでも鍵はゼロ化される
 //!   （`MasterKey`・`SymmetricKey` は `ZeroizeOnDrop`）
+//! - 鍵は `Box` に入れて持つ。`Option::take` や `BTreeMap` の挿入・削除は値を写し、元の領域の
+//!   バイト列を消さないので、鍵を直接持つと移したあとに写しが残る。`Box` なら動くのはポインタだけになる
 //!
 //! アイテムと Vault メタデータは `serk-core` の型（`ItemPayload`・`VaultMetadata`）で形を確かめてから
 //! 暗号化する。ネイティブ（CLI）と同じ JSON の形になり、互いに読める。
@@ -28,29 +30,35 @@ use crate::account_encryption::{
 };
 use crate::{copy_in, to_js_error};
 
+/// Account Key と、その ID。
+type HeldAccountKey = (String, Box<AccountKey>);
+
+/// ローテーションの Vault の ID・鍵の世代・新しい Vault Key・その包み方。
+type Rotation = (String, u64, Box<SymmetricKey>, Wrap);
+
 /// セッションのあいだの鍵束。
 #[wasm_bindgen]
 pub struct Keyring {
-    master: Option<MasterKey>,
-    auth: Option<AuthKey>,
-    vaults: BTreeMap<String, SymmetricKey>,
+    master: Option<Box<MasterKey>>,
+    auth: Option<Box<AuthKey>>,
+    vaults: BTreeMap<String, Box<SymmetricKey>>,
     public_vaults: BTreeSet<String>,
     /// ローテーション中の新しい Vault Key（ローテーションの `handle` ごとに、Vault の ID・
     /// 鍵の世代と一緒に持つ。ADR 0013）。
-    rotations: BTreeMap<String, (String, u64, SymmetricKey, Wrap)>,
+    rotations: BTreeMap<String, Rotation>,
     /// Master Key を捨て、Vault Key だけで動く鍵束（ブラウザ拡張。ADR 0014 の 2・5）。
     vault_only: bool,
     /// 確定した Account Key と、その ID（鍵の階層の版 2。ADR 0017 の 1）。これがあるときだけ、
     /// 鍵束は版 2 として Vault Key を Account Key で包む。
-    account: Option<(String, AccountKey)>,
+    account: Option<HeldAccountKey>,
     /// 版 1 → 版 2 の切り替えで作り、サーバの確定を待っている Account Key
     /// （[`Keyring::create_account_key`] → [`Keyring::commit_account_key`] か [`Keyring::discard_account_key`]）。
     /// 確定するまで、鍵束は版 1 のまま Master Key で包む。
-    pending_account: Option<(String, AccountKey)>,
+    pending_account: Option<HeldAccountKey>,
     /// Account Key の作り直し（ADR 0019）の保留の Account Key と、その ID。これがあるあいだ、新しく作る
     /// ローテーションの新しい鍵はこの鍵で包む（サーバは保留の ID のラップだけを受け付ける）。
     /// 確定（[`Keyring::commit_next_account_key`]）で `account` に移し、取りやめで捨てる。
-    next_account: Option<(String, AccountKey)>,
+    next_account: Option<HeldAccountKey>,
 }
 
 /// ローテーションの新しい Vault Key を、どの鍵で包んだか。照合と再開は、始めたときの包み方で行う。
@@ -148,6 +156,16 @@ fn wrap_account_key_checked(
     Ok(wrapped.to_string())
 }
 
+/// 同じ ID で開いた Account Key が、すでに持っている鍵と同じか。違えば断る（ID はサーバが返した値で、
+/// 鍵の中身を確かめたことにはならない）。比較は定数時間で行う。
+fn same_account_key(held: &AccountKey, opened: &AccountKey) -> Result<(), JsError> {
+    if held.ct_matches(opened) {
+        Ok(())
+    } else {
+        Err(JsError::new("同じ ID の別の Account Key がすでにあります"))
+    }
+}
+
 /// Vault Key を Account Key でラップし、取り出して元の鍵と一致することを確かめてから文字列で返す。
 fn rewrap_vault_checked(
     account: &AccountKey,
@@ -186,7 +204,7 @@ fn item_json(payload: &ItemPayload) -> Result<Uint8Array, JsError> {
 
 impl Keyring {
     fn master(&self) -> Result<&MasterKey, JsError> {
-        self.master.as_ref().ok_or_else(locked)
+        self.master.as_deref().ok_or_else(locked)
     }
 
     fn web_pairing(
@@ -238,7 +256,10 @@ impl Keyring {
         if self.master.is_none() && self.account.is_none() && !self.vault_only {
             return Err(locked());
         }
-        self.vaults.get(vault_id).ok_or_else(unknown_vault)
+        self.vaults
+            .get(vault_id)
+            .map(|key| &**key)
+            .ok_or_else(unknown_vault)
     }
 
     fn from_keys(keys: serk_core::DerivedKeys) -> Self {
@@ -247,8 +268,8 @@ impl Keyring {
             auth_key,
         } = keys;
         Self {
-            master: Some(master_key),
-            auth: Some(auth_key),
+            master: Some(Box::new(master_key)),
+            auth: Some(Box::new(auth_key)),
             vaults: BTreeMap::new(),
             public_vaults: BTreeSet::new(),
             rotations: BTreeMap::new(),
@@ -262,7 +283,7 @@ impl Keyring {
     /// Master Key だけを持つ鍵束を作る（Auth Key は [`crate::KdfFirstStage`] から取り出す）。
     pub(crate) fn from_master_key(master_key: MasterKey) -> Self {
         Self {
-            master: Some(master_key),
+            master: Some(Box::new(master_key)),
             auth: None,
             vaults: BTreeMap::new(),
             public_vaults: BTreeSet::new(),
@@ -325,6 +346,7 @@ impl Keyring {
         self.master = None;
         self.auth = None;
         self.vaults.clear();
+        self.public_vaults.clear();
         self.rotations.clear();
         self.vault_only = false;
         self.account = None;
@@ -493,20 +515,8 @@ impl Keyring {
             public_key: public_key.clone(),
             revoked: false,
         };
-        match registry
-            .signers
-            .iter()
-            .find(|entry| entry.signer_id == *signer_id)
-        {
-            Some(entry) if entry == &signer => {}
-            Some(_) => return Err(invalid()),
-            None => {
-                registry.signers.push(signer);
-                registry
-                    .signers
-                    .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
-                registry.version = registry.version.checked_add(1).ok_or_else(malformed)?;
-            }
+        if registry.register(signer).map_err(|_| invalid())? {
+            registry.version = registry.version.checked_add(1).ok_or_else(malformed)?;
         }
         let pin = registry.authenticate(key).map_err(to_js_error)?;
         serde_json::to_string(&(registry, pin)).map_err(|_| malformed())
@@ -592,7 +602,7 @@ impl Keyring {
         }
         let bytes = copy_in(key);
         let key = SymmetricKey::from_slice(&bytes).map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -624,7 +634,7 @@ impl Keyring {
             },
         )
         .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -679,7 +689,7 @@ impl Keyring {
                 },
             )
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -723,7 +733,7 @@ impl Keyring {
         }
         let key = serk_core::generate_account_key().map_err(to_js_error)?;
         let id = serk_core::generate_key_id().map_err(to_js_error)?;
-        self.pending_account = Some((id.clone(), key));
+        self.pending_account = Some((id.clone(), Box::new(key)));
         Ok(id)
     }
 
@@ -745,7 +755,7 @@ impl Keyring {
         }
         let key = serk_core::generate_account_key().map_err(to_js_error)?;
         let id = serk_core::generate_key_id().map_err(to_js_error)?;
-        self.next_account = Some((id.clone(), key));
+        self.next_account = Some((id.clone(), Box::new(key)));
         Ok(id)
     }
 
@@ -762,7 +772,7 @@ impl Keyring {
     /// ログイン・解錠した。ADR 0019 の 5）。
     ///
     /// 確定した Account Key を先に開いておく。確定した鍵と同じ ID、別の ID の保留の鍵がすでにある、
-    /// Vault Key だけの鍵束では断る。
+    /// 同じ ID の保留の鍵と中身が違う、Vault Key だけの鍵束では断る。
     pub fn unlock_next_account_key_with_master(
         &mut self,
         account_key_id: &str,
@@ -785,7 +795,10 @@ impl Keyring {
         let env = parse_envelope(wrapped)?;
         let key = serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
             .map_err(to_js_error)?;
-        self.next_account = Some((account_key_id.to_owned(), key));
+        if let Some((_, held)) = &self.next_account {
+            return same_account_key(held, &key);
+        }
+        self.next_account = Some((account_key_id.to_owned(), Box::new(key)));
         Ok(())
     }
 
@@ -808,7 +821,7 @@ impl Keyring {
         let opened =
             serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
                 .map_err(to_js_error)?;
-        if opened != *key {
+        if opened != **key {
             return Err(JsError::new(
                 "確定した Account Key を確かめられませんでした",
             ));
@@ -847,7 +860,7 @@ impl Keyring {
         let (_, next) = self.next_account_key()?;
         let key = serk_core::unwrap_vault_key_with_account_key(next, vault_id, key_epoch, &wrapped)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -861,7 +874,7 @@ impl Keyring {
         let (_, next) = self.next_account_key()?;
         let wrapped = serk_core::wrap_vault_key_with_account_key(next, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(wrapped.to_string())
     }
 
@@ -944,7 +957,7 @@ impl Keyring {
             .map_err(to_js_error)?;
         let reopened = serk_core::unwrap_account_key_with_prf(&wrap_key, &credential_id, &wrapped)
             .map_err(to_js_error)?;
-        if reopened != *key {
+        if reopened != **key {
             return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
         }
         Ok(wrapped.to_string())
@@ -984,7 +997,7 @@ impl Keyring {
         let reopened =
             serk_core::unwrap_account_key_with_recovery(&keys.wrap_key, recovery_key_id, &wrapped)
                 .map_err(to_js_error)?;
-        if reopened != *key {
+        if reopened != **key {
             return Err(JsError::new("包んだ Account Key を確かめられませんでした"));
         }
         Ok(wrapped.to_string())
@@ -1128,7 +1141,7 @@ impl Keyring {
             .map_err(to_js_error)?;
         let new_pin = serde_json::to_string(&verified.pin)
             .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
-        self.vaults.insert(vault_id.to_owned(), vault_key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(vault_key));
         self.public_vaults.insert(vault_id.to_owned());
         Ok(new_pin)
     }
@@ -1201,7 +1214,7 @@ impl Keyring {
         let key =
             serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
                 .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -1211,7 +1224,7 @@ impl Keyring {
         let (_, account) = self.account_key()?;
         let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(wrapped.to_string())
     }
 
@@ -1255,7 +1268,7 @@ impl Keyring {
         let wrapped = parse_envelope(wrapped_key)?;
         let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(())
     }
 
@@ -1266,7 +1279,7 @@ impl Keyring {
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
         let wrapped = serk_core::wrap_vault_key(self.master_for_vault_wrap()?, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), key);
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
         Ok(wrapped.to_string())
     }
 
@@ -1293,7 +1306,7 @@ impl Keyring {
         let wrapped = self.wrap_rotation_key(&wrap, vault_id, key_epoch, &key)?;
         self.rotations.insert(
             handle.to_owned(),
-            (vault_id.to_owned(), key_epoch, key, wrap),
+            (vault_id.to_owned(), key_epoch, Box::new(key), wrap),
         );
         Ok(wrapped.to_string())
     }
@@ -1318,7 +1331,7 @@ impl Keyring {
         let key = self.unwrap_rotation_key(&wrap, vault_id, key_epoch, &wrapped)?;
         self.rotations.insert(
             handle.to_owned(),
-            (vault_id.to_owned(), key_epoch, key, wrap),
+            (vault_id.to_owned(), key_epoch, Box::new(key), wrap),
         );
         Ok(())
     }
@@ -1345,7 +1358,7 @@ impl Keyring {
         };
         Ok(self
             .unwrap_rotation_key(wrap, vault_id, key_epoch, &wrapped)
-            .is_ok_and(|k| k == *key))
+            .is_ok_and(|k| k == **key))
     }
 
     /// Vault Key を Master Key で包む操作の前に呼ぶ。Account Key を持つ鍵束（鍵の階層の版 2）では、
@@ -1360,7 +1373,8 @@ impl Keyring {
     }
 
     /// Account Key を鍵束に入れる。違う ID の Account Key がすでにあれば断る（開いた Vault Key が
-    /// 2 つの Account Key のものに混ざらないように）。Vault Key だけの鍵束には入れない。
+    /// 2 つの Account Key のものに混ざらないように）。同じ ID でも、鍵が違えば上書きせずに断る。
+    /// Vault Key だけの鍵束には入れない。
     fn set_account(&mut self, id: &str, key: AccountKey) -> Result<(), JsError> {
         if self.vault_only {
             return Err(JsError::new("この鍵束には Account Key を入れられません"));
@@ -1370,12 +1384,13 @@ impl Keyring {
                 "版 2 への切り替えの途中です。確定するか捨ててから開いてください",
             ));
         }
-        if let Some((current, _)) = &self.account {
+        if let Some((current, held)) = &self.account {
             if current != id {
                 return Err(JsError::new("別の Account Key がすでにあります"));
             }
+            return same_account_key(held, &key);
         }
-        self.account = Some((id.to_owned(), key));
+        self.account = Some((id.to_owned(), Box::new(key)));
         Ok(())
     }
 
@@ -1454,13 +1469,13 @@ impl Keyring {
             .map_err(to_js_error)
     }
 
-    fn pending_account_key(&self) -> Result<&(String, AccountKey), JsError> {
+    fn pending_account_key(&self) -> Result<&HeldAccountKey, JsError> {
         self.pending_account
             .as_ref()
             .ok_or_else(|| JsError::new("版 2 への切り替えの Account Key がありません"))
     }
 
-    fn next_account_key(&self) -> Result<&(String, AccountKey), JsError> {
+    fn next_account_key(&self) -> Result<&HeldAccountKey, JsError> {
         self.next_account
             .as_ref()
             .ok_or_else(|| JsError::new("作り直しの Account Key がありません"))
@@ -1472,11 +1487,11 @@ impl Keyring {
             .into_iter()
             .flatten()
             .find(|(k, _)| k == id)
-            .map(|(_, key)| key)
+            .map(|(_, key)| &**key)
             .ok_or_else(|| JsError::new("ローテーションを包んだ Account Key がありません"))
     }
 
-    fn account_key(&self) -> Result<&(String, AccountKey), JsError> {
+    fn account_key(&self) -> Result<&HeldAccountKey, JsError> {
         self.account
             .as_ref()
             .ok_or_else(|| JsError::new("Account Key がありません"))
@@ -1490,7 +1505,7 @@ impl Keyring {
         Ok(())
     }
 
-    fn rotation(&self, handle: &str) -> Result<&(String, u64, SymmetricKey, Wrap), JsError> {
+    fn rotation(&self, handle: &str) -> Result<&Rotation, JsError> {
         self.rotations
             .get(handle)
             .ok_or_else(|| JsError::new("ローテーションの新しい鍵がありません"))
@@ -1612,7 +1627,7 @@ impl Keyring {
         let env = parse_envelope(wrapped)?;
         let opened = serk_core::unwrap_account_key_with_master(source.master()?, id, &env)
             .map_err(to_js_error)?;
-        if opened != *key {
+        if opened != **key {
             return Err(JsError::new("Account Key を確かめられませんでした"));
         }
         let master = source.master.take().ok_or_else(locked)?;
@@ -1853,6 +1868,18 @@ mod tests {
         assert!(kr.vaults.is_empty());
     }
 
+    /// 鍵を直接持つ形に戻ったら、コンパイルで気づけるようにする（値の残留は `residue_tests`）。
+    #[test]
+    fn secrets_are_boxed() {
+        let kr = keyring();
+        let _: &Option<Box<MasterKey>> = &kr.master;
+        let _: &Option<Box<AuthKey>> = &kr.auth;
+        let _: &BTreeMap<String, Box<SymmetricKey>> = &kr.vaults;
+        let _: &BTreeMap<String, (String, u64, Box<SymmetricKey>, Wrap)> = &kr.rotations;
+        let _: [&Option<(String, Box<AccountKey>)>; 3] =
+            [&kr.account, &kr.pending_account, &kr.next_account];
+    }
+
     #[test]
     fn drop_master_keeps_only_vault_keys() {
         let mut kr = keyring();
@@ -1949,8 +1976,256 @@ mod tests {
             let env: Envelope = wrapped.parse()?;
             let master = self.master.as_ref().ok_or(serk_core::Error::Decryption)?;
             let key = serk_core::unwrap_vault_key(master, vault_id, 1, &env)?;
-            self.vaults.insert(vault_id.to_owned(), key);
+            self.vaults.insert(vault_id.to_owned(), Box::new(key));
             Ok(())
         }
+    }
+}
+
+/// 移した鍵のバイト列が元の領域に残らないこと（#329）。
+///
+/// 構造体の領域は、Rust のポインタではなく JavaScript の `WebAssembly.Memory` から読む。`None` に
+/// なった `Option` の中身やパディングは Rust では未初期化の扱いなので、`unsafe` で読むと未定義動作に
+/// なるが、JavaScript からは線形メモリの今の内容がそのまま読める。
+#[cfg(all(test, target_arch = "wasm32"))]
+mod residue_tests {
+    // `#[wasm_bindgen_test]` の関数は、clippy.toml のテストの除外に当たらない。
+    #![allow(clippy::unwrap_used)]
+
+    use js_sys::WebAssembly::Memory;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::KdfFirstStage;
+
+    /// 線形メモリの領域（開始の番地と長さ）。
+    #[derive(Clone, Copy)]
+    struct Region(u32, u32);
+
+    fn region<T>(value: &T) -> Region {
+        Region(
+            core::ptr::from_ref(value) as usize as u32,
+            size_of::<T>() as u32,
+        )
+    }
+
+    impl Region {
+        fn bytes(self) -> Vec<u8> {
+            let memory: Memory = wasm_bindgen::memory().unchecked_into();
+            Uint8Array::new_with_byte_offset_and_length(&memory.buffer(), self.0, self.1).to_vec()
+        }
+
+        /// `key` の全体が領域に残っているか。
+        ///
+        /// 断片は数えない。最適化しないビルドでは、`None` の枠の未初期化の中身に、無関係な
+        /// スタックの断片（テストが作った鍵の一時的な写しなど）が入ることがある。
+        fn contains(self, key: &[u8]) -> bool {
+            self.bytes().windows(key.len()).any(|window| window == key)
+        }
+
+        /// `key` の 8 バイト以上の並びが領域に残っているか。解放したヒープは、アロケータが先頭を
+        /// 上書きするので、断片でも見つける。
+        fn contains_part(self, key: &[u8]) -> bool {
+            let bytes = self.bytes();
+            key.chunks_exact(8)
+                .any(|part| bytes.windows(8).any(|window| window == part))
+        }
+    }
+
+    /// テスト用の鍵。`seed` が違えば、どの 8 バイトの並びも一致しない。
+    fn pattern(seed: u8) -> [u8; 32] {
+        core::array::from_fn(|i| if i % 4 == 0 { seed } else { 0x80 | i as u8 })
+    }
+
+    const MASTER: u8 = 1;
+    const AUTH: u8 = 2;
+    const ACCOUNT: u8 = 3;
+    const NEXT: u8 = 4;
+
+    fn keyring() -> Keyring {
+        Keyring::from_keys(serk_core::DerivedKeys {
+            master_key: MasterKey::from_bytes(pattern(MASTER)),
+            auth_key: AuthKey::from_bytes(pattern(AUTH)),
+        })
+    }
+
+    fn wrapped(id: &str, seed: u8) -> String {
+        serk_core::wrap_account_key_with_master(
+            &MasterKey::from_bytes(pattern(MASTER)),
+            id,
+            &AccountKey::from_bytes(pattern(seed)),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    fn assert_clean(region: Region, seeds: &[u8]) {
+        for seed in seeds {
+            assert!(!region.contains(&pattern(*seed)), "鍵 {seed} が残っている");
+        }
+    }
+
+    /// 読み方そのものが、残っている鍵を見つけられること。
+    #[wasm_bindgen_test]
+    fn region_finds_a_key_that_is_there() {
+        let key = MasterKey::from_bytes(pattern(MASTER));
+        assert!(region(&key).contains(&pattern(MASTER)));
+        assert!(region(&key).contains_part(&pattern(MASTER)));
+        assert!(!region(&key).contains(&pattern(AUTH)));
+        assert!(!region(&key).contains_part(&pattern(AUTH)));
+    }
+
+    #[wasm_bindgen_test]
+    fn take_auth_key_leaves_no_copy() {
+        let mut kr = keyring();
+        assert_eq!(kr.take_auth_key().unwrap().to_vec(), pattern(AUTH));
+        assert_clean(region(&kr), &[AUTH]);
+        kr.clear();
+        assert_clean(region(&kr), &[MASTER, AUTH]);
+    }
+
+    #[wasm_bindgen_test]
+    fn adopt_master_leaves_no_copy_in_source() {
+        let mut target = keyring();
+        let mut source = keyring();
+        target.adopt_master(&mut source).unwrap();
+        assert_clean(region(&source), &[MASTER, AUTH]);
+        assert!(target.has_master_key());
+
+        let mut target = Keyring::empty();
+        target
+            .set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)))
+            .unwrap();
+        let mut source = keyring();
+        target
+            .adopt_master_verified(&mut source, &wrapped("a", ACCOUNT))
+            .unwrap();
+        assert_clean(region(&source), &[MASTER, AUTH]);
+        assert!(target.has_master_key());
+    }
+
+    #[wasm_bindgen_test]
+    fn committed_and_discarded_account_keys_leave_no_copy() {
+        // 作り直しの確定
+        let mut kr = keyring();
+        kr.unlock_account_key_with_master("a", &wrapped("a", ACCOUNT))
+            .unwrap();
+        kr.unlock_next_account_key_with_master("n", &wrapped("n", NEXT))
+            .unwrap();
+        kr.commit_next_account_key("n", &wrapped("n", NEXT))
+            .unwrap();
+        assert_eq!(kr.account_key_id().as_deref(), Some("n"));
+        assert_clean(region(&kr), &[ACCOUNT, NEXT]);
+        kr.clear();
+        assert_clean(region(&kr), &[MASTER, AUTH, ACCOUNT, NEXT]);
+
+        // 作り直しの取りやめ
+        let mut kr = keyring();
+        kr.unlock_account_key_with_master("a", &wrapped("a", ACCOUNT))
+            .unwrap();
+        kr.unlock_next_account_key_with_master("n", &wrapped("n", NEXT))
+            .unwrap();
+        kr.discard_next_account_key();
+        assert_clean(region(&kr), &[NEXT]);
+
+        // 版 2 への切り替えの確定（鍵は乱数で作られるので、包んだものを開いて比べる）
+        let mut kr = keyring();
+        let id = kr.create_account_key().unwrap();
+        let env = parse_envelope(&kr.wrap_pending_account_key_for(&kr).unwrap()).unwrap();
+        let key = serk_core::unwrap_account_key_with_master(
+            &MasterKey::from_bytes(pattern(MASTER)),
+            &id,
+            &env,
+        )
+        .unwrap();
+        kr.commit_account_key(&id).unwrap();
+        kr.clear();
+        assert!(!region(&kr).contains(key.as_bytes()));
+    }
+
+    /// `BTreeMap` は挿入と削除で値を動かすので、Vault Key とローテーションの鍵が置かれていた番地を見る。
+    #[wasm_bindgen_test]
+    fn vault_and_rotation_keys_leave_no_copy() {
+        let ids = ["v1", "v2", "v3", "v4"];
+        let mut kr = Keyring::vault_only();
+        for (i, id) in ids.iter().enumerate() {
+            let key = Uint8Array::from(pattern(10 + i as u8).as_slice());
+            kr.import_vault_key(id, &key).unwrap();
+        }
+        let regions = ids.map(|id| region(kr.vaults[id].as_bytes()));
+        kr.forget_vault("v1");
+        kr.clear();
+        for region in regions {
+            for seed in 10..14 {
+                assert!(!region.contains_part(&pattern(seed)));
+            }
+        }
+
+        let mut kr = keyring();
+        kr.create_vault_key("v").unwrap();
+        for handle in ids {
+            kr.begin_rotation(handle, "v", 2).unwrap();
+        }
+        let keys = ids.map(|id| *kr.rotations[id].2.as_bytes());
+        let regions = ids.map(|id| region(kr.rotations[id].2.as_bytes()));
+        kr.forget_rotation("v1");
+        kr.clear();
+        for region in regions {
+            for key in &keys {
+                assert!(!region.contains_part(key));
+            }
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn first_stage_leaves_no_copy() {
+        let bytes = |b: &[u8]| Uint8Array::from(b);
+        let mut stage = KdfFirstStage::derive(
+            &bytes(b"password"),
+            &bytes(&[5; 16]),
+            8,
+            1,
+            1,
+            &bytes(&[6; 16]),
+        )
+        .unwrap();
+        let auth = stage.take_auth_key().unwrap().to_vec();
+        assert!(!region(&stage).contains(&auth));
+    }
+
+    #[wasm_bindgen_test]
+    fn pairing_leaves_no_copy() {
+        use serk_core::webui_pairing::test_vector as v;
+
+        let mut kr = keyring();
+        kr.set_account("a", AccountKey::from_bytes(pattern(ACCOUNT)))
+            .unwrap();
+        let mut service = v::service().unwrap();
+        let mut pairing = WebuiPairing::begin(
+            v::REQUEST_ID,
+            v::ORIGIN,
+            v::ACCOUNT_ID,
+            &Uint8Array::from(service.service_public().as_slice()),
+            v::REPLACE,
+        )
+        .unwrap();
+        let commitment = pairing.commit().unwrap().to_vec().try_into().unwrap();
+        let reply = service.commit(&commitment, v::NOW_MS).unwrap();
+        let out = pairing
+            .respond(&kr, &serde_json::to_string(&reply).unwrap())
+            .unwrap();
+        let random: Uint8Array = Reflect::get(&out, &JsValue::from_str("browser_random"))
+            .unwrap()
+            .unchecked_into();
+        assert!(!region(&pairing).contains(&random.to_vec()));
+    }
+
+    #[wasm_bindgen_test]
+    fn clear_forgets_public_vaults() {
+        let mut kr = keyring();
+        kr.public_vaults.insert("v".to_owned());
+        kr.clear();
+        assert!(kr.public_vaults.is_empty());
     }
 }

@@ -61,6 +61,14 @@ fn public_key(encoded: &str) -> Result<VerifyingKey> {
     Ok(key)
 }
 
+/// 署名鍵の ID。公開鍵の SHA-256 の先頭 16 バイトを、小文字の 16 進にしたもの。
+fn signer_id_of(key: &VerifyingKey) -> String {
+    Sha256::digest(key.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// 署名鍵。秘密鍵はドロップ時にゼロ化される。
 pub struct CreatorSigningKey(SigningKey);
 
@@ -89,10 +97,7 @@ impl CreatorSigningKey {
     }
 
     pub fn signer_id(&self) -> String {
-        Sha256::digest(self.0.verifying_key().as_bytes())[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        signer_id_of(&self.0.verifying_key())
     }
 
     pub fn prove_possession(&self, account_id: &str, nonce: &[u8; 32]) -> Result<String> {
@@ -299,6 +304,41 @@ impl CreatorRegistry {
         Ok(out)
     }
 
+    /// 新しい署名鍵を一覧に足す。足したら `true`、同じものがすでにあれば何もせずに `false`。
+    /// 版と MAC は更新しない。
+    ///
+    /// 同じ署名鍵が別の ID で残ると、片方を失効させても使え続ける。そのため、ID が公開鍵から
+    /// 計算した値と違うものと、同じ公開鍵が（失効済みでも）別の ID であるものは断る。
+    /// `service_id` の重複は、同じ端末で署名鍵を交換したときに起きるので断らない。
+    ///
+    /// 確かめるのは足すときだけで、登録済みの一覧の検証（[`Self::verify`]）の結果は変わらない。
+    pub fn register(&mut self, signer: CreatorSigner) -> Result<bool> {
+        if let Some(entry) = self
+            .signers
+            .iter()
+            .find(|entry| entry.signer_id == signer.signer_id)
+        {
+            return if *entry == signer {
+                Ok(false)
+            } else {
+                Err(Error::MalformedEnvelope("creator signer conflict"))
+            };
+        }
+        if signer_id_of(&public_key(&signer.public_key)?) != signer.signer_id {
+            return Err(Error::MalformedEnvelope("creator signer ID"));
+        }
+        if self
+            .signers
+            .iter()
+            .any(|entry| entry.public_key == signer.public_key)
+        {
+            return Err(Error::MalformedEnvelope("creator signer conflict"));
+        }
+        self.signers.push(signer);
+        self.signers.sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
+        Ok(true)
+    }
+
     /// サーバが保存前に確認できる形式。MAC の真正性は読み手が確認する。
     pub fn validate_format(&self) -> Result<()> {
         self.canonical()?;
@@ -419,6 +459,54 @@ mod tests {
         verify_enrollment_proof(v::ACCOUNT_ID, &[2; 32], &pubkey, &proof).unwrap();
         assert!(verify_enrollment_proof(v::ACCOUNT_ID, &[3; 32], &pubkey, &proof).is_err());
         assert!(verify_enrollment_proof("another-account", &[2; 32], &pubkey, &proof).is_err());
+    }
+
+    #[test]
+    fn register_binds_the_signer_id_to_the_public_key() {
+        let signer = |seed: u8| {
+            let key = CreatorSigningKey::from_slice(&[seed; 32]).unwrap();
+            CreatorSigner {
+                signer_id: key.signer_id(),
+                service_id: cv::SERVICE_ID.into(),
+                public_key: key.public_key(),
+                revoked: false,
+            }
+        };
+        let mut registry = cv::registry();
+        registry.signers.clear();
+        // ID が公開鍵と合わない（別の鍵の ID・vector の固定の ID）
+        for id in [signer(43).signer_id, cv::SIGNER_ID.to_owned()] {
+            let wrong = CreatorSigner {
+                signer_id: id,
+                ..signer(42)
+            };
+            assert!(registry.register(wrong).is_err());
+        }
+        assert!(registry.signers.is_empty());
+
+        // 正しい登録、同じ端末（同じ service_id）の別の署名鍵、同じものの再送
+        assert_eq!(registry.register(signer(42)), Ok(true));
+        assert_eq!(registry.register(signer(43)), Ok(true));
+        assert_eq!(registry.register(signer(42)), Ok(false));
+        assert_eq!(registry.signers.len(), 2);
+        registry.canonical().unwrap();
+
+        // 失効した署名鍵は登録し直せない
+        for entry in &mut registry.signers {
+            entry.revoked = true;
+        }
+        let before = registry.clone();
+        assert!(registry.register(signer(42)).is_err());
+        assert_eq!(registry, before);
+
+        // 同じ公開鍵が別の ID である一覧（この確かめより前に登録されたもの）には、正しい ID でも足さない
+        for revoked in [false, true] {
+            let mut registry = cv::registry();
+            registry.signers[0].revoked = revoked;
+            assert_eq!(registry.signers[0].public_key, signer(42).public_key);
+            assert!(registry.register(signer(42)).is_err());
+            assert_eq!(registry.signers.len(), 1);
+        }
     }
 
     #[test]

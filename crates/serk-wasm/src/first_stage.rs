@@ -19,8 +19,9 @@ use crate::{Keyring, copy_in, to_js_error};
 /// 鍵導出の第 1 段の結果（パスワードは持たない）。
 #[wasm_bindgen]
 pub struct KdfFirstStage {
-    stage: Option<FirstStage>,
-    auth: Option<AuthKey>,
+    // `Box` で持つ理由は `Keyring` と同じ（移したあとに、元の領域へ写しを残さない）。
+    stage: Option<Box<FirstStage>>,
+    auth: Option<Box<AuthKey>>,
 }
 
 fn cleared() -> JsError {
@@ -31,13 +32,13 @@ impl KdfFirstStage {
     fn from_stage(stage: FirstStage) -> Result<Self, serk_core::Error> {
         let auth = stage.auth_key()?;
         Ok(Self {
-            stage: Some(stage),
-            auth: Some(auth),
+            stage: Some(Box::new(stage)),
+            auth: Some(Box::new(auth)),
         })
     }
 
     fn stage(&self) -> Result<&FirstStage, JsError> {
-        self.stage.as_ref().ok_or_else(cleared)
+        self.stage.as_deref().ok_or_else(cleared)
     }
 
     fn master_v2(
@@ -123,5 +124,22 @@ impl KdfFirstStage {
     pub fn clear(&mut self) {
         self.stage = None;
         self.auth = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 鍵を直接持つ形に戻ったら、コンパイルで気づけるようにする。値の残留は `keyring` のテストで
+    /// 調べるが、最適化しないビルドでは、残った写しが偶然に上書きされて見つからないことがある。
+    #[test]
+    fn secrets_are_boxed() {
+        let held = KdfFirstStage {
+            stage: None,
+            auth: Some(Box::new(AuthKey::from_bytes([1; 32]))),
+        };
+        let _: &Option<Box<FirstStage>> = &held.stage;
+        let _: &Option<Box<AuthKey>> = &held.auth;
     }
 }
