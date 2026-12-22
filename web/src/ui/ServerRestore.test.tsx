@@ -114,36 +114,35 @@ describe("ログインの画面", () => {
     expect(records()).toEqual(before);
   });
 
-  // 1 件の中で 4 回ログインを試みるので、既定の 1 秒では足りないことがある。
-  const SLOW = { timeout: 5000 };
   it("違うパスワードなら確認の画面に残り、正しければログインして通知を出す", async () => {
     await restoredAfterRotation();
     render(<App />);
     type("マスターパスワード", PASSWORD);
     click("ログイン");
-    fireEvent.click(await screen.findByRole("button", { name: ENTRY }, SLOW));
+    fireEvent.click(await screen.findByRole("button", { name: ENTRY }));
     await confirm("wrong password");
-    expect(await screen.findByText(RESTORE_WRONG_PASSWORD, undefined, SLOW)).toBeInTheDocument();
+    expect(await screen.findByText(RESTORE_WRONG_PASSWORD)).toBeInTheDocument();
     type("マスターパスワード", PASSWORD);
     click("復元を確認");
-    expect(await screen.findByText("古いタイトル", undefined, SLOW)).toBeInTheDocument();
+    expect(await screen.findByText("古いタイトル")).toBeInTheDocument();
 
     expect(screen.getByText(PASSWORD_NOTICE)).toBeInTheDocument();
     const notice = screen.getByText(KEY_NOTICE).closest("[data-slot=alert]") as HTMLElement;
     // 鍵の案内は閉じられず、作り直すまで残る。
     expect(within(notice).queryByRole("button", { name: "通知を閉じる" })).toBeNull();
     click("通知を閉じる");
-    expect(screen.queryByText(PASSWORD_NOTICE)).toBeNull();
+    // セッションの変化は React の外から届くので、画面に出るのが少し遅れることがある。
+    await waitFor(() => expect(screen.queryByText(PASSWORD_NOTICE)).toBeNull());
     expect(screen.getByText(KEY_NOTICE)).toBeInTheDocument();
 
     cleanup();
     render(<App />);
     type("マスターパスワード", PASSWORD);
     click("ログイン");
-    expect(await screen.findByText(KEY_NOTICE, undefined, SLOW)).toBeInTheDocument();
+    expect(await screen.findByText(KEY_NOTICE)).toBeInTheDocument();
     expect(screen.queryByText(PASSWORD_NOTICE)).toBeNull();
     fireEvent.click(button("設定を開く"));
-    expect(await screen.findByRole("heading", { name: "設定" }, SLOW)).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "設定" })).toBeInTheDocument();
   });
 
   it("止まる理由が違えば、入口を出さない", async () => {
