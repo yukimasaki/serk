@@ -410,9 +410,11 @@ pub struct BrowserPairing {
     account_id: String,
     expected_service: [u8; VALUE_LEN],
     replace: bool,
-    secret: StaticSecret,
+    /// 秘密鍵と rA は `Box` で持つ。状態を値で移しても（`respond` は所有権を取る）、元の領域に
+    /// 写しが残らない。
+    secret: Box<StaticSecret>,
     public: [u8; VALUE_LEN],
-    random: Zeroizing<[u8; VALUE_LEN]>,
+    random: Box<Zeroizing<[u8; VALUE_LEN]>>,
     commitment: [u8; VALUE_LEN],
 }
 
@@ -468,8 +470,8 @@ impl BrowserPairing {
             expected_service: *expected_service,
             replace,
             public,
-            secret,
-            random,
+            secret: Box::new(secret),
+            random: Box::new(random),
             commitment,
         })
     }
@@ -531,7 +533,7 @@ impl BrowserPairing {
 pub struct BrowserResponse {
     code: String,
     public: [u8; VALUE_LEN],
-    random: Zeroizing<[u8; VALUE_LEN]>,
+    random: Box<Zeroizing<[u8; VALUE_LEN]>>,
     key: PairingKey,
 }
 
@@ -577,6 +579,15 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// 秘密を直接持つ形に戻ったら、コンパイルで気づけるようにする（`respond` は所有権を取るので、直接持つと
+    /// 元の領域に写しが残る）。
+    #[test]
+    fn browser_secrets_are_boxed() {
+        let browser = v::browser().unwrap();
+        let _: Box<StaticSecret> = browser.secret;
+        let _: Box<Zeroizing<[u8; VALUE_LEN]>> = browser.random;
     }
 
     #[test]

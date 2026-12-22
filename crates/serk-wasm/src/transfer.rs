@@ -13,7 +13,8 @@ use crate::to_js_error;
 /// 受取先の使い捨ての鍵の組。
 #[wasm_bindgen]
 pub struct TransferKeypair {
-    secret: Option<TransferSecret>,
+    // `Box` で持つ理由は `Keyring` と同じ（移したあとに、元の領域へ写しを残さない）。
+    secret: Option<Box<TransferSecret>>,
 }
 
 #[wasm_bindgen]
@@ -22,7 +23,7 @@ impl TransferKeypair {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<TransferKeypair, JsError> {
         Ok(Self {
-            secret: Some(TransferSecret::generate().map_err(to_js_error)?),
+            secret: Some(Box::new(TransferSecret::generate().map_err(to_js_error)?)),
         })
     }
 
@@ -48,7 +49,21 @@ impl TransferKeypair {
 impl TransferKeypair {
     pub(crate) fn secret(&self) -> Result<&TransferSecret, JsError> {
         self.secret
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| JsError::new("受け取りの鍵はもう捨てられています"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 秘密鍵は外から読めず、値の残留を調べられないので、持ち方（`Box`）を型で確かめる。
+    #[test]
+    fn secret_is_boxed() {
+        let pair = TransferKeypair {
+            secret: Some(Box::new(TransferSecret::generate().unwrap())),
+        };
+        let _: &Option<Box<TransferSecret>> = &pair.secret;
     }
 }
