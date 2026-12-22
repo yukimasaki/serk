@@ -522,6 +522,58 @@ async fn scope_change_first_refresh_also_revokes_old_session() {
     assert_eq!(read.status, StatusCode::OK, "{}", read.raw);
 }
 
+/// 確認待ちのセッションの最初のリフレッシュの応答が失われても、同じリフレッシュトークンで取り直せる
+/// （ADR 0007 の 2-1）。古いセッションは最初のリフレッシュで失効しているので、取り直せないと、使える
+/// セッションが残らない。
+#[tokio::test]
+async fn a_lost_first_refresh_of_a_pending_session_can_be_retried() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "lost-first-refresh@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = ext["access_token"].as_str().unwrap();
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let session = issued["session_id"].as_str().unwrap();
+    let refresh = async || {
+        anon(
+            &app,
+            "/api/v1/auth/refresh",
+            json!({ "refresh_token": issued["refresh_token"] }),
+        )
+        .await
+    };
+
+    let lost = refresh().await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.raw);
+    assert_eq!(
+        session_confirm_state(&app, session).await,
+        (None, None, None)
+    );
+    let retried = refresh().await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.raw);
+    let token = retried.body["access_token"].as_str().unwrap();
+    let read = app.get("/api/v1/vaults/vault-b", token).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.raw);
+    // 範囲は変わらず、置き換えた古いセッションは失効したまま。
+    let denied = app.get("/api/v1/vaults", token).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.raw);
+    let old = app.get("/api/v1/vaults/vault-a", old_token).await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED, "{}", old.raw);
+
+    assert_eq!(refresh().await.status, StatusCode::UNAUTHORIZED);
+    let revoked = app.get("/api/v1/vaults/vault-b", token).await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED, "{}", revoked.raw);
+}
+
 /// 最初の要求の前に確認の期限が切れたら、新しいセッションは使えず、古いセッションは使えたまま（#21）。
 #[tokio::test]
 async fn pending_extension_session_expires_before_first_request_leaving_old_session_alive() {
