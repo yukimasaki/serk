@@ -99,6 +99,19 @@ export function heldAccounts(account: StoredAccount | null): StoredAccount[] {
   return out;
 }
 
+/**
+ * 次の控えに置く記録を、`parseAccount` が読める深さに収める。超えたら、新しい段と、いちばん古い段（確定している
+ * セッション）を残し、あいだの段を外す。確定していないセッションは短い期限で使えなくなるので、戻り先として
+ * 残す値打ちがいちばん低い。外した段は、呼び出し側が失効させる。
+ */
+export function limitHeld(account: StoredAccount): { kept: StoredAccount; dropped: StoredAccount[] } {
+  const all = [account, ...heldAccounts(account)];
+  if (all.length <= MAX_HELD_DEPTH) return { kept: account, dropped: [] };
+  let kept = all.at(-1)!;
+  for (const a of all.slice(0, MAX_HELD_DEPTH - 1).reverse()) kept = { ...a, unconfirmed: { ...a.unconfirmed, previous: kept } };
+  return { kept, dropped: all.slice(MAX_HELD_DEPTH - 1, -1) };
+}
+
 /** 別のアカウントの記録を、失効させるためだけに控えに置く形にする（どの段の Secret Key も外す）。 */
 export function forRevocation(account: StoredAccount): StoredAccount {
   const out: StoredAccount = { ...account, secretKey: null };

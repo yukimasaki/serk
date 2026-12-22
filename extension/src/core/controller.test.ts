@@ -41,7 +41,7 @@ import {
   revokedNotice,
 } from "./controller";
 import type { Request, Response } from "./messages";
-import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_APPROVAL, SESSION_LAST_ACTIVE, SESSION_UNLOCK, parseAccount, parseUnlock } from "./storage";
+import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_APPROVAL, SESSION_LAST_ACTIVE, SESSION_UNLOCK, MAX_HELD_DEPTH, heldAccounts, parseAccount, parseUnlock } from "./storage";
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
@@ -2267,6 +2267,94 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(saved).toBeGreaterThanOrEqual(0);
       // 控えの失効を記録してから新しい記録を保存する（あいだで止まっても控えを失わない）。
       expect(revocation).toBeLessThan(saved);
+    });
+
+    it("控えの失効を記録しているあいだにログアウトしたら、ログインした状態に戻さず、発行されたセッションも失効させる", async () => {
+      for (const agent of [true, false]) {
+        const { c } = await signedInAgent();
+        server.failNext(isCheckpoint, "network");
+        await approve(c, () => issued([loginVault().id], `held-${agent}`));
+        expect(stored().account.unconfirmed).toBeDefined();
+        await flush();
+        const known = new Set(server.sessions.keys());
+        // 拡張だけで解錠する形（選ぶ画面で確定する）と、つなぐ形の両方で確かめる
+        if (!agent) platform.connectNative = undefined;
+        const c2 = agent ? c : new Controller(platform);
+        if (!agent) {
+          server.failNext(isCheckpoint, "network");
+          expect((await call(c2, loginRequest())).view.status).toBe("selecting");
+        }
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        let waiting = false;
+        platform.local.beforeSet = async (key) => {
+          if (key !== LOCAL_REVOCATIONS) return;
+          waiting = true;
+          await gate;
+        };
+        const login = call(c2, agent ? loginRequest({ reselect: false }) : { type: "select", vaultIds: [loginVault().id] });
+        await vi.waitFor(() => expect(waiting).toBe(true));
+        const logout = call(c2, { type: "logout" });
+        await flush();
+        platform.local.beforeSet = null;
+        release();
+        await Promise.all([login, logout]);
+        await flush();
+        expect(c2.view().status).toBe("signedOut");
+        expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+        await vi.waitFor(() => {
+          for (const [id, s] of server.sessions) if (!known.has(id)) expect(s.revoked, id).toBe(true);
+        });
+      }
+    });
+
+    it("控えの失効を記録しているあいだにロックしたら、鍵を戻さずにロックのままにする", async () => {
+      const { c } = await signedInAgent();
+      server.failNext(isCheckpoint, "network");
+      await approve(c, () => issued([loginVault().id], "held"));
+      await flush();
+      platform.connectNative = undefined;
+      const c2 = new Controller(platform);
+      server.failNext(isCheckpoint, "network");
+      expect((await call(c2, loginRequest())).view.status).toBe("selecting");
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((r) => (release = r));
+      let waiting = false;
+      platform.local.beforeSet = async (key) => {
+        if (key !== LOCAL_REVOCATIONS) return;
+        waiting = true;
+        await gate;
+      };
+      const select = call(c2, { type: "select", vaultIds: [loginVault().id] });
+      await vi.waitFor(() => expect(waiting).toBe(true));
+      await c2.lock(null);
+      platform.local.beforeSet = null;
+      release();
+      await select;
+      expect(c2.view().status).toBe("locked");
+      expect(c2.holdsVaultKey(loginVault().id)).toBe(false);
+      expect(platform.session.read(SESSION_UNLOCK)).toBeUndefined();
+      expect(stored().account.unconfirmed).toBeUndefined();
+    });
+
+    it("確定しない承認が続いても、控えを読める深さに収め、外した段のセッションを失効させる", async () => {
+      const { c, before } = await signedInAgent();
+      const count = MAX_HELD_DEPTH + 2;
+      for (let i = 0; i < count; i += 1) {
+        server.failNext(isCheckpoint, "network");
+        await approve(c, () => issued([loginVault().id], `n${i}`));
+      }
+      const { account } = stored();
+      expect(account).not.toBeNull();
+      expect(account.sessionId).toBe(`ext-session-n${count - 1}`);
+      const held = heldAccounts(account).map((a) => a.sessionId);
+      expect(held).toHaveLength(MAX_HELD_DEPTH);
+      // 確定している最初のセッションは、戻り先として残す
+      expect(held.at(-1)).toBe(before.sessionId);
+      expect(revoked(before.sessionId!)).toBe(false);
+      const dropped = Array.from({ length: count - 1 }, (_, i) => `ext-session-n${i}`).filter((id) => !held.includes(id));
+      expect(dropped).toHaveLength(2);
+      await vi.waitFor(() => expect(dropped.every(revoked)).toBe(true));
     });
 
     it("2 つ目のメールアドレスの確認で止まったら、前の確認の印を持ち越さない", async () => {

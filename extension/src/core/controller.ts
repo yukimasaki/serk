@@ -93,6 +93,7 @@ import {
   heldAccounts,
   knownKey,
   knownKeyOf,
+  limitHeld,
   recoveryNoticeKey,
   parseAccount,
   parseAgentApproval,
@@ -446,6 +447,11 @@ export class Controller {
   private recoveryRetry: Promise<void> | null = null;
   /** ロック・ログアウト・選び直しのたびに進める。途中の処理は、進んでいたら結果を捨てる。 */
   private epoch = 0;
+  /**
+   * ログアウトのたびに進める。ログアウトはキューを通らないので、セッションを発行してから保存するまでのあいだに
+   * 割り込める。進んでいたら、発行されたセッションを置かない（ロックでは置いてロックの状態にする）。
+   */
+  private signOuts = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private persisting: Promise<unknown> = Promise.resolve();
   /** 失効させるセッションの一覧の読み書きを順にする。 */
@@ -846,6 +852,7 @@ export class Controller {
     const { api, fullTokens, base, status, epoch } = args;
     const prev = this.account;
     const prevApi = this.api;
+    const signOuts = this.signOuts;
     const same = sameAccount(prev, base);
     // 常駐エージェントの連携では Account Key を持たないため、公開鍵ラップの署名は拡張では検証できない。
     // 常駐サービスが形 2 に対応していれば、署名の確認は常駐サービスが行い、拡張は応答の値を照合する
@@ -877,7 +884,9 @@ export class Controller {
     this.notices = [];
     // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
     await this.discardHeld(prev);
-    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
+    const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
+    if (signOuts !== this.signOuts) await this.dropIssued(base.serverUrl, tokens);
+    this.adoptAccount(account, known, tokens, recovery);
     if (!same && prev !== null) {
       await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
     }
@@ -1261,6 +1270,7 @@ export class Controller {
   private async finishAgentApproval(pending: StoredAgentApproval, issued: ExtensionApprovalIssued): Promise<void> {
     const { serverUrl } = pending;
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
+    const signOuts = this.signOuts;
     try {
       if (!issued.vault_ids.every((id) => pending.scope.includes(id))) throw new Error("scope exceeds the request");
       // 入力したメールアドレスでも照らす（承認のあとにメールアドレスが変わると、応答の値と違う）。
@@ -1289,8 +1299,15 @@ export class Controller {
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
+    // 確定しない承認が続いて控えが深くなりすぎたら、外す段の失効を、新しい記録の保存より先に記録する。
+    for (const old of this.account ? limitHeld(this.account).dropped : []) {
+      if (old.refreshToken !== null) {
+        await this.discardSession(old.serverUrl, null, { accessToken: "", refreshToken: old.refreshToken }, true, false);
+      }
+    }
+    if (signOuts !== this.signOuts) await this.dropIssued(serverUrl, tokens);
     // 控えに置くのは入れ替える直前の記録（ここまでの await のあいだに、トークンが取り替わりうる）。
-    const prev = this.account;
+    const prev = this.account && limitHeld(this.account).kept;
     const same = sameAccount(prev, identity);
     account.masterKdf = same?.masterKdf ?? null;
     account.unconfirmed = {
@@ -2042,6 +2059,7 @@ export class Controller {
     if (!ids.every((id) => byId.get(id)?.opened)) throw new UserError("開けない Vault は選べません。");
 
     const epoch = this.epoch;
+    const signOuts = this.signOuts;
     const prev = this.account;
     const prevApi = this.api;
     const same = sameAccount(prev, sel.account);
@@ -2064,6 +2082,10 @@ export class Controller {
     }
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
     const switched = !same && prev !== null;
+    // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
+    // 待つあいだのロックとログアウトも、次の確かめで見つける。
+    await this.discardHeld(prev);
+    if (signOuts !== this.signOuts) await this.dropIssued(sel.account.serverUrl, tokens);
 
     if (this.selecting !== sel || epoch !== this.epoch) {
       // 発行を待つあいだに、ロックされたか選ぶ画面が閉じられた（選ぶ画面の鍵はもう捨てた）。
@@ -2076,8 +2098,7 @@ export class Controller {
         this.platform.clearLockSchedule();
         await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
       }
-      // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
-      await this.discardHeld(prev);
+      if (signOuts !== this.signOuts) await this.dropIssued(sel.account.serverUrl, tokens);
       this.adoptAccount(account, sel.known, tokens, recovery);
       await this.saveAccount();
       if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
@@ -2104,8 +2125,6 @@ export class Controller {
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
-    // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
-    await this.discardHeld(prev);
     this.adoptAccount(account, sel.known, tokens, recovery);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
@@ -2115,6 +2134,12 @@ export class Controller {
     this.check(mine);
     await this.touch();
     await this.syncNow(mine);
+  }
+
+  /** 発行を待つあいだにログアウトしていた。発行されたセッションを失効させ、ログインした状態に戻さずに取り消す。 */
+  private async dropIssued(serverUrl: string, tokens: SessionTokens): Promise<never> {
+    await this.discardSession(serverUrl, null, tokens, true, false);
+    throw new Cancelled();
   }
 
   /** アカウント・その基準・拡張用のセッションのクライアントを入れ替える（await を挟まない）。 */
@@ -2561,6 +2586,7 @@ export class Controller {
   private async logout(): Promise<void> {
     const api = this.api;
     const account = this.account;
+    this.signOuts += 1;
     await this.lock(null);
     // 先に手元から外す（このあとのトークンの書き込み・期限切れの処理が、アカウントを書き戻さないように）。
     this.api = null;
