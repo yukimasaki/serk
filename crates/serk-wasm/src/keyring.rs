@@ -156,6 +156,16 @@ fn wrap_account_key_checked(
     Ok(wrapped.to_string())
 }
 
+/// 同じ ID で開いた Account Key が、すでに持っている鍵と同じか。違えば断る（ID はサーバが返した値で、
+/// 鍵の中身を確かめたことにはならない）。比較は定数時間で行う。
+fn same_account_key(held: &AccountKey, opened: &AccountKey) -> Result<(), JsError> {
+    if held.ct_matches(opened) {
+        Ok(())
+    } else {
+        Err(JsError::new("同じ ID の別の Account Key がすでにあります"))
+    }
+}
+
 /// Vault Key を Account Key でラップし、取り出して元の鍵と一致することを確かめてから文字列で返す。
 fn rewrap_vault_checked(
     account: &AccountKey,
@@ -762,7 +772,7 @@ impl Keyring {
     /// ログイン・解錠した。ADR 0019 の 5）。
     ///
     /// 確定した Account Key を先に開いておく。確定した鍵と同じ ID、別の ID の保留の鍵がすでにある、
-    /// Vault Key だけの鍵束では断る。
+    /// 同じ ID の保留の鍵と中身が違う、Vault Key だけの鍵束では断る。
     pub fn unlock_next_account_key_with_master(
         &mut self,
         account_key_id: &str,
@@ -785,6 +795,9 @@ impl Keyring {
         let env = parse_envelope(wrapped)?;
         let key = serk_core::unwrap_account_key_with_master(self.master()?, account_key_id, &env)
             .map_err(to_js_error)?;
+        if let Some((_, held)) = &self.next_account {
+            return same_account_key(held, &key);
+        }
         self.next_account = Some((account_key_id.to_owned(), Box::new(key)));
         Ok(())
     }
@@ -1360,7 +1373,8 @@ impl Keyring {
     }
 
     /// Account Key を鍵束に入れる。違う ID の Account Key がすでにあれば断る（開いた Vault Key が
-    /// 2 つの Account Key のものに混ざらないように）。Vault Key だけの鍵束には入れない。
+    /// 2 つの Account Key のものに混ざらないように）。同じ ID でも、鍵が違えば上書きせずに断る。
+    /// Vault Key だけの鍵束には入れない。
     fn set_account(&mut self, id: &str, key: AccountKey) -> Result<(), JsError> {
         if self.vault_only {
             return Err(JsError::new("この鍵束には Account Key を入れられません"));
@@ -1370,10 +1384,11 @@ impl Keyring {
                 "版 2 への切り替えの途中です。確定するか捨ててから開いてください",
             ));
         }
-        if let Some((current, _)) = &self.account {
+        if let Some((current, held)) = &self.account {
             if current != id {
                 return Err(JsError::new("別の Account Key がすでにあります"));
             }
+            return same_account_key(held, &key);
         }
         self.account = Some((id.to_owned(), Box::new(key)));
         Ok(())

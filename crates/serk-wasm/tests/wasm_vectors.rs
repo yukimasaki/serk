@@ -2091,3 +2091,52 @@ fn creator_registration_binds_the_signer_id_to_the_public_key() {
         assert!(register_creator(&ring, id, &first.public_key(), previous).is_none());
     }
 }
+
+/// 同じ ID で中身の違う Account Key は、確定した鍵も保留の鍵も上書きしない（#330）。
+#[wasm_bindgen_test]
+fn account_key_is_not_replaced_by_another_key_with_the_same_id() {
+    use serk_core::test_vectors::account_key_vectors as a;
+
+    let master = master_key(KDF_V2_VECTOR.master_key_hex);
+    let wrap = |id: &str, key: &serk_core::AccountKey| {
+        serk_core::wrap_account_key_with_master(&master, id, key)
+            .unwrap()
+            .to_string()
+    };
+    let other = serk_core::AccountKey::generate().unwrap();
+    let mut ring = account_ring();
+    let vault = ring.create_vault_key_with_account_key("vault").unwrap();
+
+    // 確定した鍵：別の鍵は断り、元の鍵がそのまま使える。同じ鍵なら成功する
+    assert!(
+        ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, &wrap(a::ACCOUNT_KEY_ID, &other))
+            .is_err()
+    );
+    ring.close_vault("vault");
+    ring.unlock_vault_with_account_key("vault", 1, &vault)
+        .unwrap();
+    ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, a::MASTER_WRAP)
+        .unwrap();
+    ring.unlock_vault_with_account_key("vault", 1, &vault)
+        .unwrap();
+
+    // 作り直しの保留の鍵も同じ
+    let next = serk_core::AccountKey::generate().unwrap();
+    ring.unlock_next_account_key_with_master("next", &wrap("next", &next))
+        .unwrap();
+    let vault = ring
+        .create_vault_key_with_next_account_key("vault-next")
+        .unwrap();
+    assert!(
+        ring.unlock_next_account_key_with_master("next", &wrap("next", &other))
+            .is_err()
+    );
+    ring.unlock_vault_with_next_account_key("vault-next", 1, &vault)
+        .unwrap();
+    ring.unlock_next_account_key_with_master("next", &wrap("next", &next))
+        .unwrap();
+    ring.commit_next_account_key("next", &wrap("next", &next))
+        .unwrap();
+    ring.unlock_vault_with_account_key("vault-next", 1, &vault)
+        .unwrap();
+}
