@@ -213,6 +213,55 @@ describe("画面を開き直したあとの、捨てた Account Key の出し直
   });
 });
 
+describe("版 2 で使ったあとの、版 1 の応答", () => {
+  /** 版 1 で作ったアカウントを版 2 に切り替える。`replay` は、サーバの鍵の状態と Vault の行を版 1 のころに戻す。 */
+  async function switched() {
+    server.keyHierarchyV2 = false;
+    const { secretKey, session, title } = await account();
+    await session.logout();
+    const keysOf = () => {
+      const { masterKdf, masterGeneration, keyHierarchy, accountKeyId, wrappedAccountKey } = user();
+      const vaults = [...server.vaults.values()].map((v) => [v, v.wrapped_key, v.account_key_id] as const);
+      return () => {
+        Object.assign(user(), { masterKdf, masterGeneration, keyHierarchy, accountKeyId, wrappedAccountKey });
+        for (const [vault, wrapped_key, account_key_id] of vaults) Object.assign(vault, { wrapped_key, account_key_id });
+      };
+    };
+    expect(user().keyHierarchy).toBe(1);
+    const replay = keysOf();
+    server.keyHierarchyV2 = true;
+    const current = await login(secretKey);
+    expect(user().keyHierarchy).toBe(2);
+    return { secretKey, session: current, title, replay, restore: keysOf() };
+  }
+
+  it("新しいログインを断り、切り替えをやり直さず、正しい応答に戻ればログインできる", async () => {
+    const { secretKey, session, title, replay, restore } = await switched();
+    await session.logout();
+    const before = localStorage.getItem(storageKey());
+    expect(stored()).toMatchObject({ current: user().accountKeyId, retired: [] });
+
+    replay();
+    server.requests.length = 0;
+    await expect(login(secretKey)).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+    expect(server.requests.some((r) => r.path.includes("/account/key-hierarchy"))).toBe(false);
+    expect(user().keyHierarchy).toBe(1);
+    expect(localStorage.getItem(storageKey())).toBe(before);
+
+    restore();
+    expect(title(await login(secretKey))).toBe("GitHub");
+  });
+
+  it("控えの無いブラウザでは、版 1 のアカウントでログインして版 2 に切り替えられる", async () => {
+    const { secretKey, session, title, replay } = await switched();
+    await session.logout();
+    localStorage.removeItem(storageKey());
+    replay();
+    expect(title(await login(secretKey))).toBe("GitHub");
+    expect(stored()).toEqual({ v: 1, current: user().accountKeyId, pending: null, retired: [] });
+  });
+});
+
 describe("控えを進める条件", () => {
   it("PRF で開いただけでは進めず、サーバが嘘の ID を返したあとも正しい ID で開ける", async () => {
     const { secretKey, session, title } = await account();
@@ -386,6 +435,39 @@ describe("KnownAccountKeys", () => {
     } as unknown as ApiClient;
     await expect(readCheckedMasterState(api, tab())).resolves.toMatchObject({ account: { id: id(2) } });
     expect(api.masterKdf).toHaveBeenCalledTimes(2);
+  });
+
+  /** 版 1 か、`answers` の順の Account Key の ID を返すサーバ。 */
+  const masterKdfApi = (answers: (string | null)[], onAnswer: () => void = () => undefined) => {
+    const masterKdf = vi.fn(async () => {
+      const current = answers.shift()!;
+      onAnswer();
+      return {
+        master_key_generation: 1, master_kdf: { ...TARGET, salt: "AAAAAAAAAAAAAAAAAAAAAA" }, master_kdf_target: null,
+        key_hierarchy: current === null ? 1 : 2, account_key_id: current, wrapped_account_key: current && "w",
+      };
+    });
+    return { masterKdf } as unknown as ApiClient & { masterKdf: typeof masterKdf };
+  };
+
+  it("捨てた ID だけの控えでも、版 1 の応答を断る", async () => {
+    tab().retire(id(1));
+    await expect(readCheckedMasterState(masterKdfApi([null]), tab())).rejects.toThrow(KEY_SETTINGS_ROLLED_BACK);
+  });
+
+  it("版 1 の応答を待つあいだにほかのタブが版 2 に切り替えたら、読み直す", async () => {
+    const one = tab();
+    let answered = false;
+    const api = masterKdfApi([null, id(1)], () => {
+      if (!answered) see(one, state(1));
+      answered = true;
+    });
+    await expect(readCheckedMasterState(api, tab())).resolves.toMatchObject({ account: { id: id(1) } });
+    expect(api.masterKdf).toHaveBeenCalledTimes(2);
+  });
+
+  it("控えが無ければ、版 1 の応答を受け付ける", async () => {
+    await expect(readCheckedMasterState(masterKdfApi([null]), tab())).resolves.toMatchObject({ account: null });
   });
 
   it("確かめていない保留の ID は控えず、捨てもしない", () => {

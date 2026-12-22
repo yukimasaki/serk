@@ -7,6 +7,7 @@ import { FakeServer } from "@web/test/fakeServer";
 import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { seedAccount, type Seeded } from "../test/seed";
 import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/kdfState";
+import { trackAccountKeys } from "./accountKeys";
 import { ACCOUNT_KEY_UNOPENED, Controller, WRONG_PASSWORD } from "./controller";
 import type { Request, Response } from "./messages";
 
@@ -121,6 +122,41 @@ describe("鍵の階層の版 2", () => {
     const res = await signIn(c);
     expect(res.view.items.map((i) => i.title)).toEqual(["Example"]);
     expect(c.holdsAccountOrMasterKey()).toBe(false);
+  });
+});
+
+describe("版 2 で使ったあとの、版 1 の応答", () => {
+  it("ロックの解除もログインも断り、控えを変えず、正しい応答に戻れば使える", async () => {
+    await seed(2);
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, { type: "lock" });
+    const saved = () => platform.local.get(["account"]).then((got) => got.account as Record<string, unknown>);
+    const before = await saved();
+    const user = server.user(EMAIL);
+    const { keyHierarchy, accountKeyId, wrappedAccountKey } = user;
+    expect(before).toMatchObject({ accountKeyId, retiredAccountKeyIds: [] });
+
+    Object.assign(user, { keyHierarchy: 1, accountKeyId: null, wrappedAccountKey: null });
+    const unlock = await call(c, { type: "unlock", password: PASSWORD, secretKey: null });
+    expect(unlock).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+    const relogin = await call(c, loginRequest());
+    expect(relogin).toMatchObject({ ok: false, error: KEY_SETTINGS_ROLLED_BACK });
+    expect(c.holdsAccountOrMasterKey()).toBe(false);
+    expect(await saved()).toMatchObject({ accountKeyId, pendingAccountKeyId: null, retiredAccountKeyIds: [] });
+
+    Object.assign(user, { keyHierarchy, accountKeyId, wrappedAccountKey });
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).view.status).toBe("unlocked");
+    expect((await signIn(c)).view.items.map((i) => i.title)).toEqual(["Example"]);
+  });
+
+  it("今の ID が無く、捨てた ID か保留の ID だけがあっても断る。控えが無ければ受け付ける", () => {
+    const v1 = { generation: 1, kdf: null, account: null };
+    const none = { accountKeyId: null, pendingAccountKeyId: null, retiredAccountKeyIds: [] };
+    for (const ids of [{ accountKeyId: "a" }, { pendingAccountKeyId: "a" }, { retiredAccountKeyIds: ["a"] }]) {
+      expect(trackAccountKeys({ ...none, ...ids }, v1)).toBeNull();
+    }
+    for (const previous of [null, {}, none]) expect(trackAccountKeys(previous, v1)).toEqual(none);
   });
 });
 
