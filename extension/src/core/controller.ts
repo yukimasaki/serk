@@ -4730,7 +4730,7 @@ async function readAgentMaster(api: ApiClient): Promise<MasterState> {
 
 /**
  * マスターパスワードと Secret Key で、Account Key のラップを開けることを確かめる。Vault の鍵は開かず、作った鍵は、
- * 開けても開けなくてもすべて捨てる。Auth Key はサーバに送らない。
+ * 開けても開けなくてもすべて捨てる（Auth Key は取り出さずに、第 1 段と一緒に消す）。
  */
 function checkMasterPassword(password: string, secretKey: Uint8Array, kdf: KdfParams, master: MasterState): void {
   if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
@@ -4738,7 +4738,6 @@ function checkMasterPassword(password: string, secretKey: Uint8Array, kdf: KdfPa
   let keyring: Keyring | null = null;
   try {
     stage = deriveFirstStage(password, secretKey, kdf);
-    stage.take_auth_key().fill(0);
     keyring = buildKeyring(stage, master.kdf);
     if (!openAccountKey(keyring, master)) throw new UserError(RESTORE_WRONG_PASSWORD);
   } finally {

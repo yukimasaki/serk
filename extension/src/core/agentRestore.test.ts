@@ -379,10 +379,37 @@ describe("段の出し方", () => {
     await hello(c);
     // アイテムの控えは新しいまま。
     expect(c.view().restore?.scope).toEqual(ITEMS);
+    const requests = unlockRequests();
     const res = await unchanged(c, () => confirm(c));
     expect(res).toMatchObject({ error: RESTORE_SCOPE_WIDER, view: { restore: { scope: { accountKey: true } } } });
+    expect(unlockRequests()).toBe(requests);
+    expect((await confirm(c)).ok).toBe(true);
+  });
+
+  it("ログインし直さずに確認したときも、記録の第 2 段を、確かめたものに書き換える", async () => {
+    const c = await connected();
+    const older = backup();
+    await changePassword(NEW_PASSWORD);
+    await login(c, NEW_PASSWORD);
+    await hello(c);
+    await update("新しい");
+    await call(c, { type: "sync" });
+    older();
+    await call(c, { type: "sync" });
+    expect(await confirm(c)).toMatchObject({ error: RESTORE_SCOPE_WIDER });
+    expect(record().masterKdf).not.toEqual(user().masterKdf);
     expect((await confirm(c)).ok).toBe(true);
     expect(record().masterKdf).toEqual(user().masterKdf);
+  });
+
+  it("別に置いた控えにだけ残っている Account Key の ID とも、Windows Hello を求める前に比べる", async () => {
+    const { c } = await stopped("アイテム");
+    await platform.local.set({
+      [`accountKeys:${BASE}|${user().accountId}`]: { accountKeyId: "f".repeat(32), pendingAccountKeyId: null, retiredAccountKeyIds: [user().accountKeyId] },
+    });
+    const requests = unlockRequests();
+    expect(await unchanged(c, () => confirm(c))).toMatchObject({ error: RESTORE_SCOPE_WIDER });
+    expect(unlockRequests()).toBe(requests);
   });
 
   it("食い違いが無くなったら、入口も消える", async () => {
@@ -392,6 +419,14 @@ describe("段の出し方", () => {
     await login(c);
     expect(c.view().restore).toBeUndefined();
     await hello(c);
+    expect(c.view().restore).toBeUndefined();
+  });
+
+  it("食い違いが無くなっていれば、解錠が承認されなくても入口を消す", async () => {
+    const { c, restoreNew } = await stopped("Vault の鍵");
+    restoreNew();
+    agent.deny = { code: "denied", reason: "rejected" };
+    expect((await hello(c)).ok).toBe(false);
     expect(c.view().restore).toBeUndefined();
   });
 
@@ -540,6 +575,9 @@ describe.each(["アイテム", "Vault の鍵"] as const)("控えを変えない�
       // 世代の番号は同じだと偽る。
       user().masterGeneration -= 1;
     }],
+    ["第 2 段のソルトだけ", () => {
+      user().masterKdf = { ...user().masterKdf!, salt: toBase64Url(generate_master_kdf_salt()) };
+    }],
   ])("承認を待つあいだに、サーバの%sが変わった", async (_name, during) => {
     const { c } = await stopped(what);
     const res = await unchanged(c, () => whileWaiting(c, during));
@@ -562,7 +600,10 @@ describe.each(["アイテム", "Vault の鍵"] as const)("控えを変えない�
     expect(await attempt).toMatchObject({ error: RESTORE_CONFLICT });
   });
 
-  it("書く直前（書き込みの列を待つあいだ）に、常駐エージェントがロックされた", async () => {
+  it.each<[string, (c: Controller) => unknown]>([
+    ["常駐エージェント", () => agent.set({ locked: true, unlockGeneration: null, lockEpoch: 5 })],
+    ["拡張だけ", (c) => c.lock(null)],
+  ])("書く直前（書き込みの列を待つあいだ）に、%sがロックされた", async (_name, lock) => {
     const { c } = await stopped(what);
     const before = stored();
     // 列に入る直前の読み直しで変える。
@@ -571,7 +612,7 @@ describe.each(["アイテム", "Vault の鍵"] as const)("控えを変えない�
     vi.spyOn(platform.local, "get").mockImplementation(async (names) => {
       const out = await get(names);
       if (names[0]?.startsWith("accountKeys:") && ++reads === 2) {
-        agent.set({ locked: true, unlockGeneration: null, lockEpoch: 5 });
+        void lock(c);
       }
       return out;
     });
@@ -585,7 +626,7 @@ describe.each(["アイテム", "Vault の鍵"] as const)("控えを変えない�
     const { c } = await stopped(what);
     let locking: Promise<unknown> | null = null;
     platform.local.beforeSet = async (key) => {
-      if (key.startsWith("accountKeys:")) locking ??= call(c, { type: "lock" });
+      if (key.startsWith("accountKeys:")) locking ??= c.lock(null);
     };
     expect((await confirm(c)).ok).toBe(false);
     await locking;
