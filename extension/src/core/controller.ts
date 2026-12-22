@@ -25,6 +25,7 @@ import {
   type ExtensionApprovalIssued,
   type ExtensionApprovalPollResult,
   type ExtensionApprovalStarted,
+  type AccountInfo,
   type KdfParams,
   type LoginResult,
   type PendingLogin,
@@ -87,6 +88,8 @@ import {
   SESSION_UNLOCK,
   accountKnownKey,
   accountMarkersKey,
+  forRevocation,
+  heldAccounts,
   knownKey,
   knownKeyOf,
   recoveryNoticeKey,
@@ -99,6 +102,7 @@ import {
   parseSettings,
   parseUnlock,
   restrictAccess,
+  withoutHeld,
   type ItemOptions,
   type RestrictableArea,
   type StoredAccount,
@@ -480,6 +484,8 @@ export class Controller {
     this.ready ??= this.restore().then(() => {
       // 前に届かなかった失効の要求を送り直す（待たない）。
       void this.retryRevocations();
+      // 承認で受け取ったセッションの最初の要求が済む前に止まっていたら、続きから進める（待たない）。
+      if (this.account?.unconfirmed) void this.enqueue(() => this.confirmSession()).catch(() => undefined);
     }, (err: unknown) => {
       // 一時的な失敗（WASM の読み込みなど）なら、次の要求で起動し直す。
       this.ready = null;
@@ -574,14 +580,18 @@ export class Controller {
       const account = this.account;
       const api = this.api;
       if (!account || !api || account.refreshToken === null || this.keyring) return;
+      if (account.unconfirmed) {
+        await this.confirmSession();
+        return;
+      }
       if (!api.signedIn) {
         const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
         const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
         api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
       }
-      // 承認で発行したセッション（agent かつ kdf が無い）は GET /account/master-kdf を 403 で断られる
+      // つなぐ形は第 2 段のパラメータを使わず、承認で発行したセッションでは GET /account/master-kdf が 403 になる
       // （ADR 0014 の 9-4）。範囲に関係なく通る確認値の取得で、セッションが生きているかを確かめる。
-      if (account.agent === true && account.kdf === null) await api.creatorCheckpoint();
+      if (account.agent === true) await api.creatorCheckpoint();
       else await api.masterKdf();
     })
       .catch(() => undefined)
@@ -725,6 +735,10 @@ export class Controller {
             if (err instanceof ApiError && err.status === 410) {
               return { ok: true, view: this.view(), agentPasskeyPollStatus: "expired" };
             }
+            // 待ちは終わった。ポップアップに問い合わせをやめさせ、`view().accountChanged` を出させる。
+            if (err instanceof AccountChanged) {
+              return { ok: true, view: this.view(), agentPasskeyPollStatus: "issued" };
+            }
             throw err;
           }
           return { ok: true, view: this.view(), agentPasskeyPollStatus: status };
@@ -862,6 +876,7 @@ export class Controller {
     if (!same && prev !== null) {
       await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
     }
+    await this.discardHeld(prev);
     await this.saveAccount();
   }
 
@@ -876,6 +891,8 @@ export class Controller {
    * 形 2 の応答は、サーバの行・ログイン中のアカウント・署名の鍵の一覧の確認値と 9 項目をすべて照合してから開く。
    */
   private async unlockAgent(): Promise<void> {
+    // 最初の要求が済んでいなければ、先に送って、使うセッションを決める（ADR 0014 の 9-4）
+    await this.confirmSession();
     const account = this.account;
     const api = this.api;
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
@@ -1143,6 +1160,7 @@ export class Controller {
     if (!(await this.platform.hasHostPermission(url))) throw new UserError("サーバへのアクセスが許可されていません。");
     const address = email.trim();
     if (address === "") throw new UserError("メールアドレスを入力してください。");
+    this.accountChanged = null;
     // つなぐ形のログインなので、常駐エージェントのポリシーの一覧を範囲の候補にする
     const status = await this.agentForLogin();
     if (!status) throw new UserError(AGENT_UNAVAILABLE);
@@ -1230,45 +1248,123 @@ export class Controller {
   }
 
   /**
-   * 承認されて発行されたセッションを保存する。アカウントは承認で決まったもの（メールアドレスは応答の
-   * 今の値）にし、鍵導出のパラメータと Secret Key は持たない（ADR 0014 の 9-4）。同じアカウントの
+   * 承認されて発行されたセッションを保存し、最初の要求を送る。アカウントは承認で決まったもの（メールアドレスは
+   * 応答の今の値）にし、鍵導出のパラメータと Secret Key は持たない（ADR 0014 の 9-4）。同じアカウントの
    * 第 2 段の控えがあれば、コストの下限の確かめのために残す。
+   *
+   * 前のセッションは控えに置き、最初の要求が成功してから失効させる（`confirmSession`）。
    */
   private async finishAgentApproval(pending: StoredAgentApproval, issued: ExtensionApprovalIssued): Promise<void> {
-    const prev = this.account;
-    const prevApi = this.api;
-    const same = sameAccount(prev, { serverUrl: pending.serverUrl, email: issued.email, accountId: issued.account_id });
+    const { serverUrl } = pending;
+    const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
+    try {
+      if (!issued.vault_ids.every((id) => pending.scope.includes(id))) throw new Error("scope exceeds the request");
+      // 入力したメールアドレスでも照らす（承認のあとにメールアドレスが変わると、応答の値と違う）。
+      await this.verifyAccount(serverUrl, pending.email, issued, this.account);
+      if (issued.email !== pending.email) await this.verifyAccount(serverUrl, issued.email, issued, this.account);
+    } catch (err) {
+      await this.discardSession(serverUrl, null, tokens, true, false);
+      throw err;
+    }
+    const identity = { serverUrl, email: issued.email, accountId: issued.account_id };
+    const recovery = await this.loadRecoveryNotice(identity, recoveryEventOf(issued));
     const account: StoredAccount = {
-      serverUrl: pending.serverUrl,
-      email: issued.email,
+      ...identity,
       kdf: null,
-      masterKdf: same?.masterKdf ?? null,
+      masterKdf: null,
       secretKey: null,
-      refreshToken: issued.refresh_token,
+      refreshToken: tokens.refreshToken,
       sessionId: issued.session_id,
       vaultIds: [...issued.vault_ids],
       agent: true,
       agentScope: [...pending.scope],
-      accountId: issued.account_id,
     };
-    const recovery = await this.loadRecoveryNotice(account, recoveryEventOf({
-      recovery_used_at: issued.recovery_used_at,
-      recovery_used_device: issued.recovery_used_device,
-    }));
     const known = await this.knownOf(account);
     this.epoch += 1;
     this.resetUnlocked();
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
-    this.adoptAccount(account, known, { accessToken: issued.access_token, refreshToken: issued.refresh_token }, recovery);
-    await this.endAgentApproval();
-    // 前の拡張用のセッションは、新しいセッションを保存してから失効させる（同じアカウントでも残さない）。
-    // 失効の手順で失敗しても、発行された新しいセッションは失わない。
+    // 控えに置くのは入れ替える直前の記録（ここまでの await のあいだに、トークンが取り替わりうる）。
+    const prev = this.account;
+    const same = sameAccount(prev, identity);
+    account.masterKdf = same?.masterKdf ?? null;
+    account.unconfirmed = {
+      previous: prev === null || prev.refreshToken === null ? null : same ? prev : forRevocation(prev),
+    };
+    this.api?.clearTokens();
+    this.adoptAccount(account, known, tokens, recovery);
     await this.saveAccount();
-    if (prev?.refreshToken) {
-      await this.discardSession(prev.serverUrl, prevApi, { accessToken: "", refreshToken: prev.refreshToken }, true, false);
+    await this.endAgentApproval();
+    try {
+      await this.confirmSession();
+    } catch (err) {
+      // 401 なら、発行されたセッションは使えない。通信の失敗などなら、次の機会に送り直す。
+      if (err instanceof ApiError && err.status === 401) throw err;
     }
+  }
+
+  /**
+   * 承認で受け取ったセッションの最初の要求を送り、確定させる（ADR 0014 の 9-4）。確定済みなら何もしない。
+   *
+   * - 成功：控えのセッションを失効させて消す
+   * - 401：同じアカウントの控えがあれば、その記録に戻す。無ければログインし直してもらう。どちらも 401 を投げる
+   * - 通信の失敗・5xx など：新しいセッションと控えの両方を残して投げる（次の機会に送り直す）
+   */
+  private async confirmSession(): Promise<void> {
+    const api = this.api;
+    const account = this.account;
+    if (!api || !account?.unconfirmed || account.refreshToken === null) return;
+    if (!api.signedIn) {
+      const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
+      const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
+      if (api !== this.api) throw new Cancelled();
+      api.restoreTokens({ accessToken: access, refreshToken: account.refreshToken });
+    }
+    try {
+      await api.creatorCheckpoint();
+    } catch (err) {
+      if (api !== this.api) throw new Cancelled();
+      if (!(err instanceof ApiError && err.status === 401)) throw err;
+      // `ApiClient` はリフレッシュの通信の失敗も 401 にまとめるので、使えないセッションかを確かめ直す。
+      const refreshToken = this.account?.refreshToken;
+      if (!refreshToken) throw err;
+      const result = await tryRefresh(account.serverUrl, refreshToken);
+      if (api !== this.api) throw new Cancelled();
+      if (result.kind === "unknown") throw new TypeError("refresh failed", { cause: err });
+      if (result.kind === "dead") {
+        await this.rejectSession(api, result.revocation);
+        throw err;
+      }
+      // リフレッシュも最初の要求に数える（サーバは同じトランザクションで確定させる）。
+      api.restoreTokens(result.tokens);
+    }
+    if (api !== this.api) throw new Cancelled();
+    // 失効の要求を記録してから控えを消す（あいだで止まってもトークンを失わない）。
+    await this.discardHeld(this.account);
+    if (api !== this.api || !this.account) throw new Cancelled();
+    this.account = withoutHeld(this.account);
+    await this.saveAccount();
+  }
+
+  /** 最初の要求が 401 だった。同じアカウントの控えに戻す。戻せなければ、控えも失効させてログインし直してもらう。 */
+  private async rejectSession(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
+    const account = this.account;
+    const previous = account?.unconfirmed?.previous ?? null;
+    if (!account || !previous || previous.refreshToken === null || !sameAccount(previous, account)) {
+      await this.expireSession(revocation);
+      return;
+    }
+    const recovery = await this.loadRecoveryNotice(previous);
+    const known = await this.knownOf(previous);
+    if (api !== this.api) throw new Cancelled();
+    this.epoch += 1;
+    this.resetUnlocked();
+    this.adoptAccount(previous, known, { accessToken: "", refreshToken: previous.refreshToken }, recovery);
+    if (!previous.agent) this.link?.close();
+    // 戻したセッションも、次にポップアップを開いたときに確かめる。
+    this.lastSessionCheck = Number.NEGATIVE_INFINITY;
+    await this.saveAccount();
   }
 
   /**
@@ -1281,7 +1377,19 @@ export class Controller {
     email: string,
     prev: StoredAccount | null,
   ): Promise<{ accountId: string | null; email: string }> {
-    const info = await api.account();
+    return this.verifyAccount(serverUrl, email, await api.account(), prev);
+  }
+
+  /**
+   * サーバが返したアカウント（`GET /account` か、承認の応答）を、この拡張の印と照らす（ADR 0016 の 3-3）。
+   * パスワードでのログインと承認でのログインで同じ判定を使う。`info` が `null` なら `GET /account` の無い古いサーバ。
+   */
+  private async verifyAccount(
+    serverUrl: string,
+    email: string,
+    info: Pick<AccountInfo, "account_id" | "email" | "recovery_used_at" | "recovery_used_device"> | null,
+    prev: StoredAccount | null,
+  ): Promise<{ accountId: string | null; email: string }> {
     const markersKey = accountMarkersKey(serverUrl);
     const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
     const legacyKey = knownKey(serverUrl, email);
@@ -1343,8 +1451,9 @@ export class Controller {
     const pending = account.refreshToken
       ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
       : null;
+    await this.discardHeld(account);
     this.api?.clearTokens();
-    this.account = { ...account, refreshToken: null };
+    this.account = { ...withoutHeld(account), refreshToken: null };
     await this.saveAccount();
     await this.lock(reason);
     if (pending) void this.sendOne(pending);
@@ -1742,6 +1851,7 @@ export class Controller {
           const recorded = parseRevocations((await this.platform.local.get([LOCAL_REVOCATIONS]))[LOCAL_REVOCATIONS]);
           if (!recorded.some((r) => r.refreshToken === token)) throw new Error("revocation not recorded");
         }
+        await this.discardHeld(account);
         await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
       }
       if (changed.clearSession) await this.platform.session.remove([SESSION_ACCESS_TOKEN]);
@@ -1957,6 +2067,7 @@ export class Controller {
         await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
       }
       this.adoptAccount(account, sel.known, tokens, recovery);
+      await this.discardHeld(prev);
       await this.saveAccount();
       if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
       return;
@@ -1985,6 +2096,7 @@ export class Controller {
     this.adoptAccount(account, sel.known, tokens, recovery);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
+    await this.discardHeld(prev);
 
     await this.saveAccount();
     await this.persistKeys(mine);
@@ -2449,6 +2561,7 @@ export class Controller {
     const pending = account?.refreshToken
       ? await this.addRevocation(account.serverUrl, { accessToken: access, refreshToken: account.refreshToken }, true)
       : null;
+    await this.discardHeld(account);
     this.itemOptions = new Map();
     this.link?.close();
     await this.platform.local.remove([LOCAL_ACCOUNT, LOCAL_ITEM_OPTIONS, LOCAL_REVOKED]);
@@ -2537,11 +2650,19 @@ export class Controller {
    * 理由を返したら、パスワードを聞く前に案内する（ADR 0018 の 6）。
    */
   private async onExpired(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
-    if (api !== this.api || !this.account) return;
-    this.account = { ...this.account, refreshToken: null };
+    // 最初の要求が済んでいないセッションの 401 は、`confirmSession` が控えに戻すかを決める。
+    if (api !== this.api || !this.account || this.account.unconfirmed) return;
+    await this.expireSession(revocation);
+  }
+
+  private async expireSession(revocation?: SessionRevocation): Promise<void> {
+    const account = this.account;
+    if (!account) return;
+    this.account = { ...withoutHeld(account), refreshToken: null };
+    if (account.unconfirmed) await this.discardHeld(account);
     await this.saveAccount();
     // service worker が止まっても、次にポップアップを開いたときに出せるように残す（ログインし直すまで）。
-    if (revocation) await this.platform.local.set({ [LOCAL_REVOKED]: { serverUrl: this.account.serverUrl, ...revocation } });
+    if (revocation) await this.platform.local.set({ [LOCAL_REVOKED]: { serverUrl: account.serverUrl, ...revocation } });
     await this.lock(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
   }
 
@@ -2620,6 +2741,13 @@ export class Controller {
     const pending = await this.addRevocation(serverUrl, tokens, persist);
     const sending = this.sendOne(pending);
     if (wait) await sending;
+  }
+
+  /** 控えにある前のセッションを、すべて失効させる（置くところまでを待つ）。 */
+  private async discardHeld(account: StoredAccount | null): Promise<void> {
+    for (const { serverUrl, refreshToken } of heldAccounts(account)) {
+      if (refreshToken !== null) await this.discardSession(serverUrl, null, { accessToken: "", refreshToken }, true, false);
+    }
   }
 
   private async addRevocation(serverUrl: string, tokens: SessionTokens, persist: boolean): Promise<Revocation> {
@@ -2791,6 +2919,37 @@ async function sendRevocation(entry: PendingRevocation, accessToken: string): Pr
     return res.ok || res.status === 401;
   } catch {
     return false;
+  }
+}
+
+/**
+ * リフレッシュを 1 回送り、セッションが使えるかをステータスで分ける。401 だけを `dead` とし、通信の失敗・
+ * 時間切れ・ほかのステータスは `unknown`（使えないとは決めない）。
+ */
+async function tryRefresh(
+  serverUrl: string,
+  refreshToken: string,
+): Promise<{ kind: "alive"; tokens: SessionTokens } | { kind: "dead"; revocation?: SessionRevocation } | { kind: "unknown" }> {
+  try {
+    const res = await fetch(`${serverUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      credentials: "omit",
+      cache: "no-store",
+      signal: AbortSignal.timeout(REVOCATION_TIMEOUT_MS),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (res.status === 401) {
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const revoked = body?.error === "session_revoked" ? parseRevoked({ ...body, serverUrl }) : null;
+      return revoked ? { kind: "dead", revocation: { reason: revoked.reason, at: revoked.at } } : { kind: "dead" };
+    }
+    if (!res.ok) return { kind: "unknown" };
+    const body = (await res.json()) as { access_token?: unknown; refresh_token?: unknown };
+    if (typeof body.access_token !== "string" || typeof body.refresh_token !== "string") return { kind: "unknown" };
+    return { kind: "alive", tokens: { accessToken: body.access_token, refreshToken: body.refresh_token } };
+  } catch {
+    return { kind: "unknown" };
   }
 }
 

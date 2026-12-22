@@ -75,7 +75,43 @@ export type StoredAccount = {
    * これを今か保留の鍵として出し直しても受け付けない。
    */
   retiredAccountKeyIds?: string[];
+  /** 最初の要求がまだ成功していないセッションの控え。無ければ確定済み（この欄の無い古い記録も）。 */
+  unconfirmed?: UnconfirmedSession;
 };
+
+/**
+ * パスキーの承認（ログインと範囲の変更）で受け取り、最初の要求がまだ成功していないセッションの控え
+ * （ADR 0014 の 9-4「応答が失われたとき」）。成功したら前のセッションを失効させて消し、401 なら前の記録に戻す。
+ */
+export type UnconfirmedSession = {
+  /**
+   * 置き換える前のアカウントの記録（トークン・セッションの ID・範囲・鍵導出のパラメータ）。使えるセッションが
+   * 無かったら `null`。別のアカウントのものは戻さず、失効させるためだけに持つ（Secret Key は外して置く）。
+   * 確定しないまま次の承認が済んだときは、この記録も控えを持つ。
+   */
+  previous: StoredAccount | null;
+};
+
+/** 控えにある、前のセッションの記録（新しい順）。 */
+export function heldAccounts(account: StoredAccount | null): StoredAccount[] {
+  const out: StoredAccount[] = [];
+  for (let held = account?.unconfirmed?.previous; held; held = held.unconfirmed?.previous) out.push(held);
+  return out;
+}
+
+/** 別のアカウントの記録を、失効させるためだけに控えに置く形にする（どの段の Secret Key も外す）。 */
+export function forRevocation(account: StoredAccount): StoredAccount {
+  const out: StoredAccount = { ...account, secretKey: null };
+  if (out.unconfirmed?.previous) out.unconfirmed = { previous: forRevocation(out.unconfirmed.previous) };
+  return out;
+}
+
+/** 控えを外した記録（セッションが確定したか、使えなくなったとき）。 */
+export function withoutHeld(account: StoredAccount): StoredAccount {
+  const out = { ...account };
+  delete out.unconfirmed;
+  return out;
+}
 
 /** `chrome.storage.session` の `unlock`（拡張だけで解錠した形）。 */
 export type StoredUnlock = {
@@ -294,6 +330,11 @@ export function parseAccount(value: unknown): StoredAccount | null {
     (!Array.isArray(a.retiredAccountKeyIds) || !a.retiredAccountKeyIds.every((id) => typeof id === "string"))
   ) {
     return null;
+  }
+  if (a.unconfirmed !== undefined) {
+    if (!isObject(a.unconfirmed)) return null;
+    const { previous } = a.unconfirmed;
+    if (previous !== null && parseAccount(previous) === null) return null;
   }
   return a as unknown as StoredAccount;
 }
