@@ -1,7 +1,7 @@
 /**
  * WebUI が見た Account Key の ID の控え（ADR 0019 の 7）。画面を開き直したあとでも、作り直しで捨てた古い
  * Account Key と取りやめた保留の Account Key を、サーバが今か保留の鍵として出し直したら、鍵を開く前に断る。
- * 使われなくなった ID の判定は、拡張の `trackAccountKeys`（`extension/src/core/accountKeys.ts`）と同じ。
+ * どの ID を使われなくなったとみなすかは、拡張の `trackAccountKeys`（`extension/src/core/accountKeys.ts`）と同じ。
  *
  * - 控えを進めるのは、Master Key のラップを開けたとき（AAD で ID を確かめたとき）と、この端末が作り直しの
  *   確定・取りやめ、版 2 への切り替えを終えたときだけ。サーバの申告や、PRF・復旧キーで開いただけの ID では
