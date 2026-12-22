@@ -62,10 +62,13 @@ export type Request =
   /** 拡張に出す Vault の変更を始める（ADR 0014 の 9-4）。承認が要れば `View.agentPasskeyPending` に待ちが入る。 */
   | { type: "scopeChangeStart" }
   /**
-   * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替えを始める（ADR 0014 の 9-4）。承認が要れば
+   * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替えを始める（ADR 0014 の 9-4）。先に
+   * Windows Hello で鍵を受け取れるかを試し、開けない Vault があれば始めない。承認が要れば
    * `View.agentPasskeyPending` に待ちが入る。取りやめは `scopeChangeCancel`。
    */
   | { type: "agentSwitchStart" }
+  /** 試した結果、一部の Vault を開けないと分かったうえで、切り替えを続ける（`View.agentSwitch` が `confirm` のとき）。 */
+  | { type: "agentSwitchContinue" }
   /** 拡張に出す Vault の変更を取りやめる（始める前でも、承認を待っているあいだでも）。 */
   | { type: "scopeChangeCancel" };
 
@@ -179,9 +182,13 @@ export type View = {
   scopeChange?: { state: "needed" | "pending" | "declined"; signsOut: boolean; empty?: true };
   /**
    * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替え（ADR 0014 の 9-4）。`available` は切り替え
-   * られる（ポリシーに拡張に出す Vault がある）、`pending` は承認を待っている。どちらでも、今の形のまま使える。
+   * られる（ポリシーに拡張に出す Vault がある）、`trying` は Windows Hello で鍵を受け取れるかを試している、`confirm` は
+   * 一部の Vault（`agentSwitchUnopened`）を開けなかったので、続けるかを選んでもらう、`pending` は承認を待っている。
+   * どれでも、今の形のまま使える。
    */
-  agentSwitch?: "available" | "pending";
+  agentSwitch?: "available" | "trying" | "confirm" | "pending";
+  /** 切り替えると開けなくなる Vault（`confirm` のときだけ）。名前はロック中なら `null`。 */
+  agentSwitchUnopened?: { id: string; name: string | null }[];
   /** 切り替えられるかを、裏で常駐エージェントに確かめている。終わるまでポップアップが読み直す。 */
   agentChecking?: true;
 };
@@ -240,6 +247,7 @@ export function parseRequest(value: unknown): Request | null {
     case "unlockAgent":
     case "scopeChangeStart":
     case "agentSwitchStart":
+    case "agentSwitchContinue":
     case "scopeChangeCancel":
     case "lock":
     case "sync":
