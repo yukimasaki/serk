@@ -168,7 +168,7 @@ export type View = {
   /**
    * 拡張に出す Vault の変更（ADR 0014 の 9-4。ロック中だけ）。`needed` は変更が要る、`pending` は承認を待っている、
    * `declined` は取りやめて前の範囲のまま使っている。`signsOut` は、取りやめるとログアウトするか（ポリシーから
-   * 外れた Vault があるので、前のセッションを失効させる）。`empty` は、ポリシーの一覧が空で、承認を始められない。
+   * 外れた Vault があり、サーバに断られたか残す Vault が無いので、前のセッションを失効させる）。`empty` は、ポリシーの一覧が空で、承認を始められない。
    */
   scopeChange?: { state: "needed" | "pending" | "declined"; signsOut: boolean; empty?: true };
 };

@@ -1429,8 +1429,10 @@ export class Controller {
 
   /**
    * 範囲の変更を、済まないまま終わらせる（取りやめ・拒否・期限切れ。ADR 0014 の 9-4）。ポリシーから外れた
-   * Vault があれば、先に今のセッションの範囲から外し、残りの Vault で使い続けられるようにする。外せなければ、
-   * 前のセッションを失効させる。外れた Vault が無ければ、同じポリシーの版のあいだ、前の範囲のまま使えるようにする。
+   * Vault があれば、先に今のセッションの範囲から外し、残りの Vault で使い続けられるようにする。サーバに届いて
+   * いないだけなら、控えを残して終わらせ、あとで送り直す（縮むまでは解錠できない）。サーバに断られたか、残す
+   * Vault が無ければ、前のセッションを失効させる。外れた Vault が無ければ、同じポリシーの版のあいだ、前の範囲の
+   * まま使えるようにする。
    */
   private async endScopeChange(notice: string | null): Promise<void> {
     const pending = this.scopeApproval();
@@ -1448,7 +1450,7 @@ export class Controller {
     const status = this.link?.status ?? null;
     // 減らすだけの変更だったので、縮めたことで済んだ。
     if (shrunk && status && !this.scopeStillNeeded(account, status)) return;
-    if (status ? hasDropped(account, status) : mark?.dropped) {
+    if (this.endingSignsOut(account, status)) {
       await this.expireForRelogin(SCOPE_CHANGE_SIGNED_OUT);
       return;
     }
@@ -1457,6 +1459,16 @@ export class Controller {
     this.account = { ...withoutScopeChange(account), ...(version !== undefined && { scopeDeclined: version }) };
     await this.saveAccount();
     if (notice) this.addNotice(notice);
+  }
+
+  /**
+   * 範囲の変更を済まないまま終わらせると、ログアウトになるか。外れた Vault があり、縮める要求の控えが使えない
+   * （サーバに断られて控えが無い・残す Vault が 1 つも無い）ときだけ真。
+   */
+  private endingSignsOut(account: StoredAccount, status: AgentStatus | null): boolean {
+    if (!(status ? hasDropped(account, status) : account.scopeChange?.dropped)) return false;
+    const keeps = !status || account.vaultIds.some((id) => status.extensionVaults.includes(id));
+    return !(account.scopeShrink && keeps);
   }
 
   /**
@@ -1534,7 +1546,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
     const status = this.link?.status ?? null;
-    const signsOut = status ? hasDropped(account, status) : (account.scopeChange?.dropped ?? false);
+    const signsOut = this.endingSignsOut(account, status);
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
