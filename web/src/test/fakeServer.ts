@@ -111,13 +111,19 @@ export class FakeServer {
    * パスキーの PRF のラップ（メールアドレスごと、ADR 0017 の 2・4）。パスキーは 1 つ（ID 1）とみなす。
    * `credentialId` は有効にしたアサーションの `rawId`（base64url）。
    */
-  prfWraps = new Map<string, { credentialId: string; wrapped: string; accountKeyId: string }>();
+  prfWraps = new Map<
+    string,
+    { credentialId: string; wrapped: string; accountKeyId: string; format: number | null }
+  >();
   /** パスキーだけのログイン（`SERK_PASSKEY_UNLOCK`）を受け付けるか。 */
   passkeyUnlock = true;
   /** パスキーだけのログインで、ラップの無いパスキー（ロック解除が無効）として 403 `prf_not_enabled` を返す。 */
   prfNotEnabled = false;
   /** 復旧キー（メールアドレスごと、ADR 0018）。確認（`/confirm`）の段は省き、預けたものをすぐ使えるとみなす。 */
-  recoveryKeys = new Map<string, { id: string; wrapped: string; accountKeyId: string; authKey: string }>();
+  recoveryKeys = new Map<
+    string,
+    { id: string; wrapped: string; accountKeyId: string; authKey: string; format: number | null }
+  >();
   private pendingLogins = new Map<string, { email: string; secret: string; approved: boolean }>();
   /** 承認の画面の origin（`SERK_PUBLIC_URL`）。 */
   publicUrl = "http://localhost";
@@ -481,6 +487,7 @@ export class FakeServer {
         created_at: 0,
         last_used_at: null,
         prf_enabled: this.prfWraps.has(user.email),
+        prf_wrap_format: this.prfWraps.get(user.email)?.format ?? null,
       };
       return json(200, { passkeys: this.recoveryCodes.has(user.email) ? [passkey] : [] });
     }
@@ -496,6 +503,7 @@ export class FakeServer {
       this.prfWraps.set(user.email, {
         credentialId: String(assertion.rawId),
         wrapped: String(b.prf_wrapped_account_key),
+        format: (b.wrap_format as number | undefined) ?? null,
         accountKeyId: String(b.account_key_id),
       });
       return json(204, undefined);
@@ -734,12 +742,22 @@ export class FakeServer {
       return new Response(null, { status: 204 });
     }
 
+    if (path === "/account/recovery-key" && method === "GET") {
+      const key = this.recoveryKeys.get(user.email);
+      return json(200, {
+        recovery_key_id: key?.id ?? null,
+        recovery_created_at: key ? 0 : null,
+        recovery_used_at: null,
+        recovery_wrap_format: key?.format ?? null,
+      });
+    }
     if (path === "/account/recovery-key" && method === "PUT") {
       if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_failed" });
       if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
       this.recoveryKeys.set(user.email, {
         id: String(b.recovery_key_id),
         wrapped: String(b.recovery_wrapped_account_key),
+        format: (b.wrap_format as number | undefined) ?? null,
         accountKeyId: String(b.account_key_id),
         authKey: String(b.recovery_auth_key),
       });

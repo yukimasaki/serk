@@ -432,8 +432,7 @@ export class KeyringHost {
         const [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped] =
           args as [Uint8Array, Uint8Array, string, string, string];
         try {
-          keyring.unlock_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped);
-          return;
+          return keyring.unlock_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped);
         } finally {
           wipe(recoveryKey, secretKey);
         }
@@ -457,8 +456,7 @@ export class KeyringHost {
           string,
         ];
         try {
-          keyring.unlock_account_key_with_prf(prf, secretKey, credentialId, accountKeyId, wrapped);
-          return undefined;
+          return keyring.unlock_account_key_with_prf(prf, secretKey, credentialId, accountKeyId, wrapped);
         } finally {
           wipe(prf, secretKey);
         }

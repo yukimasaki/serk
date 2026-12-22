@@ -331,6 +331,7 @@ export class RemoteKeyring {
   /**
    * PRF の値と Secret Key で、PRF のラップを開いて Account Key を入れる（ADR 0017 の 4・5）。`prf` と
    * `secretKey` のバッファは Worker へ移す（Worker が使い終わったら 0 で埋める）。開けなければ例外。
+   * 開けたラップの形式の番号を返す（`WRAP_FORMAT` より古ければ、設定し直しが要る）。
    */
   unlockAccountKeyWithPrf(
     prf: Uint8Array,
@@ -338,7 +339,7 @@ export class RemoteKeyring {
     credentialId: Uint8Array,
     accountKeyId: string,
     wrapped: string,
-  ): Promise<void> {
+  ): Promise<number> {
     return this.call(
       "unlock_account_key_with_prf",
       [prf, secretKey, credentialId, accountKeyId, wrapped],
@@ -348,14 +349,15 @@ export class RemoteKeyring {
 
   /**
    * 開いてある Account Key を、PRF の値と Secret Key から作った PRF Wrap Key で包む（開き直して確かめて
-   * ある。ADR 0017 の 2-1）。`prf` と `secretKey` のバッファは Worker へ移す。
+   * ある。ADR 0017 の 2-1）。`prf` と `secretKey` のバッファは Worker へ移す。ID を確かめていない Account
+   * Key（v1 のラップで開いた鍵）では例外。
    */
   wrapAccountKeyWithPrf(prf: Uint8Array, secretKey: Uint8Array, credentialId: Uint8Array): Promise<string> {
     return this.call("wrap_account_key_with_prf", [prf, secretKey, credentialId], [prf.buffer, secretKey.buffer]);
   }
 
   unlockAccountKeyWithRecovery(recoveryKey: Uint8Array, secretKey: Uint8Array,
-    recoveryKeyId: string, accountKeyId: string, wrapped: string): Promise<void> {
+    recoveryKeyId: string, accountKeyId: string, wrapped: string): Promise<number> {
     return this.call("unlock_account_key_with_recovery",
       [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped], [recoveryKey.buffer, secretKey.buffer]);
   }

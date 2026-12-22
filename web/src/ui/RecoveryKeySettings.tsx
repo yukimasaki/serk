@@ -2,8 +2,10 @@ import { useEffect, useEffectEvent, useId, useRef, useState, type FormEvent } fr
 import { Button } from "@/components/m3e/button";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { Alert } from "@/components/m3e/alert";
-import { ApiError } from "../api/client";
-import { confirmRecoveryKey, deleteRecoveryKey, recoveryKeyStatus, type RecoveryKeyStatus } from "../api/recovery";
+import { ApiError, WRAP_FORMAT } from "../api/client";
+import {
+  confirmRecoveryKey, deleteRecoveryKey, recoveryKeyNeedsResetup, recoveryKeyStatus, type RecoveryKeyStatus,
+} from "../api/recovery";
 import { StepUpUnavailableError, withStepUp } from "../api/stepUp";
 import { describeAccountError, type RecoveryKeyDraft, type VaultSession } from "../vault/session";
 import { ErrorMessage, PasswordInput, SecretKeyInput } from "./AuthScreen";
@@ -194,6 +196,7 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
         ...status,
         recovery_key_id: current.kind === "draft" ? current.draft.id : null,
         recovery_created_at: current.kind === "draft" ? current.draft.createdAt.getTime() : null,
+        recovery_wrap_format: current.kind === "draft" ? WRAP_FORMAT : null,
       });
       wipeForm();
       dialog.current?.close();
@@ -236,6 +239,7 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
           {status?.recovery_created_at != null && (
             <p className="text-body-small text-on-surface-variant">
               作成日 {new Date(status.recovery_created_at).toLocaleDateString("ja-JP")}
+              {recoveryKeyNeedsResetup(status) && "・作り直しが必要"}
             </p>
           )}
         </div>

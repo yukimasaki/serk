@@ -41,8 +41,13 @@ import {
   type CreatorRegistryPin,
   type VaultRewrap,
   type WrapBinding,
+  WRAP_FORMAT,
+  type PasskeyInfo,
 } from "../api/client";
-import { completeRecovery, recoveryParams, stageRecoveryKey, type RecoveryAttempt, type RecoveryMaterial } from "../api/recovery";
+import {
+  completeRecovery, recoveryKeyNeedsResetup, recoveryKeyStatus, recoveryParams, stageRecoveryKey,
+  type RecoveryAttempt, type RecoveryMaterial,
+} from "../api/recovery";
 import { fromBase64Url, jsonBytes, randomBytes, randomId, readJsonAndWipe, toBase64Url, utf8 } from "../lib/encoding";
 import { forgetDeviceAccount, forgetDeviceAccountIf, renameDeviceAccount, savedSecretKey } from "../lib/deviceAccount";
 import { formatSecretKey, parseSecretKey } from "../lib/secretKey";
@@ -729,6 +734,7 @@ function rpIdOf(options: ServerRequestOptions): string {
 /**
  * PRF の値と Secret Key で、PRF のラップから Account Key を開いた鍵束を作る（ADR 0017 の 4・5）。
  * PRF の値と Secret Key のバッファは Worker へ移し、移せなかったら 0 で埋める。開けなければ `PRF_UNOPENED`。
+ * `legacy` は、ラップが古い形式で、設定し直しが要るか（サーバの申告ではなく、開けた形式で決める）。
  */
 async function openWithPrf(
   client: KeyringClient,
@@ -737,19 +743,20 @@ async function openWithPrf(
   credentialId: Uint8Array,
   accountKeyId: string,
   wrapped: string,
-): Promise<RemoteKeyring> {
+): Promise<{ keyring: RemoteKeyring; legacy: boolean }> {
   const secretKey = parseSecretKey(secretKeyText);
   let keyring: RemoteKeyring | null = null;
   try {
     if (!secretKey) throw new UserError("Secret Key の形式が正しくありません。");
     keyring = await client.empty();
+    let format: number;
     try {
-      await keyring.unlockAccountKeyWithPrf(prf, secretKey, credentialId, accountKeyId, wrapped);
+      format = await keyring.unlockAccountKeyWithPrf(prf, secretKey, credentialId, accountKeyId, wrapped);
     } catch (err) {
       if (err instanceof WasmLoadError || err instanceof KdfUnavailableError) throw err;
       throw new UserError(PRF_UNOPENED);
     }
-    return keyring;
+    return { keyring, legacy: format < WRAP_FORMAT };
   } catch (err) {
     keyring?.free();
     throw err;
@@ -787,6 +794,9 @@ export class RecoverySignInError extends UserError {
     super("マスターパスワードを再設定しました。");
   }
 }
+
+/** 古い形式のラップが残っていて、設定し直しが要るもの（`VaultSession.resetupNeeded`）。 */
+export type ResetupNeeded = { passkey: boolean; recoveryKey: boolean };
 
 export type RecoveryKeyDraft = { id: string; text: string; createdAt: Date };
 
@@ -1066,11 +1076,13 @@ export class VaultSession {
    * パスキーのロック解除を無効にした・消したあとは `null`。
    */
   private passkey: PasskeyLock | null;
+  /** 古い形式のラップで開いたパスキー（`PasskeyInfo.id`）。設定し直すか、ロック解除を無効にしたら外す。 */
+  private legacyPasskey: number | null = null;
   /** パスキーだけでログインしたセッション（認証の設定を変える操作に、マスターパスワードも求める）。 */
   private readonly passkeyLogin: boolean;
   /**
-   * 今の鍵束を PRF で開いた（Master Key を持たない）。パスワードの変更で Master Key を移さず、第 2 段の
-   * 自動の切り替えもしない。
+   * 今の鍵束を PRF で開いた（Master Key を持たない）。第 2 段の自動の切り替えをしない。Account Key を包む
+   * 操作の前に、`reauthenticateForWrap` で Master Key を確かめて移すと `false` になる。
    */
   private keyringViaPrf = false;
   /** パスワードの変更のあいだ、同期を止める（ADR 0016 の 2-6）。 */
@@ -1385,7 +1397,7 @@ export class VaultSession {
       if (state.account === null || state.account.id !== result.prf_account_key_id) {
         throw new UserError(KEY_SETTINGS_CHANGED);
       }
-      keyring = await openWithPrf(
+      const opened = await openWithPrf(
         client,
         prf,
         secretKey,
@@ -1393,6 +1405,7 @@ export class VaultSession {
         result.prf_account_key_id,
         result.prf_wrapped_account_key,
       );
+      keyring = opened.keyring;
       const master: MasterState = { generation: state.generation, kdf: state.kdf, account: state.account };
       const lock: PasskeyLock = {
         id: result.passkey_id,
@@ -1402,6 +1415,7 @@ export class VaultSession {
         wrapped: result.prf_wrapped_account_key,
       };
       session = new VaultSession(api, account, result.kdf, client, null, keyring, master, null, accountKeys, lock);
+      if (opened.legacy) session.legacyPasskey = lock.id;
     } catch (err) {
       wipeBytes(prf);
       keyring?.free();
@@ -1441,10 +1455,30 @@ export class VaultSession {
    * （サーバは操作をしたセッションを残すので、手元で外す）。
    */
   forgetPasskeyUnlock(passkeyId: number): void {
+    if (this.legacyPasskey === passkeyId) this.legacyPasskey = null;
     if (this.passkey?.id === passkeyId) {
       this.passkey = null;
       this.emit();
     }
+  }
+
+  /** そのパスキーのロック解除が古い形式のラップで、設定し直しが要るか（ADR 0017 の 1）。 */
+  passkeyNeedsResetup(passkey: PasskeyInfo): boolean {
+    return passkey.prf_enabled === true &&
+      (passkey.prf_wrap_format === null || passkey.id === this.legacyPasskey);
+  }
+
+  /** 古い形式のラップが残っていて、設定し直しが要るもの。状態を取れなかったものは `false` にする。 */
+  async resetupNeeded(signal?: AbortSignal): Promise<ResetupNeeded> {
+    if (this.master.account === null || this.accountId === null) return { passkey: false, recoveryKey: false };
+    const [passkeys, recovery] = await Promise.allSettled([
+      this.api.passkeys(),
+      recoveryKeyStatus(this.api, signal),
+    ]);
+    return {
+      passkey: passkeys.status === "fulfilled" && passkeys.value.some((p) => this.passkeyNeedsResetup(p)),
+      recoveryKey: recovery.status === "fulfilled" && recoveryKeyNeedsResetup(recovery.value),
+    };
   }
 
   /** この端末に、このアカウントの Secret Key を保存しているか。 */
@@ -1469,6 +1503,7 @@ export class VaultSession {
     const prf = assertion.prf;
     if (!prf) throw new UserError(PRF_NOT_RETURNED);
     let keyring: RemoteKeyring | null = null;
+    let legacy: boolean;
     let master: MasterState;
     try {
       // 手で入れた Secret Key を、保存したものより先に使う（保存したものが古いとき）。
@@ -1484,7 +1519,9 @@ export class VaultSession {
         throw new UserError(KEY_SETTINGS_CHANGED);
       }
       if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
-      keyring = await openWithPrf(this.client, prf, secret, lock.credentialId, lock.accountKeyId, lock.wrapped);
+      ({ keyring, legacy } = await openWithPrf(
+        this.client, prf, secret, lock.credentialId, lock.accountKeyId, lock.wrapped,
+      ));
       master = { generation: state.generation, kdf: state.kdf, account: state.account };
       if (cancelled()) throw new UserError("ロック解除をキャンセルしました。");
     } catch (err) {
@@ -1494,6 +1531,7 @@ export class VaultSession {
     }
     this.keyring = keyring;
     this.keyringViaPrf = true;
+    if (legacy) this.legacyPasskey = lock.id;
     this.master = master;
     this.lockReason = null;
     this.emit();
@@ -1528,7 +1566,8 @@ export class VaultSession {
    * このパスキーでロック解除できるようにする（ADR 0017 の 2-1）。`allowCredentials` を空にした `get()` を
    * PRF の入力付きで呼び、返った PRF の値と Secret Key で Account Key を包み、開き直して確かめてから送る。
    * PRF の値が返らなければ送らない（`PRF_NOT_RETURNED`）。`secretKey` は保存していない端末で入力したもの、
-   * `authKey` はパスキーだけでログインしたセッションで要る Auth Key（`reauthenticate` で作る）。
+   * `authKey` はパスキーだけでログインしたセッションで要る Auth Key（`reauthenticateForWrap` で作る）。
+   * すでに有効なパスキーで呼ぶと、ラップを置き換える（古い形式のラップの設定し直し）。
    */
   async enablePasskeyUnlock(passkeyId: number, secretKey: string | null, authKey: string | null): Promise<void> {
     const keyring = this.requireKeyring();
@@ -1552,9 +1591,18 @@ export class VaultSession {
     }
     await this.api.enablePrf(
       passkeyId,
-      { challenge_id, assertion: assertion.body, prf_wrapped_account_key: wrapped, account_key_id: accountKeyId },
+      {
+        challenge_id,
+        assertion: assertion.body,
+        prf_wrapped_account_key: wrapped,
+        wrap_format: WRAP_FORMAT,
+        account_key_id: accountKeyId,
+      },
       authKey,
     );
+    if (this.legacyPasskey === passkeyId) this.legacyPasskey = null;
+    // このセッションのロック解除にも、置き換えたラップを使う。
+    if (this.passkey?.id === passkeyId) this.passkey = { ...this.passkey, accountKeyId, wrapped };
   }
 
   /** 版 2 のアカウントだけが復旧キーを作成できる。 */
@@ -1581,7 +1629,7 @@ export class VaultSession {
     const epoch = this.epoch;
     const recovered = this.recoverySetup;
     const secretText = entered?.secretKey ?? recovered?.secretKey;
-    const authKey = entered ? await this.reauthenticate(entered.password, entered.secretKey) : recovered?.authKey;
+    const authKey = entered ? await this.reauthenticateForWrap(entered.password, entered.secretKey) : recovered?.authKey;
     if (!secretText || !authKey) throw new UserError("マスターパスワードと Secret Key を入力してください。");
     this.discardRecoverySetup();
     signal.throwIfAborted();
@@ -1608,6 +1656,7 @@ export class VaultSession {
           expected_recovery_key_id: expectedId,
           recovery_key_id: id,
           recovery_wrapped_account_key: wrapped,
+          wrap_format: WRAP_FORMAT,
           account_key_id: accountId,
           recovery_auth_key: encoded,
         }, signal);
@@ -1768,6 +1817,19 @@ export class VaultSession {
     } finally {
       stage.free();
     }
+  }
+
+  /**
+   * `reauthenticate` と同じ確かめをし、Account Key を包み直せる鍵束にする（PRF と復旧キーのラップを作る前、
+   * パスワードの変更の前）。パスキーの PRF で開いた鍵束では、導出した Master Key でサーバの Account Key の
+   * ラップを開き、鍵束の鍵と同じことを確かめて移す。古い形式の PRF のラップで開いた鍵は ID を確かめて
+   * いないので、確かめずに包み直すと、捨てたはずの Account Key を今の ID で固定しうる（ADR 0017 の 1）。
+   */
+  async reauthenticateForWrap(password: string, secretKey: string): Promise<string> {
+    if (this.loggedOut) throw new UserError("ログアウトしました。");
+    return this.keyringViaPrf
+      ? this.reauthenticateIntoMaster(password, secretKey)
+      : this.reauthenticate(password, secretKey);
   }
 
   async verifyCredentials(password: string, secretKey: string): Promise<boolean> {
@@ -1994,14 +2056,9 @@ export class VaultSession {
     const accountId = this.accountId!;
     const epoch = this.epoch;
     const cancelled = () => new UserError("ロックされたため、取り消しました。");
-    let current: RemoteFirstStage | null = null;
     let next: RemoteFirstStage | null = null;
     try {
-      current = await deriveFirstStage(this.client, currentPassword, secretKey, this.kdf);
-      const cur = await takeAuthKey(current);
-      if (!(await this.matchesPassword(current, cur.digest))) {
-        throw new UserError("マスターパスワードか Secret Key が正しくありません。");
-      }
+      const currentAuthKey = await this.reauthenticateForWrap(currentPassword, secretKey);
       // 第 1 段のソルトとコストは変えない（ADR 0016 の 2-1）。
       next = await deriveFirstStage(this.client, newPassword, secretKey, this.kdf);
       const nxt = await takeAuthKey(next);
@@ -2047,7 +2104,7 @@ export class VaultSession {
             if (epoch !== this.epoch) throw cancelled();
             if (rewraps === null) throw new UserError("開けない Vault があるため、パスワードを変更できません。");
             body = {
-              current_auth_key: cur.encoded,
+              current_auth_key: currentAuthKey,
               new_auth_key: nxt.encoded,
               expected_generation: state.generation,
               master_kdf: masterKdf,
@@ -2058,7 +2115,7 @@ export class VaultSession {
             if (epoch !== this.epoch || wrapped === null) throw cancelled();
             nextAccount = { id: state.account.id, wrapped };
             body = {
-              current_auth_key: cur.encoded,
+              current_auth_key: currentAuthKey,
               new_auth_key: nxt.encoded,
               expected_generation: state.generation,
               master_kdf: masterKdf,
@@ -2094,15 +2151,11 @@ export class VaultSession {
           committed = { generation, masterKdf, keyring: candidate };
           try {
             const target = candidate;
-            // PRF で開いた鍵束は Master Key を持たない。Vault Key は Account Key で開いてあるので、新しい
-            // Master Key は移さずに、そのまま使い続ける（候補の鍵束は下で捨てる）。
-            if (!this.keyringViaPrf) {
-              await this.exclusive(epoch, async (keyring) => {
-                adopted = true;
-                await keyring.adoptMaster(target);
-                return () => undefined;
-              });
-            }
+            await this.exclusive(epoch, async (keyring) => {
+              adopted = true;
+              await keyring.adoptMaster(target);
+              return () => undefined;
+            });
           } catch {
             // サーバでは変わったので、失敗にしない。鍵束を入れ替えられなかったので、ロックして新しいパスワードで
             // 開き直してもらう（Worker が止まった、など）。
@@ -2123,7 +2176,6 @@ export class VaultSession {
       this.lockIfWorkerBroke(epoch);
       throw err;
     } finally {
-      current?.free();
       next?.free();
     }
   }
@@ -4188,9 +4240,7 @@ export class VaultSession {
     if (this.master.pending) throw new UserError(ACCOUNT_KEY_ROTATION_IN_PROGRESS);
     // パスキーの PRF で開いた鍵束は Master Key を持たない。保留の Account Key を包むのに要るので、入力した
     // マスターパスワードと Secret Key から導出して移す（サーバの Account Key のラップを開けるときだけ）。
-    const authKey = this.keyringViaPrf
-      ? await this.reauthenticateIntoMaster(password, secretKey)
-      : await this.reauthenticate(password, secretKey);
+    const authKey = await this.reauthenticateForWrap(password, secretKey);
     const epoch = this.epoch;
     await this.syncing?.catch(() => undefined);
     await this.sync();

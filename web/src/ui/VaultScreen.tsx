@@ -8,6 +8,7 @@ import {
   ConflictError,
   UserError,
   type ItemEntry,
+  type ResetupNeeded,
   type Snapshot,
   type VaultDeletionTarget,
   type VaultSession,
@@ -42,6 +43,14 @@ function errorText(err: unknown): string {
   if (err instanceof UserError) return err.message;
   if (err instanceof TypeError) return "サーバに接続できません。";
   return "エラーが発生しました。";
+}
+
+/** 古い形式のラップの設定し直しの案内（ADR 0017 の 1、ADR 0018 の 3）。当たるものだけを書く。 */
+function resetupNotice({ passkey, recoveryKey }: ResetupNeeded): string | null {
+  if (passkey && recoveryKey) return "パスキーと復旧キーの再設定が必要です";
+  if (passkey) return "パスキーの再設定が必要です";
+  if (recoveryKey) return "復旧キーの作り直しが必要です";
+  return null;
 }
 
 export function VaultScreen({
@@ -84,6 +93,20 @@ export function VaultScreen({
   }, [panel, session]);
   const [notice, setNotice] = useState<Notice>(initialNotice ? { tone: "error", text: securityNotice ? initialNotice + " " + securityNotice : initialNotice } : securityNotice ? { tone: "info", text: securityNotice } : null);
   const [syncing, setSyncing] = useState(false);
+  // 設定を閉じるたびに取り直す（設定で直したら消える）。開いているあいだは、設定の各行に出す。
+  const settingsOpen = panel.kind === "settings";
+  const [resetup, setResetup] = useState<string | null>(null);
+  useEffect(() => {
+    if (settingsOpen) return;
+    const controller = new AbortController();
+    void session.resetupNeeded(controller.signal).then((needed) => {
+      if (!controller.signal.aborted) setResetup(resetupNotice(needed));
+    });
+    return () => {
+      controller.abort();
+      setResetup(null);
+    };
+  }, [session, settingsOpen]);
   /** 詳細を閉じたときに、一覧の起点の行へフォーカスを戻す合図 */
   const [focusSignal, setFocusSignal] = useState(0);
   /**
@@ -259,6 +282,18 @@ export function VaultScreen({
               }
             >
               アカウントの鍵の再生成が完了していません（残り {snapshot.accountKeyRotation.remaining} 個の Vault）
+            </NoticeBar>
+          )}
+          {resetup && (
+            <NoticeBar
+              tone="info"
+              action={
+                <Button variant="text" size="sm" className="text-current" onClick={() => setPanel({ kind: "settings" })}>
+                  設定を開く
+                </Button>
+              }
+            >
+              {resetup}
             </NoticeBar>
           )}
           {snapshot.kdfNotice && (

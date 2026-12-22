@@ -89,7 +89,8 @@ export function PasskeySettings({
 
   /**
    * 認証の設定を変える操作を行う。パスキーだけでログインしたセッションではマスターパスワードを、`secretKey`
-   * の操作（PRF のロック解除を有効にする）では Secret Key を、要るときだけ聞いてから行う（ADR 0017 の 4）。
+   * の操作（PRF のロック解除を有効にする・再設定する）では Secret Key を、要るときだけ聞いてから行う
+   * （ADR 0017 の 4）。`needSecretKey` の操作は Account Key を包むので、鍵束もそのために確かめておく。
    */
   const guarded = (
     title: string,
@@ -102,7 +103,7 @@ export function PasskeySettings({
     const secretKey = (session.isPasskeySession || needSecretKey) && !session.hasSavedSecretKey;
     const password = session.isPasskeySession || secretKey;
     if (!password && !secretKey) return run(() => action(null, null));
-    setGate({ title, confirmLabel, password, secretKey, action });
+    setGate({ title, confirmLabel, password, secretKey, wraps: needSecretKey, action });
     return Promise.resolve();
   };
 
@@ -116,7 +117,11 @@ export function PasskeySettings({
         onCancel={() => setGate(null)}
         onSubmit={async (password, enteredKey) => {
           const secretKey = enteredKey ?? savedSecretKey(session.email);
-          const authKey = gate.password ? await session.reauthenticate(password, secretKey ?? "") : null;
+          const authKey = !gate.password
+            ? null
+            : gate.wraps
+              ? await session.reauthenticateForWrap(password, secretKey ?? "")
+              : await session.reauthenticate(password, secretKey ?? "");
           setGate(null);
           await run(() => gate.action(authKey, enteredKey));
         }}
@@ -166,6 +171,14 @@ export function PasskeySettings({
             })
           }
           unlock={p.prf_enabled === undefined || !session.hasAccountKey ? null : p.prf_enabled}
+          onResetup={
+            session.hasAccountKey && session.passkeyNeedsResetup(p)
+              ? () =>
+                  guarded("ロック解除を再設定しますか？", "再設定", true, (authKey, secretKey) =>
+                    session.enablePasskeyUnlock(p.id, secretKey, authKey),
+                  )
+              : null
+          }
           onUnlockChange={(enable) =>
             enable
               ? guarded("ロック解除を有効にしますか？", "有効にする", true, (authKey, secretKey) =>
@@ -220,6 +233,8 @@ type Gate = {
   password: boolean;
   /** Secret Key を聞く（この端末に保存していない）。 */
   secretKey: boolean;
+  /** Account Key を包む操作。 */
+  wraps: boolean;
   action: (authKey: string | null, secretKey: string | null) => Promise<void>;
 };
 
@@ -332,6 +347,7 @@ function PasskeyRow({
   onRename,
   onDelete,
   unlock,
+  onResetup,
   onUnlockChange,
 }: {
   passkey: PasskeyInfo;
@@ -340,6 +356,8 @@ function PasskeyRow({
   onDelete: () => Promise<void>;
   /** このパスキーでロック解除できるか。切り替えを出さないなら `null`（版 1 のアカウント、古いサーバ）。 */
   unlock: boolean | null;
+  /** ロック解除を再設定する。要らなければ `null`。 */
+  onResetup: (() => Promise<void>) | null;
   onUnlockChange: (enable: boolean) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"view" | "rename" | "delete">("view");
@@ -358,7 +376,7 @@ function PasskeyRow({
   };
 
   const used = passkey.last_used_at === null ? "未使用" : `最終使用 ${formatTime(passkey.last_used_at)}`;
-  const note = unlock ? `${used}・ロック解除` : used;
+  const note = onResetup ? `${used}・ロック解除の再設定が必要` : unlock ? `${used}・ロック解除` : used;
 
   if (mode === "rename") {
     return (
@@ -402,6 +420,11 @@ function PasskeyRow({
   return (
     <SettingsRow label={<span className="pl-4">{passkey.name}</span>} labelId={labelId} note={<span className="pl-4">{note}</span>}>
       <span className="flex flex-wrap justify-end gap-2">
+        {onResetup && (
+          <Button size="sm" variant="tonal" aria-describedby={labelId} disabled={busy} onClick={() => void act(onResetup)}>
+            ロック解除を再設定
+          </Button>
+        )}
         {unlock !== null && (
           <Button
             size="sm"
