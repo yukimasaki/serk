@@ -2085,14 +2085,14 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const revoked = (id: string) => server.sessions.get(id)!.revoked;
 
     /** 承認でログインする。`result` は問い合わせの応答（発行されたセッション）。 */
-    async function approve(c: Controller, result: () => Record<string, unknown>): Promise<Response> {
+    async function approve(c: Controller, result: () => Record<string, unknown>, email = EMAIL): Promise<Response> {
       const approval = approvalApi();
       approval.respond((path) => {
         if (path === "/auth/extension-approvals/start") return json(200, STARTED);
         if (path === "/auth/extension-approvals/poll") return json(200, result());
         return null;
       });
-      const started = await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email: EMAIL, extensionId: "test-extension" });
+      const started = await call(c, { type: "agentPasskeyStart", serverUrl: BASE, email, extensionId: "test-extension" });
       expect(started.ok).toBe(true);
       return call(c, { type: "agentPasskeyPoll", pendingId: "pending-1", pollSecret: "poll-secret-1" });
     }
@@ -2267,6 +2267,23 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(saved).toBeGreaterThanOrEqual(0);
       // 控えの失効を記録してから新しい記録を保存する（あいだで止まっても控えを失わない）。
       expect(revocation).toBeLessThan(saved);
+    });
+
+    it("2 つ目のメールアドレスの確認で止まったら、前の確認の印を持ち越さない", async () => {
+      const { c } = await signedInAgent();
+      const accountId = server.user(EMAIL).accountId!;
+      // このメールアドレスは別のアカウントの印になっている（発行されたアカウントとは違う）。
+      await platform.local.set({
+        [`accounts:${BASE}`]: JSON.stringify({ v: 1, ids: [accountId], pairs: { [EMAIL]: "acct-other" } }),
+      });
+      // 1 つ目の確認（入力したメールアドレス）は通り、2 つ目（サーバの今の値）で止まる。
+      const res = await approve(c, () => issued([loginVault().id]), "other@example.com");
+      expect(res.ok && res.agentPasskeyPollStatus).toBe("issued");
+      expect(res.view.accountChanged).toEqual({ email: EMAIL, previousId: "acct-other" });
+      // 止まったログインの印で、次の同期が確かめていない組を記録しない。
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      const markers = JSON.parse(String(platform.local.read(`accounts:${BASE}`)));
+      expect(markers.pairs[EMAIL]).toBe("acct-other");
     });
 
     it("確定しないまま次の承認が済んだら、成功のあとに前の 2 つのセッションを失効させる", async () => {

@@ -1394,6 +1394,8 @@ export class Controller {
     info: Pick<AccountInfo, "account_id" | "email" | "recovery_used_at" | "recovery_used_device"> | null,
     prev: StoredAccount | null,
   ): Promise<{ accountId: string | null; email: string }> {
+    // 前の確認の印を持ち越さない（2 つ目のメールアドレスの確認で止まったとき、後の同期が記録しない）。
+    this.pendingRecord = null;
     const markersKey = accountMarkersKey(serverUrl);
     const store = await ChromeKnownStorage.open(this.platform.local, markersKey);
     const legacyKey = knownKey(serverUrl, email);
