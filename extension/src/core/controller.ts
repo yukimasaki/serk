@@ -165,6 +165,8 @@ export const REVOCATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const REVOCATION_TIMEOUT_MS = 15 * 1000;
 /** 範囲を縮める要求の時間の上限（裏で送るので、利用者の操作を長く待たせない）。 */
 const SHRINK_TIMEOUT_MS = 15 * 1000;
+/** 変更を終わらせるときに、縮めているあいだのポリシーの変化に合わせて縮め直す回数の上限（最初の 1 回を含む）。 */
+const MAX_SHRINK_ROUNDS = 3;
 /** 拡張用のセッションの範囲に入れられる Vault の数の上限（サーバと同じ）。 */
 const MAX_SCOPE_VAULTS = 100;
 
@@ -1449,15 +1451,24 @@ export class Controller {
 
   /**
    * 範囲の変更を、済まないまま終わらせる（取りやめ・拒否・期限切れ。ADR 0014 の 9-4）。ポリシーから外れた
-   * Vault があれば、先に今のセッションの範囲から外し、残りの Vault で使い続けられるようにする。外せなければ、
-   * 前のセッションを失効させる。外れた Vault が無ければ、同じポリシーの版のあいだ、前の範囲のまま使えるようにする。
+   * Vault があれば、先に今のセッションの範囲から外し、残りの Vault で使い続けられるようにする。サーバに届いて
+   * いないだけなら、控えを残して終わらせ、あとで送り直す（縮むまでは解錠できない）。サーバに断られたか、残す
+   * Vault が無ければ、前のセッションを失効させる。外れた Vault が無ければ、同じポリシーの版のあいだ、前の範囲の
+   * まま使えるようにする。
    */
   private async endScopeChange(notice: string | null): Promise<void> {
     const pending = this.scopeApproval();
     await this.endScopeApproval();
     let shrunk = false;
+    // 縮めているあいだにポリシーがまた変わり、今の一覧では、断られたのでも残す Vault が無いのでもない
+    let outdated = false;
     try {
-      shrunk = await this.shrinkScope();
+      for (let round = 0; round === 0 || (outdated && round < MAX_SHRINK_ROUNDS); round += 1) {
+        const seen = this.link?.status ?? null;
+        shrunk = (await this.shrinkScope()) || shrunk;
+        const now = this.link?.status ?? null;
+        outdated = now !== seen && now !== null && !!this.account && keepsSome(this.account, now) && this.endingSignsOut(this.account, now);
+      }
     } catch (err) {
       // ログアウトの割り込みか、セッションが使えなくなった。どちらも、下の確かめで何もせずに終わる。
       if (!(err instanceof Cancelled || (err instanceof ApiError && err.status === 401))) throw err;
@@ -1468,7 +1479,8 @@ export class Controller {
     const status = this.link?.status ?? null;
     // 減らすだけの変更だったので、縮めたことで済んだ。
     if (shrunk && status && !this.scopeStillNeeded(account, status)) return;
-    if (status ? hasDropped(account, status) : mark?.dropped) {
+    // 上限まで縮め直しても追いつかなければ、ログインを残す（状態が届いたときに、裏で縮める要求を予約してある）。
+    if (!outdated && this.endingSignsOut(account, status)) {
       await this.expireForRelogin(SCOPE_CHANGE_SIGNED_OUT);
       return;
     }
@@ -1477,6 +1489,15 @@ export class Controller {
     this.account = { ...withoutScopeChange(account), ...(version !== undefined && { scopeDeclined: version }) };
     await this.saveAccount();
     if (notice) this.addNotice(notice);
+  }
+
+  /**
+   * 範囲の変更を済まないまま終わらせると、ログアウトになるか。外れた Vault があり、縮める要求の控えが使えない
+   * （サーバに断られて控えが無い・残す Vault が 1 つも無い）ときだけ真。
+   */
+  private endingSignsOut(account: StoredAccount, status: AgentStatus | null): boolean {
+    if (!(status ? hasDropped(account, status) : account.scopeChange?.dropped)) return false;
+    return !(account.scopeShrink && (!status || keepsSome(account, status)));
   }
 
   /**
@@ -1554,7 +1575,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
     const status = this.link?.status ?? null;
-    const signsOut = status ? hasDropped(account, status) : (account.scopeChange?.dropped ?? false);
+    const signsOut = this.endingSignsOut(account, status);
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
@@ -3969,6 +3990,11 @@ function approvalOf(serverUrl: string, started: ExtensionApprovalStarted) {
       ? Math.min(MAX_APPROVAL_INTERVAL_SECS, Math.max(1, started.interval))
       : DEFAULT_APPROVAL_INTERVAL_SECS,
   };
+}
+
+/** ポリシーの一覧に、今の範囲の Vault が 1 つでも残っているか。 */
+function keepsSome(account: StoredAccount, status: AgentStatus): boolean {
+  return account.vaultIds.some((id) => status.extensionVaults.includes(id));
 }
 
 /**

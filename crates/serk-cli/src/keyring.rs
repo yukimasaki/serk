@@ -582,6 +582,26 @@ pub(crate) fn keyring_unavailable() -> bool {
 mod tests {
     use super::*;
 
+    /// 期限を 1 秒にした鍵が読めなくなるまで待つ。
+    ///
+    /// カーネルは鍵の期限をシステム時計で判定する。時計が巻き戻ると期限も延びるので、決まった秒数の
+    /// 待ちにせず、読めなくなったかを繰り返し確かめる。待つ上限は、巻き戻らない `Instant` で測る。
+    fn wait_until_expired<T, E: std::fmt::Debug>(mut read: impl FnMut() -> Result<Option<T>, E>) {
+        let started = std::time::Instant::now();
+        loop {
+            match read() {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(e) => panic!("鍵を読めません: {e:?}"),
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "期限を過ぎた鍵が読めたままです"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     #[test]
     fn put_get_remove_round_trip() {
         if super::keyring_unavailable() {
@@ -713,8 +733,7 @@ mod tests {
         // 移行時の中断で旧版の鍵が残っても、新しい鍵が期限切れならロック済みと扱う。
         put_master(&home, tag, b"new", 1).unwrap();
         put(&legacy, b"old", Some(60)).unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        assert!(get_master(&home, tag).unwrap().is_none());
+        wait_until_expired(|| get_master(&home, tag));
         assert!(get(&legacy).unwrap().is_some());
         remove_master(&home, tag).unwrap();
         assert!(get_master(&home, tag).unwrap().is_none());
@@ -808,8 +827,7 @@ mod tests {
         let child_name = name(&cleanup.3, "unlock-v2");
         cleanup.2.put(&cleanup.3, b"test", 1).unwrap();
         assert!(keyctl_search(parent, "keyring", &child_name, None).is_ok());
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        assert!(cleanup.2.get(&cleanup.3).unwrap().is_none());
+        wait_until_expired(|| cleanup.2.get(&cleanup.3));
         cleanup.2.remove(&cleanup.3).unwrap();
         assert_eq!(
             keyctl_search(parent, "keyring", &child_name, None)
@@ -831,8 +849,7 @@ mod tests {
         // 期限を迎えたあと、直接ロックするときと、再解錠してからロックするときを両方通す。
         for replace in [false, true] {
             put_master(&home, tag, b"test", 1).unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            assert!(get_master(&home, tag).unwrap().is_none());
+            wait_until_expired(|| get_master(&home, tag));
             if replace {
                 put_master(&home, tag, b"replacement", 60).unwrap();
                 assert!(get_master(&home, tag).unwrap().is_some());
