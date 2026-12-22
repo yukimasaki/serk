@@ -597,6 +597,126 @@ fn sync_waits_for_the_cache_lock() {
     t.join().unwrap().unwrap();
 }
 
+/// どの要求にも `reply` の応答を返すサーバを立てる（プロキシの障害など）。`forward` があれば、本文を
+/// そのサーバの `/auth/refresh` に渡してから返す（サーバに届いたあとで応答だけが失われた）。
+fn serve_failure(
+    status: u16,
+    body: &'static str,
+    forward: Option<String>,
+) -> (tokio::runtime::Runtime, String) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(move |request: String| {
+            let forward = forward.clone();
+            async move {
+                if let Some(server) = forward {
+                    tokio::task::spawn_blocking(move || {
+                        ureq::post(format!("{server}/api/v1/auth/refresh"))
+                            .content_type("application/json")
+                            .send(request)
+                            .unwrap();
+                    })
+                    .await
+                    .unwrap();
+                }
+                (axum::http::StatusCode::from_u16(status).unwrap(), body)
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    (rt, url)
+}
+
+/// #343：トークンを取り替えられたか分からない失敗では、セッションを消さず、次の実行で続けられる。
+/// サーバが取り替えたあとで応答だけが失われたときも同じ。
+#[test]
+fn failed_refresh_keeps_the_session() {
+    let f = Fixture::new(Mode::Keyring);
+    let expire = || {
+        let mut s = f.home.load_session().unwrap().unwrap();
+        s.access_expires_at = 0;
+        f.home.save_session(&s).unwrap();
+        s.refresh_token
+    };
+    let try_with = |url: &str| {
+        let before = expire();
+        let client = crate::api::Client::new(url);
+        session::with_api_client(&f.home, &client, |api| api.sync(0, None)).unwrap_err();
+        let kept = f.home.load_session().unwrap().unwrap();
+        assert_eq!(*kept.refresh_token, *before);
+        session::with_api(&f.home, &f.account, |api| api.sync(0, None)).unwrap();
+        let next = f.home.load_session().unwrap().unwrap();
+        assert_ne!(*next.refresh_token, *before);
+    };
+    // つながらない
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    try_with(&format!("http://127.0.0.1:{port}"));
+    for (status, body) in [
+        (500, r#"{"error":"internal"}"#),
+        (429, r#"{"error":"rate_limited"}"#),
+        (502, "<html>502</html>"),
+        (200, "<html>200</html>"),
+    ] {
+        let (_rt, url) = serve_failure(status, body, None);
+        try_with(&url);
+        let (_rt, url) = serve_failure(status, body, Some(f.server.url.clone()));
+        try_with(&url);
+    }
+}
+
+/// `save_session` を 1 回だけ失敗させる保存先。
+struct FailsOnce<'a>(&'a crate::state::Home, std::cell::Cell<bool>);
+
+impl crate::api::SessionStore for FailsOnce<'_> {
+    fn lock_session(&self) -> Result<Box<dyn std::any::Any>, String> {
+        crate::api::SessionStore::lock_session(self.0)
+    }
+
+    fn load_session(&self) -> Result<Option<crate::state::Session>, String> {
+        crate::api::SessionStore::load_session(self.0)
+    }
+
+    fn save_session(&self, session: &crate::state::Session) -> Result<(), String> {
+        if !self.1.replace(true) {
+            return Err("disk full".into());
+        }
+        crate::api::SessionStore::save_session(self.0, session)
+    }
+}
+
+/// #343：取り替えたトークンを保存できなければ使わない。続けて呼んでも、保存していないトークンが使われて
+/// ディスクのリフレッシュトークンが使用済みになることはない。
+#[test]
+fn refreshed_tokens_are_not_used_before_they_are_saved() {
+    let f = Fixture::new(Mode::Keyring);
+    let mut session = f.home.load_session().unwrap().unwrap();
+    session.access_expires_at = 0;
+    f.home.save_session(&session).unwrap();
+    let store = FailsOnce(&f.home, std::cell::Cell::new(false));
+    let client = crate::api::Client::new(&f.account.server);
+    let mut api = crate::api::Authed::with_store(&client, session, &store);
+    let err = api.sync(0, None).err().unwrap();
+    assert!(matches!(err, crate::api::ApiError::Local(_)), "{err}");
+    assert!(!api.refreshed);
+    api.sync(0, None).unwrap();
+    // ディスクのセッションで、続けて取り替えられる。
+    let mut disk = f.home.load_session().unwrap().unwrap();
+    disk.access_expires_at = 0;
+    f.home.save_session(&disk).unwrap();
+    session::with_api(&f.home, &f.account, |api| api.sync(0, None)).unwrap();
+}
+
 /// 2 回目のレビューの P2：ほかのプロセスが `session.json` を消したあと、手元に読み込んであった
 /// セッションのトークンを取り替えて、ファイルを作り直さない。
 #[test]

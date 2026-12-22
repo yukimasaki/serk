@@ -91,6 +91,20 @@ describe("App", () => {
     );
   });
 
+  it("トークンを取り替えられなければ、接続できないことを出してログインを残し、次の同期で続ける", async () => {
+    await registerAndLogin();
+    for (const kind of ["network", "server", "after"] as const) {
+      server.expireAccessTokens();
+      server.failNext((_m, p) => p === "/api/v1/auth/refresh", kind);
+      fireEvent.click(screen.getByRole("button", { name: "同期" }));
+      expect(await screen.findByText("サーバに接続できません。"), kind).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "新規 Vault" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "同期" }));
+      await vi.waitFor(() => expect(screen.queryByText("サーバに接続できません。"), kind).toBeNull());
+      expect(screen.getByRole("button", { name: "新規 Vault" })).toBeInTheDocument();
+    }
+  });
+
   it("パスキーを登録したアカウントは、復旧コードでログインを終えられる", async () => {
     server.recoveryCodes.set("user@example.com", new Set(["AAAA-BBBB-CCCC-DDDD"]));
     await registerAndLogin(async () => {

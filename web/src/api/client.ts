@@ -4,6 +4,8 @@
  * - アクセストークンとリフレッシュトークンはメモリにだけ持つ（Web Storage に置かない）
  * - 401 が返ったら、リフレッシュトークンで一度だけ取り替えて（毎回ローテーション）やり直す。
  *   同時に複数のリクエストが 401 になっても、取り替えは 1 回にまとめる
+ * - ログインし直してもらうのは、サーバが 401 で断ったときだけ。取り替えの結果が分からないとき（通信の失敗、
+ *   5xx など）は `RefreshUnavailableError` を投げ、トークンを残す（ADR 0007 の 2-1）
  * - エラーは `{"error": "<コード>"}` のコードを `ApiError.code` に入れる
  *
  * ブラウザ拡張（`extension/`）も同じクライアントを使う。拡張はサーバの URL（`baseUrl`）を渡し、
@@ -425,11 +427,13 @@ export type ApiClientOptions = {
   /**
    * トークンが変わるたびに呼ぶ（ログイン、リフレッシュでのローテーション、ログアウトで `null`）。
    * WebUI はトークンをメモリにだけ持つので使わない。
+   *
+   * 取り替えでは、返した Promise が済むまで新しいトークンを使わない。失敗したら、受け取ったトークンを捨てて
+   * 前のトークンを残す（新しい組がまだ使われていないので、サーバは前のリフレッシュトークンでもう一度発行する）。
    */
-  onTokens?: (tokens: SessionTokens | null) => void;
+  onTokens?: (tokens: SessionTokens | null) => unknown;
 };
 
-/** サーバの応答の形が、期待したものと違う（プロキシのエラーの画面など）。 */
 /** 応答を待つあいだに、ログインセッションが替わった（ログアウトした）。届いたトークンは使っていない。 */
 export class SessionChangedError extends Error {
   constructor() {
@@ -438,6 +442,7 @@ export class SessionChangedError extends Error {
   }
 }
 
+/** サーバの応答の形が、期待したものと違う（プロキシのエラーの画面など）。 */
 export class MalformedResponseError extends Error {
   constructor(what: string) {
     super(`サーバの応答（${what}）の形が違います`);
@@ -449,14 +454,29 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly body: Record<string, unknown>;
+  /** トークンを取り替えて送り直しても 401 だった（リフレッシュトークンは断られていない）。 */
+  readonly afterRefresh: boolean;
 
-  constructor(status: number, body: Record<string, unknown>) {
+  constructor(status: number, body: Record<string, unknown>, afterRefresh = false) {
     const code = typeof body.error === "string" ? body.error : `http_${status}`;
     super(`API エラー（HTTP ${status}、${code}）`);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.body = body;
+    this.afterRefresh = afterRefresh;
+  }
+}
+
+/**
+ * トークンを取り替えられたか分からない（通信の失敗・時間切れ・5xx・429、`serk-server` のものではない応答）。
+ * トークンは残っていて、次の要求で取り替え直す。元の要求は 401 で断られたので、サーバでは実行されていない。
+ * 通信の失敗（`fetch` の `TypeError`）と同じに扱えるよう、`TypeError` にする。
+ */
+export class RefreshUnavailableError extends TypeError {
+  constructor(cause: unknown) {
+    super("トークンを取り替えられませんでした", { cause });
+    this.name = "RefreshUnavailableError";
   }
 }
 
@@ -470,6 +490,19 @@ async function readRevocation(response: Response): Promise<SessionRevocation | u
   if (!("at" in raw) || typeof raw.at !== "number" || !Number.isSafeInteger(raw.at) ||
       raw.at < 0 || raw.at > 8_640_000_000_000_000) return;
   return { reason: raw.reason, at: raw.at };
+}
+
+/** リフレッシュの結果。`rejected` だけを、セッションが使えないとみなす。 */
+type RefreshResult =
+  | { kind: "refreshed" }
+  | { kind: "rejected"; revocation?: SessionRevocation }
+  | { kind: "unknown"; error: unknown };
+
+/** リフレッシュの応答を待つ時間。過ぎたら結果が分からないとみなす（ほかの要求も止めないため）。 */
+const REFRESH_TIMEOUT_MS = 15_000;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
 }
 
 type RequestOptions = {
@@ -517,10 +550,10 @@ function readRegistrationTarget(res: unknown): KdfCost | null {
 export class ApiClient {
   private readonly baseUrl: string;
   private readonly credentials: RequestCredentials;
-  private readonly onTokens: ((tokens: SessionTokens | null) => void) | null;
+  private readonly onTokens: ((tokens: SessionTokens | null) => unknown) | null;
   private accessToken: string | null = null;
   private refreshToken: string | null = null;
-  private refreshing: Promise<boolean | SessionRevocation> | null = null;
+  private refreshing: Promise<RefreshResult> | null = null;
   /** ログインセッションの世代。ログインとログアウトのたびに進める（トークンの更新では進めない）。 */
   private generation = 0;
   private expiredHandler: ((revocation?: SessionRevocation) => void) | null = null;
@@ -532,15 +565,16 @@ export class ApiClient {
   }
 
   private notifyTokens(): void {
-    if (!this.onTokens) return;
-    this.onTokens(
+    const saving = this.onTokens?.(
       this.accessToken !== null && this.refreshToken !== null
         ? { accessToken: this.accessToken, refreshToken: this.refreshToken }
         : null,
     );
+    // ここでは待たない。書けなかったときの扱いは、受け取った側が決める。
+    void Promise.resolve(saving).catch(() => undefined);
   }
 
-  /** リフレッシュにも失敗して、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
+  /** リフレッシュも 401 で断られて、ログインし直す必要があるときに呼ぶ関数を登録する。解除する関数を返す。 */
   setExpiredHandler(handler: (revocation?: SessionRevocation) => void): () => void {
     this.expiredHandler = handler;
     return () => {
@@ -600,31 +634,12 @@ export class ApiClient {
   }
 
   /**
-   * リフレッシュトークンでトークンを取り替える。失敗したら `false`。
-   * 取り替えのあいだにログアウトや別のログインがあったら、受け取ったトークンは使わない。
+   * リフレッシュトークンでトークンを取り替える。取り替えのあいだにログアウトや別のログインがあったら、
+   * 受け取ったトークンは使わない。
    */
-  private refresh(): Promise<boolean | SessionRevocation> {
+  private refresh(): Promise<RefreshResult> {
     if (!this.refreshing) {
-      const generation = this.generation;
-      const run: Promise<boolean | SessionRevocation> = (async () => {
-        const token = this.refreshToken;
-        if (!token) return false;
-        try {
-          const res = await this.send("POST", "/auth/refresh", {
-            body: { refresh_token: token },
-            anonymous: true,
-          });
-          if (!res.ok) return (await readRevocation(res)) ?? false;
-          const tokens = (await res.json()) as TokenResponse;
-          if (generation !== this.generation) return false;
-          this.accessToken = tokens.access_token;
-          this.refreshToken = tokens.refresh_token;
-          this.notifyTokens();
-          return true;
-        } catch {
-          return false;
-        }
-      })().finally(() => {
+      const run = this.runRefresh().finally(() => {
         if (this.refreshing === run) this.refreshing = null;
       });
       this.refreshing = run;
@@ -632,10 +647,49 @@ export class ApiClient {
     return this.refreshing;
   }
 
+  private async runRefresh(): Promise<RefreshResult> {
+    const generation = this.generation;
+    const token = this.refreshToken;
+    if (!token) return { kind: "rejected" };
+    let next: SessionTokens;
+    try {
+      const res = await this.send("POST", "/auth/refresh", {
+        body: { refresh_token: token },
+        anonymous: true,
+        signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+      });
+      if (res.status === 401) return { kind: "rejected", revocation: await readRevocation(res) };
+      if (!res.ok) throw new ApiError(res.status, {});
+      const body = (await res.json().catch((err: unknown) => {
+        if (err instanceof SyntaxError) return null;
+        throw err;
+      })) as Partial<TokenResponse> | null;
+      if (!isNonEmptyString(body?.access_token) || !isNonEmptyString(body.refresh_token)) {
+        throw new MalformedResponseError("auth/refresh");
+      }
+      next = { accessToken: body.access_token, refreshToken: body.refresh_token };
+    } catch (err) {
+      return { kind: "unknown", error: new RefreshUnavailableError(err) };
+    }
+    if (generation !== this.generation) return { kind: "rejected" };
+    // 保存が済むまで、ほかの要求にも新しいトークンを使わせない。使ったあとで保存できていないと、手元に
+    // 残るのは使用済みのリフレッシュトークンになり、次に出したときにセッションが失効する。
+    try {
+      await this.onTokens?.(next);
+    } catch (error) {
+      return { kind: "unknown", error };
+    }
+    if (generation !== this.generation) return { kind: "rejected" };
+    this.accessToken = next.accessToken;
+    this.refreshToken = next.refreshToken;
+    return { kind: "refreshed" };
+  }
+
   async request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
     const sentWith = this.accessToken;
     const generation = this.generation;
     let res = await this.send(method, path, opts);
+    let afterRefresh = false;
     // 401 の扱い（送り直し・トークンの更新・期限切れの通知）は、送ったときのログインセッションの
     // ままのときだけ行う。ログアウトや別のアカウントでのログインのあとに届いた 401 では何もしない。
     if (res.status === 401 && !opts.anonymous && generation === this.generation) {
@@ -644,12 +698,17 @@ export class ApiClient {
       let revocation = await readRevocation(res);
       if (generation === this.generation && !revocation) {
         const rotated = this.accessToken !== null && this.accessToken !== sentWith;
-        const refreshed = rotated || (await this.refresh());
-        if (generation === this.generation && refreshed === true) {
-          res = await this.send(method, path, opts);
-          revocation = await readRevocation(res);
-        } else if (typeof refreshed === "object") {
-          revocation = refreshed;
+        const refreshed: RefreshResult = rotated ? { kind: "refreshed" } : await this.refresh();
+        if (generation === this.generation) {
+          // 結果が分からないときは、同じ要求の中では送り直さない。次の要求で取り替え直す。
+          if (refreshed.kind === "unknown") throw refreshed.error;
+          if (refreshed.kind === "refreshed") {
+            afterRefresh = true;
+            res = await this.send(method, path, opts);
+            revocation = await readRevocation(res);
+          } else {
+            revocation = refreshed.revocation;
+          }
         }
       }
       if (res.status === 401 && generation === this.generation) {
@@ -668,7 +727,11 @@ export class ApiClient {
       }
     }
     if (!res.ok) {
-      throw new ApiError(res.status, (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>);
+      throw new ApiError(
+        res.status,
+        (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>,
+        afterRefresh && res.status === 401,
+      );
     }
     return body as T;
   }

@@ -863,7 +863,7 @@ describe("起動の失敗と、届かなかった失効", () => {
     await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
   });
 
-  it("リフレッシュだけが通り失効が届かなかったら、送り直し（使用済みのトークン）でセッションが失効する", async () => {
+  it("リフレッシュだけが通り失効が届かなかったら、送り直しで同じトークンから取り直し、セッションが失効する", async () => {
     const c = new Controller(platform);
     await signIn(c);
     const sessionId = stored().account.sessionId!;
@@ -3496,7 +3496,6 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         const { c, before, shrink, policy } = await ready(both());
         server.expireAccessTokens();
         server.failNext(isRefresh, "network");
-        server.failNext(isRefresh, "network");
         await policy([loginVault().id], 2);
         expect(c.view().status).toBe("locked");
         expect(stored().account.scopeShrink).toBeDefined();
@@ -3977,17 +3976,10 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         await open(c);
         api.respond(() => json(401, { error: "unauthorized" }));
         const refreshes = () => server.requests.filter((r) => isRefresh(r.method, r.path)).length;
-        // ApiClient の中のリフレッシュは届かず、確かめ直しのリフレッシュは通り、送り直しの中では届かない
-        const fetchNow = globalThis.fetch;
-        let n = 0;
-        vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
-          if (input.endsWith("/auth/refresh") && (n += 1) !== 2 && n < 4) return Promise.reject(new TypeError("network"));
-          return fetchNow(input, init);
-        });
+        const before = refreshes();
         expect((await call(c, { type: "agentSwitchStart" })).ok).toBe(false);
-        expect(n).toBeGreaterThanOrEqual(3);
-        n = 4;
-        expect(refreshes()).toBeGreaterThan(0);
+        // リフレッシュは通り、同じ操作の中では取り替え直さない
+        expect(refreshes()).toBe(before + 1);
         const res = await call(c, { type: "sync" });
         expect(res.ok).toBe(true);
         expect(res.view.status).toBe("unlocked");
@@ -4610,7 +4602,6 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
 
     it("アクセストークンが切れていて、リフレッシュが通信の失敗だったときは、旧セッションに戻さない", async () => {
       const { c, before } = await signedInAgent();
-      server.failNext(isRefresh, "network");
       server.failNext(isRefresh, "network");
       await approve(c, () => {
         const result = issued([loginVault().id]);
@@ -5461,5 +5452,196 @@ describe("復旧キーでの再設定（1 回目のレビューの指摘）", ()
     const res = await call(c, { type: "getState" });
     expect(res.view.status).toBe("needsLogin");
     expect(res.view.notices).toEqual([revokedNotice({ reason: "password_changed", at: AT })]);
+  });
+});
+
+describe("トークンの取り替え（ADR 0007 の 2-1）", () => {
+  const isRefresh = (_: string, path: string) => path === "/api/v1/auth/refresh";
+  const never = () => new Promise<void>(() => undefined);
+  const plain = (status: number, body: string) => new Response(body, { status });
+
+  /** 解錠した拡張の、アクセストークンが切れた状態から始める。 */
+  async function expired(): Promise<{ c: Controller; before: string; sessionId: string }> {
+    const c = new Controller(platform);
+    expect((await signIn(c)).view.status).toBe("unlocked");
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+    const { refreshToken, sessionId } = stored().account;
+    server.expireAccessTokens();
+    server.requests.length = 0;
+    return { c, before: refreshToken!, sessionId: sessionId! };
+  }
+
+  /** リフレッシュのあとに送った、認証つきの要求（取り替えたトークンでの要求）。 */
+  const sentWithNew = () => {
+    const paths = server.requests.map((r) => r.path);
+    return server.requests.slice(paths.lastIndexOf("/api/v1/auth/refresh") + 1).filter((r) => r.headers.Authorization);
+  };
+
+  /** セッションが続いていて、もう一度トークンが切れても使える。 */
+  async function expectAlive(c: Controller, sessionId: string): Promise<void> {
+    for (let i = 0; i < 2; i += 1) {
+      expect(await call(c, { type: "sync" })).toMatchObject({ ok: true, view: { status: "unlocked" } });
+      server.expireAccessTokens();
+    }
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(stored().account.sessionId).toBe(sessionId);
+  }
+
+  it.each<[string, () => Promise<globalThis.Response>]>([
+    ["通信の失敗", () => Promise.reject(new TypeError("network"))],
+    ["時間切れ", () => Promise.reject(new DOMException("timeout", "TimeoutError"))],
+    ["500", () => Promise.resolve(plain(500, "{}"))],
+    ["429", () => Promise.resolve(plain(429, "{}"))],
+    ["HTML の 502", () => Promise.resolve(plain(502, "<html></html>"))],
+    ["HTML の 200", () => Promise.resolve(plain(200, "<html></html>"))],
+  ])("リフレッシュが %s でも、解錠中もロック中もログインが残り、次の要求で続けられる", async (_, failure) => {
+    const { c, before, sessionId } = await expired();
+    const online = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      input.endsWith("/auth/refresh") ? failure() : online(input, init),
+    );
+    expect(await call(c, { type: "sync" })).toMatchObject({ ok: false, error: "サーバに接続できません。", view: { status: "unlocked" } });
+    expect(stored().account.refreshToken).toBe(before);
+    await call(c, { type: "lock" });
+    const locked = await call(c, { type: "getState" });
+    expect(locked.view).toMatchObject({ status: "locked" });
+    expect(locked.view.notices).not.toContain(SESSION_EXPIRED);
+    vi.stubGlobal("fetch", online);
+    expect((await call(c, { type: "unlock", password: PASSWORD, secretKey: null })).view.status).toBe("unlocked");
+    await expectAlive(c, sessionId);
+  });
+
+  it("サーバが取り替えたあとで応答だけが失われても、続けられる", async () => {
+    const { c, before, sessionId } = await expired();
+    for (let i = 0; i < 2; i += 1) {
+      server.failNext(isRefresh, "after");
+      expect((await call(c, { type: "sync" })).ok).toBe(false);
+      expect(stored().account.refreshToken).toBe(before);
+    }
+    await expectAlive(c, sessionId);
+  });
+
+  it("401 と失効の理由では、今までどおりログアウトにして理由を出す", async () => {
+    for (const reason of [null, { reason: "password_changed" as const, at: 1_800_000_000_000 }]) {
+      const { c, sessionId } = await expired();
+      Object.assign(server.sessions.get(sessionId)!, { revoked: true, ...(reason && { revokedReason: reason }) });
+      await call(c, { type: "sync" });
+      await vi.waitFor(() => expect(c.view().status).toBe("needsLogin"));
+      expect(c.view().notices).toEqual([reason ? revokedNotice(reason) : SESSION_EXPIRED]);
+      expect(stored().account.refreshToken).toBeNull();
+    }
+  });
+
+  it("取り替えの直後の要求が 500 でも、ログインが残る", async () => {
+    const { c, before, sessionId } = await expired();
+    const online = globalThis.fetch;
+    let refreshed = false;
+    let failed = 0;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (refreshed && failed === 0) {
+        failed += 1;
+        return plain(500, "{}");
+      }
+      const res = await online(input, init);
+      if (input.endsWith("/auth/refresh")) refreshed = true;
+      return res;
+    });
+    expect((await call(c, { type: "sync" })).ok).toBe(false);
+    expect(failed).toBe(1);
+    expect(c.view().status).toBe("unlocked");
+    expect(stored().account.refreshToken).not.toBe(before);
+    await expectAlive(c, sessionId);
+  });
+
+  it("新しいトークンを保存し終えるまで、そのトークンで要求を送らない", async () => {
+    const { c, before, sessionId } = await expired();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    platform.local.beforeSet = (key) => (key === LOCAL_ACCOUNT ? gate : Promise.resolve());
+    const syncing = call(c, { type: "sync" });
+    await vi.waitFor(() => expect(server.requests.some((r) => isRefresh(r.method, r.path))).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(sentWithNew()).toEqual([]);
+    expect(stored().account.refreshToken).toBe(before);
+    platform.local.beforeSet = null;
+    release();
+    expect((await syncing).ok).toBe(true);
+    expect(sentWithNew().length).toBeGreaterThan(0);
+    expect(stored().account.refreshToken).not.toBe(before);
+    await expectAlive(c, sessionId);
+  });
+
+  it("保存の途中のどこで service worker が止まっても、起き直して続けられる", async () => {
+    for (const [area, key] of [["local", LOCAL_ACCOUNT], ["session", SESSION_ACCESS_TOKEN]] as const) {
+      const { c, sessionId } = await expired();
+      let writing = false;
+      platform[area].beforeSet = (k) => {
+        if (k !== key) return Promise.resolve();
+        writing = true;
+        return never();
+      };
+      void call(c, { type: "sync" });
+      await vi.waitFor(() => expect(writing, area).toBe(true));
+      expect(sentWithNew(), area).toEqual([]);
+      platform[area].beforeSet = null;
+      const again = new Controller(platform);
+      await again.start();
+      await expectAlive(again, sessionId);
+      await call(again, { type: "logout" });
+    }
+  });
+
+  it("保存に失敗したら、受け取ったトークンを使わずに前のトークンを残し、次の要求で続ける", async () => {
+    const { c, before, sessionId } = await expired();
+    platform.local.beforeSet = (key) => (key === LOCAL_ACCOUNT ? Promise.reject(new Error("quota")) : Promise.resolve());
+    const res = await call(c, { type: "sync" });
+    expect(res).toMatchObject({ ok: false, error: "エラーが発生しました。", view: { status: "unlocked" } });
+    expect(sentWithNew()).toEqual([]);
+    platform.local.beforeSet = null;
+    expect(stored().account.refreshToken).toBe(before);
+    await expectAlive(c, sessionId);
+  });
+
+  it("保存のあいだにログアウトしたら、トークンを書き戻さず、セッションを失効させる", async () => {
+    const { c, sessionId } = await expired();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let writing = false;
+    platform.local.beforeSet = (key) => {
+      if (key !== LOCAL_ACCOUNT) return Promise.resolve();
+      writing = true;
+      return gate;
+    };
+    const syncing = call(c, { type: "sync" });
+    await vi.waitFor(() => expect(writing).toBe(true));
+    const leaving = call(c, { type: "logout" });
+    release();
+    await Promise.all([syncing, leaving]);
+    expect(c.view().status).toBe("signedOut");
+    expect(platform.local.read(LOCAL_ACCOUNT)).toBeUndefined();
+    expect(platform.session.read(SESSION_ACCESS_TOKEN)).toBeUndefined();
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
+  });
+
+  it("失効を送る直前にほかの要求が同じトークンで取り替えていたら、失効したとみなさずに送り直す", async () => {
+    const { c, before, sessionId } = await expired();
+    const online = globalThis.fetch;
+    let raced = false;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization?.replace("Bearer ", "");
+      if (input.endsWith("/auth/logout") && !raced && server.access.has(auth ?? "")) {
+        raced = true;
+        await online(`${BASE}/api/v1/auth/refresh`, { method: "POST", body: JSON.stringify({ refresh_token: before }) });
+      }
+      return online(input, init);
+    });
+    await call(c, { type: "logout" });
+    expect(raced).toBe(true);
+    expect(server.sessions.get(sessionId)!.revoked).toBe(false);
+    expect(platform.local.read(LOCAL_REVOCATIONS)).toHaveLength(1);
+    await new Controller(platform).start();
+    await vi.waitFor(() => expect(server.sessions.get(sessionId)!.revoked).toBe(true));
+    await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
   });
 });
