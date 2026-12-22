@@ -3515,7 +3515,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
 
       it("範囲の Vault の一部だけがポリシーに無くても、この形では縮めず、すべて解錠できる", async () => {
         platform.connectNative = undefined;
-        const both = [loginVault().id, secretVault().id];
+        // 範囲は、サーバと同じく ID の順に並ぶ
+        const both = [loginVault().id, secretVault().id].sort();
         const c = new Controller(platform);
         await call(c, loginRequest());
         await call(c, { type: "select", vaultIds: both });
