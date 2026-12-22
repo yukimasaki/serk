@@ -15,6 +15,7 @@
 //!   セッションでは取れない。ただし、パスキーの承認で発行したセッション（`login_method =
 //!   extension_approval`）では断る（ADR 0014 の 9-4）
 //! - 範囲の変更の要求の開始（`POST /auth/extension-approvals/scope-change`。ADR 0014 の 9-4）
+//! - 自分の範囲を縮める（`POST /auth/extension-session/shrink`。広げることはできない。ADR 0014 の 9-4）
 //! - 自分のログアウト（`POST /auth/logout`）。リフレッシュは `AuthUser` を使わず、
 //!   リフレッシュトークンで同じセッションの行を更新するので、範囲はそのまま引き継がれる
 
@@ -71,6 +72,7 @@ const EXTENSION_ROUTES: &[(Method, &str, Rule)] = &[
         "/auth/extension-approvals/scope-change",
         Rule::Always,
     ),
+    (Method::POST, "/auth/extension-session/shrink", Rule::Always),
     (Method::POST, "/auth/logout", Rule::Always),
 ];
 
@@ -189,6 +191,14 @@ mod tests {
                 &Method::POST,
                 "/api/v1/auth/extension-approvals/scope-change"
             ),
+            Some(Rule::Always)
+        );
+    }
+
+    #[test]
+    fn shrinking_the_scope_is_allowed_for_extension_sessions() {
+        assert_eq!(
+            rule_for(&Method::POST, "/api/v1/auth/extension-session/shrink"),
             Some(Rule::Always)
         );
     }

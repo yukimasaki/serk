@@ -14,6 +14,8 @@
 //! - `POST /auth/extension-approvals/deny`：拒否する
 //! - `POST /auth/extension-approvals/poll`：端末がセッションを受け取る
 //! - `POST /auth/extension-approvals/cancel`：端末が要求を取り消す
+//! - `POST /auth/extension-session/shrink`：今のセッションの範囲を、承認なしで縮める（拡張用の
+//!   セッションだけ）
 //!
 //! ## 要求の記録
 //!
@@ -637,6 +639,87 @@ pub async fn scope_change(
             missing_vault_ids: missing,
         },
     )))
+}
+
+// ---------------------------------------------------------------------------
+// 今のセッションの範囲を縮める（POST /auth/extension-session/shrink）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ShrinkRequest {
+    /// 範囲に残す Vault の ID。
+    pub keep_vault_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct Shrunk {
+    /// 縮めたあとの範囲。
+    pub vault_ids: Vec<String>,
+}
+
+/// 今の拡張用のセッションの範囲（`session_vault_scopes` テーブル）から、`keep_vault_ids` に無い
+/// Vault を外す。承認は求めない。拡張用のセッションでだけ呼べる（ほかのセッションは 403）。
+///
+/// 範囲の行には DELETE だけを書く。INSERT と UPDATE を書かないので、Vault を足すことも、作成世代を
+/// 新しくすることもできない（ADR 0014 の 9-4「範囲をあとから広げる操作は作らない」）。範囲に無い ID は
+/// 無視する。1 つも残らないなら、何も変えずに 400 `empty_scope`。何度送っても同じ結果になる。
+///
+/// 1 件以上を外したときは、外した Vault を含む範囲があとから使われないよう、同じトランザクションで
+/// 次もする。1 件も外さなければ、どちらも変えない（承認を待っている要求を残す）。
+///
+/// - このセッションから始めた、まだセッションを発行していない要求を消す
+/// - このセッションを置き換える、最初の要求の前のセッションを失効させる
+pub async fn shrink(
+    State(state): State<AppState>,
+    user: AuthUser,
+    SecretJson(req): SecretJson<ShrinkRequest>,
+) -> ApiResult<Json<Shrunk>> {
+    if user.scope.is_none() {
+        return Err(ApiError::Forbidden("out_of_scope"));
+    }
+    let keep = normalize_vault_ids(req.keep_vault_ids)?;
+
+    let mut tx = user.begin_write(&state).await?;
+    let current: Vec<String> = sqlx::query_scalar(
+        "SELECT vault_id FROM session_vault_scopes WHERE session_id = ? ORDER BY vault_id",
+    )
+    .bind(&user.session_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let (kept, dropped): (Vec<String>, Vec<String>) =
+        current.into_iter().partition(|id| keep.contains(id));
+    if kept.is_empty() {
+        return Err(ApiError::BadRequest("empty_scope"));
+    }
+    if dropped.is_empty() {
+        return Ok(Json(Shrunk { vault_ids: kept }));
+    }
+    for vault_id in &dropped {
+        sqlx::query("DELETE FROM session_vault_scopes WHERE session_id = ? AND vault_id = ?")
+            .bind(&user.session_id)
+            .bind(vault_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "DELETE FROM extension_approval_requests
+         WHERE source_session_id = ? AND issued_at IS NULL",
+    )
+    .bind(&user.session_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE sessions SET revoked_at = ?
+         WHERE replaces_session_id = ? AND user_id = ? AND pending_confirm_expires_at IS NOT NULL
+           AND revoked_at IS NULL",
+    )
+    .bind(now_ms())
+    .bind(&user.session_id)
+    .bind(user.user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Shrunk { vault_ids: kept }))
 }
 
 // ---------------------------------------------------------------------------

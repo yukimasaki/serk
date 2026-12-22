@@ -197,6 +197,10 @@ pub fn router() -> Router<AppState> {
             "/auth/extension-approvals/cancel",
             post(extension_approval::cancel),
         )
+        .route(
+            "/auth/extension-session/shrink",
+            post(extension_approval::shrink),
+        )
         .route("/auth/login/passkey/options", post(login::passkey_options))
         .route("/auth/login/passkey", post(login::passkey_login))
         .route("/auth/login/recovery", post(login::recovery_login))

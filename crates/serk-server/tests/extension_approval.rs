@@ -37,6 +37,7 @@ const OPTIONS: &str = "/api/v1/auth/extension-approvals/options";
 const APPROVE: &str = "/api/v1/auth/extension-approvals/approve";
 const POLL: &str = "/api/v1/auth/extension-approvals/poll";
 const CANCEL: &str = "/api/v1/auth/extension-approvals/cancel";
+const SHRINK: &str = "/api/v1/auth/extension-session/shrink";
 
 const CLI_START: &str = "/api/v1/auth/cli-approval/start";
 const CLI_LOOKUP: &str = "/api/v1/auth/cli-approval/lookup";
@@ -1265,4 +1266,330 @@ async fn unknown_extension_id_is_refused() {
         .await;
     assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
     assert_eq!(res.body["error"], "unknown_extension_id");
+}
+
+// ---------------------------------------------------------------------------
+// 今のセッションの範囲を縮める（ADR 0014 の 9-4）
+// ---------------------------------------------------------------------------
+
+/// 範囲の行（`session_vault_scopes` テーブルの Vault の ID と作成世代）。
+async fn scope_rows(app: &TestApp, session_id: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT vault_id, generation FROM session_vault_scopes WHERE session_id = ? ORDER BY vault_id",
+    )
+    .bind(session_id)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap()
+}
+
+async fn shrink(app: &TestApp, token: &str, keep: &[&str]) -> Res {
+    app.post(SHRINK, token, json!({ "keep_vault_ids": keep }))
+        .await
+}
+
+async fn start_scope_change(app: &TestApp, token: &str, vault_ids: &[&str]) -> Value {
+    let res = app
+        .post(
+            SCOPE_CHANGE,
+            token,
+            json!({ "extension_id": EXTENSION_ID, "vault_ids": vault_ids }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["status"], "pending");
+    res.body
+}
+
+fn text(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap().to_owned()
+}
+
+/// 外した Vault は次の要求から読めず、リフレッシュしても戻らない。送り直しても同じ結果になる。
+#[tokio::test]
+async fn shrinking_drops_vaults_from_the_current_session_without_an_approval() {
+    let app = app().await;
+    let (_owner, web, _key, _credential) = account_with_passkey(&app, "shrink@example.com").await;
+    for id in ["vault-a", "vault-b", "vault-c"] {
+        create_vault(&app, &web, id).await;
+    }
+    let ext = issue_extension_session(&app, &web, &["vault-a", "vault-b", "vault-c"]).await;
+    let session = text(&ext, "session_id");
+    let mut token = text(&ext, "access_token");
+    let before = scope_rows(&app, &session).await;
+
+    for _ in 0..2 {
+        let res = shrink(&app, &token, &["vault-c", "vault-a", "vault-a"]).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        assert_eq!(res.body, json!({ "vault_ids": ["vault-a", "vault-c"] }));
+    }
+    assert_eq!(
+        scope_rows(&app, &session).await,
+        [before[0].clone(), before[2].clone()]
+    );
+
+    for round in 0..2 {
+        for (uri, status) in [
+            ("/api/v1/vaults/vault-a", StatusCode::OK),
+            (
+                "/api/v1/sync?since=0&vault_ids=vault-a,vault-c",
+                StatusCode::OK,
+            ),
+            ("/api/v1/vaults/vault-b", StatusCode::FORBIDDEN),
+            (
+                "/api/v1/sync?since=0&vault_ids=vault-a,vault-b",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let res = app.get(uri, &token).await;
+            assert_eq!(res.status, status, "{round} {uri}: {}", res.raw);
+        }
+        if round == 0 {
+            let res = anon(
+                &app,
+                "/api/v1/auth/refresh",
+                json!({ "refresh_token": ext["refresh_token"] }),
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+            token = text(&res.body, "access_token");
+        }
+    }
+}
+
+/// 範囲に無い ID・別のアカウントの Vault・同じ ID で作り直した Vault を、範囲に足せない。
+#[tokio::test]
+async fn shrinking_never_adds_a_vault_or_updates_its_generation() {
+    let app = app().await;
+    let (_owner, web, _key, _credential) = account_with_passkey(&app, "add@example.com").await;
+    let (_other, other_web) = signup(&app, "other@example.com").await;
+    make_v2(&app).await;
+    for id in ["vault-a", "vault-b", "vault-c", "outside"] {
+        create_vault(&app, &web, id).await;
+    }
+    create_vault(&app, &other_web, "other-account").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a", "vault-b", "vault-c"]).await;
+    let session = text(&ext, "session_id");
+    let token = text(&ext, "access_token");
+    let before = scope_rows(&app, &session).await;
+
+    // 同じ ID で作り直した Vault は、作成世代が変わる。
+    sqlx::query("DELETE FROM vaults WHERE id = 'vault-a'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    create_vault(&app, &web, "vault-a").await;
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM vaults WHERE id = 'vault-a'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_ne!(generation, before[0].1);
+
+    let keep = [
+        "vault-a",
+        "vault-b",
+        "vault-c",
+        "outside",
+        "other-account",
+        "nowhere",
+    ];
+    // 何も減らないときも、減るときも足さない。
+    for (keep, rows) in [
+        (&keep[..], before.clone()),
+        (
+            &["vault-a", "vault-b", "outside", "other-account"][..],
+            before[..2].to_vec(),
+        ),
+    ] {
+        let res = shrink(&app, &token, keep).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(res.body["vault_ids"], json!(ids));
+        assert_eq!(scope_rows(&app, &session).await, rows);
+    }
+    for (id, status) in [
+        ("vault-a", StatusCode::NOT_FOUND),
+        ("vault-b", StatusCode::OK),
+        ("outside", StatusCode::FORBIDDEN),
+        ("other-account", StatusCode::FORBIDDEN),
+    ] {
+        let res = app.get(&format!("/api/v1/vaults/{id}"), &token).await;
+        assert_eq!(res.status, status, "{id}: {}", res.raw);
+    }
+}
+
+/// 1 つも残らない指定と、形の違う指定では、範囲も、待っている要求も変えない。
+#[tokio::test]
+async fn shrinking_to_nothing_or_with_invalid_ids_changes_nothing() {
+    let app = app().await;
+    let (_owner, web, _key, _credential) = account_with_passkey(&app, "empty@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    create_vault(&app, &web, "vault-b").await;
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let session = text(&ext, "session_id");
+    let token = text(&ext, "access_token");
+    let before = scope_rows(&app, &session).await;
+    let pending = start_scope_change(&app, &token, &["vault-a", "vault-b"]).await;
+
+    let many: Vec<String> = (0..=100).map(|i| format!("v{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    for (keep, error) in [
+        (&["vault-b"][..], "empty_scope"),
+        (&[][..], "invalid_vault_ids"),
+        (&["vault-a", "a/b"][..], "invalid_vault_ids"),
+        (&many[..], "invalid_vault_ids"),
+    ] {
+        let res = shrink(&app, &token, keep).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+        assert_eq!(res.body["error"], error);
+        assert_eq!(scope_rows(&app, &session).await, before);
+        assert_eq!(poll(&app, &pending).await.status, StatusCode::ACCEPTED);
+    }
+    let read = app.get("/api/v1/vaults/vault-a", &token).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.raw);
+}
+
+/// 縮めたら、始めたときの範囲で固定された要求は、承認の前でもあとでも使えなくなる。1 件も
+/// 減らなければ、要求を残す。
+#[tokio::test]
+async fn shrinking_discards_unissued_requests_only_when_a_vault_is_dropped() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "waiting@example.com").await;
+    for id in ["vault-a", "vault-b", "vault-c"] {
+        create_vault(&app, &web, id).await;
+    }
+    for approved in [false, true] {
+        let ext = issue_extension_session(&app, &web, &["vault-a", "vault-b"]).await;
+        let token = text(&ext, "access_token");
+        let pending = start_scope_change(&app, &token, &["vault-a", "vault-b", "vault-c"]).await;
+        // 別のセッションの要求には触れない。
+        let other = issue_extension_session(&app, &web, &["vault-a", "vault-b"]).await;
+        let other_pending =
+            start_scope_change(&app, &text(&other, "access_token"), &["vault-a"]).await;
+
+        let same = shrink(&app, &token, &["vault-a", "vault-b"]).await;
+        assert_eq!(same.status, StatusCode::OK, "{}", same.raw);
+        assert_eq!(poll(&app, &pending).await.status, StatusCode::ACCEPTED);
+        if approved {
+            let res = approve(&app, &mut key, credential, &pending["user_code"]).await;
+            assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+        }
+
+        let res = shrink(&app, &token, &["vault-a"]).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let res = poll(&app, &pending).await;
+        assert_eq!(res.status, StatusCode::GONE, "{approved}: {}", res.raw);
+        assert_eq!(res.body["error"], "login_expired");
+        let found = lookup(&app, &pending["user_code"]).await;
+        assert_eq!(found.status, StatusCode::NOT_FOUND, "{}", found.raw);
+        assert_eq!(
+            poll(&app, &other_pending).await.status,
+            StatusCode::ACCEPTED
+        );
+    }
+}
+
+/// 前のセッションを縮めたら、それを置き換える未確定のセッションは確定できない。1 件も減らなければ残す。
+#[tokio::test]
+async fn shrinking_revokes_an_unconfirmed_replacement_only_when_a_vault_is_dropped() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "replacement@example.com").await;
+    for id in ["vault-a", "vault-b", "vault-c"] {
+        create_vault(&app, &web, id).await;
+    }
+    for dropped in [false, true] {
+        let ext = issue_extension_session(&app, &web, &["vault-a", "vault-b"]).await;
+        let old_token = text(&ext, "access_token");
+        let issued = change_scope(
+            &app,
+            &mut key,
+            credential,
+            &old_token,
+            &["vault-a", "vault-b", "vault-c"],
+        )
+        .await;
+        let keep: &[&str] = if dropped {
+            &["vault-a"]
+        } else {
+            &["vault-a", "vault-b"]
+        };
+        let res = shrink(&app, &old_token, keep).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+        let (revoked, _, _) = session_confirm_state(&app, &text(&issued, "session_id")).await;
+        assert_eq!(revoked.is_some(), dropped);
+        let first = app
+            .get("/api/v1/vaults/vault-b", &text(&issued, "access_token"))
+            .await;
+        let old = app.get("/api/v1/vaults/vault-a", &old_token).await;
+        let (first_status, old_status) = if dropped {
+            (StatusCode::UNAUTHORIZED, StatusCode::OK)
+        } else {
+            (StatusCode::OK, StatusCode::UNAUTHORIZED)
+        };
+        assert_eq!(first.status, first_status, "{}", first.raw);
+        assert_eq!(old.status, old_status, "{}", old.raw);
+    }
+}
+
+/// 未確定のセッションの最初の要求が縮める要求なら、確定してから縮み、前のセッションが失効する。
+#[tokio::test]
+async fn shrinking_as_the_first_request_confirms_the_new_session() {
+    let app = app().await;
+    let (_owner, web, mut key, credential) =
+        account_with_passkey(&app, "initial@example.com").await;
+    for id in ["vault-a", "vault-b"] {
+        create_vault(&app, &web, id).await;
+    }
+    let ext = issue_extension_session(&app, &web, &["vault-a"]).await;
+    let old_token = text(&ext, "access_token");
+    let issued = change_scope(
+        &app,
+        &mut key,
+        credential,
+        &old_token,
+        &["vault-a", "vault-b"],
+    )
+    .await;
+    let new_session = text(&issued, "session_id");
+    let new_token = text(&issued, "access_token");
+
+    let res = shrink(&app, &new_token, &["vault-b"]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body, json!({ "vault_ids": ["vault-b"] }));
+    assert_eq!(
+        session_confirm_state(&app, &new_session).await,
+        (None, None, None)
+    );
+    let (old_revoked, _, _) = session_confirm_state(&app, &text(&ext, "session_id")).await;
+    assert!(old_revoked.is_some());
+    let read = app.get("/api/v1/vaults/vault-b", &new_token).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.raw);
+}
+
+#[tokio::test]
+async fn shrinking_needs_an_extension_session() {
+    let app = app().await;
+    let (_owner, web, _key, credential) = account_with_passkey(&app, "kinds@example.com").await;
+    create_vault(&app, &web, "vault-a").await;
+    let res = anon(&app, SHRINK, json!({ "keep_vault_ids": ["vault-a"] })).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+
+    let res = shrink(&app, &web, &["vault-a"]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "out_of_scope");
+
+    // CLI の承認で発行したセッションに変える。
+    sqlx::query(
+        "UPDATE sessions SET kind = 'cli_approval', login_method = 'cli_approval',
+                             login_credential_id = ?",
+    )
+    .bind(credential)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let res = shrink(&app, &web, &["vault-a"]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN, "{}", res.raw);
+    assert_eq!(res.body["error"], "out_of_scope");
 }

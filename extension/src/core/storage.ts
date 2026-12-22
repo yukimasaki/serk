@@ -66,6 +66,8 @@ export type StoredAccount = {
    * （利用者が選べば、変更を始め直せる）。
    */
   scopeDeclined?: number;
+  /** ポリシーから外れた Vault を、今のセッションの範囲から外す要求の控え。サーバに届くまで残し、送り直す。 */
+  scopeShrink?: ScopeShrink;
   /**
    * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
    * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
@@ -91,6 +93,13 @@ export type StoredAccount = {
 };
 
 export type ScopeMissing = { policyVersion: number; ids: string[] };
+
+export type ScopeShrink = {
+  /** 外れたことに気づいたときのポリシーの版。 */
+  policyVersion: number;
+  /** 範囲に残す Vault の ID（1 つ以上）。 */
+  keep: string[];
+};
 
 export type ScopeChangeMark = {
   /** 変更を始めたときのポリシーの版。 */
@@ -158,6 +167,13 @@ export function withoutScopeChange(account: StoredAccount): StoredAccount {
   const out = { ...account };
   delete out.scopeChange;
   delete out.scopeDeclined;
+  return out;
+}
+
+/** 範囲を縮める要求の控えを外した記録（済んだか、要らなくなったとき）。 */
+export function withoutScopeShrink(account: StoredAccount): StoredAccount {
+  const out = { ...account };
+  delete out.scopeShrink;
   return out;
 }
 
@@ -384,9 +400,15 @@ export function parseAccount(value: unknown): StoredAccount | null {
   return parseAccountAt(value, 0);
 }
 
+function isScopeShrink(value: unknown): value is ScopeShrink {
+  return isObject(value) && Number.isSafeInteger(value.policyVersion) && isStringArray(value.keep) && value.keep.length > 0;
+}
+
 function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   if (!isObject(value)) return null;
-  const a = value;
+  const a = { ...value };
+  // 範囲を縮める要求の控えは、失っても作り直せる。形が違えば、この項目だけを捨てる
+  if (!isScopeShrink(a.scopeShrink)) delete a.scopeShrink;
   if (typeof a.serverUrl !== "string" || typeof a.email !== "string") return null;
   if (a.agent !== undefined && typeof a.agent !== "boolean") return null;
   // つなぐ形（承認でのログイン）は鍵導出のパラメータを持たない。持たない（null）のを許すのは、つなぐ形だけ
@@ -429,7 +451,9 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     const { previous } = a.unconfirmed;
     if (previous !== null) {
       if (depth >= MAX_HELD_DEPTH) return null;
-      if (parseAccountAt(previous, depth + 1) === null) return null;
+      const parsed = parseAccountAt(previous, depth + 1);
+      if (parsed === null) return null;
+      a.unconfirmed = { ...a.unconfirmed, previous: parsed };
     }
   }
   return a as unknown as StoredAccount;
