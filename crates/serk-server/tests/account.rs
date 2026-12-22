@@ -1201,10 +1201,7 @@ async fn deleting_the_highest_id_without_a_record_does_not_reuse_it() {
 
 #[tokio::test]
 async fn admin_connection_neither_creates_nor_migrates() {
-    let mut tag = [0u8; 8];
-    getrandom::getrandom(&mut tag).unwrap();
-    let dir = std::env::temp_dir().join(format!("serk-admin-{}", URL_SAFE_NO_PAD.encode(tag)));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp_dir("serk-admin");
     let path = dir.join("serk.db");
     let url = format!("sqlite://{}?mode=rwc", path.display());
 
@@ -1311,6 +1308,10 @@ async fn revoking_all_sessions_after_a_restore_keeps_lost_devices_out() {
              account_key_id, auth_epoch, second_factor_required, device_name, created_at,
              expires_at)
          VALUES ('r', ?1, x'01', 'r', 'a', 0, 0, 'web', 0, 9999999999999)",
+        "INSERT INTO webauthn_challenges (id, user_id, session_id, purpose, state, expires_at)
+         SELECT 'w', ?1, id, 'step_up', '{}', 9999999999999 FROM sessions WHERE user_id = ?1",
+        "INSERT INTO passkey_unlock_challenges (id, state, created_at, expires_at)
+         SELECT 'u', '{}', 0, 9999999999999 WHERE ?1 > 0",
     ] {
         sqlx::query(sql).bind(uid).execute(&pool).await.unwrap();
     }
@@ -1353,6 +1354,14 @@ async fn revoking_all_sessions_after_a_restore_keeps_lost_devices_out() {
         );
     }
     assert_eq!(refresh(&app, lost_refresh).await, StatusCode::UNAUTHORIZED);
+    let challenges: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM webauthn_challenges)
+              + (SELECT count(*) FROM passkey_unlock_challenges)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(challenges, 0);
     // もう一度流しても、何も起きない。
     assert_eq!(
         db::revoke_all_sessions(&pool).await.unwrap(),
@@ -1369,21 +1378,40 @@ async fn revoking_all_sessions_after_a_restore_keeps_lost_devices_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 古い版のバックアップには、足りない migration を当ててから開く。serk-server のものではない DB と、
-/// 新しい版の DB には当てない（#350）。
+/// 復元した古い版の DB は、開いただけでは変えず、`migrate` で足りない migration を当てる。新しい版の DB
+/// には当てない。serk-server のものではないファイルには、何も書かない（#350）。
 #[tokio::test]
 async fn restored_databases_can_be_migrated_before_the_server_starts() {
     let dir = temp_dir("serk-restore-old");
-    let path = dir.join("serk.db");
-    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let url = |name: &str| format!("sqlite://{}?mode=rwc", dir.join(name).display());
 
-    // 無ければ作らず、空のファイルにもテーブルを作らない。
-    assert!(db::connect_existing_and_migrate(&url).await.is_err());
-    assert!(!path.exists());
-    std::fs::write(&path, b"").unwrap();
-    assert!(db::connect_existing_and_migrate(&url).await.is_err());
+    // 無ければ作らない。空のファイルと、ほかのアプリの DB は、中身も権限も変えない。
+    assert!(db::connect_restored(&url("none.db")).await.is_err());
+    assert!(!dir.join("none.db").exists());
+    std::fs::write(dir.join("empty.db"), b"").unwrap();
+    let other = SqlitePool::connect(&url("other.db")).await.unwrap();
+    sqlx::query("CREATE TABLE notes (body TEXT)")
+        .execute(&other)
+        .await
+        .unwrap();
+    other.close().await;
+    for name in ["empty.db", "other.db"] {
+        let path = dir.join(name);
+        let before = (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert!(db::connect_restored(&url(name)).await.is_err(), "{name}");
+        assert!(db::connect_existing(&url(name)).await.is_err(), "{name}");
+        let after = (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert_eq!(before, after, "{name}");
+    }
 
     // 0024 が当たっていない DB。
+    let url = url("serk.db");
     db::connect(&url).await.unwrap().close().await;
     let pool = SqlitePool::connect(&url).await.unwrap();
     for sql in [
@@ -1396,7 +1424,10 @@ async fn restored_databases_can_be_migrated_before_the_server_starts() {
     }
     pool.close().await;
     assert!(db::connect_existing(&url).await.is_err());
-    let pool = db::connect_existing_and_migrate(&url).await.unwrap();
+    let pool = db::connect_restored(&url).await.unwrap();
+    assert_eq!(db::count_active_sessions(&pool).await.unwrap(), 0);
+    assert!(db::ensure_migrated(&pool).await.is_err());
+    db::migrate(&pool).await.unwrap();
     db::ensure_migrated(&pool).await.unwrap();
     db::revoke_all_sessions(&pool).await.unwrap();
 
@@ -1409,9 +1440,9 @@ async fn restored_databases_can_be_migrated_before_the_server_starts() {
     .execute(&pool)
     .await
     .unwrap();
-    pool.close().await;
-    assert!(db::connect_existing_and_migrate(&url).await.is_err());
+    assert!(db::migrate(&pool).await.is_err());
 
+    pool.close().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

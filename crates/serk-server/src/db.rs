@@ -50,7 +50,7 @@ pub async fn connect_existing(database_url: &str) -> Result<SqlitePool, sqlx::Er
     Ok(pool)
 }
 
-/// 既にある DB のファイルを開く。無ければ作らずに止める。migration は見ない。
+/// 既にある serk-server の DB のファイルを開く。無ければ作らずに止める。migration の過不足は見ない。
 async fn open_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     let DbTarget::File(mut file) = DbTarget::parse(database_url)? else {
         return Err(config_error(
@@ -64,6 +64,7 @@ async fn open_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
             file.path.display()
         )));
     }
+    ensure_serk_database(&file).await?;
     file.prepare().map_err(sqlx::Error::Io)?;
     let pool = SqlitePoolOptions::new()
         .connect_with(file.options())
@@ -72,22 +73,46 @@ async fn open_existing(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-/// 既にある DB を、作らずに開き、足りない migration を当てる（復元した古い DB を、サーバを起動する前に
-/// 管理のコマンドで扱うため）。
+/// 復元した DB を、作らずに、migration も当てずに開く（サーバを起動する前の管理のコマンド用）。
 ///
-/// 当てられるのは、サーバを止めているときだけ。中身が違う migration や、このバイナリが知らない
-/// （新しい版のサーバの）migration が当たっていれば、何も当てずに止める。
-pub async fn connect_existing_and_migrate(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let pool = open_existing(database_url).await?;
-    // 空のファイルや、serk-server のものではない DB には、テーブルを作らない。
-    sqlx::query("SELECT 1 FROM _sqlx_migrations LIMIT 1")
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| config_error("DB に migration の記録がありません"))?;
-    MIGRATOR.run(&pool).await?;
-    Ok(pool)
+/// 古い版の DB も開ける。足りない migration は [`migrate`] で当てる。空のファイルや、serk-server の
+/// ものではない DB なら、何も書かずに止める。
+pub async fn connect_restored(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    open_existing(database_url).await
+}
+
+/// 足りない migration を当てる。サーバを止めているときだけ使う。
+///
+/// 中身が違う migration や、このバイナリが知らない（新しい版のサーバの）migration が当たっていれば、
+/// 何も当てずに止める。
+pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    MIGRATOR.run(pool).await.map_err(Into::into)
+}
+
+/// DB のファイルが serk-server のものか（migration の記録があるか）を、何も書かずに確かめる。
+///
+/// ふだんの接続は WAL への切り替えと権限の変更でファイルを書くので、その前に別の接続で見る。
+async fn ensure_serk_database(file: &FileDb) -> Result<(), sqlx::Error> {
+    use sqlx::{ConnectOptions as _, Connection as _};
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&file.path)
+        .create_if_missing(false)
+        .connect()
+        .await?;
+    let found: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    conn.close().await?;
+    if found == 0 {
+        return Err(config_error(&format!(
+            "serk-server の DB ではありません：{}（SERK_DATABASE_URL を確かめてください）",
+            file.path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// DB に当たっている migration が、このバイナリの migration と過不足なく同じかを確かめる。
@@ -1197,7 +1222,7 @@ pub async fn revoke_all_sessions(pool: &SqlitePool) -> Result<RevokedAll, sqlx::
     ] {
         pending += sqlx::query(delete).execute(&mut *tx).await?.rows_affected();
     }
-    // パスキーの登録・確認の途中のチャレンジ。取り消した数には入れない（ログインではないため）。
+    // パスキーの確認の途中のチャレンジ。取り消した数には入れない（それだけではログインにならないため）。
     for delete in [
         "DELETE FROM webauthn_challenges",
         "DELETE FROM passkey_unlock_challenges",

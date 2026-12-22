@@ -134,23 +134,32 @@ async fn main() -> anyhow::Result<()> {
         }) => {
             let url = &config.database_url;
             let pool = if apply_migrations {
-                db::connect_existing_and_migrate(url).await
+                db::connect_restored(url).await
             } else {
                 db::connect_existing(url).await
             }
             .context(
                 "データベースを開けません（古い版のバックアップを復元したときは、サーバを止めて --apply-migrations を付けてください）",
             )?;
-            revoke_all_sessions(&pool, yes).await
+            revoke_all_sessions(&pool, yes, apply_migrations).await
         }
     }
 }
 
 /// `serk-server session revoke-all`（ADR 0007 の 2-2）。
-async fn revoke_all_sessions(pool: &sqlx::SqlitePool, yes: bool) -> anyhow::Result<()> {
+async fn revoke_all_sessions(
+    pool: &sqlx::SqlitePool,
+    yes: bool,
+    apply_migrations: bool,
+) -> anyhow::Result<()> {
     let active = db::count_active_sessions(pool).await?;
     println!("失効していないセッション：{active}");
     if !yes {
+        if apply_migrations {
+            println!(
+                "足りない migration を当てます。当てると、前の版の serk-server では起動できません。"
+            );
+        }
         print!(
             "すべてのアカウントのセッションを失効させます。全員がログインし直しになります。続けますか？ [y/N]："
         );
@@ -159,23 +168,32 @@ async fn revoke_all_sessions(pool: &sqlx::SqlitePool, yes: bool) -> anyhow::Resu
         std::io::stdin()
             .read_line(&mut typed)
             .context("入力を読めませんでした")?;
-        if !matches!(typed.trim(), "y" | "Y" | "yes") {
-            anyhow::bail!("失効させませんでした");
+        if !matches!(typed.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            anyhow::bail!("取りやめました。何も変えていません");
         }
+    }
+    if apply_migrations {
+        db::migrate(pool)
+            .await
+            .context("migration を当てられません")?;
     }
     let revoked = db::revoke_all_sessions(pool).await?;
     println!("失効させたセッション：{}", revoked.sessions);
     println!("取り消したログイン・承認・復旧：{}", revoked.pending);
+    println!();
+    println!("復元したときは、次も復元の時点に戻っています。利用者に見直しを案内してください。");
+    println!("  パスキーと復旧コード（削除・使用したもの）、復旧キー、マスターパスワード");
     let now = db::now_ms();
-    let unused = serk_server::api::invites::list(pool)
-        .await?
-        .into_iter()
-        .filter(|row| row.used_at.is_none() && row.expires_at > now)
-        .count();
-    if unused > 0 {
-        println!(
-            "未使用の招待：{unused}（復元の前に使った・取り消した招待も、未使用に戻ります。serk-server invite list で確かめてください）"
-        );
+    match serk_server::api::invites::list(pool).await {
+        Ok(rows) => {
+            let unused = rows
+                .iter()
+                .filter(|row| row.used_at.is_none() && row.expires_at > now)
+                .count();
+            println!("  未使用の招待：{unused}（serk-server invite list で確かめてください）");
+        }
+        // 失効は済んでいるので、失敗にしない。
+        Err(err) => eprintln!("招待の一覧を読めませんでした：{err}"),
     }
     Ok(())
 }
