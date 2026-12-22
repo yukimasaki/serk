@@ -274,6 +274,21 @@ describe("App", () => {
       expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
     });
 
+    it("問い合わせが失敗して前のセッションに戻ったら、戻したあとの表示に替える", async () => {
+      const locked = view({ status: "locked", email: "user@example.com", agent: "connected" });
+      const b = bridge((req) =>
+        req.type === "agentPasskeyStart"
+          ? { ok: true, view: view({}), agentPasskeyStarted: started }
+          : req.type === "agentPasskeyPoll"
+            ? { ok: false, error: "セッションの期限が切れました。ログインし直してください。", view: locked }
+            : { ok: true, view: view({}) },
+      );
+      await openPasskey(b);
+      // エラーだけを出してログインの画面のままにせず、前のセッション（ロック中）の表示にする。
+      expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.queryByTestId("passkey-code")).toBeNull();
+    });
+
     it("開き直しても、待っている承認の確認コードを出して問い合わせを再開する", async () => {
       const b = bridge((req) =>
         req.type === "agentPasskeyPoll"

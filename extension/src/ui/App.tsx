@@ -488,6 +488,8 @@ function LoginForm(props: {
             if (!res.ok) {
               setPasskey(null);
               setPasskeyError(res.error);
+              // 前のセッションに戻したときなど、service worker の状態が変わっている。ポップアップもその表示に替える。
+              onView(res.view);
             } else if (res.agentPasskeyPollStatus === "issued") {
               setPasskey(null);
               onView(res.view);
