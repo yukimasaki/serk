@@ -67,6 +67,7 @@ import {
   AgentLink,
   supportsTransferV2,
   type AgentStatus,
+  type AgentUnlockResult,
   type AgentV2Meta,
   type AgentVaultRef,
   type NativePort,
@@ -240,6 +241,10 @@ export const LOCKED_AGENT = "常駐エージェントがロックされたため
 export const AGENT_DISCONNECTED = "常駐エージェントとの接続が切れたため、ロックしました。";
 export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。";
 export const AGENT_UNAVAILABLE = "常駐エージェントに接続できません。Windows の serk のサービスが実行中か確認してください。";
+/** 切り替えの前に試した結果が、つなぎが切れたか、解錠したか、拡張が起き直したので残っていない。 */
+export const AGENT_SWITCH_DISCARDED = "切り替えの確認が無効になりました。もう一度お試しください。";
+const CANCELLED_BY_LOCK = "ロックされたため、取り消しました。";
+export const AGENT_LOCKED_DURING_APPROVAL = "承認のあいだに常駐エージェントがロックされました。";
 export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を実行してください。";
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 /** 鍵導出のパラメータを持たないアカウント（承認でのログイン）は、マスターパスワードで解錠できない（ADR 0014 の 9-4）。 */
@@ -311,6 +316,11 @@ function canRestore(prev: StoredAccount, next: Pick<StoredAccount, "serverUrl" |
   );
 }
 
+/** 確定していないセッションの控えにある、戻せる記録のうち、拡張だけで解錠する形のもの。 */
+function standaloneHeld(account: StoredAccount): StoredAccount | null {
+  return heldAccounts(account).find((held) => !held.agent && canRestore(held, account)) ?? null;
+}
+
 type Selecting = {
   api: ApiClient;
   /** 普通のセッションの今のトークン（捨てるときに失効させる）。 */
@@ -380,6 +390,47 @@ type AgentV2Entry = {
   keyEpoch: number;
 };
 
+/** 常駐エージェントに求める Vault と、照合に使う値（`readAgentVaults`・`readAgentCheckpoint`）。 */
+type AgentKeyRequest = {
+  states: Map<string, VaultView["state"]>;
+  servers: Map<string, ServerVault>;
+  refs: AgentVaultRef[];
+  /** 形 2 で求める Vault。 */
+  v2VaultIds: string[];
+  /** サーバが 404 を返した Vault。 */
+  notFound: string[];
+  /** 求められない・照合に外れたときの利用者への案内（ADR 0014 の 9-2）。同じ案内は 1 回だけ積む。 */
+  guidance: string[];
+  origin: string | null;
+  accountId: string | null;
+  checkpoint: CreatorRegistryPin | null;
+};
+
+/** 受け取って開けた鍵（`receiveAgentKeys`）。`keyring` は、使い終わったら必ず消す。 */
+type ReceivedAgentKeys = {
+  keyring: Keyring;
+  result: AgentUnlockResult;
+  opened: ServerVault[];
+  epochs: Map<string, number>;
+  names: Map<string, VaultLabel | null>;
+  v2Vaults: Map<string, AgentV2Entry>;
+  /** 常駐エージェントが鍵を返さなかった Vault がある（預けていないか、世代が古い）。 */
+  stale: boolean;
+};
+
+/**
+ * 切り替えの前に、鍵を受け取れるかを試した結果。鍵は入れない。ロック・解錠・ログインのたびと、ポリシーの版が
+ * 変わったか、つなぎが切れたときに捨てる。
+ */
+type AgentSwitchTrial = {
+  policyVersion: number;
+  /** 1 つでも開けた（続けるかを利用者が選べる）。 */
+  opened: boolean;
+  /** 開けなかった Vault の ID。 */
+  unopened: string[];
+  notices: string[];
+};
+
 /** 処理の途中でロックやログアウトがあった。結果は使わない。 */
 class Cancelled extends Error {
   constructor() {
@@ -405,7 +456,7 @@ function totpField(payload: ItemPayload): Field | null {
 /** 利用者に出す文にする。秘密の値やサーバ・WASM の内部の文は出さない。 */
 export function describeError(err: unknown, context: "login" | "other" = "other"): string {
   if (err instanceof UserError) return err.message;
-  if (err instanceof Cancelled) return "ロックされたため、取り消しました。";
+  if (err instanceof Cancelled) return CANCELLED_BY_LOCK;
   if (err instanceof ApiError) {
     switch (err.status) {
       case 401:
@@ -513,8 +564,12 @@ export class Controller {
   private link: AgentLink | null = null;
   /** 拡張だけで解錠する形で、つなぐ形に切り替えられるかを確かめている最中か（`checkAgent`）。 */
   private agentChecking = false;
-  /** 切り替えの要求を送っている最中か（一覧が空になっても、つなぎを閉じずに `startAgentSwitch` に確かめさせる）。 */
+  /** 切り替えの前に鍵を試しているか、要求を送っている最中か（二重に始めない。一覧が空になっても、つなぎを閉じずに `startAgentSwitch` に確かめさせる）。 */
   private agentSwitching = false;
+  /** 切り替えの前に試した結果（鍵は入れない）。 */
+  private agentSwitchTrial: AgentSwitchTrial | null = null;
+  /** 試した結果を捨てた理由（続けようとしたときに出す）。 */
+  private agentSwitchDiscarded: string | null = null;
   /** `checkAgent` で最後につないだ時刻。 */
   private lastAgentCheck = Number.NEGATIVE_INFINITY;
   /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
@@ -745,7 +800,10 @@ export class Controller {
           await this.enqueue(() => this.requestScopeChange());
           break;
         case "agentSwitchStart":
-          await this.enqueue(() => this.startAgentSwitch());
+          await this.startAgentSwitch(false);
+          break;
+        case "agentSwitchContinue":
+          await this.startAgentSwitch(true);
           break;
         case "scopeChangeCancel":
           await this.enqueue(() => this.cancelScopeChange());
@@ -886,6 +944,7 @@ export class Controller {
    * 外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
    */
   private async onAgentStatus(status: AgentStatus): Promise<void> {
+    if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) this.discardSwitchTrial(AGENT_POLICY_CHANGED);
     await this.lockOnAgentChange(status);
     this.requestShrink();
     this.reviewAgentSwitch();
@@ -904,6 +963,7 @@ export class Controller {
 
   /** つなぎが切れた。つなぐ形で解錠していたらロックする。つなぎ直しただけでは解錠しない。 */
   private async onAgentDisconnect(): Promise<void> {
+    this.discardSwitchTrial(AGENT_SWITCH_DISCARDED);
     if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
   }
 
@@ -1020,14 +1080,77 @@ export class Controller {
     }
     const account = this.account!;
     const known = await this.openKnown(account);
+    const req = await this.readAgentVaults(api, account, known, status, account.vaultIds, epoch);
+    // 同じ ID で作り直された Vault は、作成世代が違うので 404 になる。サーバに今の Vault で範囲を組み直してもらう
+    if (req.notFound.length > 0 && this.needsScopeChange(status, req.notFound)) {
+      this.scopeNotFound = status.policyVersion;
+      const next = await this.changeScope(api, status);
+      if (next === null) return;
+      epoch = next;
+      this.check(epoch);
+    }
+    await this.readAgentCheckpoint(api, req, epoch);
+    if (req.refs.length === 0) {
+      this.notices = agentKeyNotices(req, false);
+      throw new UserError(NO_VAULT);
+    }
+    const received = await this.receiveAgentKeys(link, req, epoch);
+    const { result, epochs, names, stale } = received;
+    let temp: Keyring | null = received.keyring;
+    try {
+      for (const v of received.opened) known.noteVault(v.id, v.key_epoch, v.version);
+      if (epochs.size === 0) {
+        // 1 つも開けなくても、何をすればよいかの案内は返す
+        this.notices = agentKeyNotices(req, stale);
+        throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
+      }
+
+      this.check(epoch);
+      this.resetUnlocked();
+      this.epoch += 1;
+      this.keyring = temp;
+      temp = null;
+      this.keyEpochs = epochs;
+      this.vaultStates = req.states;
+      this.vaultNames = names;
+      this.agentV2Vaults = received.v2Vaults;
+      this.agentSession = {
+        lockEpoch: result.lockEpoch,
+        unlockGeneration: result.unlockGeneration,
+        policyVersion: result.policyVersion,
+      };
+      // 照合のあいだ（await のあいだ）に常駐エージェントの状態が変わったら、受け取った鍵を残さない。
+      const changed = agentChange(status, result, link.status);
+      if (changed !== null) {
+        const reason = changed === "locked" ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
+        await this.lock(reason);
+        throw new UserError(reason);
+      }
+      this.notices = agentKeyNotices(req, stale);
+      await this.touch();
+    } finally {
+      temp?.clear();
+      temp?.free();
+    }
+    await this.syncNow(this.epoch);
+  }
+
+  /**
+   * 常駐エージェントに鍵を求める Vault の、サーバの行を読む。求められない Vault は、理由を `states` と `guidance` に
+   * 入れて外す。解錠（`unlockAgent`）と、切り替えの前の試し（`tryAgentKeys`）で使う。
+   */
+  private async readAgentVaults(
+    api: ApiClient,
+    account: StoredAccount,
+    known: KnownRevisions,
+    status: AgentStatus,
+    ids: string[],
+    epoch: number,
+  ): Promise<AgentKeyRequest> {
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
-    // 照合に外れたときの利用者への案内（ADR 0014 の 9-2）。同じ案内は 1 回だけ積む。
     const guidance: string[] = [];
-    const guide = (text: string) => {
-      if (!guidance.includes(text)) guidance.push(text);
-    };
-    let refs: AgentVaultRef[] = [];
+    const refs: AgentVaultRef[] = [];
     // 形 2（ADR 0014 の 9-2）は、常駐サービスが対応していて、アカウントの ID を控えているときだけ求める。
     // ID が無ければ照合ができないので、`:c:` の鍵は求めない。
     const origin = serverOrigin(account.serverUrl);
@@ -1036,7 +1159,7 @@ export class Controller {
     const allowV2 = v2Supported && origin !== null && accountId !== null;
     const v2VaultIds: string[] = [];
     const notFound: string[] = [];
-    for (const id of account.vaultIds) {
+    for (const id of ids) {
       let v: ServerVault;
       try {
         v = await api.vault(id);
@@ -1054,7 +1177,7 @@ export class Controller {
       if (publicWrap && !allowV2) {
         states.set(id, "needsUnlock");
         // 形 2 に対応しない常駐サービスなら更新を、対応していても origin かアカウントの ID が無ければ登録の確認を案内する
-        guide(v2Supported ? ACCOUNT_MISMATCH : AGENT_UPDATE_REQUIRED);
+        addOnce(guidance, v2Supported ? ACCOUNT_MISMATCH : AGENT_UPDATE_REQUIRED);
         continue;
       }
       if (isKeyRollback(known, v)) {
@@ -1065,43 +1188,47 @@ export class Controller {
       servers.set(id, v);
       refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
     }
-    // 同じ ID で作り直された Vault は、作成世代が違うので 404 になる。サーバに今の Vault で範囲を組み直してもらう
-    if (notFound.length > 0 && this.needsScopeChange(status, notFound)) {
-      this.scopeNotFound = status.policyVersion;
-      const next = await this.changeScope(api, status);
-      if (next === null) return;
-      epoch = next;
-      this.check(epoch);
-    }
-    // 形 2 の照合に使う、署名の鍵の一覧の版とダイジェスト。取得できない・アカウントに合わないなら、
-    // 形 2 の Vault は求めない（照合できない鍵を開かない）
+    return { states, servers, refs, v2VaultIds, notFound, guidance, origin, accountId, checkpoint: null };
+  }
+
+  /**
+   * 形 2 の照合に使う、署名の鍵の一覧の版とダイジェストを読む。取得できない・アカウントに合わないなら、
+   * 形 2 の Vault は求めない（照合できない鍵を開かない）。
+   */
+  private async readAgentCheckpoint(api: ApiClient, req: AgentKeyRequest, epoch: number): Promise<void> {
+    if (req.v2VaultIds.length === 0) return;
     let checkpoint: CreatorRegistryPin | null = null;
-    if (v2VaultIds.length > 0) {
-      try {
-        checkpoint = parseCreatorPin(JSON.stringify(await api.creatorCheckpoint()));
-      } catch {
-        checkpoint = null;
-      }
-      this.check(epoch);
-      if (checkpoint && checkpoint.account_id !== accountId) checkpoint = null;
-      if (checkpoint === null) {
-        // 確認値が取れない・別のアカウントのもの：登録し直してもらう（ADR 0014 の 9-2）
-        guide(CREATOR_PIN_REREGISTER);
-        const skipped = new Set(v2VaultIds);
-        for (const id of skipped) {
-          states.set(id, "needsUnlock");
-          servers.delete(id);
-        }
-        v2VaultIds.length = 0;
-        refs = refs.filter((r) => !skipped.has(r.vaultId));
-      }
+    try {
+      checkpoint = parseCreatorPin(JSON.stringify(await api.creatorCheckpoint()));
+    } catch (err) {
+      // 401 の扱いを呼び出し側が決めるとき（`requestKeepingSession`）は、確かめ直させる
+      if (api === this.probing && err instanceof ApiError && err.status === 401) throw err;
     }
-    if (refs.length === 0) {
-      this.notices = [...noticesFor(states), ...guidance];
-      throw new UserError(NO_VAULT);
+    this.check(epoch);
+    if (checkpoint && checkpoint.account_id !== req.accountId) checkpoint = null;
+    if (checkpoint === null) {
+      // 確認値が取れない・別のアカウントのもの：登録し直してもらう（ADR 0014 の 9-2）
+      addOnce(req.guidance, CREATOR_PIN_REREGISTER);
+      const skipped = new Set(req.v2VaultIds);
+      for (const id of skipped) {
+        req.states.set(id, "needsUnlock");
+        req.servers.delete(id);
+      }
+      req.v2VaultIds.length = 0;
+      req.refs = req.refs.filter((r) => !skipped.has(r.vaultId));
     }
+    req.checkpoint = checkpoint;
+  }
+
+  /**
+   * 常駐エージェントに鍵を求め（Windows Hello の承認が出る）、照合して開けたものだけを、使い捨ての鍵束に入れて返す。
+   * 鍵束は呼び出し側が消す。失敗したら、ここで消してから投げる。拡張の状態と保存したものは変えない。
+   */
+  private async receiveAgentKeys(link: AgentLink, req: AgentKeyRequest, epoch: number): Promise<ReceivedAgentKeys> {
     const pair = new TransferKeypair();
-    let temp: Keyring | null = Keyring.vault_only();
+    const { states, servers, v2VaultIds, origin, accountId, checkpoint } = req;
+    const temp = Keyring.vault_only();
+    let done = false;
     try {
       // 承認の画面の「受取先の指紋」と見比べられるよう、求めているあいだポップアップに出す
       this.agentFingerprint = pair.fingerprint();
@@ -1109,13 +1236,14 @@ export class Controller {
       const recipient = pair.public_key();
       let result;
       try {
-        result = await link.unlock(recipient, nonce, refs, v2VaultIds.length > 0 ? v2VaultIds : undefined);
+        result = await link.unlock(recipient, nonce, req.refs, v2VaultIds.length > 0 ? v2VaultIds : undefined);
       } catch (err) {
         throw err instanceof AgentError ? new UserError(describeAgentError(err)) : err;
       } finally {
         recipient.fill(0);
       }
       this.check(epoch);
+      const opened: ServerVault[] = [];
       const epochs = new Map<string, number>();
       const names = new Map<string, VaultLabel | null>();
       const v2Vaults = new Map<string, AgentV2Entry>();
@@ -1137,7 +1265,7 @@ export class Controller {
           const match = await v2Matches(v, r.v2, checkpoint, origin, accountId);
           if (match !== "ok") {
             // どの項目が違ったかで、利用者にすることが変わる（ADR 0014 の 9-2）
-            guide(v2MatchNotice(match));
+            addOnce(req.guidance, v2MatchNotice(match));
             states.set(r.vaultId, "needsUnlock");
             continue;
           }
@@ -1203,62 +1331,22 @@ export class Controller {
           states.set(r.vaultId, "needsUnlock");
           continue;
         }
-        known.noteVault(v.id, v.key_epoch, v.version);
+        opened.push(v);
         states.set(r.vaultId, "ok");
         epochs.set(r.vaultId, r.keyEpoch);
         names.set(r.vaultId, name);
       }
-      if (epochs.size === 0) {
-        // 1 つも開けなくても、何をすればよいかの案内は返す
-        this.notices = [...noticesFor(states), ...guidance];
-        if (stale) this.notices.push(AGENT_KEY_STALE);
-        throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
-      }
-
-      this.check(epoch);
-      this.resetUnlocked();
-      this.epoch += 1;
-      this.keyring = temp;
-      temp = null;
-      this.keyEpochs = epochs;
-      this.vaultStates = states;
-      this.vaultNames = names;
-      this.agentV2Vaults = v2Vaults;
-      this.agentSession = {
-        lockEpoch: result.lockEpoch,
-        unlockGeneration: result.unlockGeneration,
-        policyVersion: result.policyVersion,
-      };
-      // 照合のあいだ（await のあいだ）に常駐エージェントの状態が変わったら、受け取った鍵を残さない。
-      // ただし常駐ホストは「解錠の結果」のあとに「解錠後の状態」を送るため、agentUnlocked=true で
-      // 要求前の状態のまま（未着）のときは誤ってロックせず、直後の onAgentStatus に委ねる。
-      const current = link.status;
-      const notYetUpdated = result.agentUnlocked && current !== null
-        && current.locked === status.locked
-        && current.lockEpoch === status.lockEpoch
-        && current.unlockGeneration === status.unlockGeneration
-        && current.policyVersion === status.policyVersion;
-      const statusStale = !current
-        || (!notYetUpdated && (current.locked
-          || current.lockEpoch !== result.lockEpoch
-          || current.unlockGeneration !== result.unlockGeneration));
-      const policyChanged = !notYetUpdated && current !== null && current.policyVersion !== result.policyVersion;
-      if (statusStale || policyChanged) {
-        const reason = statusStale ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
-        await this.lock(reason);
-        throw new UserError(reason);
-      }
-      this.notices = [...noticesFor(states), ...guidance];
-      if (stale) this.notices.push(AGENT_KEY_STALE);
-      await this.touch();
+      done = true;
+      return { keyring: temp, result, opened, epochs, names, v2Vaults, stale };
     } finally {
       this.agentFingerprint = null;
       pair.clear();
       pair.free();
-      temp?.clear();
-      temp?.free();
+      if (!done) {
+        temp.clear();
+        temp.free();
+      }
     }
-    await this.syncNow(this.epoch);
   }
 
   /** つなぐ形のアカウントで、常駐エージェントの状態を読み、拡張用のセッションでサーバを呼べるようにする。 */
@@ -1446,7 +1534,8 @@ export class Controller {
   /** 範囲の変更を利用者が取りやめた。始める前でも、承認を待っているあいだでも同じ扱いにする。 */
   private async cancelScopeChange(): Promise<void> {
     if (this.account && !this.account.agent) {
-      // つなぐ形への切り替え：アカウントの記録は変えていないので、待ちを消すだけで元の形に戻る。
+      // つなぐ形への切り替え：アカウントの記録は変えていないので、試した結果と待ちを消すだけで元の形に戻る。
+      this.clearSwitchTrial();
       this.cancelScopeRequest();
       await this.endScopeApproval();
       return;
@@ -1599,7 +1688,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
     const status = this.link?.status ?? null;
-    const signsOut = this.endingSignsOut(account, status);
+    const signsOut = this.endingSignsOut(account, status) && !standaloneHeld(account)?.refreshToken;
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
     if (this.scopeDeclined(account, status)) return { state: "declined", signsOut };
@@ -1756,38 +1845,119 @@ export class Controller {
     const account = this.account;
     if ((state !== "locked" && state !== "unlocked") || !account || account.agent) return undefined;
     if (this.scopeApproval()) return "pending";
+    if (this.agentSwitching) return "trying";
     const status = this.link?.status;
     if (!status) return undefined;
+    if (this.agentSwitchTrial?.opened) return "confirm";
     // 一覧がどれも別のアカウントの Vault だと分かっていれば、同じポリシーの版のあいだは案内しない。
     const missing = account.scopeMissing?.policyVersion === status.policyVersion ? account.scopeMissing.ids : [];
     return status.extensionVaults.some((id) => !missing.includes(id)) ? "available" : undefined;
   }
 
   /**
-   * 利用者が、つなぐ形への切り替えを選んだ。今のセッションで範囲の変更の要求を作る。承認を待つあいだは、鍵も
-   * アカウントの記録も変えない（やめたときに、何も戻さずに今の形で使い続けられるようにするため）。
+   * 利用者が、つなぐ形への切り替えを選んだ。先に Windows Hello で鍵を受け取れるかを試し（`tryAgentKeys`）、今の
+   * セッションで範囲の変更の要求を作る。承認を待つあいだは、鍵もアカウントの記録も変えない（やめたときに、何も
+   * 戻さずに今の形で使い続けられるようにするため）。`accepted` は、一部の Vault を開けないと分かったうえで続ける。
    *
+   * - 1 つも開けない：何も変えずに理由を出す。一部だけ開けない：続けるかを利用者が選ぶまで待つ
    * - 承認が要る：待ちを控える。受け取りは範囲の変更と同じ（`finishAgentApproval`）
    * - サーバが「範囲は変わらない」と返した：承認は要らず、今のセッションのまま切り替える
    * - セッションが失効していた：承認での新しいログインを始める
-   * - 送っているあいだに、求めた Vault がポリシーから外れた：始めずに知らせる
+   * - 試しているか送っているあいだに、ポリシーの版が変わったか、つなぎが切れた：始めずに知らせる
    */
-  private async startAgentSwitch(): Promise<void> {
+  private async startAgentSwitch(accepted: boolean): Promise<void> {
+    if (this.agentSwitching) return;
     this.agentSwitching = true;
     try {
-      await this.requestAgentSwitch();
+      await this.enqueue(() => this.requestAgentSwitch(accepted));
     } finally {
       this.agentSwitching = false;
       this.reviewAgentSwitch();
     }
   }
 
-  private async requestAgentSwitch(): Promise<void> {
+  /**
+   * 切り替える前に、今の範囲とポリシーの一覧の両方にある Vault の鍵を、Windows Hello で受け取れるかを試す。照合は
+   * 解錠と同じ。受け取った鍵は、開けるかを見たらここで消す。拡張の状態と保存したものは変えない。サーバに無い（404）
+   * Vault は、今の形でも開けないので試さない。試す Vault が無ければ `null` を返す。
+   */
+  private async tryAgentKeys(api: ApiClient, link: AgentLink, status: AgentStatus, epoch: number): Promise<AgentSwitchTrial | null> {
+    const account = this.account!;
+    const shared = account.vaultIds.filter((id) => status.extensionVaults.includes(id));
+    if (shared.length === 0) return null;
+    const { known } = await this.knownOf(account);
+    this.check(epoch);
+    const req = await this.requestKeepingSession(api, async () => {
+      const read = await this.readAgentVaults(api, account, known, status, shared, epoch);
+      await this.readAgentCheckpoint(api, read, epoch);
+      return read;
+    });
+    this.check(epoch);
+    for (const id of req.notFound) req.states.delete(id);
+    const ids = shared.filter((id) => !req.notFound.includes(id));
+    if (ids.length === 0) return null;
+    let stale = false;
+    if (req.refs.length > 0) {
+      let received: ReceivedAgentKeys;
+      try {
+        received = await this.receiveAgentKeys(link, req, epoch);
+      } catch (err) {
+        // ログアウトはつなぎも閉じるので、つなぎのエラーより先に見る
+        this.check(epoch);
+        throw err;
+      }
+      received.keyring.clear();
+      received.keyring.free();
+      this.check(epoch);
+      stale = received.stale;
+      this.checkSwitchPolicy(status);
+      const changed = agentChange(status, received.result, link.status);
+      if (changed === "locked") throw new UserError(AGENT_LOCKED_DURING_APPROVAL);
+      if (changed === "policy" || received.result.policyVersion !== status.policyVersion) throw new UserError(AGENT_POLICY_CHANGED);
+    }
+    this.checkSwitchPolicy(status);
+    const unopened = ids.filter((id) => req.states.get(id) !== "ok");
+    return {
+      policyVersion: status.policyVersion,
+      opened: unopened.length < ids.length,
+      unopened,
+      notices: agentKeyNotices(req, stale),
+    };
+  }
+
+  /** 試した結果を捨て、続けようとしたときに出す理由を残す。結果が無ければ何もしない。 */
+  private discardSwitchTrial(reason: string): void {
+    if (!this.agentSwitchTrial) return;
+    this.agentSwitchTrial = null;
+    this.agentSwitchDiscarded = reason;
+  }
+
+  /** 試した結果を、理由も残さずに消す（始め直す・取りやめた・要求を作れた）。 */
+  private clearSwitchTrial(): void {
+    this.agentSwitchTrial = null;
+    this.agentSwitchDiscarded = null;
+  }
+
+  /** 切り替えを始めたときのポリシーのままか。変わったか、つなぎが切れて分からなければ投げる。 */
+  private checkSwitchPolicy(status: AgentStatus): void {
+    const current = this.link?.status;
+    if (!current) throw new UserError(AGENT_UNAVAILABLE);
+    if (current.policyVersion !== status.policyVersion || !sameIds(current.extensionVaults, status.extensionVaults)) {
+      throw new UserError(AGENT_POLICY_CHANGED);
+    }
+  }
+
+  private async requestAgentSwitch(accepted: boolean): Promise<void> {
     const account = this.account;
     if (!account || account.agent || account.refreshToken === null || this.scopeApproval()) return;
+    // 続けるかを聞いているあいだに、ロックやポリシーの変化で結果を捨てていた。始めからやり直してもらう
+    if (accepted && !this.agentSwitchTrial?.opened) throw new UserError(this.agentSwitchDiscarded ?? AGENT_SWITCH_DISCARDED);
+    if (!accepted) this.clearSwitchTrial();
     const signOuts = this.signOuts;
-    const status = (await this.agentLink()?.open()) ?? null;
-    if (!status) throw new UserError(AGENT_UNAVAILABLE);
+    const epoch = this.epoch;
+    const link = this.agentLink();
+    const status = (await link?.open()) ?? null;
+    if (!link || !status) throw new UserError(AGENT_UNAVAILABLE);
     const api = this.api;
     if (signOuts !== this.signOuts || !api || !this.account?.refreshToken) throw new Cancelled();
     if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
@@ -1798,6 +1968,17 @@ export class Controller {
     const requested = [...status.extensionVaults];
     let res: ExtensionApprovalScopeChangeResponse;
     try {
+      this.check(epoch);
+      if (!accepted) {
+        const trial = await this.tryAgentKeys(api, link, status, epoch);
+        if (trial && trial.unopened.length > 0) {
+          this.agentSwitchTrial = trial;
+          if (trial.opened) return;
+          throw new UserError(trial.notices.includes(AGENT_KEY_STALE) ? AGENT_KEY_STALE : NO_VAULT);
+        }
+      } else if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) {
+        throw new UserError(this.agentSwitchDiscarded ?? AGENT_SWITCH_DISCARDED);
+      }
       res = await this.requestKeepingSession(api, () =>
         api.extensionApprovalScopeChange({ extension_id: this.platform.extensionId, vault_ids: requested }),
       );
@@ -1820,10 +2001,11 @@ export class Controller {
     if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
     if (!res.vault_ids.every((id) => requested.includes(id))) throw new Error("scope exceeds the request");
     // ここから記録を変えるまで、待たずに進む。このあとの変化は、`reviewAgentSwitch` か、つなぐ形の処理が見る。
-    const current = this.link?.status?.extensionVaults;
-    if (current && requested.some((id) => !current.includes(id))) {
+    try {
+      this.checkSwitchPolicy(status);
+    } catch (err) {
       if (res.status !== "unchanged") cancelApproval(this.account.serverUrl, res.pending_login_id, res.poll_secret);
-      throw new UserError(AGENT_POLICY_CHANGED);
+      throw err;
     }
     if (res.status !== "unchanged") {
       const { serverUrl, email, sessionId } = this.account;
@@ -1836,12 +2018,14 @@ export class Controller {
         policyVersion: status.policyVersion,
         ...approvalOf(serverUrl, res),
       });
+      this.clearSwitchTrial();
       return;
     }
     // 今のセッションで要求が通ったので、最初の要求を待つセッションは無い。鍵を消してから記録を替える
     // （あいだで止まっても、Secret Key の残った今の形でロックしているだけになる）。
     await this.lock(null);
     if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
+    this.checkSwitchPolicy(status);
     this.account = {
       ...asAgentAccount(this.account),
       vaultIds: [...res.vault_ids],
@@ -2159,6 +2343,11 @@ export class Controller {
       await this.expireSession(revocation);
       return;
     }
+    await this.restoreHeld(api, previous, revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
+  }
+
+  /** 控えの記録に戻す。そのセッションが無ければ、`expired` を出してログインし直してもらう。 */
+  private async restoreHeld(api: ApiClient | null, previous: StoredAccount, expired: string): Promise<void> {
     const recovery = await this.loadRecoveryNotice(previous);
     const known = await this.knownOf(previous);
     if (api !== this.api) throw new Cancelled();
@@ -2166,7 +2355,7 @@ export class Controller {
     this.resetUnlocked();
     const { refreshToken } = previous;
     this.adoptAccount(previous, known, refreshToken === null ? null : { accessToken: "", refreshToken }, recovery);
-    if (refreshToken === null) this.addNotice(revocation ? revokedNotice(revocation) : SESSION_EXPIRED);
+    if (refreshToken === null) this.addNotice(expired);
     if (!previous.agent) {
       this.link?.close();
       // 次にポップアップを開いたときに、切り替えをもう一度案内できるようにする。
@@ -2254,10 +2443,18 @@ export class Controller {
     throw new UserError(RELOGIN_FOR_ACCOUNT_ID);
   }
 
-  /** 拡張用のセッションを失効させ、ログインし直してもらう（アカウントの設定は残す）。 */
+  /**
+   * 拡張用のセッションを失効させ、ログインし直してもらう（アカウントの設定は残す）。つなぐ形への切り替えが確定する
+   * 前なら、失効させずに、拡張だけで解錠する形の記録へ戻す。
+   */
   private async expireForRelogin(reason: string): Promise<void> {
     const account = this.account;
     if (!account) return;
+    const standalone = standaloneHeld(account);
+    if (standalone) {
+      await this.returnToStandalone(account, standalone, reason);
+      return;
+    }
     const signOuts = this.signOuts;
     const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
     const access = typeof s[SESSION_ACCESS_TOKEN] === "string" ? s[SESSION_ACCESS_TOKEN] : "";
@@ -2276,6 +2473,23 @@ export class Controller {
     if (pending) void this.sendOne(pending);
   }
 
+  /**
+   * 確定していない切り替えをやめ、控えにある拡張だけで解錠する形の記録へ戻す。範囲の変更で発行されたセッションには
+   * 失効を送らない（送ると、サーバがそれを最初の要求とみなして前のセッションを失効させる。確定しなければ期限で消える）。
+   */
+  private async returnToStandalone(account: StoredAccount, standalone: StoredAccount, reason: string): Promise<void> {
+    const api = this.api;
+    await this.endScopeApproval();
+    await this.lock(null);
+    if (api !== this.api) throw new Cancelled();
+    for (const old of [account, ...heldAccounts(account)]) {
+      if (old === standalone) break;
+      if (old.refreshToken === null || old.unconfirmed?.scopeChange) continue;
+      await this.discardSession(old.serverUrl, null, { accessToken: "", refreshToken: old.refreshToken }, true, false);
+    }
+    await this.restoreHeld(api, standalone, reason);
+    if (standalone.refreshToken !== null) this.addNotice(AGENT_POLICY_CHANGED);
+  }
 
   /** 鍵束がその Vault の Vault Key を持っているか（テストで、選ばなかった Vault の鍵を捨てたことを確かめる）。 */
   holdsVaultKey(vaultId: string): boolean {
@@ -2341,6 +2555,7 @@ export class Controller {
         : [];
     const approving = this.approving;
     const recovery = this.currentRecoveryNotice();
+    const agentSwitch = this.agentSwitchView();
     return {
       status: this.status(),
       approval: approving
@@ -2359,7 +2574,7 @@ export class Controller {
       candidates,
       vaults,
       items,
-      notices: [...this.notices],
+      notices: [...new Set([...this.notices, ...(this.agentSwitchTrial?.notices ?? [])])],
       recoveryNotice: recovery ? { id: recoveryId(recovery), text: recoveryNotice(recovery.event) } : null,
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
@@ -2370,7 +2585,10 @@ export class Controller {
         : null,
       agentPasskeyPending: this.agentPasskeyPending(),
       scopeChange: this.scopeChangeView(),
-      agentSwitch: this.agentSwitchView(),
+      agentSwitch,
+      ...(agentSwitch === "confirm" && {
+        agentSwitchUnopened: this.agentSwitchTrial!.unopened.map((id) => ({ id, name: this.vaultNames.get(id)?.name ?? null })),
+      }),
       ...(this.agentChecking && { agentChecking: true as const }),
     };
   }
@@ -3357,6 +3575,7 @@ export class Controller {
   /** 鍵束をゼロ化し、`chrome.storage.session` の鍵を消し、平文を捨てる。 */
   async lock(reason: string | null): Promise<void> {
     this.epoch += 1;
+    this.discardSwitchTrial(CANCELLED_BY_LOCK);
     this.resetUnlocked();
     // 選ぶ画面の鍵はすぐ捨てる。普通のセッションのログアウトは、鍵を消すのを待たせない。
     void this.cancelSelecting();
@@ -3375,6 +3594,7 @@ export class Controller {
       this.keyring = null;
     }
     this.agentSession = null;
+    this.discardSwitchTrial(AGENT_SWITCH_DISCARDED);
     this.keyEpochs = new Map();
     this.publicWraps = new Map();
     this.agentV2Vaults = new Map();
@@ -3993,6 +4213,32 @@ function decryptLabel(keyring: Keyring, v: ServerVault): VaultLabel | null {
   }
 }
 
+function addOnce(list: string[], text: string): void {
+  if (!list.includes(text)) list.push(text);
+}
+
+/** 常駐エージェントに求めた鍵のうち、開けなかったものの案内。 */
+function agentKeyNotices(req: AgentKeyRequest, stale: boolean): string[] {
+  return [...noticesFor(req.states), ...req.guidance, ...(stale ? [AGENT_KEY_STALE] : [])];
+}
+
+/**
+ * 鍵を求める前（`before`）から今（`current`）までに、常駐エージェントがロックされたか、ポリシーが変わったか。
+ * 常駐ホストは「解錠の結果」のあとに「解錠後の状態」を送るため、`agentUnlocked` で要求前の状態のまま（未着）の
+ * ときは、変わったとみなさない。
+ */
+function agentChange(before: AgentStatus, result: AgentUnlockResult, current: AgentStatus | null): "locked" | "policy" | null {
+  if (!current) return "locked";
+  const notYetUpdated = result.agentUnlocked
+    && current.locked === before.locked
+    && current.lockEpoch === before.lockEpoch
+    && current.unlockGeneration === before.unlockGeneration
+    && current.policyVersion === before.policyVersion;
+  if (notYetUpdated) return null;
+  if (current.locked || current.lockEpoch !== result.lockEpoch || current.unlockGeneration !== result.unlockGeneration) return "locked";
+  return current.policyVersion !== result.policyVersion ? "policy" : null;
+}
+
 function noticesFor(states: Map<string, VaultView["state"]>): string[] {
   const out: string[] = [];
   const values = [...states.values()];
@@ -4055,7 +4301,7 @@ function describeAgentError(err: AgentError): string {
       if (err.reason === "timeout") return "承認の画面が時間切れになりました。";
       return "承認されませんでした。";
     case "locked":
-      return "承認のあいだに常駐エージェントがロックされました。";
+      return AGENT_LOCKED_DURING_APPROVAL;
     case "not_enrolled":
       return "この Windows ユーザーは常駐エージェントに登録されていません。";
     case "hello_unavailable":

@@ -45,6 +45,7 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "lock", extra: 1 })).toEqual({ type: "lock" });
     expect(parseRequest({ type: "scopeChangeStart", extra: 1 })).toEqual({ type: "scopeChangeStart" });
     expect(parseRequest({ type: "agentSwitchStart", extra: 1 })).toEqual({ type: "agentSwitchStart" });
+    expect(parseRequest({ type: "agentSwitchContinue", extra: 1 })).toEqual({ type: "agentSwitchContinue" });
     expect(parseRequest({ type: "scopeChangeCancel", extra: 1 })).toEqual({ type: "scopeChangeCancel" });
     expect(parseRequest({ type: "acknowledgeRecoveryNotice", id: "event", extra: true }))
       .toEqual({ type: "acknowledgeRecoveryNotice", id: "event" });
