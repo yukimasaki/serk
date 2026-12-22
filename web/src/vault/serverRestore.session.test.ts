@@ -479,7 +479,10 @@ describe("画面に出した範囲より重い巻き戻し", () => {
     expect(title(session)).toBe("古い");
   });
 
-  it("変える前のマスターパスワードに戻されたときも、アカウントの鍵の巻き戻しとして止める", async () => {
+  it.each([
+    ["世代も下がる", false],
+    ["サーバが世代の番号を偽る", true],
+  ])("変える前のマスターパスワードに戻されたときも、アカウントの鍵の巻き戻しとして止める（%s）", async (_name, lie) => {
     const { secretKey, session, vaultId, itemId, title } = await account();
     const older = backupServer(server);
     await session.changePassword(PASSWORD, secretKey, NEW_PASSWORD);
@@ -489,13 +492,44 @@ describe("画面に出した範囲より重い巻き戻し", () => {
     await session.sync();
     expect(session.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
     const before = stored();
+    const { masterGeneration } = user();
     older();
+    if (lie) user().masterGeneration = masterGeneration;
     await expect(session.confirmServerRestore(PASSWORD, secretKey, items)).rejects.toMatchObject({
       name: "RestoreScopeError", scope: { accountKey: true, vaults: 0, items: 1 },
     });
     expect(stored()).toEqual(before);
     await session.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
     expect(title(session)).toBe("古い");
+  });
+
+  it("控えに今の ID が無いブラウザ（パスキーだけのログイン）でも、作り直す前の Account Key に戻されたら止める", async () => {
+    stubAuthenticator();
+    const { secretKey, session, vaultId, itemId, title } = await account();
+    const older = backupServer(server);
+    const oldId = user().accountKeyId!;
+    await rotateAccountKey(session, secretKey);
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    const restore = backupServer(server);
+    await session.updateItem(vaultId, itemId, payload("新しい"));
+    localStorage.clear();
+    const byPasskey = await VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
+    expect(keys()?.current ?? null).toBeNull();
+    restore();
+    await byPasskey.sync();
+    expect(byPasskey.getSnapshot().rolledBack).toEqual({ vaults: 0, items: 1 });
+    const before = stored();
+    const { masterGeneration } = user();
+    older();
+    user().masterGeneration = masterGeneration;
+    await expect(byPasskey.confirmServerRestore(PASSWORD, secretKey, items)).rejects.toMatchObject({
+      name: "RestoreScopeError", scope: { accountKey: true },
+    });
+    expect(stored()).toEqual(before);
+    await byPasskey.confirmServerRestore(PASSWORD, secretKey, ACCOUNT_KEY_SCOPE);
+    expect(title(byPasskey)).toBe("古い");
+    expect(keys()).toMatchObject({ current: oldId });
+    expect(byPasskey.getSnapshot().restored).toMatchObject({ accountKey: true });
   });
 
   it("署名鍵の一覧も同じ", async () => {

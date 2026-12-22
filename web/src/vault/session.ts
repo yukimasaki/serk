@@ -531,8 +531,9 @@ function rotationCreatorPinKey(accountId: string, pending: string): string {
  *
  * 控えは、サーバの復元を疑って止まった状態を解くものなので、`readCheckedMasterState` ではなく、照らす前の応答を使う。
  * `shown` は、確認の画面に出した範囲。確かめた結果に、それより重い巻き戻しがあれば、書かずに `RestoreScopeError`。
- * `generation` は、このセッションで確かめた Master Key の世代（無ければ `null`）。それより前の世代に戻るのは、
- * 変える前のマスターパスワードに戻ることなので、アカウントの鍵の巻き戻しとみなす。
+ * `opened` は、このセッションが前に開いた鍵の状態と、入力がそのときのマスターパスワードと違うか（ログインの前なら
+ * `null`）。控えに無い ID への巻き戻しと、変える前のマスターパスワードへの巻き戻しは、これと比べて見つける。世代は
+ * サーバの申告で、ラップの AAD に入っていないので、世代だけに頼らない。
  * `authenticated` は、パスワードをほかの方法で確かめてあるか（開くものが 1 つも無いときに要る）。`beforeWrite` は、
  * 書く直前に呼ぶ（取り消されていれば例外を投げる）。
  */
@@ -543,7 +544,7 @@ async function confirmServerState(
   accountKeys: KnownAccountKeys,
   knownRevisions: KnownRevisions,
   shown: RestoreScope,
-  generation: number | null,
+  opened: { master: MasterState; passwordChanged: boolean } | null,
   authenticated: boolean,
   beforeWrite: () => void = () => undefined,
 ): Promise<void> {
@@ -573,8 +574,13 @@ async function confirmServerState(
     const olderCreators =
       pin !== null && knownPin !== null && pin.version <= knownPin.version && !sameCreatorPin(pin, knownPin);
     const found = rolledBackScope(now, server, olderCreators);
-    const olderMaster = generation !== null && master.generation < generation;
+    const olderMaster = opened !== null && (opened.passwordChanged || isKeySettingsRollback(opened.master, master));
     ensureScopeShown(shown, { ...found, accountKey: found.accountKey || olderMaster });
+    const used = opened?.master.account ? [opened.master.account.id, opened.master.pending?.id] : null;
+    if (account !== null && used !== null && !used.includes(account.id)) {
+      // 控えに今の ID が無くても（パスキーだけのログイン）、開いていた鍵と違えば、再生成の案内を出す。
+      next.accountKeys.reverted = { ...next.accountKeys.reverted, account: account.id };
+    }
     const undo: (() => void)[] = [];
     try {
       if (accountId !== null && pin !== null) undo.push(resetBrowserCreatorPin(pin));
@@ -1947,7 +1953,8 @@ export class VaultSession {
     try {
       ({ digest } = await takeAuthKey(stage));
       await confirmServerState(
-        this.api, stage, this.accountId, this.accountKeys, this.knownRevisions, shown, this.master.generation,
+        this.api, stage, this.accountId, this.accountKeys, this.knownRevisions, shown,
+        { master: this.master, passwordChanged: this.authDigest !== null && digest !== this.authDigest },
         digest === this.authDigest,
         () => {
           if (epoch !== this.epoch || this.loggedOut) throw new UserError("サーバの復元の確認をキャンセルしました。");
