@@ -568,6 +568,60 @@ struct AccessSession {
     revoked_at: Option<i64>,
     revoked_reason: Option<String>,
     pending_confirm_expires_at: Option<i64>,
+    /// 1 つ前のリフレッシュトークンが残っているか（このアクセストークンの組が、まだ使われていない）。
+    has_previous_refresh_token: bool,
+}
+
+/// アクセストークンのハッシュで、使えるセッションを引く。無い・失効した・期限切れなら 401。
+async fn find_access_session<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    access_token_hash: &[u8],
+) -> ApiResult<AccessSession> {
+    let session: AccessSession = sqlx::query_as(
+        "SELECT id, user_id, kind, login_method, access_expires_at, revoked_at, revoked_reason,
+                pending_confirm_expires_at,
+                previous_refresh_token_hash IS NOT NULL AS has_previous_refresh_token
+         FROM sessions WHERE access_token_hash = ?",
+    )
+    .bind(access_token_hash)
+    .fetch_optional(executor)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    if let Some(at) = session.revoked_at {
+        return Err(match session.revoked_reason {
+            Some(reason) => ApiError::SessionRevoked { reason, at },
+            None => ApiError::Unauthorized,
+        });
+    }
+    if session.access_expires_at <= now_ms() {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(session)
+}
+
+/// 新しいアクセストークンが届いたので、1 つ前のリフレッシュトークンを使えなくする（ADR 0007 の 2-1）。
+///
+/// 書き込みのロックを取ってから、アクセストークンのハッシュで行を読み直す。待っているあいだに
+/// [`refresh`] がトークンを取り替えていれば、行が見つからないので 401 にする（両方の組を通さない）。
+/// 並んで届いた別の要求が先に消していたときは、何も書かずに通す。
+async fn clear_previous_refresh_token(
+    pool: &sqlx::SqlitePool,
+    access_token_hash: &[u8],
+) -> ApiResult<AccessSession> {
+    let mut tx = db::begin_write(pool).await?;
+    let session = find_access_session(&mut *tx, access_token_hash).await?;
+    if session.has_previous_refresh_token {
+        sqlx::query(
+            "UPDATE sessions
+             SET previous_refresh_token_hash = NULL, previous_refresh_expires_at = NULL
+             WHERE id = ?",
+        )
+        .bind(&session.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(session)
 }
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -587,33 +641,21 @@ where
             .map(str::trim)
             .filter(|t| t.starts_with(ACCESS_TOKEN_PREFIX))
             .ok_or(ApiError::Unauthorized)?;
-        let row: Option<AccessSession> = sqlx::query_as(
-            "SELECT id, user_id, kind, login_method, access_expires_at, revoked_at, revoked_reason,
-                    pending_confirm_expires_at
-             FROM sessions WHERE access_token_hash = ?",
-        )
-        .bind(token_hash(token))
-        .fetch_optional(&state.pool)
-        .await?;
+        let access_token_hash = token_hash(token);
+        let mut session = find_access_session(&state.pool, &access_token_hash).await?;
+        // 範囲の照合より前に行う。断る要求でも、新しい組が届いたことは分かるため。1 つ前が無い
+        // ふだんの要求では、書き込みを起こさない。
+        if session.has_previous_refresh_token {
+            session = clear_previous_refresh_token(&state.pool, &access_token_hash).await?;
+        }
         let AccessSession {
             id: session_id,
             user_id,
             kind,
             login_method,
-            access_expires_at,
-            revoked_at,
-            revoked_reason,
             pending_confirm_expires_at,
-        } = row.ok_or(ApiError::Unauthorized)?;
-        if let Some(at) = revoked_at {
-            return Err(match revoked_reason {
-                Some(reason) => ApiError::SessionRevoked { reason, at },
-                None => ApiError::Unauthorized,
-            });
-        }
-        if access_expires_at <= now_ms() {
-            return Err(ApiError::Unauthorized);
-        }
+            ..
+        } = session;
         let extension_approval = login_method == LOGIN_METHOD_EXTENSION_APPROVAL;
         let scope = match kind.as_str() {
             KIND_FULL | KIND_CLI_APPROVAL => None,
@@ -1304,9 +1346,26 @@ pub struct RefreshRequest {
     pub refresh_token: Zeroizing<String>,
 }
 
+/// リフレッシュの対象のセッションの行。
+#[derive(sqlx::FromRow)]
+struct RefreshSession {
+    id: String,
+    refresh_token_hash: Vec<u8>,
+    refresh_expires_at: i64,
+    pending_confirm_expires_at: Option<i64>,
+}
+
 /// リフレッシュトークンを使って、アクセストークンとリフレッシュトークンを取り替える。
 ///
-/// 取り替え済みの古いリフレッシュトークンが再び使われたら、盗用とみなしてセッションごと失効させる。
+/// 出されたトークンは、今のトークン、1 つ前、使用済みの順に照らす（ADR 0007 の 2-1）。
+///
+/// - 1 つ前のトークンは、新しい組が初めて使われるまで受け付け、もう一度発行する（応答が失われても
+///   続けられるように）。先に渡した組は無効にするので、有効な組はいつも 1 つだけ
+/// - 使用済みの古いトークンが再び使われたら、盗用とみなしてセッションごと失効させる
+///
+/// 同じセッションのトークンを入れ替える処理をほかに足すときは、`previous_refresh_token_hash` と
+/// `previous_refresh_expires_at` を必ず NULL にする。残すと、入れ替える前のリフレッシュトークンで
+/// 組を取り直せてしまう。
 pub async fn refresh(
     State(state): State<AppState>,
     SecretJson(req): SecretJson<RefreshRequest>,
@@ -1316,16 +1375,37 @@ pub async fn refresh(
     // 書き込みロックを待つあいだに期限が切れることがあるので、時刻はロックを取ってから読む。
     let now = now_ms();
 
-    let current: Option<(String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, refresh_expires_at, pending_confirm_expires_at FROM sessions
+    let mut session: Option<RefreshSession> = sqlx::query_as(
+        "SELECT id, refresh_token_hash, refresh_expires_at, pending_confirm_expires_at
+         FROM sessions
          WHERE refresh_token_hash = ? AND revoked_at IS NULL AND refresh_expires_at > ?",
     )
     .bind(&presented)
     .bind(now)
     .fetch_optional(&mut *tx)
     .await?;
+    let reissue = session.is_none();
+    if reissue {
+        session = sqlx::query_as(
+            "SELECT id, refresh_token_hash, refresh_expires_at, pending_confirm_expires_at
+             FROM sessions
+             WHERE previous_refresh_token_hash = ? AND previous_refresh_expires_at > ?
+               AND revoked_at IS NULL AND refresh_expires_at > ?",
+        )
+        .bind(&presented)
+        .bind(now)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
 
-    let Some((session_id, presented_expires_at, pending_confirm)) = current else {
+    let Some(RefreshSession {
+        id: session_id,
+        refresh_token_hash: replaced_hash,
+        refresh_expires_at: replaced_expires_at,
+        pending_confirm_expires_at: pending_confirm,
+    }) = session
+    else {
         let revoked: Option<(String, i64)> = sqlx::query_as(
             "SELECT revoked_reason, revoked_at FROM sessions
              WHERE revoked_reason IS NOT NULL AND revoked_at IS NOT NULL
@@ -1373,12 +1453,13 @@ pub async fn refresh(
     }
 
     let tokens = issue_tokens(&state, session_id.clone())?;
+    // 置き換えるのは、いつも今のリフレッシュトークン。発行し直しなら、先に渡した組のもの。
     sqlx::query(
         "INSERT INTO used_refresh_tokens (token_hash, session_id, expires_at) VALUES (?, ?, ?)",
     )
-    .bind(&presented)
+    .bind(&replaced_hash)
     .bind(&session_id)
-    .bind(presented_expires_at)
+    .bind(replaced_expires_at)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -1395,7 +1476,25 @@ pub async fn refresh(
     .bind(&session_id)
     .execute(&mut *tx)
     .await?;
+    // 発行し直しでは、1 つ前を変えない（続けて応答が失われても、同じトークンで取り直せる）。
+    if !reissue {
+        sqlx::query(
+            "UPDATE sessions
+             SET previous_refresh_token_hash = ?, previous_refresh_expires_at = ?
+             WHERE id = ?",
+        )
+        .bind(&replaced_hash)
+        .bind(replaced_expires_at)
+        .bind(&session_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
+    if reissue {
+        tracing::info!(
+            "新しいトークンが使われないまま 1 つ前のリフレッシュトークンが提示されたため、発行し直しました"
+        );
+    }
     Ok(SecretJsonResponse(tokens))
 }
 
@@ -1738,6 +1837,74 @@ mod tests {
             .unwrap();
         assert!(matches!(
             user.begin_write(&state).await,
+            Err(ApiError::Unauthorized)
+        ));
+    }
+
+    /// リフレッシュを直接呼ぶ。
+    async fn refresh_tokens(state: &AppState, tokens: &TokenResponse) -> ApiResult<TokenResponse> {
+        let req = RefreshRequest {
+            refresh_token: tokens.refresh_token.clone(),
+        };
+        refresh(State(state.clone()), SecretJson(req))
+            .await
+            .map(|res| res.0)
+    }
+
+    /// 発行し直しと、新しいアクセストークンの最初の要求の順番（ADR 0007 の 2-1）。行を読んでから書き込みの
+    /// ロックを取るまでのあいだに割り込む順番は、HTTP では決められないので、ここで直接確かめる。
+    #[tokio::test]
+    async fn the_first_request_rereads_the_session_after_taking_the_write_lock() {
+        let pool = db::connect_in_memory().await.unwrap();
+        let state = AppState::new(pool.clone(), crate::config::Settings::for_tests())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, email, kdf_memory_kib, kdf_iterations, kdf_parallelism,
+                                kdf_salt, verifier, verifier_salt, verifier_memory_kib,
+                                verifier_iterations, verifier_parallelism, created_at)
+             VALUES (7, 'a@example.com', 8, 1, 1, x'00', x'00', x'00', 8, 1, 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let t1 = insert_session(&state, &pool, 7, "test", None, LoginInfo::AUTH_KEY)
+            .await
+            .unwrap();
+        let has_previous = async |hash: &[u8]| {
+            find_access_session(&pool, hash)
+                .await
+                .map(|s| s.has_previous_refresh_token)
+        };
+
+        // 発行し直しが先：最初の要求が行を読んだあとに発行し直されたら、前の組のアクセストークンは 401。
+        // 新しい組の「1 つ前」も消さない。
+        let t2 = refresh_tokens(&state, &t1).await.unwrap();
+        let t2_access = token_hash(&t2.access_token);
+        assert!(has_previous(&t2_access).await.unwrap());
+        let t3 = refresh_tokens(&state, &t1).await.unwrap();
+        let t3_access = token_hash(&t3.access_token);
+        assert!(matches!(
+            clear_previous_refresh_token(&pool, &t2_access).await,
+            Err(ApiError::Unauthorized)
+        ));
+        assert!(has_previous(&t3_access).await.unwrap());
+
+        // 最初の要求が先：同じ行を読んで並んだ要求は、2 つ目から消すものが無くても、どれも通る。
+        for _ in 0..3 {
+            let session = clear_previous_refresh_token(&pool, &t3_access)
+                .await
+                .unwrap();
+            assert_eq!(session.id, t1.session_id);
+        }
+        assert!(!has_previous(&t3_access).await.unwrap());
+        // そのあとの古いリフレッシュトークンは、発行し直さずに失効させる。
+        assert!(matches!(
+            refresh_tokens(&state, &t1).await,
+            Err(ApiError::Unauthorized)
+        ));
+        assert!(matches!(
+            clear_previous_refresh_token(&pool, &t3_access).await,
             Err(ApiError::Unauthorized)
         ));
     }

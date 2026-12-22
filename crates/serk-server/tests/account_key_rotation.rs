@@ -2373,6 +2373,48 @@ async fn session_migrations_preserve_existing_sessions_and_their_children() {
     }
 }
 
+/// 0024 は列と索引を足すだけで、前からあるセッションと子の行を変えない。「1 つ前」は NULL から始まる。
+#[tokio::test]
+async fn the_previous_refresh_token_migration_keeps_existing_sessions() {
+    let pool = empty_pool().await;
+    migrate_up_to(&pool, 23).await;
+    let user_id = insert_user(&pool, "previous@example.com").await;
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, access_token_hash, access_expires_at,
+                               refresh_token_hash, refresh_expires_at, created_at, last_used_at,
+                               pending_confirm_expires_at, replaces_session_id)
+         VALUES ('s', ?, x'01', 100, x'02', 200, 3, 4, 5, 'old')",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO used_refresh_tokens VALUES (x'03', 's', 100)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    migrate_up_to(&pool, 24).await;
+    for statement in [
+        "SELECT count(*) FROM sessions
+         WHERE id = 's' AND access_token_hash = x'01' AND access_expires_at = 100
+           AND refresh_token_hash = x'02' AND refresh_expires_at = 200
+           AND created_at = 3 AND last_used_at = 4
+           AND pending_confirm_expires_at = 5 AND replaces_session_id = 'old'
+           AND previous_refresh_token_hash IS NULL AND previous_refresh_expires_at IS NULL",
+        "SELECT count(*) FROM used_refresh_tokens WHERE token_hash = x'03' AND session_id = 's'",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(statement))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1,
+            "{statement}",
+        );
+    }
+}
+
 /// 復旧キーのラップの形式の番号は、保留と確定のどちらでもラップと一緒に入れ替わる。番号を送らない古い
 /// クライアントが v2 のラップを置き換えたら、前の番号を残さない（ADR 0018 の 3）。
 #[tokio::test]

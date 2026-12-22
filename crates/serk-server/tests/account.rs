@@ -1354,3 +1354,51 @@ async fn local_transfer_relay_limits_access_to_the_account_and_initiating_sessio
         StatusCode::NOT_FOUND
     );
 }
+
+/// パスワードを変えたあとは、変更前のリフレッシュトークンを、今のものも「1 つ前」のものも使えない
+/// （ADR 0007 の 2-1）。失効の理由の返し方も変わらない。
+#[tokio::test]
+async fn refresh_tokens_from_before_a_password_change_are_refused() {
+    let pool = db::connect_in_memory().await.unwrap();
+    let app = start(&pool, Some(TARGET)).await;
+    let c = Client::new("change-refresh@example.com");
+    let first = params(TARGET);
+    register(&app, &c, Some(&first)).await;
+    let refresh = async |tokens: &Value| {
+        app.call(
+            Method::POST,
+            "/api/v1/auth/refresh",
+            None,
+            Some(json!({ "refresh_token": tokens["refresh_token"] })),
+        )
+        .await
+    };
+    // ほかの端末が、取り替えの応答を受け取れなかった（「1 つ前」が残っている）。
+    let previous = login_with(&app, &c, OLD_PASSWORD).await.body;
+    let current = refresh(&previous).await;
+    assert_eq!(current.status, StatusCode::OK, "{}", current.raw);
+
+    let token = login(&app, &c).await;
+    let res = change_password(
+        &app,
+        &token,
+        password_body(&c, 1, &params(TARGET), Vec::new()),
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+
+    let kept: bool = sqlx::query_scalar(
+        "SELECT previous_refresh_token_hash IS NOT NULL FROM sessions WHERE id = ?",
+    )
+    .bind(previous["session_id"].as_str().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(kept);
+    for tokens in [&previous, &current.body] {
+        let res = refresh(tokens).await;
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
+        assert_eq!(res.body["error"], "session_revoked");
+        assert_eq!(res.body["reason"], "password_changed");
+    }
+}

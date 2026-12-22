@@ -2737,6 +2737,16 @@ async fn cli_approval_issues_one_session_after_endpoint_confirmation_and_passkey
             assert_eq!(status, StatusCode::NOT_FOUND, "{what}: {raw}");
         }
     }
+    // 取り替えの応答が失われても、同じリフレッシュトークンで取り直せる（ADR 0007 の 2-1）。
+    let lost = anon(
+        &app,
+        "/api/v1/auth/refresh",
+        json!({
+            "refresh_token": issued.body["refresh_token"],
+        }),
+    )
+    .await;
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.raw);
     let refreshed = anon(
         &app,
         "/api/v1/auth/refresh",
