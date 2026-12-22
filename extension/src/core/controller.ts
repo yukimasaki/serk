@@ -19,6 +19,7 @@
 import {
   ApiClient,
   ApiError,
+  RefreshUnavailableError,
   type AccountEncryptionState,
   type CreatorRegistry,
   type CreatorRegistryPin,
@@ -538,6 +539,8 @@ export class Controller {
   private shrinkRefused = new Set<string>();
   /** 401 の扱いを自分で決める要求を送っているクライアント（`onExpired` に任せない）。 */
   private probing: ApiClient | null = null;
+  /** 今のクライアントが最後に期限切れを知らせたときの、サーバが返した失効の理由。 */
+  private lastRevocation: SessionRevocation | undefined;
   /** 最後に受け取った承認の要求の ID（定期の確認やほかのポップアップが先に受け取ったことを、問い合わせに返す）。 */
   private receivedApproval: string | null = null;
   /** 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求（session にも置く）。 */
@@ -1206,8 +1209,10 @@ export class Controller {
     try {
       checkpoint = parseCreatorPin(JSON.stringify(await api.creatorCheckpoint()));
     } catch (err) {
-      // 401 の扱いを呼び出し側が決めるとき（`requestKeepingSession`）は、確かめ直させる
+      // 401 の扱いを呼び出し側が決めるとき（`requestKeepingSession`）は、そのまま投げる
       if (api === this.probing && err instanceof ApiError && err.status === 401) throw err;
+      // トークンを取り替えられなかっただけなら、確認値の問題として案内しない
+      if (err instanceof RefreshUnavailableError) throw err;
     }
     this.check(epoch);
     if (checkpoint && checkpoint.account_id !== req.accountId) checkpoint = null;
@@ -1637,38 +1642,28 @@ export class Controller {
   }
 
   /**
-   * 今のセッションで要求を送る。`ApiClient` は、リフレッシュがサーバに届かなかったときも 401 にまとめる。それだけで
-   * ログアウトにしないよう、401 のときはセッションが使えるかを確かめ直す。使えなければログインし直してもらい、
-   * 401 を投げる。リフレッシュが届いて応答だけが失われたときは救えない（確かめ直しで使用済みのトークンを出すことに
-   * なり、サーバがセッションを失効させる）。キューの中で呼ぶ。
+   * 今のセッションで要求を送る。リフレッシュも 401 で断られたら、ログインし直してもらう処理が済むのを待ってから
+   * 401 を投げる（`onExpired` に任せると、呼び出し側が処理の途中で先へ進む）。
+   *
+   * トークンを取り替えて送り直しても 401 だったときは、リフレッシュトークンは断られていないので、ログアウトに
+   * せず 401 を投げる。セッションが使えるかは、次の要求のリフレッシュで決まる。キューの中で呼ぶ。
    */
   private async requestKeepingSession<T>(api: ApiClient, send: () => Promise<T>): Promise<T> {
     this.probing = api;
+    this.lastRevocation = undefined;
     try {
       return await send();
     } catch (err) {
       if (api !== this.api) throw new Cancelled();
-      const account = this.account;
-      if (!(err instanceof ApiError && err.status === 401) || !account?.refreshToken) throw err;
-      const result = await tryRefresh(account.serverUrl, account.refreshToken);
-      if (api !== this.api) throw new Cancelled();
-      if (result.kind === "dead") {
-        await this.expireSession(result.revocation);
-        throw err;
+      const refreshToken = this.account?.refreshToken;
+      if (!(err instanceof ApiError && err.status === 401) || !refreshToken) throw err;
+      if (err.afterRefresh && !this.lastRevocation) {
+        // `ApiClient` が捨てたトークンを戻す
+        if (!api.signedIn) api.restoreTokens({ accessToken: "", refreshToken });
+      } else {
+        await this.expireSession(this.lastRevocation);
       }
-      if (result.kind === "unknown") {
-        api.restoreTokens({ accessToken: "", refreshToken: account.refreshToken });
-        throw new TypeError("refresh failed", { cause: err });
-      }
-      api.restoreTokens(result.tokens);
-      try {
-        return await send();
-      } catch (again) {
-        // 401 で `ApiClient` が捨てたトークンを戻す（セッションが使えるかは、次の要求で決まる）
-        const refreshToken = this.account?.refreshToken;
-        if (api === this.api && refreshToken && !api.signedIn) api.restoreTokens({ accessToken: "", refreshToken });
-        throw again;
-      }
+      throw err;
     } finally {
       this.probing = null;
     }
@@ -2326,29 +2321,28 @@ export class Controller {
    * - 成功：控えのセッションを失効させて消す
    * - 401：同じアカウントの控えがあれば、その記録に戻す。無ければログインし直してもらう。どちらも 401 を投げる
    * - 通信の失敗・5xx など：新しいセッションと控えの両方を残して投げる（次の機会に送り直す）
+   *
+   * リフレッシュは通ったのに送り直しが 401 なら、サーバはもう確定させていて、控えのセッションは使えないことが
+   * ある。控えには戻さず、通信の失敗と同じに扱う。
    */
   private async confirmSession(): Promise<void> {
     const api = this.api;
     const account = this.account;
     if (!api || !account?.unconfirmed || account.refreshToken === null) return;
     await this.resumeTokens(api, account.refreshToken);
+    this.lastRevocation = undefined;
     try {
       await api.creatorCheckpoint();
     } catch (err) {
       if (api !== this.api) throw new Cancelled();
-      if (!(err instanceof ApiError && err.status === 401)) throw err;
-      // `ApiClient` はリフレッシュの通信の失敗も 401 にまとめるので、使えないセッションかを確かめ直す。
       const refreshToken = this.account?.refreshToken;
-      if (!refreshToken) throw err;
-      const result = await tryRefresh(account.serverUrl, refreshToken);
-      if (api !== this.api) throw new Cancelled();
-      if (result.kind === "unknown") throw new TypeError("refresh failed", { cause: err });
-      if (result.kind === "dead") {
-        await this.rejectSession(api, result.revocation);
-        throw err;
+      if (!(err instanceof ApiError && err.status === 401) || !refreshToken) throw err;
+      if (err.afterRefresh && !this.lastRevocation) {
+        if (!api.signedIn) api.restoreTokens({ accessToken: "", refreshToken });
+        throw new TypeError("session not confirmed", { cause: err });
       }
-      // リフレッシュも最初の要求に数える（サーバは同じトランザクションで確定させる）。
-      api.restoreTokens(result.tokens);
+      await this.rejectSession(api, this.lastRevocation);
+      throw err;
     }
     if (api !== this.api) throw new Cancelled();
     // 失効の要求を記録してから控えを消す（あいだで止まってもトークンを失わない）。
@@ -3719,7 +3713,7 @@ export class Controller {
   }
 
   private makeApi(account: StoredAccount): ApiClient {
-    const api = new ApiClient({
+    const api: ApiClient = new ApiClient({
       baseUrl: account.serverUrl,
       credentials: "omit",
       onTokens: (tokens) => this.persistTokens(api, tokens),
@@ -3728,26 +3722,46 @@ export class Controller {
     return api;
   }
 
-  /** リフレッシュで取り替えたトークンを置く（アクセストークンは session、リフレッシュトークンは local）。 */
-  private persistTokens(api: ApiClient, tokens: SessionTokens | null): void {
-    if (!tokens || api !== this.api || !this.account) return;
+  /**
+   * トークンを置く（アクセストークンは session、リフレッシュトークンは local）。`ApiClient` は、リフレッシュで
+   * 取り替えたトークンを、返した Promise が済んでから使う（ADR 0007 の 2-1）。
+   *
+   * リフレッシュトークンを先に置く。逆の順だと、あいだで service worker が止まったあとに、起き直した拡張が新しい
+   * アクセストークンだけを使い、手元のリフレッシュトークンが使用済みになる。
+   */
+  private persistTokens(api: ApiClient, tokens: SessionTokens | null): Promise<void> {
+    if (!tokens || api !== this.api || !this.account) return Promise.resolve();
+    const before = this.account.refreshToken;
+    // 待っているあいだのログアウトと保存が、新しいトークンを使えるように、記録は先に替える。
     this.account = { ...this.account, refreshToken: tokens.refreshToken };
     const account = this.account;
     this.persisting = this.persisting
       .catch(() => undefined)
       .then(async () => {
-        await this.platform.session.set({ [SESSION_ACCESS_TOKEN]: tokens.accessToken });
-        await this.platform.local.set({ [LOCAL_ACCOUNT]: account });
+        try {
+          await this.platform.local.set({ [LOCAL_ACCOUNT]: account });
+        } catch (err) {
+          // `ApiClient` は前のトークンを使い続けるので、記録も戻す。
+          if (api === this.api && this.account?.refreshToken === tokens.refreshToken) {
+            this.account = { ...this.account, refreshToken: before };
+          }
+          throw err;
+        }
+        // 置けなくても、起き直したあとにリフレッシュトークンで取り直せる。
+        await this.platform.session.set({ [SESSION_ACCESS_TOKEN]: tokens.accessToken }).catch(() => undefined);
       });
+    return this.persisting.then(() => undefined);
   }
 
   /**
-   * 拡張用のセッションが失効した（リフレッシュにも失敗した）。ロックして、ログインし直してもらう。サーバが失効の
+   * 拡張用のセッションが失効した（リフレッシュも 401 で断られた）。ロックして、ログインし直してもらう。サーバが失効の
    * 理由を返したら、パスワードを聞く前に案内する（ADR 0018 の 6）。
    */
   private async onExpired(api: ApiClient, revocation?: SessionRevocation): Promise<void> {
+    if (api !== this.api) return;
+    this.lastRevocation = revocation;
     // 最初の要求が済んでいないセッションの 401 は、`confirmSession` が控えに戻すかを決める。
-    if (api !== this.api || api === this.probing || !this.account || this.account.unconfirmed) return;
+    if (api === this.probing || !this.account || this.account.unconfirmed) return;
     await this.expireSession(revocation);
   }
 
@@ -3990,13 +4004,16 @@ export class Controller {
 }
 
 /**
- * 失効の要求を送る。`ApiClient` の 401 の扱い（リフレッシュの失敗を 401 にまとめる）に頼らず、
- * リフレッシュと `/auth/logout` を順に送り、ステータスで分ける。
+ * 失効の要求を送る。`ApiClient` を作らずに、リフレッシュと `/auth/logout` を順に送り、ステータスで分ける。
  *
  * - アクセストークンがあれば、まずそれで `/auth/logout` を送る（リフレッシュトークンを取り替えない）
  * - リフレッシュが 401 なら、もう使えない（失効済み・期限切れ・使用済み）として `true`。使用済みの
- *   リフレッシュトークンを出すと、サーバはそのセッションごと失効させる（前の送信でリフレッシュだけが
- *   通り、`/auth/logout` が届かなかったときも、送り直しでセッションが失効する）
+ *   リフレッシュトークンを出すと、サーバはそのセッションごと失効させる
+ * - リフレッシュが通ったら、すぐに新しいアクセストークンで `/auth/logout` を送る。取り替えたトークンは
+ *   控えない。応答や `/auth/logout` が失われても、新しい組は使われていないので、送り直しでは同じ
+ *   リフレッシュトークンでもう一度発行される（ADR 0007 の 2-1）
+ * - 取り替えた直後の `/auth/logout` が 401 なら `false`。同じリフレッシュトークンの要求がほかにも届いて、
+ *   サーバがもう一度発行していると、セッションは失効していない。送り直しで決める
  * - 5xx・429・通信の失敗・時間切れは `false`（送り直す）
  */
 async function sendRevocation(entry: PendingRevocation, accessToken: string): Promise<boolean> {
@@ -4023,40 +4040,9 @@ async function sendRevocation(entry: PendingRevocation, accessToken: string): Pr
     const tokens = (await refreshed.json()) as { access_token?: unknown };
     if (typeof tokens.access_token !== "string") return false;
     const res = await post("/auth/logout", { headers: { Authorization: `Bearer ${tokens.access_token}` } });
-    return res.ok || res.status === 401;
+    return res.ok;
   } catch {
     return false;
-  }
-}
-
-/**
- * リフレッシュを 1 回送り、セッションが使えるかをステータスで分ける。401 だけを `dead` とし、通信の失敗・
- * 時間切れ・ほかのステータスは `unknown`（使えないとは決めない）。
- */
-async function tryRefresh(
-  serverUrl: string,
-  refreshToken: string,
-): Promise<{ kind: "alive"; tokens: SessionTokens } | { kind: "dead"; revocation?: SessionRevocation } | { kind: "unknown" }> {
-  try {
-    const res = await fetch(`${serverUrl}/api/v1/auth/refresh`, {
-      method: "POST",
-      credentials: "omit",
-      cache: "no-store",
-      signal: AbortSignal.timeout(REVOCATION_TIMEOUT_MS),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-    if (res.status === 401) {
-      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      const revoked = body?.error === "session_revoked" ? parseRevoked({ ...body, serverUrl }) : null;
-      return revoked ? { kind: "dead", revocation: { reason: revoked.reason, at: revoked.at } } : { kind: "dead" };
-    }
-    if (!res.ok) return { kind: "unknown" };
-    const body = (await res.json()) as { access_token?: unknown; refresh_token?: unknown };
-    if (typeof body.access_token !== "string" || typeof body.refresh_token !== "string") return { kind: "unknown" };
-    return { kind: "alive", tokens: { accessToken: body.access_token, refreshToken: body.refresh_token } };
-  } catch {
-    return { kind: "unknown" };
   }
 }
 
