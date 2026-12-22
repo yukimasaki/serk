@@ -2127,6 +2127,17 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(revoked("ext-session-issued")).toBe(false);
     });
 
+    it("Account Key の ID の控えは、承認で記録を作り直しても残る", async () => {
+      const { before } = await signedInAgent();
+      const ids = { accountKeyId: "current", pendingAccountKeyId: null, retiredAccountKeyIds: ["old"] };
+      await platform.local.set({ [LOCAL_ACCOUNT]: { ...before, ...ids } });
+      const c = new Controller(platform);
+      await c.start();
+      await approve(c, () => issued([loginVault().id]));
+      expect(stored().account.accountKeyId).toBeUndefined();
+      expect(platform.local.read(`accountKeys:${BASE}|${before.accountId}`)).toEqual(ids);
+    });
+
     it("最初の要求が通信の失敗なら両方を残し、次に送り直して成功したら旧セッションを失効させる", async () => {
       const { c, before } = await signedInAgent();
       server.failNext(isCheckpoint, "network");

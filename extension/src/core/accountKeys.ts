@@ -9,7 +9,24 @@ import type { StoredAccount } from "./storage";
 /** 覚えておく、使われなくなった Account Key の ID の数（古いものから捨てる）。 */
 export const MAX_RETIRED_ACCOUNT_KEYS = 32;
 
-type AccountKeyIds = Pick<StoredAccount, "accountKeyId" | "pendingAccountKeyId" | "retiredAccountKeyIds">;
+export type AccountKeyIds = Pick<StoredAccount, "accountKeyId" | "pendingAccountKeyId" | "retiredAccountKeyIds">;
+
+/** 控えに残す ID だけを取り出す。ID を 1 つも見ていなければ `null`。 */
+export function accountKeyIdsOf(account: AccountKeyIds): Required<AccountKeyIds> | null {
+  const { accountKeyId = null, pendingAccountKeyId = null, retiredAccountKeyIds = [] } = account;
+  if (accountKeyId === null && pendingAccountKeyId === null && retiredAccountKeyIds.length === 0) return null;
+  return { accountKeyId, pendingAccountKeyId, retiredAccountKeyIds };
+}
+
+/** 保存した控えを読む。形の違う値は無いものとして扱う。 */
+export function parseAccountKeyIds(value: unknown): Required<AccountKeyIds> | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { accountKeyId, pendingAccountKeyId, retiredAccountKeyIds } = value as Record<string, unknown>;
+  const isId = (id: unknown): id is string | null => id === null || typeof id === "string";
+  if (!isId(accountKeyId) || !isId(pendingAccountKeyId)) return null;
+  if (!Array.isArray(retiredAccountKeyIds) || !retiredAccountKeyIds.every((id) => typeof id === "string")) return null;
+  return accountKeyIdsOf({ accountKeyId, pendingAccountKeyId, retiredAccountKeyIds });
+}
 
 /**
  * `previous`（前に保存した控え。同じアカウントでなければ `null`）と、サーバの今の状態から、新しい控えを

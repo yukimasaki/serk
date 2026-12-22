@@ -782,7 +782,8 @@ export class AccountChangedError extends UserError {
 export const RECOVERY_OUTCOME_UNKNOWN = "再設定の結果を確認できませんでした。新しいマスターパスワードでログインしてください。";
 
 export class RecoverySignInError extends UserError {
-  constructor() {
+  /** `reason` は、再設定のあとのログインを止めた理由のうち、利用者に伝えるもの。 */
+  constructor(readonly reason: string | null = null) {
     super("マスターパスワードを再設定しました。");
   }
 }
@@ -1315,7 +1316,10 @@ export class VaultSession {
             continue;
           }
           // 再設定は済んだ。前と違うアカウントなら、その理由のまま返す（画面が［この端末から削除］を出す）。
-          if (completed) throw err instanceof AccountChangedError ? err : new RecoverySignInError();
+          if (completed) {
+            if (err instanceof AccountChangedError) throw err;
+            throw new RecoverySignInError(err instanceof KeySettingsRolledBackError ? err.message : null);
+          }
           if (!(err instanceof ApiError) || err.status >= 500) throw new UserError(RECOVERY_OUTCOME_UNKNOWN);
           throw err;
         }

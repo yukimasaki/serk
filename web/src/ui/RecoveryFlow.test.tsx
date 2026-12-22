@@ -122,6 +122,31 @@ it("再設定のあと、このブラウザで初めてのアカウントは確�
   expect(fetchMock.mock.calls.some(([path]) => path.includes("/account/master-kdf"))).toBe(true);
 });
 
+it("再設定のあと、サーバが鍵の階層を版 1 と返したら、止めた理由を出す", async () => {
+  const fixture = recoveryFixture();
+  const recordKey = webAccountKeysKey("account");
+  localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["account"], pairs: { "recovery@example.com": "account" } }));
+  localStorage.setItem(recordKey, JSON.stringify({ v: 1, current: fixture.account_key_id, pending: null, retired: [] }));
+  const respond = recoveryFetch(fixture);
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => path.endsWith("/account/master-kdf")
+    ? Response.json({
+        master_key_generation: 3, master_kdf: { ...fixture.master_kdf_cost, salt: fixture.kdf.salt }, master_kdf_target: null,
+        key_hierarchy: 1, account_key_id: null, wrapped_account_key: null,
+      })
+    : respond(path)));
+  try {
+    render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+    enterKeys();
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    await screen.findByRole("heading", { name: "マスターパスワードを再設定" });
+    enterPassword();
+    await screen.findByRole("heading", { name: "マスターパスワードを再設定しました" });
+    expect(screen.getByRole("alert")).toHaveTextContent(KEY_SETTINGS_ROLLED_BACK);
+  } finally {
+    localStorage.removeItem(recordKey);
+  }
+});
+
 it("再設定のあと、前と違うアカウントなら同期せずに止め、［この端末から削除］を出す", async () => {
   const fixture = recoveryFixture();
   localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["previous"], pairs: { "recovery@example.com": "previous" } }));

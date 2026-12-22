@@ -251,6 +251,14 @@ export function accountKnownKey(serverUrl: string, accountId: string): string {
   return `known:${serverUrl}|${accountId}`;
 }
 
+/**
+ * 見た Account Key の ID の控え（`accountKeys.ts`）を置くキー（サーバと `account_id` ごと）。アカウントの記録とは別に
+ * 置き、ログアウトと、記録を作り直すログイン（つなぐ形）のあとも残す。
+ */
+export function accountKeyIdsKey(serverUrl: string, accountId: string): string {
+  return `accountKeys:${serverUrl}|${accountId}`;
+}
+
 /** 復旧キーでの再設定の通知を、サーバとアカウントごとに保存するキー。 */
 export function recoveryNoticeKey(serverUrl: string, accountId: string): string {
   return `recoveryNotice:${serverUrl}|${accountId}`;
