@@ -99,6 +99,11 @@ export type ScopeShrink = {
   policyVersion: number;
   /** 範囲に残す Vault の ID（1 つ以上）。 */
   keep: string[];
+  /**
+   * サーバに届かないまま、変更を取りやめたか期限が切れた（ポップアップに［再試行］を出す）。`scopeDeclined` では
+   * 決めない。版の番号が前と重なると、この控えの前に取りやめたものと見分けられないため。
+   */
+  declined?: true;
 };
 
 export type ScopeChangeMark = {
@@ -412,7 +417,8 @@ export function parseAccount(value: unknown): StoredAccount | null {
 }
 
 function isScopeShrink(value: unknown): value is ScopeShrink {
-  return isObject(value) && Number.isSafeInteger(value.policyVersion) && isStringArray(value.keep) && value.keep.length > 0;
+  if (!isObject(value) || !Number.isSafeInteger(value.policyVersion)) return false;
+  return isStringArray(value.keep) && value.keep.length > 0 && (value.declined === undefined || value.declined === true);
 }
 
 function parseAccountAt(value: unknown, depth: number): StoredAccount | null {

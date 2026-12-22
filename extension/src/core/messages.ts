@@ -70,7 +70,9 @@ export type Request =
   /** 試した結果、一部の Vault を開けないと分かったうえで、切り替えを続ける（`View.agentSwitch` が `confirm` のとき）。 */
   | { type: "agentSwitchContinue" }
   /** 拡張に出す Vault の変更を取りやめる（始める前でも、承認を待っているあいだでも）。 */
-  | { type: "scopeChangeCancel" };
+  | { type: "scopeChangeCancel" }
+  /** サーバに届かないまま変更を取りやめたあと（`View.scopeChange` の `unsent`）、範囲を縮める要求を送り直す。 */
+  | { type: "scopeShrinkRetry" };
 
 export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
@@ -175,11 +177,12 @@ export type View = {
   agentPasskeyPending?: AgentPasskeyPending;
   /**
    * 拡張に出す Vault の変更（ADR 0014 の 9-4。ロック中だけ）。`needed` は変更が要る、`pending` は承認を待っている、
-   * `declined` は取りやめて前の範囲のまま使っている。`signsOut` は、取りやめるとログアウトするか（ポリシーから
+   * `declined` は取りやめて前の範囲のまま使っている、`unsent` は取りやめたが、外れた Vault を範囲から外す要求が
+   * サーバに届いていない（届くまで解錠できない。`scopeShrinkRetry` で送り直せる）。`signsOut` は、取りやめるとログアウトするか（ポリシーから
    * 外れた Vault があり、サーバに断られたか残す Vault が無いので、前のセッションを失効させる）。縮める
    * 要求がまだ届いていなければ偽で、押したあとに断られると、偽でもログアウトになる。`empty` は、ポリシーの一覧が空で、承認を始められない。
    */
-  scopeChange?: { state: "needed" | "pending" | "declined"; signsOut: boolean; empty?: true };
+  scopeChange?: { state: "needed" | "pending" | "declined" | "unsent"; signsOut: boolean; empty?: true };
   /**
    * 拡張だけで解錠する形から、常駐エージェントにつなぐ形への切り替え（ADR 0014 の 9-4）。`available` は切り替え
    * られる（ポリシーに拡張に出す Vault がある）、`trying` は Windows Hello で鍵を受け取れるかを試している、`confirm` は
@@ -249,6 +252,7 @@ export function parseRequest(value: unknown): Request | null {
     case "agentSwitchStart":
     case "agentSwitchContinue":
     case "scopeChangeCancel":
+    case "scopeShrinkRetry":
     case "lock":
     case "sync":
     case "logout":

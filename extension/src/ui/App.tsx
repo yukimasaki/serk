@@ -210,7 +210,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   } else if (view.status === "locked") {
     body = (
       <>
-        {scopeChange && scopeChange.state !== "declined" ? (
+        {scopeChange?.state === "unsent" ? (
+          <ScopeUnsent busy={busy} onRetry={() => void send({ type: "scopeShrinkRetry" })} />
+        ) : scopeChange && scopeChange.state !== "declined" ? (
           <ScopeChange
             bridge={bridge}
             busy={busy}
@@ -544,6 +546,23 @@ function ScopeChange(props: {
           </button>
         </div>
       )}
+    </section>
+  );
+}
+
+/** 変更を取りやめたが、外れた Vault を範囲から外す要求がサーバに届いていない（ADR 0014 の 9-4「範囲を縮める」）。 */
+function ScopeUnsent(props: { busy: boolean; onRetry: () => void }) {
+  return (
+    <section aria-labelledby="scope-unsent-title">
+      <h2 id="scope-unsent-title" className="mb-2 text-sm font-semibold">
+        拡張に出す Vault の変更
+      </h2>
+      <p className="mb-2 text-sm" role="status">
+        サーバに接続できません
+      </p>
+      <button type="button" className={button} disabled={props.busy} onClick={props.onRetry}>
+        再試行
+      </button>
     </section>
   );
 }
