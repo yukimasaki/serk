@@ -240,6 +240,10 @@ export const PASSWORD_UNLOCK_UNAVAILABLE = "マスターパスワードではロ
 export const AGENT_APPROVAL_NOT_STARTED = "承認の待ちがありません。ログインを始め直してください。";
 /** 承認は済んだが、発行されたセッションを受け取れなかった・使えなかった。 */
 export const APPROVAL_LOST = "承認の結果を受け取れませんでした。もう一度お試しください。";
+/** 範囲の変更が 410 になったか、期限が過ぎた（外れた Vault が無いので、前の範囲のまま使える）。 */
+export const SCOPE_CHANGE_EXPIRED = "拡張に出す Vault の変更が拒否されたか、有効期限が切れました。";
+/** 範囲の変更が済まず、ポリシーから外れた Vault があるので、前のセッションを失効させた。 */
+export const SCOPE_CHANGE_SIGNED_OUT = "拡張に出す Vault の変更が完了しなかったため、ログアウトしました。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
 /** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
@@ -447,7 +451,9 @@ export class Controller {
 
   private selecting: Selecting | null = null;
   private approving: Approving | null = null;
-  /** 承認でのログイン（ADR 0014 の 9-4）で、まだポーリングしていない要求（session にも置く）。 */
+  /** 範囲の Vault が 404 で、範囲の変更が要ると分かったときのポリシーの版（ポリシーの一覧だけでは分からない）。 */
+  private scopeNotFound: number | null = null;
+  /** 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求（session にも置く）。 */
   private agentApproval: StoredAgentApproval | null = null;
   private notices: string[] = [];
   private recovery: AccountRecoveryNotice | null = null;
@@ -500,6 +506,8 @@ export class Controller {
       void this.retryRevocations();
       // 承認で受け取ったセッションの最初の要求が済む前に止まっていたら、続きから進める（待たない）。
       if (this.account?.unconfirmed) void this.enqueue(() => this.confirmSession()).catch(() => undefined);
+      // 範囲の変更の途中でブラウザを閉じ、期限が過ぎていたら終わらせる（待たない）。
+      void this.expireScopeChange().catch(() => undefined);
     }, (err: unknown) => {
       // 一時的な失敗（WASM の読み込みなど）なら、次の要求で起動し直す。
       this.ready = null;
@@ -643,6 +651,10 @@ export class Controller {
       await this.touch();
     }
     try {
+      // 期限の過ぎた範囲の変更を先に終わらせる。問い合わせは、サーバの 410 で終わりを知る。
+      if (req.type !== "logout" && req.type !== "agentPasskeyPoll" && req.type !== "agentPasskeyCancel") {
+        await this.expireScopeChange();
+      }
       switch (req.type) {
         case "getState":
           this.retryRecoveryNotice();
@@ -686,6 +698,9 @@ export class Controller {
           break;
         case "scopeChangeStart":
           await this.enqueue(() => this.requestScopeChange());
+          break;
+        case "scopeChangeCancel":
+          await this.enqueue(() => this.cancelScopeChange());
           break;
         case "lock":
           await this.lock(null);
@@ -778,6 +793,7 @@ export class Controller {
   /** 定期の確認（`chrome.alarms`）。期限が来ていればロックし、解錠中なら同期する。 */
   async onAlarm(): Promise<void> {
     await this.start();
+    await this.expireScopeChange().catch(() => undefined);
     if (!this.keyring) return;
     if (await this.lockIfDue()) return;
     if (this.platform.now() - this.lastSyncAt >= SYNC_INTERVAL_MS) {
@@ -924,11 +940,20 @@ export class Controller {
     let epoch = this.epoch;
     const { api, link, status } = await this.connectAgent();
     this.check(epoch);
-    if (scopeChangeNeeded(this.account!, status)) {
+    if (this.needsScopeChange(status)) {
+      // 同じ一覧で承認を待っているなら、始め直さない（出してある確認コードを使えなくしない）
+      if (this.scopeApproval()?.policyVersion === status.policyVersion) return;
       // 範囲を変える（ADR 0014 の 9-4）。承認が要れば、確認コードを出して待つ。要らなければ、そのまま解錠する
       const next = await this.changeScope(api, status);
       if (next === null) return;
       epoch = next;
+      this.check(epoch);
+    } else if (this.account!.scopeChange) {
+      // 待っているあいだに、ポリシーの一覧が前の範囲に戻った
+      this.cancelScopeRequest();
+      await this.endScopeApproval();
+      this.account = withoutScopeChange(this.account!);
+      await this.saveAccount();
       this.check(epoch);
     }
     const account = this.account!;
@@ -979,7 +1004,8 @@ export class Controller {
       refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
     }
     // 同じ ID で作り直された Vault は、作成世代が違うので 404 になる。サーバに今の Vault で範囲を組み直してもらう
-    if (notFound.length > 0 && scopeChangeNeeded(account, status, notFound)) {
+    if (notFound.length > 0 && this.needsScopeChange(status, notFound)) {
+      this.scopeNotFound = status.policyVersion;
       const next = await this.changeScope(api, status);
       if (next === null) return;
       epoch = next;
@@ -1196,6 +1222,73 @@ export class Controller {
 
   // ---- 範囲の変更（ADR 0014 の 9-4） ----
 
+  /** 範囲を変える必要があるか。このポリシーの版で取りやめていれば、前の範囲のまま使う。 */
+  private needsScopeChange(status: AgentStatus, notFound: string[] = []): boolean {
+    const account = this.account;
+    return !!account && account.scopeDeclined !== status.policyVersion && scopeChangeNeeded(account, status, notFound);
+  }
+
+  /** 範囲の変更を利用者が取りやめた。始める前でも、承認を待っているあいだでも同じ扱いにする。 */
+  private async cancelScopeChange(): Promise<void> {
+    this.cancelScopeRequest();
+    await this.endScopeChange(null);
+  }
+
+  /** 待っている範囲の変更の要求を、サーバから消す（待たない。届かなくても、要求は期限で消える）。 */
+  private cancelScopeRequest(): void {
+    const pending = this.scopeApproval();
+    if (pending?.pendingId === undefined || pending.pollSecret === undefined) return;
+    const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
+    void api.extensionApprovalCancel(pending.pendingId, pending.pollSecret).catch(() => undefined);
+  }
+
+  /**
+   * 範囲の変更を、済まないまま終わらせる（取りやめ・拒否・期限切れ。ADR 0014 の 9-4）。ポリシーから外れた
+   * Vault があれば、前のセッションを失効させる。無ければ、同じポリシーの版のあいだ、前の範囲のまま使えるようにする。
+   */
+  private async endScopeChange(notice: string | null): Promise<void> {
+    const pending = this.scopeApproval();
+    await this.endScopeApproval();
+    const account = this.account;
+    if (!account?.agent || account.refreshToken === null) return;
+    const mark = account.scopeChange;
+    const status = this.link?.status ?? null;
+    if (status ? hasDropped(account, status) : mark?.dropped) {
+      await this.expireForRelogin(SCOPE_CHANGE_SIGNED_OUT);
+      return;
+    }
+    // 待っているあいだにポリシーがまた変わっていたら、取りやめたのは待っていた版だけにする
+    const version = pending?.policyVersion ?? status?.policyVersion ?? mark?.policyVersion;
+    this.account = { ...withoutScopeChange(account), ...(version !== undefined && { scopeDeclined: version }) };
+    await this.saveAccount();
+    if (notice) this.addNotice(notice);
+  }
+
+  /** 範囲の変更の期限が過ぎていれば終わらせる（ブラウザを閉じて、待ちの控えが消えていても）。 */
+  private async expireScopeChange(): Promise<void> {
+    const due = () => {
+      const account = this.account;
+      return !!account?.scopeChange && account.refreshToken !== null && this.platform.now() >= account.scopeChange.expiresAt;
+    };
+    if (!due()) return;
+    await this.enqueue(async () => {
+      if (due()) await this.endScopeChange(SCOPE_CHANGE_EXPIRED);
+    });
+  }
+
+  /** ポップアップに出す、範囲の変更の状態（ロック中だけ）。 */
+  private scopeChangeView(): View["scopeChange"] {
+    const account = this.account;
+    if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
+    const status = this.link?.status ?? null;
+    const signsOut = status ? hasDropped(account, status) : (account.scopeChange?.dropped ?? false);
+    if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
+    if (!status) return undefined;
+    if (account.scopeDeclined === status.policyVersion) return { state: "declined", signsOut };
+    const needed = this.scopeNotFound === status.policyVersion || this.needsScopeChange(status);
+    return needed ? { state: "needed", signsOut } : undefined;
+  }
+
   /** ポップアップから、拡張に出す Vault の変更を始める。 */
   private async requestScopeChange(): Promise<void> {
     await this.confirmSession();
@@ -1232,6 +1325,7 @@ export class Controller {
     }
     if (signOuts !== this.signOuts || api !== this.api || !this.account) throw new Cancelled();
     if (!res.vault_ids.every((id) => requested.includes(id))) throw new Error("scope exceeds the request");
+    this.scopeNotFound = null;
     // 前の要求の待ちは使わない（サーバも、同じセッションの古い要求を消す）
     await this.endScopeApproval();
     const missing = scopeMissing(status.policyVersion, requested, res.missing_vault_ids);
@@ -1249,7 +1343,7 @@ export class Controller {
     const approval = approvalOf(this.account.serverUrl, res);
     // 変更の途中であることを先に local に控える（あいだで止まっても、期限切れに気づける）
     this.account = {
-      ...this.account,
+      ...withoutScopeChange(this.account),
       scopeMissing: missing,
       scopeChange: {
         policyVersion: status.policyVersion,
@@ -1281,7 +1375,8 @@ export class Controller {
       await this.expireForRelogin(AGENT_NO_VAULT);
     } else if (this.account) {
       const ids = [...status.extensionVaults];
-      this.account = { ...this.account, agentScope: ids, scopeMissing: { policyVersion: status.policyVersion, ids } };
+      this.scopeNotFound = null;
+      this.account = { ...withoutScopeChange(this.account), agentScope: ids, scopeMissing: { policyVersion: status.policyVersion, ids } };
       await this.saveAccount();
     }
     throw new UserError(AGENT_NO_VAULT);
@@ -1349,7 +1444,10 @@ export class Controller {
       result = await api.extensionApprovalPoll(pendingId, pollSecret);
     } catch (err) {
       // 期限切れ・拒否・取り消し（410）なら、待つのをやめる
-      if (err instanceof ApiError && err.status === 410) await this.endAgentApproval();
+      if (err instanceof ApiError && err.status === 410) {
+        if (pending.kind === "scopeChange") await this.endScopeChange(SCOPE_CHANGE_EXPIRED);
+        else await this.endAgentApproval();
+      }
       // 発行済み（409）：前の応答が失われた。トークンは 1 回しか渡されないので、始めからやり直してもらう
       // （前のセッションは有効なまま。ADR 0014 の 9-5 #32）
       if (err instanceof ApiError && err.status === 409) {
@@ -1379,6 +1477,10 @@ export class Controller {
   /** 待っている承認を取り消す（サーバの要求を消す）。送れなくても、手元の待ちはやめる。 */
   async cancelAgentPasskeyLogin(pendingId: string, pollSecret: string): Promise<void> {
     const pending = await this.agentApprovalContext();
+    if (pending?.kind === "scopeChange") {
+      if (pending.pendingId === pendingId) await this.cancelScopeChange();
+      return;
+    }
     try {
       if (pending) {
         const api = new ApiClient({ baseUrl: pending.serverUrl, credentials: "omit" });
@@ -1740,6 +1842,7 @@ export class Controller {
         ? { email: this.accountChanged.email, previousId: this.accountChanged.previousId }
         : null,
       agentPasskeyPending: this.agentPasskeyPending(),
+      scopeChange: this.scopeChangeView(),
     };
   }
 

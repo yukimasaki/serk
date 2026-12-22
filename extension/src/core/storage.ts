@@ -62,6 +62,11 @@ export type StoredAccount = {
   /** 範囲の変更の途中であることと、その期限（ADR 0014 の 9-4）。ポーリングの秘密は session にだけ置く。 */
   scopeChange?: ScopeChangeMark;
   /**
+   * 変更を取りやめたか期限が切れたときの、ポリシーの版。同じ版のあいだは、前の範囲のまま解錠できる
+   * （利用者が選べば、変更を始め直せる）。
+   */
+  scopeDeclined?: number;
+  /**
    * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
    * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
    * ログインした）まだ移していない。
@@ -148,10 +153,11 @@ export function withoutHeld(account: StoredAccount): StoredAccount {
   return out;
 }
 
-/** 範囲の変更の途中の印を外した記録（変更が済んだか、始め直すとき）。 */
+/** 範囲の変更の途中の印と、取りやめた印を外した記録（変更が済んだか、始め直すとき）。 */
 export function withoutScopeChange(account: StoredAccount): StoredAccount {
   const out = { ...account };
   delete out.scopeChange;
+  delete out.scopeDeclined;
   return out;
 }
 
@@ -405,6 +411,7 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     if (!isObject(mark) || !Number.isSafeInteger(mark.policyVersion) || !Number.isFinite(mark.expiresAt)) return null;
     if (typeof mark.dropped !== "boolean") return null;
   }
+  if (a.scopeDeclined !== undefined && !Number.isSafeInteger(a.scopeDeclined)) return null;
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {
