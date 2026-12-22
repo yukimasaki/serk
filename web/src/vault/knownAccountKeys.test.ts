@@ -14,7 +14,7 @@ import { WEB_MARKERS_KEY, recordAccount, webAccountKeysKey, webRevisionsKey } fr
 import { KEY_SETTINGS_ROLLED_BACK, type MasterState } from "./kdfState";
 import { KnownAccountKeys, MAX_RETIRED_ACCOUNT_KEYS, readCheckedMasterState } from "./knownAccountKeys";
 import {
-  VaultSession, forgetChangedAccount, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
+  PRF_UNOPENED, VaultSession, forgetChangedAccount, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
 } from "./session";
 import { emptyPayload } from "./types";
 
@@ -263,7 +263,7 @@ describe("版 2 で使ったあとの、版 1 の応答", () => {
 });
 
 describe("控えを進める条件", () => {
-  it("PRF で開いただけでは進めず、サーバが嘘の ID を返したあとも正しい ID で開ける", async () => {
+  it("サーバが PRF のラップに嘘の ID を付けて返したら開かず、控えも進めない", async () => {
     const { secretKey, session, title } = await account();
     await session.enablePasskeyUnlock(1, secretKey, null);
     await session.logout();
@@ -274,10 +274,8 @@ describe("控えを進める条件", () => {
 
     user().accountKeyId = FAKE_ID;
     server.prfWraps.set(EMAIL, { ...wrap, accountKeyId: FAKE_ID });
-    const lied = await passkeyLogin(secretKey);
-    lied.lock();
-    await lied.unlockWithPasskey(secretKey);
-    await lied.logout();
+    // 開けてしまう v1 のラップでも進めないことは、`wrapFormat.test.tsx` で確かめる。
+    await expect(passkeyLogin(secretKey)).rejects.toThrow(PRF_UNOPENED);
     expect(localStorage.getItem(storageKey())).toBe(before);
 
     user().accountKeyId = real;

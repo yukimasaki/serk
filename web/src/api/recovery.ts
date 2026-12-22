@@ -25,6 +25,8 @@ const status = z.object({
   recovery_key_id: z.nullable(keyId),
   recovery_created_at: z.nullable(millis),
   recovery_used_at: z.nullable(millis),
+  /** ラップの形式の番号。復旧キーがあって `null` なら作り直しが要る。古いサーバは返さない。 */
+  recovery_wrap_format: z.optional(z.nullable(z.int())),
 });
 const completed = z.object({
   master_key_generation: z.int().check(z.positive()),
@@ -57,11 +59,17 @@ export async function recoveryKeyStatus(api: ApiClient, signal?: AbortSignal): P
   }
 }
 
+/** 復旧キーのラップが古い形式で、作り直しが要るか（ADR 0018 の 3）。 */
+export function recoveryKeyNeedsResetup(status: RecoveryKeyStatus | null): boolean {
+  return status !== null && status.recovery_key_id !== null && status.recovery_wrap_format === null;
+}
+
 export function stageRecoveryKey(api: ApiClient, body: {
   current_auth_key: string;
   expected_recovery_key_id: string | null;
   recovery_key_id: string;
   recovery_wrapped_account_key: string;
+  wrap_format: number;
   account_key_id: string;
   recovery_auth_key: string;
 }, signal: AbortSignal): Promise<void> {

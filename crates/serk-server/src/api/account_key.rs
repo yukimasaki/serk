@@ -208,7 +208,8 @@ pub async fn begin(
     //   セッションは、下でほかのセッションとまとめて失効させる
     sqlx::query(
         "UPDATE webauthn_credentials
-         SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL
+         SET prf_wrapped_account_key = NULL, prf_account_key_id = NULL, prf_enabled_at = NULL,
+             prf_wrap_format = NULL
          WHERE user_id = ?",
     )
     .bind(user.user_id)

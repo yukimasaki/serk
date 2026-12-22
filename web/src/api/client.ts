@@ -195,6 +195,12 @@ function reauthBody(authKey: string | null): RequestOptions {
 
 export type LoginResult = { kind: "signedIn" } | { kind: "secondFactor"; pending: PendingLogin };
 
+/**
+ * この版が作る、PRF と復旧キーのラップの形式の番号（ADR 0017 の 1）。サーバは番号を控えるだけで、番号の無い
+ * ラップ（`null`）は設定し直しを案内する。
+ */
+export const WRAP_FORMAT = 2;
+
 /** 登録したパスキー（`GET /account/passkeys`）。 */
 export type PasskeyInfo = {
   id: number;
@@ -203,6 +209,8 @@ export type PasskeyInfo = {
   last_used_at: number | null;
   /** このパスキーでロック解除できるか（PRF の解錠。ADR 0017 の 2）。古いサーバは返さない。 */
   prf_enabled?: boolean;
+  /** PRF のラップの形式の番号。`prf_enabled` で `null` なら設定し直しが要る。古いサーバは返さない。 */
+  prf_wrap_format?: number | null;
 };
 
 /** `POST /auth/passkey-unlock` の応答（ADR 0017 の 4）。トークンのほかに、Account Key を開くのに要るもの。 */
@@ -959,7 +967,13 @@ export class ApiClient {
   /** PRF Wrap Key で包んだ Account Key を置く。`assertion` に PRF の値は入れない。 */
   enablePrf(
     id: number,
-    body: { challenge_id: string; assertion: CredentialBody; prf_wrapped_account_key: string; account_key_id: string },
+    body: {
+      challenge_id: string;
+      assertion: CredentialBody;
+      prf_wrapped_account_key: string;
+      wrap_format: number;
+      account_key_id: string;
+    },
     authKey: string | null = null,
   ): Promise<void> {
     return this.request("PUT", `/account/passkeys/${id}/prf`, {
