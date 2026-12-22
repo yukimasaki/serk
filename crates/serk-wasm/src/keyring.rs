@@ -505,20 +505,8 @@ impl Keyring {
             public_key: public_key.clone(),
             revoked: false,
         };
-        match registry
-            .signers
-            .iter()
-            .find(|entry| entry.signer_id == *signer_id)
-        {
-            Some(entry) if entry == &signer => {}
-            Some(_) => return Err(invalid()),
-            None => {
-                registry.signers.push(signer);
-                registry
-                    .signers
-                    .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
-                registry.version = registry.version.checked_add(1).ok_or_else(malformed)?;
-            }
+        if registry.register(signer).map_err(|_| invalid())? {
+            registry.version = registry.version.checked_add(1).ok_or_else(malformed)?;
         }
         let pin = registry.authenticate(key).map_err(to_js_error)?;
         serde_json::to_string(&(registry, pin)).map_err(|_| malformed())

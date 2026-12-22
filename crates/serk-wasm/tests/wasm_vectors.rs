@@ -1975,3 +1975,119 @@ fn vault_creation_receipt_golden_vector() {
         .verify(v::ACCOUNT_ID, v::GENERATION, &draft, v::RECEIPT)
         .unwrap();
 }
+
+/// 署名鍵を一覧に登録する。`previous` は、今の一覧とその確認値。
+fn register_creator(
+    ring: &serk_wasm::Keyring,
+    signer_id: &str,
+    public_key: &str,
+    previous: Option<(
+        &serk_core::creator::CreatorRegistry,
+        &serk_core::creator::CreatorRegistryPin,
+    )>,
+) -> Option<(
+    serk_core::creator::CreatorRegistry,
+    serk_core::creator::CreatorRegistryPin,
+)> {
+    use serk_core::local_transfer::{
+        PairingKey, Pending, Scope, Subject, pairing_slot, test_vector as v,
+    };
+    use serk_core::test_vectors::{account_key_vectors as a, creator as cv};
+
+    let origin = "https://example.com";
+    let scope = Scope {
+        origin: origin.into(),
+        account_id: v::ACCOUNT_ID.into(),
+        account_key_id: a::ACCOUNT_KEY_ID.into(),
+        subject: Subject::CreatorRegistration {
+            account_tag: "0123456789ab".into(),
+            signer_id: signer_id.into(),
+            service_id: cv::SERVICE_ID.into(),
+            public_key: public_key.into(),
+            initialize: previous.is_none(),
+        },
+    };
+    let aad = serk_core::Aad::new(
+        pairing_slot(origin, v::ACCOUNT_ID).unwrap(),
+        a::ACCOUNT_KEY_ID,
+        serk_core::RecordKind::WebPairing,
+    );
+    let account = SymmetricKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+    let sealed = serk_core::encrypt(&account, &v::PAIRING, &aad)
+        .unwrap()
+        .to_string();
+    let pairing = PairingKey::from_slice(&v::PAIRING).unwrap();
+    let pending = Pending::begin(scope.clone(), &pairing, v::NOW).unwrap();
+    ring.prepare_local_creator_registry(
+        &serde_json::to_string(pending.offer()).unwrap(),
+        &serde_json::to_string(&scope).unwrap(),
+        &sealed,
+        previous.map(|(registry, _)| serde_json::to_string(registry).unwrap()),
+        previous.map(|(_, pin)| serde_json::to_string(pin).unwrap()),
+        v::NOW,
+    )
+    .ok()
+    .map(|out| serde_json::from_str(&out).unwrap())
+}
+
+/// 確定した Account Key（共通の vector の値）を持つ鍵束。
+fn account_ring() -> serk_wasm::Keyring {
+    use serk_core::test_vectors::account_key_vectors as a;
+
+    let m = KDF_V2_VECTOR.master_params();
+    let mut ring = first_stage()
+        .keyring_v2(
+            m.memory_kib,
+            m.iterations,
+            m.parallelism,
+            &Uint8Array::from(m.salt.as_slice()),
+        )
+        .unwrap();
+    ring.unlock_account_key_with_master(a::ACCOUNT_KEY_ID, a::MASTER_WRAP)
+        .unwrap();
+    ring
+}
+
+/// 署名鍵の ID は公開鍵から決まり、同じ署名鍵は 1 つの ID でだけ登録できる（#331）。
+#[wasm_bindgen_test]
+fn creator_registration_binds_the_signer_id_to_the_public_key() {
+    use serk_core::creator::CreatorSigningKey;
+    use serk_core::test_vectors::account_key_vectors as a;
+
+    let ring = account_ring();
+    let first = CreatorSigningKey::from_slice(&[42; 32]).unwrap();
+    let second = CreatorSigningKey::from_slice(&[43; 32]).unwrap();
+    let other_id = "0123456789abcdef0123456789abcdef";
+
+    // 公開鍵と合わない ID は、最初の登録でも断る
+    assert!(register_creator(&ring, other_id, &first.public_key(), None).is_none());
+    assert!(register_creator(&ring, &second.signer_id(), &first.public_key(), None).is_none());
+
+    // 正しい登録と、別の署名鍵の追加（同じ端末での交換を含む）は通る
+    let (registry, pin) =
+        register_creator(&ring, &first.signer_id(), &first.public_key(), None).unwrap();
+    assert_eq!(registry.signers.len(), 1);
+    let previous = Some((&registry, &pin));
+    let (added, _) =
+        register_creator(&ring, &second.signer_id(), &second.public_key(), previous).unwrap();
+    assert_eq!((added.signers.len(), added.version), (2, 2));
+
+    // 同じものの再送は、一覧を変えずに通る
+    let resent =
+        register_creator(&ring, &first.signer_id(), &first.public_key(), previous).unwrap();
+    assert_eq!(resent, (registry.clone(), pin.clone()));
+
+    // 登録済みの公開鍵を、別の ID では登録できない
+    assert!(register_creator(&ring, other_id, &first.public_key(), previous).is_none());
+
+    // 失効した公開鍵は、同じ ID でも別の ID でも登録し直せない
+    let account = serk_core::AccountKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+    let mut revoked = registry.clone();
+    revoked.signers[0].revoked = true;
+    revoked.version += 1;
+    let pin = revoked.authenticate(&account).unwrap();
+    let previous = Some((&revoked, &pin));
+    for id in [first.signer_id().as_str(), other_id] {
+        assert!(register_creator(&ring, id, &first.public_key(), previous).is_none());
+    }
+}
