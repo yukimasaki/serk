@@ -50,6 +50,14 @@ describe("parseAccount", () => {
     expect(parsed!.unconfirmed).toBeUndefined();
   });
 
+  it("範囲を縮める要求の控えは、残す ID が 1 つ以上あるときだけ読む", () => {
+    const scopeShrink = { policyVersion: 2, keep: ["v1"] };
+    expect(parseAccount(account({ scopeShrink }))?.scopeShrink).toEqual(scopeShrink);
+    for (const bad of [null, {}, { keep: ["v1"] }, { policyVersion: 2, keep: [] }, { policyVersion: 2, keep: [1] }, { policyVersion: 0.5, keep: ["v1"] }]) {
+      expect(parseAccount(account({ scopeShrink: bad }))).toBeNull();
+    }
+  });
+
   it("控えの中のアカウントも、同じ形の確かめに通す", () => {
     const agent = { agent: true, kdf: null };
     expect(parseAccount(account({ ...agent, unconfirmed: { previous: null } }))?.unconfirmed).toEqual({ previous: null });

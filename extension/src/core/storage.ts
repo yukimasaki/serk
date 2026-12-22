@@ -66,6 +66,8 @@ export type StoredAccount = {
    * （利用者が選べば、変更を始め直せる）。
    */
   scopeDeclined?: number;
+  /** ポリシーから外れた Vault を、今のセッションの範囲から外す要求の控え。サーバに届くまで残し、送り直す。 */
+  scopeShrink?: ScopeShrink;
   /**
    * ログインのときにサーバの `GET /account` で取った `account_id`（ADR 0016 の 3-3）。確認済みの基準の置き場所と、
    * 前のアカウントと同じかの判定に使う。`null` は `GET /account` の無い古いサーバ。無ければ（この版より前に
@@ -91,6 +93,13 @@ export type StoredAccount = {
 };
 
 export type ScopeMissing = { policyVersion: number; ids: string[] };
+
+export type ScopeShrink = {
+  /** 外れたことに気づいたときのポリシーの版。 */
+  policyVersion: number;
+  /** 範囲に残す Vault の ID（1 つ以上）。 */
+  keep: string[];
+};
 
 export type ScopeChangeMark = {
   /** 変更を始めたときのポリシーの版。 */
@@ -158,6 +167,13 @@ export function withoutScopeChange(account: StoredAccount): StoredAccount {
   const out = { ...account };
   delete out.scopeChange;
   delete out.scopeDeclined;
+  return out;
+}
+
+/** 範囲を縮める要求の控えを外した記録（済んだか、要らなくなったとき）。 */
+export function withoutScopeShrink(account: StoredAccount): StoredAccount {
+  const out = { ...account };
+  delete out.scopeShrink;
   return out;
 }
 
@@ -412,6 +428,10 @@ function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
     if (typeof mark.dropped !== "boolean") return null;
   }
   if (a.scopeDeclined !== undefined && !Number.isSafeInteger(a.scopeDeclined)) return null;
+  if (a.scopeShrink !== undefined) {
+    if (!isObject(a.scopeShrink) || !Number.isSafeInteger(a.scopeShrink.policyVersion)) return null;
+    if (!isStringArray(a.scopeShrink.keep) || a.scopeShrink.keep.length === 0) return null;
+  }
   if (a.accountId !== undefined && a.accountId !== null && (typeof a.accountId !== "string" || a.accountId === "")) return null;
   if (a.accountEncryption !== undefined && !isAccountEncryptionState(a.accountEncryption)) return null;
   for (const key of ["accountKeyId", "pendingAccountKeyId"] as const) {
