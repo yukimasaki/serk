@@ -248,6 +248,25 @@ export async function readServer(
     if (opened) openedVaults.set(v.id, { revision: v.key_epoch, seq: v.version });
   }
 
+  return {
+    server: {
+      account: master.account?.id ?? null,
+      pending: master.pending?.id ?? null,
+      cursor,
+      returnedVaults: vaults.size,
+      vaults: openedVaults,
+      items: await openItems(keyring, items, openedVaults),
+    },
+    pin,
+  };
+}
+
+/** 開けた Vault（`openedVaults`）のアイテムのうち、`keyring` で復号できたものの版を集める。 */
+export async function openItems(
+  keyring: Pick<RestoreKeyring, "decryptItems">,
+  items: ReadonlyMap<string, ServerItem>,
+  openedVaults: ReadonlyMap<string, Known>,
+): Promise<Map<string, Known>> {
   const openedItems = new Map<string, Known>();
   const readable = [...items.values()].filter((i) => openedVaults.has(i.vault_id));
   for (let at = 0; at < readable.length; at += DECRYPT_CHUNK) {
@@ -263,23 +282,17 @@ export async function readServer(
       openedItems.set(`${i.vault_id}/${i.id}`, { revision: i.revision, seq: i.version });
     });
   }
-  return {
-    server: {
-      account: master.account?.id ?? null,
-      pending: master.pending?.id ?? null,
-      cursor,
-      returnedVaults: vaults.size,
-      vaults: openedVaults,
-      items: openedItems,
-    },
-    pin,
-  };
+  return openedItems;
 }
 
-/** 全件の同期。途中で鍵の世代が変わったら、確かめた鍵の設定と組にならないので止める。 */
-async function readAll(
+/**
+ * 全件の同期。途中で鍵の世代が変わったら、確かめた鍵の設定と組にならないので止める。`vaultIds` は、拡張用の
+ * セッションの範囲に絞るとき。
+ */
+export async function readAll(
   api: ApiClient,
   generation: number,
+  vaultIds: readonly string[] | null = null,
 ): Promise<{ vaults: Map<string, ServerVault>; items: Map<string, ServerItem>; cursor: number }> {
   for (let restarts = 0; ; restarts++) {
     const vaults = new Map<string, ServerVault>();
@@ -288,7 +301,7 @@ async function readAll(
     let continuation: string | null = null;
     try {
       for (;;) {
-        const page = await api.sync(cursor, continuation);
+        const page = await api.sync(cursor, continuation, vaultIds);
         if (page.master_key_generation !== undefined && page.master_key_generation !== generation) {
           throw new UserError(RESTORE_CONFLICT);
         }

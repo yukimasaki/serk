@@ -67,7 +67,7 @@ import {
   type AccountKeyFields,
   type AccountKeyIds,
 } from "./accountKeys";
-import { KnownRevisions, serializeRevisions } from "@web/vault/knownRevisions";
+import { KnownRevisions, serializeRevisions, type Known } from "@web/vault/knownRevisions";
 import {
   ACCOUNT_KEY_SCOPE,
   RESTORE_CONFLICT,
@@ -75,10 +75,14 @@ import {
   RestoreScopeError,
   ensureScopeShown,
   isOlderCreatorPin,
+  openItems,
+  readAll,
   readServer,
   rebuildRecords,
   rolledBackScope,
+  type LocalRecords,
   type RestoreScope,
+  type VerifiedServer,
 } from "@web/vault/serverRestore";
 import { isSensitiveVault, type Field, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
@@ -258,6 +262,12 @@ export const KEY_ROTATED = "別の端末で Vault の鍵が変更されました
 export { ROLLBACK };
 /** 確認の画面を開いているあいだに拡張が起き直し、何と比べて止まったのかが残っていない。 */
 export const RESTORE_DISCARDED = "サーバの復元の確認が無効になりました。もう一度お試しください。";
+/** パスキーの承認で発行したセッションでは、鍵の設定を読めない（ADR 0014 の 9-4）ので、復元を確認できない。 */
+export const RESTORE_NEEDS_PASSWORD_LOGIN =
+  "パスキーの承認でログインしているため、復元を確認できません。ログアウトして、マスターパスワードでログインし直してください。";
+/** 鍵の階層の版 1 のころに戻った。Account Key のラップが無いので、つなぐ形では確かめられない。 */
+export const RESTORE_AGENT_V1 =
+  "復元したデータの鍵の形式が古いため、Windows Hello でロックを解除する設定では確認できません。サーバの管理者に連絡してください。";
 /** 作り直した控えを保存できなかった（WebUI と同じ文）。 */
 export const RESTORE_NOT_SAVED = "このブラウザに保存できませんでした。もう一度お試しください。";
 export const VAULT_MISSING = "選んだ Vault が見つかりません。";
@@ -858,7 +868,9 @@ export class Controller {
           await this.enqueue(() => this.login(req));
           break;
         case "confirmRestore":
-          await this.enqueue(() => this.login({ ...req, type: "login", reselect: false }, req));
+          await this.enqueue(() =>
+            this.confirmsWithAgent(req) ? this.confirmAgentState(req) : this.login({ ...req, type: "login", reselect: false }, req),
+          );
           break;
         case "dismissRestoreNotice":
           await this.setRestoreConfirmed(null);
@@ -986,7 +998,7 @@ export class Controller {
     } catch (err) {
       // 止めた理由と次の操作は、ポップアップが `view().accountChanged` で出す。
       if (err instanceof AccountChanged) return { ok: true, view: this.view() };
-      const context = req.type === "login" || req.type === "confirmRestore" || req.type === "recoveryLogin" ? "login" : "other";
+      const context = req.type === "login" || (req.type === "confirmRestore" && !this.confirmsWithAgent(req)) || req.type === "recoveryLogin" ? "login" : "other";
       return { ok: false, error: describeError(err, context), view: this.view() };
     }
   }
@@ -1111,6 +1123,7 @@ export class Controller {
     void this.discardSession(base.serverUrl, api, fullTokens.current, false);
     const account: StoredAccount = {
       ...base,
+      ...(await this.confirmedAccountKeys(base, same)),
       secretKey: null,
       refreshToken: issued.refresh_token,
       sessionId: issued.session_id,
@@ -1184,45 +1197,34 @@ export class Controller {
       epoch = next;
       this.check(epoch);
     }
+    const older = [...req.states.values()].filter((s) => s === "rollback").length;
+    if (older === 0 && this.restoreOffer && sameLoginName(this.restoreOffer, account)) this.restoreOffer = null;
+    const offerRestore = () => {
+      if (older > 0) this.offerRestore(account, agentScope(older, 0), true);
+    };
     await this.readAgentCheckpoint(api, req, epoch);
     if (req.refs.length === 0) {
       this.notices = agentKeyNotices(req, false);
+      offerRestore();
       throw new UserError(NO_VAULT);
     }
     const received = await this.receiveAgentKeys(link, req, epoch);
-    const { result, epochs, names, stale } = received;
+    const { epochs, stale } = received;
     let temp: Keyring | null = received.keyring;
     try {
       for (const v of received.opened) known.noteVault(v.id, v.key_epoch, v.version);
       if (epochs.size === 0) {
         // 1 つも開けなくても、何をすればよいかの案内は返す
         this.notices = agentKeyNotices(req, stale);
+        offerRestore();
         throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
       }
 
       this.check(epoch);
-      this.resetUnlocked();
-      this.epoch += 1;
-      this.keyring = temp;
+      this.adoptAgentKeys(req, received);
       temp = null;
-      this.keyEpochs = epochs;
-      this.vaultStates = req.states;
-      this.vaultNames = names;
-      this.agentV2Vaults = received.v2Vaults;
-      this.agentSession = {
-        lockEpoch: result.lockEpoch,
-        unlockGeneration: result.unlockGeneration,
-        policyVersion: result.policyVersion,
-      };
-      // 照合のあいだ（await のあいだ）に常駐エージェントの状態が変わったら、受け取った鍵を残さない。
-      const changed = agentChange(status, result, link.status);
-      if (changed !== null) {
-        const reason = changed === "locked" ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
-        await this.lock(reason);
-        throw new UserError(reason);
-      }
-      this.notices = agentKeyNotices(req, stale);
-      await this.touch();
+      this.restoreOffer = null;
+      await this.settleAgentUnlock(status, link, req, received);
     } finally {
       temp?.clear();
       temp?.free();
@@ -1230,14 +1232,39 @@ export class Controller {
     await this.syncNow(this.epoch);
   }
 
+  /** 受け取った鍵束に替え、解錠した状態にする（待ちを挟まない）。前の鍵と平文は捨てる。 */
+  private adoptAgentKeys(req: AgentKeyRequest, received: ReceivedAgentKeys): void {
+    const { lockEpoch, unlockGeneration, policyVersion } = received.result;
+    this.resetUnlocked();
+    this.epoch += 1;
+    this.keyring = received.keyring;
+    this.keyEpochs = received.epochs;
+    this.vaultStates = req.states;
+    this.vaultNames = received.names;
+    this.agentV2Vaults = received.v2Vaults;
+    this.agentSession = { lockEpoch, unlockGeneration, policyVersion };
+  }
+
+  /** `adoptAgentKeys` の続き。待っていたあいだに常駐エージェントの状態が変わっていたら、受け取った鍵を残さない。 */
+  private async settleAgentUnlock(before: AgentStatus, link: AgentLink, req: AgentKeyRequest, received: ReceivedAgentKeys): Promise<void> {
+    const reason = agentChangeReason(before, received.result, link.status);
+    if (reason !== null) {
+      await this.lock(reason);
+      throw new UserError(reason);
+    }
+    this.notices = agentKeyNotices(req, received.stale);
+    await this.touch();
+  }
+
   /**
    * 常駐エージェントに鍵を求める Vault の、サーバの行を読む。求められない Vault は、理由を `states` と `guidance` に
-   * 入れて外す。解錠（`unlockAgent`）と、切り替えの前の試し（`tryAgentKeys`）で使う。
+   * 入れて外す。解錠（`unlockAgent`）、切り替えの前の試し（`tryAgentKeys`）、復元の確認（`confirmAgentState`）で使う。
+   * `known` が `null` なら、鍵の世代が控えより古くても外さない（復元の確認でだけ使う）。
    */
   private async readAgentVaults(
     api: ApiClient,
     account: StoredAccount,
-    known: KnownRevisions,
+    known: KnownRevisions | null,
     status: AgentStatus,
     ids: string[],
     epoch: number,
@@ -1275,7 +1302,7 @@ export class Controller {
         addOnce(guidance, v2Supported ? ACCOUNT_MISMATCH : AGENT_UPDATE_REQUIRED);
         continue;
       }
-      if (isKeyRollback(known, v)) {
+      if (known !== null && isKeyRollback(known, v)) {
         states.set(id, "rollback");
         continue;
       }
@@ -2352,6 +2379,7 @@ export class Controller {
       masterKdf: null,
       ...(change && this.account ? asAgentAccount(withoutScopeShrink(withoutScopeChange(withoutHeld(this.account)))) : null),
       ...identity,
+      ...(await this.confirmedAccountKeys(identity, sameAccount(this.account, identity))),
       secretKey: null,
       refreshToken: tokens.refreshToken,
       sessionId: issued.session_id,
@@ -2989,19 +3017,25 @@ export class Controller {
 
   // ---- サーバの復元の確認（ADR 0019 の 7-1、#339） ----
 
-  /** 控えより古い状態で止まった。つなぐ形のアカウントでは、まだ確認できないので出さない。 */
+  /**
+   * 控えより古い状態で止まった。つなぐ形のアカウントで出すのは、Windows Hello での解錠で止まったとき（`withAgent`）
+   * だけ。つなぐ形の確認には拡張用のセッションが要るので、ログインで止まったときは出さない。
+   */
   private offerRestore(
     who: Pick<StoredAccount, "serverUrl" | "email" | "accountId"> & { secretKey: unknown },
     scope: RestoreScope,
+    withAgent = false,
   ): void {
     const account = this.account;
-    if (account?.agent && (sameAccount(account, who) || sameLoginName(account, who))) return;
+    if (!withAgent && account?.agent && (sameAccount(account, who) || sameLoginName(account, who))) return;
     this.restoreOffer = { serverUrl: who.serverUrl, email: who.email, scope, storeSecretKey: Boolean(who.secretKey), live: false };
   }
 
   /** 開いて確かめた鍵の状態を、復元の確認で比べる相手に足す。前のものは残す（弱いほうに替えない）。 */
   private rememberOpened(account: StoredAccount): void {
     const { serverUrl, email, accountId, masterKdf } = account;
+    // つなぐ形で承認でログインした記録は、第 2 段のパラメータを知らない。知らないことは比べない。
+    if (account.agent && masterKdf === null) return;
     const opened: OpenedKeys = { serverUrl, email, accountId, masterKdf, ...accountKeyFields(accountKeysRecord(account)) };
     const same = JSON.stringify(opened);
     if (!this.openedKeys.some((o) => JSON.stringify(o) === same)) this.openedKeys.push(opened);
@@ -3018,11 +3052,12 @@ export class Controller {
     if (this.restoreOffer && !sameLoginName(this.restoreOffer, account)) this.restoreOffer = null;
   }
 
-  /** 解錠しているあいだに見つけた、控えより古いもの（つなぐ形で出さないことは `restoreView` が決める）。 */
+  /** 解錠しているあいだに見つけた、控えより古いもの。 */
   private liveRestoreScope(): RestoreScope | null {
     if (!this.keyring) return null;
     const vaults = [...this.vaultStates.values()].filter((s) => s === "rollback").length;
     if (vaults === 0 && !this.olderCreators && this.olderItems.size === 0) return null;
+    if (this.account?.agent) return agentScope(vaults, this.olderItems.size);
     return { accountKey: false, vaults, creators: this.olderCreators, items: this.olderItems.size };
   }
 
@@ -3031,8 +3066,10 @@ export class Controller {
     const account = this.selecting?.account ?? this.account;
     const live = this.selecting ? this.selecting.older : this.liveRestoreScope();
     const offer = this.restoreOffer ?? (live && account && { ...account, scope: live, storeSecretKey: account.secretKey !== null });
-    // つなぐ形の記録があるあいだは、マスターパスワードで入り直した選ぶ画面でも出さない。
-    if (!offer || (this.account?.agent && sameLoginName(this.account, offer))) return undefined;
+    if (!offer) return undefined;
+    // つなぐ形の確認には、拡張用のセッションが要る。マスターパスワードで入り直した選ぶ画面でも出さない。
+    const stored = this.account;
+    if (stored?.agent && sameLoginName(stored, offer) && (this.selecting !== null || stored.refreshToken === null)) return undefined;
     const { serverUrl, email, scope, storeSecretKey } = offer;
     const secretKeyStored = !!account && sameLoginName(account, offer) && account.secretKey !== null;
     return { serverUrl, email, scope, storeSecretKey, secretKeyStored };
@@ -3040,10 +3077,12 @@ export class Controller {
 
   private restoredView(): View["restored"] {
     const account = this.account;
-    if (!this.keyring || !account || account.agent) return undefined;
+    if (!this.keyring || !account) return undefined;
     const { account: accountKeyId, vaults } = accountKeysRecord(account).reverted;
     const older = account.vaultIds.filter((id) => (this.known?.getVault(id)?.revision ?? Infinity) <= (vaults[id] ?? 0)).length;
-    const accountKey = accountKeyId !== null && accountKeyId === account.accountKeyId;
+    // つなぐ形は、アカウントの鍵が作り直されても ID を控えない。作り直すと全 Vault の鍵が替わるので、戻った Vault の
+    // 鍵の世代がすべて進むまでを、作り直していないとみなす。
+    const accountKey = accountKeyId !== null && (account.agent ? older > 0 : accountKeyId === account.accountKeyId);
     const confirmed = sameAccount(account, this.restoreConfirmed ?? { serverUrl: "", email: "" }) !== null;
     if (!confirmed && !accountKey && older === 0) return undefined;
     return { confirmed, accountKey, vaults: older };
@@ -3083,9 +3122,9 @@ export class Controller {
     // ロックの前か選ぶ画面で開いた Account Key の ID も控えに足して比べる（世代はサーバの申告なので頼らない）。
     const priors = this.openedKeys.filter((o) => matchesIdentity(o, identity));
     const signOuts = this.signOuts;
-    const seenKeys = async () =>
-      accountKeysRecord(priors.reduce(mergeAccountKeys, await this.seenAccountKeys(identity, record())));
-    const { key: knownName, store, known } = await this.knownOf(identity);
+    const seenKeys = () => this.comparedAccountKeys(identity, priors);
+    const opened = await this.knownOf(identity);
+    const { known } = opened;
     const before = { accountKeys: await seenKeys(), revisions: known.snapshot() };
     const master = await readMasterState(api);
     this.check(epoch);
@@ -3109,9 +3148,7 @@ export class Controller {
     this.check(epoch);
     // マスターパスワードを変えると、第 2 段のソルトが必ず変わる（ADR 0016 の 2-2）。前に開いたときと違えば、変える前の
     // マスターパスワードに戻されたのかもしれない。ソルトが違うとラップを開けないので、サーバはここを偽れない。
-    const compared = priors.length > 0 ? priors : [record()].filter((a) => a !== null);
-    const masterChanged = compared.some((o) => !sameMasterKdf(o.masterKdf, master.kdf));
-    const replaced = priors.some((o) => o.accountKeyId && o.accountKeyId !== accountKeyId && (accountKeyId === null || o.pendingAccountKeyId !== accountKeyId));
+    const { masterChanged, replaced } = compareOpenedKeys(priors, record(), master);
 
     let next = epoch;
     await this.persist(() => this.writes.run(async () => {
@@ -3130,53 +3167,207 @@ export class Controller {
         vaults: Math.max(found.vaults, olderRecipient ? 1 : 0),
       });
       if (replaced && accountKeyId !== null) rebuilt.accountKeys.reverted = { ...rebuilt.accountKeys.reverted, account: accountKeyId };
-      const fields = accountKeyFields(rebuilt.accountKeys);
-      const revisions = serializeRevisions(rebuilt.revisions);
-      const rebuild = (account: StoredAccount): StoredAccount =>
-        mapSameAccount(account, identity, (a) => {
-          const out: StoredAccount = { ...a, ...fields, masterKdf: master.kdf };
-          // 前の署名鍵の一覧を残すと、次の解錠が確認値を進めてしまう。続きのログインで取り直す。
-          delete out.creatorRegistry;
-          // 下限は消さずに、確認で読んだ世代まで下げる。続きが止まっても、それより古いものは受け付けない。
-          if (olderRecipient && out.accountEncryption) {
-            if (isAccountEncryptionState(recipient) && recipient.account_id === accountId) out.accountEncryption = recipient;
-            else delete out.accountEncryption;
-          }
-          return out;
-        });
-      try {
-        await local.set({
-          [knownName]: revisions,
-          ...(typeof accountId === "string" && { [accountKeyIdsKey(identity.serverUrl, accountId)]: fields }),
-          ...(pin !== null && { [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) }),
-          // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
-          ...(pendingPin !== null && pendingPinSet && { [pendingPin]: null }),
-          ...(this.account && { [LOCAL_ACCOUNT]: rebuild(this.account) }),
-        });
-      } catch {
-        throw new UserError(RESTORE_NOT_SAVED);
-      }
-      // 保存できた。書いているあいだにロックやログアウトがあっても、メモリの控えは保存したものにそろえる。
-      store.adopt(knownName, revisions);
-      known.refresh();
-      const holdsOldKeys = this.keyring !== null && record() !== null;
-      if (this.account) this.account = rebuild(this.account);
-      this.restoreOffer = null;
-      this.openedKeys = [];
-      // 待つあいだにログアウトしていたら、案内は出さない（ログアウトで閉じたのと同じ）。
-      if (signOuts === this.signOuts) this.restoreConfirmed = { serverUrl: identity.serverUrl, email: identity.email, accountId };
-      if (epoch === this.epoch && holdsOldKeys) {
+      const change = (account: StoredAccount): StoredAccount => {
+        const out: StoredAccount = { ...account, masterKdf: master.kdf };
+        // 前の署名鍵の一覧を残すと、次の解錠が確認値を進めてしまう。続きのログインで取り直す。
+        delete out.creatorRegistry;
+        // 下限は消さずに、確認で読んだ世代まで下げる。続きが止まっても、それより古いものは受け付けない。
+        if (olderRecipient && out.accountEncryption) {
+          if (isAccountEncryptionState(recipient) && recipient.account_id === accountId) out.accountEncryption = recipient;
+          else delete out.accountEncryption;
+        }
+        return out;
+      };
+      const pins = {
+        ...(pin !== null && { [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) }),
+        // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
+        ...(pendingPin !== null && pendingPinSet && { [pendingPin]: null }),
+      };
+      await this.saveRebuilt({ identity, opened, signOuts }, rebuilt, change, pins, () => {
+        if (epoch !== this.epoch || this.keyring === null || record() === null) return;
         // 前の控えで開いた鍵と平文を捨てる。
         this.epoch += 1;
         next = this.epoch;
         this.resetUnlocked();
         this.platform.clearLockSchedule();
-      }
+      });
     }));
     if (next !== epoch) await session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     await this.setRestoreConfirmed(this.restoreConfirmed);
     this.check(next);
     return { epoch: next, masterKdf: master.kdf };
+  }
+
+  /**
+   * 復元の確認で作り直した控えを、`chrome.storage.local.set` の 1 回で書く。`persist` と `writes` の両方の列の中で、
+   * 比べたあと待ちを挟まずに呼ぶ（`set` まで待たない）。`change` は、同じアカウントの記録のほかの欄の替え方。
+   * メモリの控えは保存できてから替え、続けて待ちを挟まずに `saved` を呼ぶ。
+   */
+  private async saveRebuilt(
+    { identity, opened, signOuts }: { identity: Identity; opened: OpenedKnown; signOuts: number },
+    rebuilt: LocalRecords,
+    change: (account: StoredAccount) => StoredAccount,
+    extra: Record<string, unknown>,
+    saved: () => void,
+  ): Promise<void> {
+    const { serverUrl, email, accountId } = identity;
+    const fields = accountKeyFields(rebuilt.accountKeys);
+    const revisions = serializeRevisions(rebuilt.revisions);
+    const rebuild = (account: StoredAccount) => mapSameAccount(account, identity, (a) => change({ ...a, ...fields }));
+    try {
+      await this.platform.local.set({
+        [opened.key]: revisions,
+        ...(typeof accountId === "string" && { [accountKeyIdsKey(serverUrl, accountId)]: fields }),
+        ...extra,
+        ...(this.account && { [LOCAL_ACCOUNT]: rebuild(this.account) }),
+      });
+    } catch {
+      throw new UserError(RESTORE_NOT_SAVED);
+    }
+    // 保存できた。書いているあいだにロックやログアウトがあっても、メモリの控えは保存したものにそろえる。
+    opened.store.adopt(opened.key, revisions);
+    opened.known.refresh();
+    if (this.account) this.account = rebuild(this.account);
+    this.restoreOffer = null;
+    this.openedKeys = [];
+    // 待つあいだにログアウトしていたら、案内は出さない（ログアウトで閉じたのと同じ）。
+    if (signOuts === this.signOuts) this.restoreConfirmed = { serverUrl, email, accountId };
+    saved();
+  }
+
+  /** つなぐ形のまま確認する要求か（つなぐ形のアカウントの、解錠中かロック中の画面から）。 */
+  private confirmsWithAgent(req: ConfirmRestoreRequest): boolean {
+    const serverUrl = normalizeServerUrl(req.serverUrl);
+    const account = this.account;
+    return !!account?.agent && !this.selecting && serverUrl !== null && sameLoginName(account, { serverUrl, email: req.email.trim() });
+  }
+
+  /**
+   * つなぐ形のアカウントで、利用者がサーバの復元を確認した（ADR 0019 の 7-1 の「つなぐ形」）。
+   *
+   * 1. マスターパスワードと Secret Key で Account Key のラップを開け、ID を AAD で確かめる。Vault の鍵は開かず、
+   *    作った鍵はすべて捨てる。ここを通るまで、Windows Hello を求めない
+   * 2. Windows Hello で範囲の Vault の鍵を受け取り、全件を取り直して、その鍵で開けたものだけを確かめたものとする
+   * 3. 1 で読んだ鍵の設定と 2 で求めた Vault の行が変わっていなければ、控えを作り直し、受け取った鍵で解錠する
+   *
+   * つなぐ形のまま終わる（Secret Key は保存しない）。控えを書くまでに失敗したら、控えも、記録も、解錠の状態も
+   * 変えない。控えの書き方と排他は `confirmServerState` と同じ。
+   */
+  private async confirmAgentState(req: ConfirmRestoreRequest): Promise<void> {
+    const { shown, password } = req;
+    if (password === "") throw new UserError("マスターパスワードを入力してください。");
+    const secretKey = this.secretKeyFrom(req.secretKey, null);
+    let received: ReceivedAgentKeys | null = null;
+    try {
+      // 起き直して入口が消えたときの扱いは、`login` の確認と同じ。
+      const stopped = this.account!;
+      const offered = this.restoreView();
+      if (!shown.accountKey && !(offered && sameLoginName(offered, stopped))) throw new UserError(RESTORE_DISCARDED);
+      if (!this.openedKeys.some((o) => matchesIdentity(o, stopped))) this.rememberOpened(stopped);
+      const live = this.restoreOffer ? this.restoreOffer.live : this.liveRestoreScope() !== null;
+      this.restoreOffer = { serverUrl: stopped.serverUrl, email: stopped.email, scope: shown, storeSecretKey: false, live };
+
+      await this.confirmSession();
+      const epoch = this.epoch;
+      const signOuts = this.signOuts;
+      const { api, link, status } = await this.connectAgent();
+      // 範囲の変更は、ふだんの解錠で済ませてもらう（確認では、範囲もセッションも変えない）。
+      if (this.scopeApproval() || this.needsScopeChange(status)) throw new UserError(AGENT_POLICY_CHANGED);
+      const account = this.account!;
+      const identity: Identity = { serverUrl: account.serverUrl, email: account.email, accountId: account.accountId };
+      const priors = this.openedKeys.filter((o) => matchesIdentity(o, identity));
+      await this.openKnown(account);
+      const opened = await this.knownOf(account);
+      const { known } = opened;
+      const before = { accountKeys: await this.comparedAccountKeys(identity, priors), revisions: known.snapshot() };
+
+      const master = await readAgentMaster(api);
+      if (master.account === null) throw new UserError(RESTORE_AGENT_V1);
+      const kdf = await api.kdfParams(account.email);
+      this.check(epoch);
+      checkMasterPassword(password, secretKey, kdf, master);
+
+      const { masterChanged, replaced } = compareOpenedKeys(priors, account, master);
+      const rows = await this.readAgentVaults(api, account, null, status, account.vaultIds, epoch);
+      // Vault の行はまだ開けて確かめていないので、範囲を重くするほうにだけ使う（Windows Hello を 2 回求めないため）。
+      const verified: VerifiedServer = {
+        account: master.account.id, pending: master.pending?.id ?? null,
+        cursor: 0, returnedVaults: 0, vaults: new Map(), items: new Map(),
+      };
+      const claimed = [...rows.servers.values()].filter((v) => isKeyRollback(known, v)).length;
+      ensureScopeShown(shown, {
+        ...agentScope(claimed, 0),
+        accountKey: claimed > 0 || masterChanged || replaced || rolledBackScope(before, verified, false).accountKey,
+      });
+      await this.readAgentCheckpoint(api, rows, epoch);
+      if (rows.refs.length === 0) {
+        for (const notice of agentKeyNotices(rows, false)) this.addNotice(notice);
+        throw new UserError(NO_VAULT);
+      }
+
+      received = await this.receiveAgentKeys(link, rows, epoch);
+      const { keyring, result, stale } = received;
+      if (received.opened.length === 0) {
+        for (const notice of agentKeyNotices(rows, stale)) this.addNotice(notice);
+        throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
+      }
+      const { vaults, items, cursor } = await readAll(api, master.generation, account.vaultIds);
+      const accountKeyIds = [master.account.id, master.pending?.id];
+      const openedVaults: Map<string, Known> = new Map();
+      for (const v of received.opened) {
+        const row = vaults.get(v.id);
+        if (!row || !sameVaultKey(v, row)) throw new UserError(RESTORE_CONFLICT);
+        if (v.account_key_id != null && !accountKeyIds.includes(v.account_key_id)) throw new UserError(RESTORE_CONFLICT);
+        openedVaults.set(v.id, { revision: v.key_epoch, seq: row.version });
+      }
+      const server: VerifiedServer = {
+        ...verified,
+        cursor,
+        returnedVaults: vaults.size,
+        vaults: openedVaults,
+        items: await openItems(restoreKeyring(keyring, before.revisions), items, openedVaults),
+      };
+      if (!sameMasterState(master, await readAgentMaster(api))) throw new UserError(RESTORE_CONFLICT);
+
+      let adopted = false;
+      await this.persist(() => this.writes.run(async () => {
+        const now = { accountKeys: await this.comparedAccountKeys(identity, priors), revisions: known.snapshot() };
+        // ここから `set` を呼ぶまで待たない（ロックとログアウトを挟まない）。
+        this.check(epoch);
+        const reason = agentChangeReason(status, result, link.status);
+        if (reason !== null) throw new UserError(reason);
+        const rebuilt = rebuildRecords(before, now, server);
+        const found = rolledBackScope(now, server, false);
+        // Vault の鍵が古ければ、アカウントの鍵も戻ったとみなす。つなぐ形は、アカウントの鍵の作り直しを控えないので、
+        // Vault の鍵だけのローテーションと見分けられない（ID の控えがあっても、それより後の作り直しは分からない）。
+        const accountKey = found.accountKey || replaced || found.vaults > 0;
+        ensureScopeShown(shown, { ...found, accountKey: accountKey || masterChanged });
+        if (accountKey) {
+          const vaultEpochs = Object.fromEntries([...openedVaults].map(([id, { revision }]) => [id, revision]));
+          rebuilt.accountKeys.reverted = { account: server.account, vaults: { ...rebuilt.accountKeys.reverted.vaults, ...vaultEpochs } };
+        }
+        // 第 2 段を控えていない記録には書かない（前のものと比べていないため）。
+        const change = (a: StoredAccount): StoredAccount => (a.masterKdf === null ? a : { ...a, masterKdf: master.kdf });
+        await this.saveRebuilt({ identity, opened, signOuts }, rebuilt, change, {}, () => {
+          if (epoch !== this.epoch) return;
+          this.adoptAgentKeys(rows, received!);
+          adopted = true;
+        });
+      }));
+      const unlocked = received;
+      if (adopted) received = null;
+      await this.setRestoreConfirmed(this.restoreConfirmed);
+      if (!adopted) throw new Cancelled();
+      await this.settleAgentUnlock(status, link, rows, unlocked);
+    } catch (err) {
+      if (err instanceof RestoreScopeError && this.restoreOffer) this.restoreOffer = { ...this.restoreOffer, scope: err.scope };
+      throw err;
+    } finally {
+      secretKey.fill(0);
+      received?.keyring.clear();
+      received?.keyring.free();
+    }
+    await this.syncNow(this.epoch);
   }
 
   /**
@@ -4170,9 +4361,23 @@ export class Controller {
     return mergeAccountKeys(parseAccountKeyIds((await this.platform.local.get([key]))[key]), record);
   }
 
+  /** 復元の確認で比べる、Account Key の ID の控え。前に開いて確かめたもの（`priors`）も足す。 */
+  private async comparedAccountKeys(identity: Identity, priors: OpenedKeys[]) {
+    return accountKeysRecord(priors.reduce(mergeAccountKeys, await this.seenAccountKeys(identity, sameAccount(this.account, identity))));
+  }
+
+  /** つなぐ形の新しい記録に引き継ぐ控え。復元を確認したことがあるときだけ引き継ぐ（作り直すまで案内を出すため）。 */
+  private async confirmedAccountKeys(
+    account: Pick<StoredAccount, "serverUrl" | "accountId">,
+    record: StoredAccount | null,
+  ): Promise<AccountKeyFields | null> {
+    const keys = await this.seenAccountKeys(account, record);
+    return keys?.resets === undefined ? null : keys;
+  }
+
   /**
    * 記録の Account Key の ID を、別に置いた控えと合わせる。古い記録を使い始めるときに通し、次の保存で新しい控えを
-   * 上書きしないようにする。記録が ID を持たなければ（つなぐ形）変えない。
+   * 上書きしないようにする。記録が ID を持たなければ（つなぐ形で、復元を確認したことが無い）変えない。
    */
   private async withSeenAccountKeys(account: StoredAccount): Promise<StoredAccount> {
     return accountKeyIdsOf(account) === null ? account : { ...account, ...(await this.seenAccountKeys(account, account)) };
@@ -4489,6 +4694,78 @@ function sameMasterKdf(a: StoredAccount["masterKdf"], b: StoredAccount["masterKd
 
 const NO_SCOPE: RestoreScope = { accountKey: false, vaults: 0, creators: false, items: 0 };
 
+/**
+ * つなぐ形で、復元の確認の画面に出す範囲。アカウントの鍵の作り直しを控えていないので、Vault の鍵が古ければ、
+ * アカウントの鍵も戻ったとみなす（作り直すと全 Vault の鍵が替わる）。
+ */
+function agentScope(vaults: number, items: number): RestoreScope {
+  return { ...NO_SCOPE, accountKey: vaults > 0, vaults, items };
+}
+
+/**
+ * サーバの今の鍵の設定（`master`）が、前に開いて確かめたもの（`priors`。無ければ、アカウントの記録）と違うか。
+ *
+ * - `masterChanged`：第 2 段のパラメータが違う。マスターパスワードを変えるとソルトが必ず変わる
+ * - `replaced`：Account Key の ID が違う（前に見た保留の ID への切り替えは除く）
+ */
+function compareOpenedKeys(priors: OpenedKeys[], record: StoredAccount | null, master: MasterState) {
+  const id = master.account?.id ?? null;
+  const known = record?.agent && record.masterKdf === null ? null : record;
+  const compared = priors.length > 0 ? priors : [known].filter((a) => a !== null);
+  return {
+    masterChanged: compared.some((o) => !sameMasterKdf(o.masterKdf, master.kdf)),
+    replaced: priors.some((o) => o.accountKeyId && o.accountKeyId !== id && (id === null || o.pendingAccountKeyId !== id)),
+  };
+}
+
+/** 拡張用のセッションで、鍵の設定を読む。承認で発行したセッションでは、サーバが断る（ADR 0014 の 9-4）。 */
+async function readAgentMaster(api: ApiClient): Promise<MasterState> {
+  try {
+    return await readMasterState(api);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403 && err.code === "out_of_scope") throw new UserError(RESTORE_NEEDS_PASSWORD_LOGIN);
+    throw err;
+  }
+}
+
+/**
+ * マスターパスワードと Secret Key で、Account Key のラップを開けることを確かめる。Vault の鍵は開かず、作った鍵は、
+ * 開けても開けなくてもすべて捨てる。Auth Key はサーバに送らない。
+ */
+function checkMasterPassword(password: string, secretKey: Uint8Array, kdf: KdfParams, master: MasterState): void {
+  if (!costChecks().base(kdf)) throw new UserError(COST_OUT_OF_RANGE);
+  let stage: KdfFirstStage | null = null;
+  let keyring: Keyring | null = null;
+  try {
+    stage = deriveFirstStage(password, secretKey, kdf);
+    stage.take_auth_key().fill(0);
+    keyring = buildKeyring(stage, master.kdf);
+    if (!openAccountKey(keyring, master)) throw new UserError(RESTORE_WRONG_PASSWORD);
+  } finally {
+    keyring?.clear();
+    keyring?.free();
+    stage?.clear();
+    stage?.free();
+    secretKey.fill(0);
+  }
+}
+
+function sameMasterState(a: MasterState, b: MasterState): boolean {
+  const sameKey = (x: MasterState["pending"], y: MasterState["pending"]) => x?.id === y?.id && x?.wrapped === y?.wrapped;
+  return a.generation === b.generation && sameMasterKdf(a.kdf, b.kdf) && sameKey(a.account, b.account) && sameKey(a.pending, b.pending);
+}
+
+/** Vault の行の、鍵に関わる値が同じか。 */
+function sameVaultKey(a: ServerVault, b: ServerVault): boolean {
+  return (
+    a.generation === b.generation &&
+    a.key_epoch === b.key_epoch &&
+    a.wrapped_key === b.wrapped_key &&
+    (a.account_key_id ?? null) === (b.account_key_id ?? null) &&
+    publicVaultWrapMarker(a) === publicVaultWrapMarker(b)
+  );
+}
+
 /** サーバが返した署名鍵の一覧の版が、確認値より古いか（同じ版で中身が違うものは、MAC を確かめないと分からない）。 */
 function isOlderRegistry(registry: CreatorRegistry, pin: CreatorRegistryPin): boolean {
   return registry.version <= pin.version;
@@ -4655,6 +4932,13 @@ function agentChange(before: AgentStatus, result: AgentUnlockResult, current: Ag
   if (notYetUpdated) return null;
   if (current.locked || current.lockEpoch !== result.lockEpoch || current.unlockGeneration !== result.unlockGeneration) return "locked";
   return current.policyVersion !== result.policyVersion ? "policy" : null;
+}
+
+/** `agentChange` を、利用者に出す文にする。変わっていなければ `null`。 */
+function agentChangeReason(before: AgentStatus, result: AgentUnlockResult, current: AgentStatus | null): string | null {
+  const changed = agentChange(before, result, current);
+  if (changed === null) return null;
+  return changed === "locked" ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
 }
 
 function noticesFor(states: Map<string, VaultView["state"]>): string[] {
