@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { forRevocation, heldAccounts, parseAccount } from "./storage";
+import { MAX_HELD_DEPTH, forRevocation, heldAccounts, parseAccount } from "./storage";
 
 const KDF = { memory_kib: 64, iterations: 1, parallelism: 1, salt: "AAAAAAAAAAAAAAAAAAAAAA" };
 
@@ -57,6 +57,16 @@ describe("parseAccount", () => {
     expect(parseAccount(account({ ...agent, unconfirmed: { previous: account({ kdf: null }) } }))).toBeNull();
     expect(parseAccount(account({ ...agent, unconfirmed: {} }))).toBeNull();
     expect(parseAccount(account({ ...agent, unconfirmed: "x" }))).toBeNull();
+  });
+
+  it("控えの入れ子は決めた深さまで読み、超えたら読まない", () => {
+    const nested = (depth: number) => {
+      let value = account({ agent: true, kdf: null });
+      for (let i = 0; i < depth; i += 1) value = account({ agent: true, kdf: null, unconfirmed: { previous: value } });
+      return value;
+    };
+    expect(parseAccount(nested(MAX_HELD_DEPTH))).not.toBeNull();
+    expect(parseAccount(nested(MAX_HELD_DEPTH + 1))).toBeNull();
   });
 
   it("失効させるためだけの控えには、どの段の Secret Key も残さない", () => {

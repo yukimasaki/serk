@@ -310,8 +310,18 @@ function isByteArray(value: unknown, length: number): value is number[] {
   return Array.isArray(value) && value.length === length && value.every((b) => Number.isInteger(b) && b >= 0 && b <= 255);
 }
 
+/**
+ * 控え（`unconfirmed.previous`）の入れ子を読む深さの上限。控えは普通 1 段で、2 段以上になるのは
+ * 確定しないまま承認が続いたときだけ。壊れた値や細工された値で読み続けないよう、ここで止める。
+ */
+export const MAX_HELD_DEPTH = 8;
+
 /** 読んだ値の形を確かめる。違えば `null`（壊れた値は使わない）。 */
 export function parseAccount(value: unknown): StoredAccount | null {
+  return parseAccountAt(value, 0);
+}
+
+function parseAccountAt(value: unknown, depth: number): StoredAccount | null {
   if (!isObject(value)) return null;
   const a = value;
   if (typeof a.serverUrl !== "string" || typeof a.email !== "string") return null;
@@ -342,7 +352,10 @@ export function parseAccount(value: unknown): StoredAccount | null {
   if (a.unconfirmed !== undefined) {
     if (!isObject(a.unconfirmed)) return null;
     const { previous } = a.unconfirmed;
-    if (previous !== null && parseAccount(previous) === null) return null;
+    if (previous !== null) {
+      if (depth >= MAX_HELD_DEPTH) return null;
+      if (parseAccountAt(previous, depth + 1) === null) return null;
+    }
   }
   return a as unknown as StoredAccount;
 }
