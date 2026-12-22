@@ -440,7 +440,16 @@ describe("App", () => {
         const start = await screen.findByRole("button", { name: SWITCH });
         expect(screen.getByRole("button", { name: current })).toBeInTheDocument();
         expect(b.sent.some((r) => r.type === "agentSwitchStart")).toBe(false);
+        // 確認でキャンセルしたら、何も送らずに元の表示へ戻る
         fireEvent.click(start);
+        expect(screen.getByText("保存した Secret Key を削除します")).toBeInTheDocument();
+        const sent = b.sent.length;
+        fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+        expect(screen.queryByText("保存した Secret Key を削除します")).toBeNull();
+        expect(b.sent.slice(sent).filter((r) => r.type !== "candidates")).toEqual([]);
+        fireEvent.click(screen.getByRole("button", { name: SWITCH }));
+        expect(b.sent.some((r) => r.type === "agentSwitchStart")).toBe(false);
+        fireEvent.click(screen.getByRole("button", { name: "切り替え" }));
         expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
         expect(screen.getByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
         expect(screen.getByRole("button", { name: current })).toBeInTheDocument();
@@ -455,6 +464,35 @@ describe("App", () => {
         expect(await screen.findByRole("button", { name: SWITCH })).toBeInTheDocument();
         unmount();
       }
+    });
+
+    it("Secret Key を保存していなければ、削除の文を出さない", async () => {
+      const b = bridge(() => ({ ok: true, view: view({ ...base, secretKeyStored: false, status: "locked", agentSwitch: "available" }) }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: SWITCH }));
+      expect(screen.getByRole("button", { name: "切り替え" })).toBeInTheDocument();
+      expect(screen.queryByText(/Secret Key を削除/)).toBeNull();
+    });
+
+    it("待っているあいだの問い合わせが成功しても、ほかの操作のエラーを消さず、問い合わせのエラーだけを消す", async () => {
+      let polls = 0;
+      const waiting = view({ ...base, status: "locked", agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } });
+      const b = bridge((req) => {
+        if (req.type === "unlock") return { ok: false, error: "解錠のエラー", view: waiting };
+        if (req.type !== "agentPasskeyPoll") return { ok: true, view: waiting };
+        polls += 1;
+        return polls === 1
+          ? { ok: false, error: "問い合わせのエラー", view: waiting }
+          : { ok: true, view: waiting, agentPasskeyPollStatus: "pending" };
+      });
+      render(<App bridge={b} />);
+      fireEvent.change(await screen.findByLabelText("マスターパスワード"), { target: { value: "wrong" } });
+      fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
+      expect(await screen.findByText("解錠のエラー")).toBeInTheDocument();
+      expect(await screen.findByText("問い合わせのエラー", {}, { timeout: 3000 })).toBeInTheDocument();
+      expect(screen.getByText("解錠のエラー")).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText("問い合わせのエラー")).toBeNull(), { timeout: 3000 });
+      expect(screen.getByText("解錠のエラー")).toBeInTheDocument();
     });
 
     it("常駐エージェントを確かめているあいだは、結果が出るまで読み直す", async () => {
@@ -481,6 +519,7 @@ describe("App", () => {
       }));
       render(<App bridge={b} />);
       fireEvent.click(await screen.findByRole("button", { name: SWITCH }));
+      fireEvent.click(screen.getByRole("button", { name: "切り替え" }));
       expect(await screen.findByRole("heading", { name: "パスキーの承認" })).toBeInTheDocument();
       expect(screen.getByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
     });
