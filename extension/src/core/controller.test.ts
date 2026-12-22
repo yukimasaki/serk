@@ -3337,6 +3337,29 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         expect(server.sessions.get(before.sessionId!)!.scope).toEqual([loginVault().id]);
       });
 
+      it("範囲の Vault の一部だけがポリシーに無くても、この形では縮めず、すべて解錠できる", async () => {
+        platform.connectNative = undefined;
+        const both = [loginVault().id, secretVault().id];
+        const c = new Controller(platform);
+        await call(c, loginRequest());
+        await call(c, { type: "select", vaultIds: both });
+        const { sessionId } = stored().account;
+        const agent = agentFor(both);
+        expect((await open(c)).agentSwitch).toBe("available");
+        server.requests.length = 0;
+        agent.set({ extensionVaults: [loginVault().id], policyVersion: 2 });
+        await flush();
+        await c.onAlarm();
+        await flush();
+        expect(c.view().status).toBe("unlocked");
+        expect(server.requests.some((r) => r.path.includes("shrink"))).toBe(false);
+        expect(server.sessions.get(sessionId!)!.scope).toEqual(both);
+        await call(c, { type: "lock" });
+        expect((await unlock(c)).view.vaults.map((v) => v.state)).toEqual(["ok", "ok"]);
+        expect(stored().account).toMatchObject({ sessionId, vaultIds: both });
+        expect(stored().account.scopeShrink).toBeUndefined();
+      });
+
       it("承認を待つあいだは解錠したまま使え、承認されて最初の要求が済んだら Secret Key と鍵を消す", async () => {
         const both = [loginVault().id, secretVault().id];
         let approved = false;
