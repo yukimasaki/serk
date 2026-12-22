@@ -1827,16 +1827,18 @@ fn only_verified_account_keys_make_v2_wraps() {
     let by_recovery = |kr: &mut Keyring, id: &str, wrapped: &str| {
         kr.unlock_account_key_with_recovery(&rk, &sk, v::RECOVERY_KEY_ID, id, wrapped)
     };
-    // 包めたら、どちらのラップも v2 として開ける。
+    // 包めたら、どちらのラップも v2 として開ける。Master Key で包めるかも、同じ印で決まる。
     let makes_v2 = |kr: &Keyring| {
+        let by_master = kr.wrap_account_key_for(&derive()).is_ok();
         let wraps = (
             kr.wrap_account_key_with_prf(&prf, &sk, &cred),
             kr.wrap_account_key_with_recovery(&rk, &sk, v::RECOVERY_KEY_ID),
         );
         let (Ok(p), Ok(r)) = &wraps else {
-            assert!(wraps.0.is_err() && wraps.1.is_err());
+            assert!(wraps.0.is_err() && wraps.1.is_err() && !by_master);
             return false;
         };
+        assert!(by_master);
         let id = kr.account_key_id().unwrap();
         assert_eq!(by_prf(&mut Keyring::empty(), &id, p).unwrap(), 2);
         assert_eq!(by_recovery(&mut Keyring::empty(), &id, r).unwrap(), 2);
@@ -1916,12 +1918,13 @@ fn only_verified_account_keys_make_v2_wraps() {
     kr.commit_account_key(&id).unwrap();
     assert!(makes_v2(&kr));
 
-    // v1 の復旧キーで開いた鍵も Master Key で包める（復旧できる）。包んだラップから開くと作れてしまう
-    // （v1 を読むあいだの制約。ADR 0018 の 2）。
+    // v1 の復旧キーで開いた鍵は、復旧専用のメソッドでだけ Master Key で包める。包んだラップから開くと
+    // v2 を作れてしまう（v1 を読むあいだの制約。ADR 0018 の 2）。
     let mut kr = Keyring::empty();
     by_recovery(&mut kr, v::ACCOUNT_KEY_ID, v::RECOVERY_WRAP).unwrap();
     let mut recovered = derive();
-    let wrapped = kr.wrap_account_key_for(&recovered).unwrap();
+    assert!(kr.wrap_account_key_for(&recovered).is_err());
+    let wrapped = kr.wrap_recovered_account_key_for(&recovered).unwrap();
     recovered
         .unlock_account_key_with_master(v::ACCOUNT_KEY_ID, &wrapped)
         .unwrap();

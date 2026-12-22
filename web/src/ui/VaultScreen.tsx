@@ -47,8 +47,8 @@ function errorText(err: unknown): string {
 
 /** 古い形式のラップの設定し直しの案内（ADR 0017 の 1、ADR 0018 の 3）。当たるものだけを書く。 */
 function resetupNotice({ passkey, recoveryKey }: ResetupNeeded): string | null {
-  if (passkey && recoveryKey) return "パスキーと復旧キーの再設定が必要です";
-  if (passkey) return "パスキーの再設定が必要です";
+  if (passkey && recoveryKey) return "パスキーでのロック解除と復旧キーの再設定が必要です";
+  if (passkey) return "パスキーでのロック解除の再設定が必要です";
   if (recoveryKey) return "復旧キーの作り直しが必要です";
   return null;
 }
@@ -97,7 +97,7 @@ export function VaultScreen({
   const settingsOpen = panel.kind === "settings";
   const [resetup, setResetup] = useState<string | null>(null);
   useEffect(() => {
-    if (settingsOpen) return;
+    if (settingsOpen || session.resetupNoticeDismissed) return;
     const controller = new AbortController();
     void session.resetupNeeded(controller.signal).then((needed) => {
       if (!controller.signal.aborted) setResetup(resetupNotice(needed));
@@ -287,6 +287,10 @@ export function VaultScreen({
           {resetup && (
             <NoticeBar
               tone="info"
+              onDismiss={() => {
+                session.dismissResetupNotice();
+                setResetup(null);
+              }}
               action={
                 <Button variant="text" size="sm" className="text-current" onClick={() => setPanel({ kind: "settings" })}>
                   設定を開く

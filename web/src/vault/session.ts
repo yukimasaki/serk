@@ -1078,6 +1078,7 @@ export class VaultSession {
   private passkey: PasskeyLock | null;
   /** 古い形式のラップで開いたパスキー（`PasskeyInfo.id`）。設定し直すか、ロック解除を無効にしたら外す。 */
   private legacyPasskey: number | null = null;
+  private resetupDismissed = false;
   /** パスキーだけでログインしたセッション（認証の設定を変える操作に、マスターパスワードも求める）。 */
   private readonly passkeyLogin: boolean;
   /**
@@ -1285,7 +1286,7 @@ export class VaultSession {
         if (!cost || !costChecks().master(cost)) throw new UserError(COST_OUT_OF_RANGE);
         const kdf = { ...cost, salt: toBase64Url(generate_master_kdf_salt()) };
         candidate = await stage.keyring(masterArgs(kdf));
-        const wrapped = await keyring.wrapAccountKeyFor(candidate);
+        const wrapped = await keyring.wrapRecoveredAccountKeyFor(candidate);
         signal.throwIfAborted();
         // 鍵を開いてから新しいパスワードを決めるまでに、ほかのタブが作り直したかもしれない。送る前に照らし直す。
         refuseRetiredRecovery(email, material);
@@ -1387,7 +1388,7 @@ export class VaultSession {
           ? savedSecretKey(result.email)
           : null;
       const secretKey = saved ?? (await askSecretKeyOrWipe(askSecretKey, result.email, prf));
-      // 鍵を開く前に、捨てた Account Key でないかを控えと照らす。PRF のラップでは ID を確かめられないので、
+      // 鍵を開く前に、捨てた Account Key でないかを控えと照らす。v1 のラップでは ID を確かめられないので、
       // 開けても控えは進めない。
       account = await resolveAccount(api, result.email);
       const accountKeys = new KnownAccountKeys(account.accountId, records());
@@ -2336,6 +2337,15 @@ export class VaultSession {
     if (this.kdfNotice === null) return;
     this.kdfNotice = null;
     this.emit();
+  }
+
+  /** 設定し直しの案内を、このセッションのあいだ閉じる（設定の画面の各行には出し続ける）。 */
+  dismissResetupNotice(): void {
+    this.resetupDismissed = true;
+  }
+
+  get resetupNoticeDismissed(): boolean {
+    return this.resetupDismissed;
   }
 
   private async prepareAccountEncryptionKeyOnUnlock(authKey?: string): Promise<void> {

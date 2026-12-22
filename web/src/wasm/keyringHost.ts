@@ -476,6 +476,9 @@ export class KeyringHost {
         const candidate = this.keyring(args[0] as number);
         return keyring.wrap_account_key_for(candidate);
       }
+      case "wrap_recovered_account_key_for":
+        // 復旧キーで開いた Account Key を、新しい Master Key で包む（復旧の完了だけ）。
+        return keyring.wrap_recovered_account_key_for(this.keyring(args[0] as number));
       case "encrypt_vault_metadata": {
         const [vaultId, json] = args as [string, Uint8Array];
         try {

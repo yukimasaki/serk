@@ -38,7 +38,7 @@ export function installLegacyAccountKey(server: FakeServer, email: string, passw
     );
     user.keyHierarchy = 2;
     user.accountKeyId = LEGACY.accountKeyId;
-    user.wrappedAccountKey = opener.wrap_account_key_for(target);
+    user.wrappedAccountKey = opener.wrap_recovered_account_key_for(target);
     user.masterGeneration += 1;
   } finally {
     opener.free();

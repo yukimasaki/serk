@@ -4,7 +4,7 @@
  *
  * 暗号は本物（serk-wasm）、サーバと認証器はモック。
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
@@ -210,11 +210,20 @@ function Screen({ session }: { session: VaultSession }) {
   return <VaultScreen session={session} snapshot={snapshot} onLogout={vi.fn()} />;
 }
 
+async function closeSettings(session: VaultSession) {
+  const check = vi.spyOn(session, "resetupNeeded");
+  fireEvent.click(screen.getAllByRole("button", { name: "閉じる" })[0]!);
+  expect(check).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await check.mock.results[0]!.value;
+  });
+}
+
 describe("設定し直しの案内", () => {
   it.each([
-    [true, false, "パスキーの再設定が必要です"],
+    [true, false, "パスキーでのロック解除の再設定が必要です"],
     [false, true, "復旧キーの作り直しが必要です"],
-    [true, true, "パスキーと復旧キーの再設定が必要です"],
+    [true, true, "パスキーでのロック解除と復旧キーの再設定が必要です"],
   ])("当たるものだけを書く（パスキー %s、復旧キー %s）", async (passkey, recoveryKey, text) => {
     const { session } = await legacyAccount();
     if (passkey) putLegacyPrf();
@@ -228,9 +237,9 @@ describe("設定し直しの案内", () => {
     putLegacyPrf();
     await putLegacyRecovery();
     render(<Screen session={session} />);
-    const notice = await screen.findByText("パスキーと復旧キーの再設定が必要です");
+    const notice = await screen.findByText("パスキーでのロック解除と復旧キーの再設定が必要です");
     fireEvent.click(within(notice.parentElement!).getByRole("button", { name: "設定を開く" }));
-    expect(screen.queryByText("パスキーと復旧キーの再設定が必要です")).not.toBeInTheDocument();
+    expect(screen.queryByText("パスキーでのロック解除と復旧キーの再設定が必要です")).not.toBeInTheDocument();
     const recovery = await screen.findByRole("region", { name: "復旧キー" });
     expect(recovery).toHaveTextContent("作り直しが必要");
     expect(await screen.findByText("未使用・ロック解除の再設定が必要")).toBeInTheDocument();
@@ -246,9 +255,32 @@ describe("設定し直しの案内", () => {
 
     const { id } = await session.prepareRecoveryKey(LEGACY.recoveryKeyId, { password: PASSWORD, secretKey }, signal);
     expect(server.recoveryKeys.get(EMAIL)).toMatchObject({ id, format: 2 });
-    fireEvent.click(screen.getAllByRole("button", { name: "閉じる" })[0]!);
-    await waitFor(() => expect(server.requests.at(-1)?.path).toMatch(/recovery-key$/));
+    // 閉じたあとの取り直しが終わり、結果が画面に入ってから確かめる（取り直す前は、いつも案内が無い）。
+    await closeSettings(session);
     expect(screen.queryByText(/再設定が必要です|作り直しが必要です/)).not.toBeInTheDocument();
+  });
+
+  it("閉じると、そのセッションのあいだは出さず、設定の行には出し続ける", async () => {
+    const { session } = await legacyAccount();
+    await putLegacyRecovery();
+    const text = "復旧キーの作り直しが必要です";
+    const { unmount } = render(<Screen session={session} />);
+    const notice = await screen.findByText(text);
+    fireEvent.click(within(notice.parentElement!).getByRole("button", { name: "通知を閉じる" }));
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
+    unmount();
+
+    // 画面を作り直しても（ロックとその解除）、取り直さない。
+    const check = vi.spyOn(session, "resetupNeeded");
+    render(<Screen session={session} />);
+    expect(check).not.toHaveBeenCalled();
+    fireEvent.click(screen.getAllByRole("button", { name: "設定" })[0]!);
+    expect(await screen.findByRole("region", { name: "復旧キー" })).toHaveTextContent("作り直しが必要");
+
+    // 次のログインでは、また出す。
+    cleanup();
+    render(<Screen session={await login()} />);
+    expect(await screen.findByText(text)).toBeInTheDocument();
   });
 
   it("番号を返さない古いサーバでは出さない", async () => {

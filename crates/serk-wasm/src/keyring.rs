@@ -38,7 +38,7 @@ struct CurrentAccountKey {
     held: HeldAccountKey,
     /// ID が AAD に入ったラップ（Master Key のラップか、PRF・復旧キーの v2 のラップ）から開いた鍵か、
     /// この端末が ID と一緒に作った鍵。v1 のラップから開いた鍵は、サーバが返した ID を付けただけなので
-    /// 偽にし、v2 のラップを作らせない（古い鍵を今の ID に結び付けないため。ADR 0017 の 1）。
+    /// 偽にし、ラップを作らせない（古い鍵を今の ID に結び付けないため。ADR 0017 の 1）。
     id_verified: bool,
 }
 
@@ -944,11 +944,22 @@ impl Keyring {
     /// パスワードの変更、第 2 段の切り替え）。`target` に自分を渡せば、今の Master Key で包む。
     /// 保留の Account Key は包まない（版 2 への切り替えでは [`Keyring::wrap_pending_account_key_for`]）。
     ///
-    /// ID を確かめていない鍵（v1 のラップから開いた鍵）も包む。断ると、v1 の復旧キーで復旧できなくなる
-    /// ため。包んだラップから開き直した鍵は、ID を確かめたものとして扱われる（ADR 0018 の 2 の制約）。
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）では断る。Master Key のラップから開き直した鍵は、
+    /// ID を確かめたものとして扱われるため。
     ///
     /// 包んだものを開き直し、元の Account Key と一致することを確かめてから返す。
     pub fn wrap_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
+        let (id, key) = self.verified_account_key()?;
+        wrap_account_key_checked(target.master()?, id, key)
+    }
+
+    /// 復旧キーで開いた Account Key を、`target` の新しい Master Key で包んだ暗号文を返す（ADR 0018 の 5）。
+    /// 復旧の完了だけで使う。
+    ///
+    /// ID を確かめていない鍵（v1 のラップから開いた鍵）も包む、ただ 1 つの例外。断ると、v1 の復旧キーで
+    /// 復旧できなくなる（ADR 0018 の 2 の制約）。v1 を読む処理と一緒に消し、
+    /// [`Keyring::wrap_account_key_for`] に戻す。
+    pub fn wrap_recovered_account_key_for(&self, target: &Keyring) -> Result<String, JsError> {
         let (id, key) = self.account_key()?;
         wrap_account_key_checked(target.master()?, id, key)
     }
@@ -1546,7 +1557,7 @@ impl Keyring {
             .ok_or_else(|| JsError::new("Account Key がありません"))
     }
 
-    /// v2 のラップを作るための Account Key。ID を確かめていない鍵なら断る（ADR 0017 の 1）。
+    /// Master Key・PRF・復旧キーで包むための Account Key。ID を確かめていない鍵なら断る（ADR 0017 の 1）。
     fn verified_account_key(&self) -> Result<&HeldAccountKey, JsError> {
         let held = self.account_key()?;
         if self.account.as_ref().is_some_and(|a| a.id_verified) {
