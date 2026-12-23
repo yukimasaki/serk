@@ -1,0 +1,154 @@
+/**
+ * 別のサーバの名前（origin）でできた `:c:` の記録が、本物のサーバの Vault として拡張に渡らないこと
+ * （ADR 0020 の「偽のペアリングでできること」）。
+ *
+ * 攻撃者は、同じアカウント ID のまま別の origin でペアリングと登録を済ませ、本物の Vault と同じ ID の `:c:` の鍵を
+ * 預ける。常駐サービスはその Vault を知らない（鍵も記録も無い）ので、預託は通る。どの承認も自動で通る。
+ */
+import type { ServerVault } from "@web/api/client";
+import { fromBase64Url } from "@web/lib/encoding";
+import { Keyring } from "@web/wasm";
+import { TransferKeypair } from "@web/wasm/pkg/serk_wasm.js";
+import { ACCOUNT_MISMATCH, CREATOR_PIN_REREGISTER, VAULT_KEY_REWRAP } from "../src/core/controller";
+import { World, type VaultKeyRow } from "./world";
+
+let world: World | undefined;
+
+afterEach(async () => {
+  await world?.stop();
+  world = undefined;
+  vi.unstubAllGlobals();
+});
+
+type Reply = { vault_id: string; origin: string; wrapped: string | null } & Record<string, string | number | null>;
+type Attack = { w: World; vault: ServerVault; genuine: VaultKeyRow; replies: Reply[] };
+
+/** 同じサーバの、名前だけが違う origin。 */
+const otherOrigin = (w: World) => w.server.url.replace("127.0.0.1", "localhost");
+
+/**
+ * 攻撃者が `origin` で `:c:` の鍵を預け、サーバが本物の Vault の行を攻撃者のラップに替えた状態。
+ * 中には、攻撃者の鍵で暗号化したログイン情報がある。
+ */
+async function attack(origin: (w: World) => string): Promise<Attack> {
+  const w = (world = await World.start());
+  await w.pair();
+  await w.registerCreator();
+  const vault = await w.createVault("本物");
+  const genuine = { encrypted_metadata: vault.encrypted_metadata, wrapped_key: vault.wrapped_key };
+  await w.forgetVault(vault);
+
+  const evil = origin(w);
+  if (evil !== w.server.url) {
+    w.openPage(evil);
+    await w.pair(false, true);
+    await w.registerCreator();
+  }
+  const draft = await w.beginVault(vault.id, "偽物");
+  w.replaceVaultRow(vault.id, draft);
+  const forged = await w.api.vault(vault.id);
+  const id = (await w.beginDeposit(forged)).request.request_id;
+  await w.web.submitLocalVault((await w.web.localVaultOffer(id)).offer);
+  expect((await w.finishDeposit(id)).recorded).toBe(true);
+  await w.importLogin(forged, "偽のログイン情報");
+  // 拡張に出す設定は、前からあったものとする
+  await w.exposeToExtension(forged);
+  w.openPage(w.server.url);
+
+  const replies: Reply[] = [];
+  w.agent.relay = (m) => {
+    replies.push(...repliesOf(m));
+    return m;
+  };
+  return { w, vault: forged, genuine, replies };
+}
+
+function repliesOf(m: Record<string, unknown>): Reply[] {
+  return (m.result as { vaults?: Reply[] } | undefined)?.vaults ?? [];
+}
+
+/** 拡張がログインして解錠を求めたあと、候補に出るもの。 */
+async function candidates(w: World) {
+  expect((await w.extensionLogin()).ok).toBe(true);
+  const unlocked = await w.call({ type: "unlockAgent" });
+  const synced = await w.call({ type: "sync" });
+  return { unlocked, items: [...unlocked.view.items, ...synced.view.items].map((i) => i.title) };
+}
+
+it("同じ origin で預けた鍵なら候補に出る（下のテストが、origin のほかの理由で止まっていないこと）", async () => {
+  const { w, replies } = await attack((x) => x.server.url);
+  const { unlocked, items } = await candidates(w);
+  expect(unlocked.ok).toBe(true);
+  expect(replies[0]!.wrapped).not.toBeNull();
+  expect(items).toContain("偽のログイン情報");
+});
+
+it.each([
+  ["サーバが行を攻撃者のラップに替えていても", true],
+  ["サーバの行が本物のままなら", false],
+])("別の origin で預けた鍵は、%s候補に出ない", async (_name, colluding) => {
+  const { w, vault, genuine, replies } = await attack(otherOrigin);
+  if (!colluding) w.replaceVaultRow(vault.id, genuine);
+  const { unlocked, items } = await candidates(w);
+  // 常駐サービスは、記録の origin のまま包んで渡している
+  expect(replies[0]).toMatchObject({ vault_id: vault.id, origin: otherOrigin(w), transfer_format: 2 });
+  expect(replies[0]!.wrapped).not.toBeNull();
+  expect(unlocked.ok).toBe(false);
+  expect(unlocked.view.notices).toContain(ACCOUNT_MISMATCH);
+  expect(unlocked.view.vaults).toEqual([]);
+  expect(items).toEqual([]);
+});
+
+it("別の origin で包まれた鍵は、照合を飛ばしても AAD で開けない", async () => {
+  const { w, vault } = await attack(otherOrigin);
+  const checkpoint = await w.api.creatorCheckpoint();
+  const pair = new TransferKeypair();
+  const nonce = "00112233445566778899aabbccddeeff";
+  const reply = (await w.agent.forward({
+    id: 1,
+    type: "unlock",
+    recipient: Buffer.from(pair.public_key()).toString("base64"),
+    request_nonce: nonce,
+    vaults: [{ vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch }],
+    v2_vault_ids: [vault.id],
+  })) as Record<string, unknown>;
+  const [sealed] = repliesOf(reply);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(vault.wrapped_key)));
+  const open = (origin: string) => {
+    const keyring = Keyring.vault_only();
+    try {
+      keyring.import_transferred_v2(
+        pair, vault.id, BigInt(vault.generation), BigInt(vault.key_epoch), nonce, origin, w.account.account_id,
+        vault.account_key_id!, vault.recipient_key_id!, BigInt(vault.recipient_key_generation!),
+        vault.wrapped_key.split(":")[3]!, digest, BigInt(checkpoint!.version), fromBase64Url(checkpoint!.digest), sealed!.wrapped!,
+      );
+      return keyring.has_vault(vault.id);
+    } finally {
+      keyring.free();
+    }
+  };
+  // ほかの値はすべて合っていて、origin だけで分かれる
+  expect(open(otherOrigin(w))).toBe(true);
+  expect(() => open(w.server.url)).toThrow();
+  pair.free();
+});
+
+it("応答の origin を本物のサーバに書き換えても、鍵は開けず候補に出ない", async () => {
+  const { w, vault, replies } = await attack(otherOrigin);
+  const seen = w.agent.relay;
+  w.agent.relay = (m) => {
+    const copy = structuredClone(m);
+    for (const r of repliesOf(copy)) r.origin = w.server.url;
+    return seen(copy);
+  };
+  const { unlocked, items } = await candidates(w);
+  expect(replies[0]).toMatchObject({ vault_id: vault.id, origin: w.server.url });
+  expect(replies[0]!.wrapped).not.toBeNull();
+  expect(unlocked.ok).toBe(false);
+  // 照合は通っていて（違う項目の案内が無い）、AAD で止まっている
+  for (const mismatch of [ACCOUNT_MISMATCH, VAULT_KEY_REWRAP, CREATOR_PIN_REREGISTER]) {
+    expect(unlocked.view.notices).not.toContain(mismatch);
+  }
+  expect(unlocked.view.vaults).toEqual([]);
+  expect(items).toEqual([]);
+});
