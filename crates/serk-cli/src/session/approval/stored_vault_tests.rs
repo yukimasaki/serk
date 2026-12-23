@@ -2036,7 +2036,10 @@ fn leftover_keys_are_removed_before_depositing_again() {
     let wrong = serk_core::generate_vault_key().unwrap();
     device.deposit_key(&id, &wrong).unwrap();
     let error = format!("{:#}", device.deposit(&id).unwrap_err());
-    assert!(error.contains("`serk logout`"), "{error}");
+    assert!(
+        error.contains(&format!("`serk agent forget --vault {id}`")),
+        "{error}"
+    );
 
     let vault = world.vault(&id);
     let foreign = serk_core::local_transfer::vault_key_id(
@@ -2206,9 +2209,9 @@ fn keys_left_by_a_fake_pairing_do_not_block_a_genuine_deposit() {
     device.assert_readable(&id, "after");
 }
 
-/// 自分の識別子に偽の鍵が残ったら、案内どおりに `serk logout` からやり直すと戻る。
+/// 自分の識別子に偽の鍵が残ったら、案内どおりにその Vault の鍵を消すと戻る。`serk logout` からやり直しても戻る。
 #[test]
-fn logging_out_removes_a_fake_key_under_the_own_tag() {
+fn a_fake_key_under_the_own_tag_can_be_removed() {
     let world = World::new();
     let mut device = world.approval_device("new");
     let id = device.create_vault("made").unwrap();
@@ -2219,8 +2222,21 @@ fn logging_out_removes_a_fake_key_under_the_own_tag() {
     device.deposit_key(&id, &wrong).unwrap();
     device.replace_pairing();
     let error = format!("{:#}", device.deposit(&id).unwrap_err());
-    assert!(error.contains("`serk logout`"), "{error}");
+    assert!(
+        error.contains(&format!("`serk agent forget --vault {id}`")),
+        "{error}"
+    );
 
+    device.forget_vault(&id);
+    device.deposit(&id).unwrap();
+    device.assert_readable(&id, "before");
+    device.write(&id, "after").unwrap();
+
+    device.forget_vault(&id);
+    world.agent.service.remove_key_records();
+    device.deposit_key(&id, &wrong).unwrap();
+    device.replace_pairing();
+    device.deposit(&id).unwrap_err();
     device.without_password(session::logout).unwrap();
     let tag = device.home.account().unwrap().tag;
     device.log_in("new");
@@ -2228,6 +2244,6 @@ fn logging_out_removes_a_fake_key_under_the_own_tag() {
     device.link().unlock().unwrap();
     assert!(device.keys_of(&id).is_empty());
     device.deposit(&id).unwrap();
-    device.assert_readable(&id, "before");
-    device.write(&id, "after").unwrap();
+    device.assert_readable(&id, "after");
+    device.write(&id, "again").unwrap();
 }

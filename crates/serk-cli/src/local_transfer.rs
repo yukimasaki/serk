@@ -343,7 +343,7 @@ fn deposit_subject(
 }
 
 /// 預託を断られたときの、次にすること。
-fn deposit_error(error: AgentError) -> anyhow::Error {
+fn deposit_error(error: AgentError, vault_id: &str) -> anyhow::Error {
     let guide = match &error {
         AgentError::KeyNotFound => {
             Some("先に `serk agent pair-web` で WebUI を登録してください".to_owned())
@@ -352,10 +352,9 @@ fn deposit_error(error: AgentError) -> anyhow::Error {
             if message.contains("malformed fields") {
                 Some("Windows の serk を更新してください".to_owned())
             } else if message.contains("別の鍵素材") {
-                Some(
-                    "この Vault の別の鍵が、この端末に残っています。`serk logout` を実行し、ログインし直してから、もう一度預けてください（この設定で預けた鍵はすべて消えます）"
-                        .to_owned(),
-                )
+                Some(format!(
+                    "この Vault の別の鍵が、この端末に残っています。`serk agent forget --vault {vault_id}` でその Vault の鍵を削除してから、もう一度預けてください"
+                ))
             } else {
                 None
             }
@@ -441,7 +440,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     };
     let offer = link
         .begin_local_vault_deposit(&scope, &account.tag)
-        .map_err(deposit_error)?;
+        .map_err(|e| deposit_error(e, vault_id))?;
     if let (
         Subject::CreatedVaultKey { extension, .. },
         Subject::CreatedVaultKey {
@@ -476,7 +475,8 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
             }
             std::thread::sleep(Duration::from_secs(2));
         };
-        link.local_transfer_finish(&reply).map_err(deposit_error)?;
+        link.local_transfer_finish(&reply)
+            .map_err(|e| deposit_error(e, vault_id))?;
         let (latest, _) = session::sync_now(&ctx.home, &account)?;
         let latest_vault = latest
             .vaults
@@ -499,7 +499,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         );
         let deposited = link
             .local_transfer_commit(request_id)
-            .map_err(deposit_error)?;
+            .map_err(|e| deposit_error(e, vault_id))?;
         ctx.home
             .update_account(|current| {
                 anyhow::ensure!(
@@ -590,12 +590,12 @@ mod tests {
                 code: "bad_request".into(),
                 message: message.into(),
             };
-            deposit_error(error).to_string()
+            deposit_error(error, "v1").to_string()
         };
         assert!(refused("invalid request: malformed fields").contains("Windows の serk を更新"));
         assert!(
             refused("この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か")
-                .contains("serk logout")
+                .contains("serk agent forget --vault v1")
         );
         assert!(
             !refused("Vault の鍵かラップが、この端末に残っている記録と一致しません")
