@@ -2121,13 +2121,13 @@ fn migrate_moves_keys_and_policy_to_the_service_then_forgets_user_mode() {
         first(&log, "user decrypt") < first(&log, "svc set_policy"),
         "{log:?}"
     );
-    // 解錠した user モードのエージェントは、Secret Key を戻したらすぐロックに戻す
+    // 端末鍵は解錠中にしか消せないので、解錠したまま鍵を消し、そのあとロックに戻す（#366）
     assert!(
         first(&log, "user unlock") < first(&log, "user decrypt"),
         "{log:?}"
     );
     assert!(
-        first(&log, "user lock") < first(&log, "svc set_policy"),
+        first(&log, "user forget_keys") < first(&log, "user lock"),
         "{log:?}"
     );
     assert!(
@@ -2150,10 +2150,7 @@ fn migrate_moves_keys_and_policy_to_the_service_then_forgets_user_mode() {
         first(&log, "svc status") < first(&log, "user forget_keys"),
         "{log:?}"
     );
-    assert!(
-        first(&log, "user lock") < first(&log, "user forget_keys"),
-        "{log:?}"
-    );
+    assert_eq!(count(&log, "user unlock"), 1, "{log:?}");
     let account = f.home.account().unwrap();
     let cfg = account.agent.unwrap();
     assert!(!cfg.user_mode_keys);
@@ -2282,7 +2279,8 @@ fn migrate_asks_the_secret_key_and_leaves_forget_user_mode_for_later() {
     let ctx = f.ctx(Scripted::new(&[]));
     session::agent_forget(&ctx, None, true).unwrap();
     let tag = f.home.account().unwrap().tag;
-    assert_eq!(fake.mode_log(), vec!["user forget_keys"]);
+    // ロック中なので、残った鍵が無いことをもう一度確かめる
+    assert_eq!(fake.mode_log(), vec!["user forget_keys"; 2]);
     assert_eq!(fake.log().last().unwrap(), &format!("forget_keys {tag}:"));
     assert!(!f.home.account().unwrap().agent.unwrap().user_mode_keys);
 
@@ -2405,7 +2403,7 @@ fn migrate_retry_resumes_from_forgetting_without_redepositing() {
     assert_eq!(count(&log, "svc store_key"), 0, "{log:?}");
     assert_eq!(count(&log, "svc set_policy"), 1, "{log:?}");
     assert_eq!(count(&log, "svc decrypt"), 1, "{log:?}");
-    assert_eq!(count(&log, "user forget_keys"), 1, "{log:?}");
+    assert_eq!(count(&log, "user forget_keys"), 2, "{log:?}");
     assert!(!f.home.account().unwrap().agent.unwrap().user_mode_keys);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }

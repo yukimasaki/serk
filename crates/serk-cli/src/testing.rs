@@ -703,6 +703,8 @@ while IFS= read -r line; do
   if [ -f '{d}/untrusted' ]; then
     case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
   fi
+  [ "$cmd" = unlock ] && : > "{d}/unlocked-$mode"
+  [ "$cmd" = lock ] && rm -f "{d}/unlocked-$mode"
   case "$cmd" in
     ping)
       if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
@@ -754,7 +756,8 @@ while IFS= read -r line; do
       if [ -f '{d}/old' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
       else
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"forgotten":2,"forgotten_from_disk":2,"was_locked":true,"via":"locked"}}}}\n' "$id"
+        locked=true; [ ! -f "{d}/unlocked-$mode" ] || locked=false
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"forgotten":2,"forgotten_from_disk":2,"was_locked":%s,"via":"x"}}}}\n' "$id" "$locked"
       fi ;;
     authorize)
       if [ -f '{d}/deny' ]; then
