@@ -60,6 +60,8 @@ pub struct Keyring {
     master: Option<Box<MasterKey>>,
     auth: Option<Box<AuthKey>>,
     vaults: BTreeMap<String, Box<SymmetricKey>>,
+    /// `vaults` のうち、公開鍵ラップから開いたもの。対称ラップの道では預けない（ADR 0020）。鍵と一緒に
+    /// [`Keyring::hold_vault`] だけが書く。
     public_vaults: BTreeSet<String>,
     /// ローテーション中の新しい Vault Key（ローテーションの `handle` ごとに、Vault の ID・
     /// 鍵の世代と一緒に持つ。ADR 0013）。
@@ -241,6 +243,19 @@ impl Keyring {
             serk_core::decrypt(&key.as_symmetric_key(), &parse_envelope(wrapped)?, &aad)
                 .map_err(to_js_error)?;
         PairingKey::from_slice(plaintext.as_bytes()).map_err(to_js_error)
+    }
+
+    /// 開いた Vault Key を鍵束に入れる。`public` は、公開鍵ラップから開いたか。
+    ///
+    /// ローテーションが確定すると、同期が新しい対称ラップを開いてここを通るので、公開鍵ラップの印が外れる
+    /// （#387）。確定の前の新しい鍵は `rotations` に持ち、ここを通らない。
+    fn hold_vault(&mut self, vault_id: &str, key: SymmetricKey, public: bool) {
+        if public {
+            self.public_vaults.insert(vault_id.to_owned());
+        } else {
+            self.public_vaults.remove(vault_id);
+        }
+        self.vaults.insert(vault_id.to_owned(), Box::new(key));
     }
 
     fn local_transfer_pairing(&self, scope: &Scope, wrapped: &str) -> Result<PairingKey, JsError> {
@@ -620,47 +635,54 @@ impl Keyring {
         }
         let bytes = copy_in(key);
         let key = SymmetricKey::from_slice(&bytes).map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(())
     }
 
-    /// 常駐エージェントが `recipient` の公開鍵で包んだ Vault Key を開き、鍵束に入れる（ADR 0014 の 6）。
+    /// 常駐エージェントが `recipient` の公開鍵で形 3 で包んだ Vault Key を開き、鍵束に入れる
+    /// （ADR 0014 の 6・9-2）。
     ///
-    /// Master Key を持たない鍵束でだけ使える。`generation`・`key_epoch`・`request_nonce` は、包んだときの
-    /// 値と 1 つでも違えば開けない（別の Vault・世代・要求の鍵を取り違えない）。開いた鍵は JavaScript に
-    /// 渡さない。
-    pub fn import_transferred(
+    /// Master Key を持たない鍵束でだけ使える。`generation`・`key_epoch`・`request_nonce`・`origin`・
+    /// `account_id` は、包んだときの値と 1 つでも違えば開けない。`origin` と `account_id` には、応答の値では
+    /// なく、ログイン中のアカウントの値を渡すこと。開いた鍵は JavaScript に渡さない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_transferred_v3(
         &mut self,
         recipient: &crate::TransferKeypair,
         vault_id: &str,
         generation: u64,
         key_epoch: u64,
         request_nonce: &str,
+        origin: &str,
+        account_id: &str,
         wrapped: &str,
     ) -> Result<(), JsError> {
         if !self.vault_only {
             return Err(JsError::new("この鍵束には Vault Key を戻せません"));
         }
-        let key = serk_core::transfer::unwrap(
-            recipient.secret()?,
-            wrapped,
-            &serk_core::transfer::TransferBinding {
-                vault_id,
-                generation,
-                key_epoch,
-                request_nonce,
-            },
-        )
-        .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        let key = recipient
+            .secret()?
+            .unwrap_v3(
+                wrapped,
+                &serk_core::transfer::TransferBindingV3 {
+                    vault_id,
+                    generation,
+                    key_epoch,
+                    request_nonce,
+                    origin,
+                    account_id,
+                },
+            )
+            .map_err(to_js_error)?;
+        self.hold_vault(vault_id, key, false);
         Ok(())
     }
 
     /// 形 2（`:c:` の公開鍵でラップした Vault Key）の受け渡しを開き、鍵束に入れる
     /// （ADR 0014 の 9-2）。
     ///
-    /// Master Key を持たない鍵束でだけ使える。形 1 の項目（`vault_id`・`generation`・`key_epoch`・
-    /// `request_nonce`）に加えて、サーバの origin・アカウントと各鍵の ID・ラップと署名の鍵の一覧の
+    /// Master Key を持たない鍵束でだけ使える。形 3 の項目（`vault_id`・`generation`・`key_epoch`・
+    /// `request_nonce`・`origin`・`account_id`）に加えて、各鍵の ID・ラップと署名の鍵の一覧の
     /// ダイジェストも照合する。1 つでも包んだときと違えば開けない。開いた鍵は JavaScript に渡さない。
     #[allow(clippy::too_many_arguments)]
     pub fn import_transferred_v2(
@@ -707,7 +729,7 @@ impl Keyring {
                 },
             )
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, true);
         Ok(())
     }
 
@@ -878,7 +900,7 @@ impl Keyring {
         let (_, next) = self.next_account_key()?;
         let key = serk_core::unwrap_vault_key_with_account_key(next, vault_id, key_epoch, &wrapped)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(())
     }
 
@@ -892,7 +914,7 @@ impl Keyring {
         let (_, next) = self.next_account_key()?;
         let wrapped = serk_core::wrap_vault_key_with_account_key(next, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(wrapped.to_string())
     }
 
@@ -1173,8 +1195,7 @@ impl Keyring {
         )?;
         let new_pin = serde_json::to_string(&pin)
             .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(vault_key));
-        self.public_vaults.insert(vault_id.to_owned());
+        self.hold_vault(vault_id, vault_key, true);
         Ok(new_pin)
     }
 
@@ -1369,7 +1390,7 @@ impl Keyring {
         let key =
             serk_core::unwrap_vault_key_with_account_key(account, vault_id, key_epoch, &wrapped)
                 .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(())
     }
 
@@ -1379,7 +1400,7 @@ impl Keyring {
         let (_, account) = self.account_key()?;
         let wrapped = serk_core::wrap_vault_key_with_account_key(account, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(wrapped.to_string())
     }
 
@@ -1423,7 +1444,7 @@ impl Keyring {
         let wrapped = parse_envelope(wrapped_key)?;
         let key = serk_core::unwrap_vault_key(self.master()?, vault_id, key_epoch, &wrapped)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(())
     }
 
@@ -1434,7 +1455,7 @@ impl Keyring {
         let key = serk_core::generate_vault_key().map_err(to_js_error)?;
         let wrapped = serk_core::wrap_vault_key(self.master_for_vault_wrap()?, vault_id, 1, &key)
             .map_err(to_js_error)?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(key));
+        self.hold_vault(vault_id, key, false);
         Ok(wrapped.to_string())
     }
 
@@ -2159,7 +2180,7 @@ mod tests {
             let env: Envelope = wrapped.parse()?;
             let master = self.master.as_ref().ok_or(serk_core::Error::Decryption)?;
             let key = serk_core::unwrap_vault_key(master, vault_id, 1, &env)?;
-            self.vaults.insert(vault_id.to_owned(), Box::new(key));
+            self.hold_vault(vault_id, key, false);
             Ok(())
         }
     }

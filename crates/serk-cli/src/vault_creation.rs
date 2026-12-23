@@ -2,6 +2,7 @@
 use anyhow::Context as _;
 use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
 use serk_core::creator::{CreatorRegistry, SignedVaultWrap};
+use serk_core::local_transfer::ServerAccount;
 use serk_core::vault_creation::{
     CreatedVault, CreatorServiceAccount, CreatorSetup, NewVaultRequest, VaultReceiptVerifier,
     VaultRecipient, valid_vault_text,
@@ -17,14 +18,14 @@ use crate::state::{
 use crate::store::Store;
 
 fn service_account(account: &Account) -> anyhow::Result<CreatorServiceAccount> {
+    let account_id = account
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let peer = ServerAccount::from_server(&account.server, account_id)?;
     Ok(CreatorServiceAccount {
-        origin: url::Url::parse(&account.server)?
-            .origin()
-            .ascii_serialization(),
-        account_id: account
-            .account_id
-            .clone()
-            .context("アカウント ID を確認できません")?,
+        origin: peer.origin().to_owned(),
+        account_id: account_id.to_owned(),
         account_tag: account.tag.clone(),
     })
 }
@@ -277,39 +278,19 @@ pub(crate) fn create_if_supported(
     )?;
     pending.server_generation = Some(vault.generation);
     ctx.home.save_pending_vault_creation(&pending)?;
-    let recorded = link
-        .commit_vault_creation(&pending.account, &draft, vault.generation, &receipt)
+    vault.creator_registry = Some(registry.into());
+    let (account, recorded) = commit(ctx, &mut link, &pending, &draft, &vault, &receipt)
+        .inspect_err(|_| {
+            session::forget_after_logout(&ctx.home, &mut link, &pending.account.account_tag);
+        })
         .with_context(|| {
             format!(
-                "Vault {} はサーバに作成済みです。ローカルの鍵を確認してください",
+                "Vault {0} はサーバに作成済みです。ログアウトしていれば、ログインし直してから \
+                 `serk agent deposit-vault {0}` で鍵を預けてください。ログインしたままなら、\
+                 同じ名前と説明で再実行してください",
                 draft.id
             )
         })?;
-    vault.creator_registry = Some(registry.into());
-    ctx.home.note_verified_all(
-        &[],
-        &[VerifiedVault {
-            vault_id: vault.id.clone(),
-            key_epoch: vault.key_epoch,
-            seq: vault.version,
-        }],
-    )?;
-    let (account, ()) = ctx.home.update_master_kdf(|disk| {
-        anyhow::ensure!(
-            service_account(disk)? == pending.account,
-            "ログイン中のアカウントが変わりました"
-        );
-        let config = disk
-            .agent
-            .as_mut()
-            .context("Windows サービスの設定がありません")?;
-        // ほかに預けた鍵が無ければ、この端末の鍵はすべて、いま確定を返したサービスにある。
-        config.sealed_by_service |= config.has_no_keys();
-        config
-            .stored
-            .insert(vault.id.clone(), StoredVault::of(&vault));
-        Ok(())
-    })?;
     ctx.home.clear_pending_vault_creation()?;
     crate::items::after_write(ctx, &account);
     println!("Vault を作りました: {name}（{}）", draft.id);
@@ -320,6 +301,46 @@ pub(crate) fn create_if_supported(
         );
     }
     Ok(true)
+}
+
+/// サービスに鍵を保存させ、端末の控えに入れる。2 つ目は、サービスが鍵の記録を作れたか。
+fn commit(
+    ctx: &Ctx,
+    link: &mut crate::agent::Link,
+    pending: &PendingVaultCreation,
+    draft: &CreatedVault,
+    vault: &CachedVault,
+    receipt: &str,
+) -> anyhow::Result<(Account, bool)> {
+    let recorded =
+        link.commit_vault_creation(&pending.account, draft, vault.generation, receipt)?;
+    ctx.home.note_verified_all(
+        &[],
+        &[VerifiedVault {
+            vault_id: vault.id.clone(),
+            key_epoch: vault.key_epoch,
+            seq: vault.version,
+        }],
+    )?;
+    let (account, ()) = ctx.home.update_master_kdf(|disk| {
+        disk.ensure_logged_in()?;
+        anyhow::ensure!(
+            service_account(disk)? == pending.account,
+            "ログイン中のアカウントが変わりました"
+        );
+        let owner = disk.server_account().context(session::ACCOUNT_UNKNOWN)?;
+        let config = disk
+            .agent
+            .as_mut()
+            .context("Windows サービスの設定がありません")?;
+        // ほかに預けた鍵が無ければ、この端末の鍵はすべて、いま確定を返したサービスにある。
+        config.sealed_by_service |= config.has_no_keys();
+        config
+            .stored
+            .insert(vault.id.clone(), StoredVault::of(vault, &owner));
+        Ok(())
+    })?;
+    Ok((account, recorded))
 }
 
 fn new_pending(
@@ -567,7 +588,10 @@ mod tests {
             "account_key_id": "aa".repeat(16), "encrypted_metadata": "rotated meta", "wrapped_key": "rotated wrap",
         })).unwrap());
         assert_eq!(recovered_vault(None, &pending, &rotated), None);
-        let stored = StoredVault::of(&rotated);
+        let owner =
+            ServerAccount::from_origin(&pending.account.origin, &pending.account.account_id)
+                .unwrap();
+        let stored = StoredVault::of(&rotated, &owner);
         assert_eq!(
             recovered_vault(Some(&stored), &pending, &rotated),
             Some(Recovery::Stored)
@@ -575,7 +599,11 @@ mod tests {
         let mut replaced = rotated;
         replaced.generation = 8;
         assert_eq!(
-            recovered_vault(Some(&StoredVault::of(&replaced)), &pending, &replaced),
+            recovered_vault(
+                Some(&StoredVault::of(&replaced, &owner)),
+                &pending,
+                &replaced
+            ),
             None
         );
     }

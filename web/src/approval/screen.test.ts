@@ -75,15 +75,27 @@ describe("screenOf", () => {
     expect(s.heading).toBe("ブラウザ拡張の解錠");
     expect(sentence(s)).toBe("プログラムが Vault 2 件（dev、personal） の鍵を要求しています");
     expect(s.fingerprint).toBe("d19b f3f0 8278 2c87");
+    // 相手のサーバとアカウント ID も、［詳細］に畳まずに出す（#368）
+    expect(s.peer).toEqual([
+      { label: "要求されたサーバ", value: "https://serk.example.com", code: true },
+      { label: "要求されたアカウント ID", value: "AQEBAQEBAQEBAQEBAQEBAQ", code: true },
+    ]);
     // 常駐エージェントも解錠することは、［詳細］に畳まずに出す
     expect(s.notice).toBe("常駐エージェントも解錠します");
     expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
   });
 
+  it("拡張の解錠：相手の行が欠けていれば、全部の行を表のまま出す", () => {
+    const { lines, ...rest } = view("extension");
+    for (const label of ["要求されたサーバ", "要求されたアカウント ID"]) {
+      expect(screenOf({ ...rest, lines: lines.filter((l) => !l.startsWith(`${label}: `)) }).kind).toBe("table");
+    }
+  });
+
   it("拡張の解錠：名前に「、」が入っていても、名前をそのまま出す", () => {
     const s = screenOf({
       heading: "ブラウザ拡張を解錠しますか",
-      lines: ["渡す Vault（1 件）: web（仕事、個人）", "受取先の指紋: 0000 0000 0000 0000"],
+      lines: ["渡す Vault（1 件）: web（仕事、個人）", "要求されたサーバ: https://serk.example.com", "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ", "受取先の指紋: 0000 0000 0000 0000"],
     });
     expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 1 件（web（仕事、個人）） の鍵を要求しています");
   });
@@ -91,7 +103,7 @@ describe("screenOf", () => {
   it("拡張の解錠：3 件からも名前の一覧を出す", () => {
     const s = screenOf({
       heading: "ブラウザ拡張を解錠しますか",
-      lines: ["渡す Vault（3 件）: a、b、c", "受取先の指紋: 0000 0000 0000 0000"],
+      lines: ["渡す Vault（3 件）: a、b、c", "要求されたサーバ: https://serk.example.com", "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ", "受取先の指紋: 0000 0000 0000 0000"],
     });
     expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 3 件（a、b、c） の鍵を要求しています");
   });
@@ -133,7 +145,7 @@ describe("screenOf", () => {
     expect(s.heading).toBe(view("policy").heading);
   });
 
-  it("見本の行は、1 文と重なる Vault・操作のほかは全部［詳細］か 1 文か指紋か範囲に出る", () => {
+  it("見本の行は、1 文と重なる Vault・操作のほかは全部［詳細］か 1 文か指紋か相手か範囲に出る", () => {
     for (const [name, v] of Object.entries(views)) {
       const s = screenOf(v);
       if (s.kind !== "flow") {
@@ -142,6 +154,7 @@ describe("screenOf", () => {
       const shown = [
         sentence(s),
         s.fingerprint ?? "",
+        ...(s.peer ?? []).map((r) => r.value),
         s.scope ?? "",
         s.notice ?? "",
         ...s.details.map((r) => r.value),

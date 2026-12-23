@@ -205,6 +205,7 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     account.ensure_logged_in()?;
     let config = account.agent.as_ref().context(DEPOSIT_KEYS)?;
+    let owner = account.server_account().context(DEPOSIT_KEYS)?;
     let mut key_ids: Vec<_> = cache
         .vaults
         .values()
@@ -215,7 +216,12 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
                 .is_some_and(|stored| stored.key_match(v) != KeyMatch::Changed)
         })
         .map(|vault| {
-            crate::keys::deposited_vault_key_id(&account.tag, vault, config.stored.get(&vault.id))
+            crate::keys::deposited_vault_key_id(
+                &owner,
+                &account.tag,
+                vault,
+                config.stored.get(&vault.id),
+            )
         })
         .collect();
     anyhow::ensure!(
@@ -269,7 +275,8 @@ pub(super) fn refresh_names(
     let account = ctx.home.account()?;
     let config = account.agent.clone().unwrap_or_default();
     let mut keys =
-        crate::keys::AgentKeys::new(link, account.tag.clone(), &config).with_home(ctx.home.clone());
+        crate::keys::AgentKeys::new(link, account.tag.clone(), account.server_account(), &config)
+            .with_home(ctx.home.clone());
     if names_lost {
         keys.discard_lost_names()?;
     }
@@ -375,11 +382,13 @@ pub(crate) fn adopt_service_keys(
         link.is_service() && config.only_created_vaults(),
         "{DEPOSIT_KEYS}"
     );
+    let owner = account.server_account().context(DEPOSIT_KEYS)?;
     let ids: Vec<_> = config
         .stored
         .iter()
         .map(|(id, stored)| {
             serk_core::local_transfer::created_vault_key_id(
+                &owner,
                 &account.tag,
                 id,
                 stored.generation,
@@ -736,7 +745,11 @@ mod tests {
         session::unlock(&ctx, 60, false).unwrap();
         let account = f.home.account().unwrap();
         let cache = f.home.load_cache().unwrap();
-        let key_id = crate::keys::vault_key_id(&account.tag, &cache.vaults[&vault]);
+        let key_id = crate::keys::vault_key_id(
+            &account.server_account().unwrap(),
+            &account.tag,
+            &cache.vaults[&vault],
+        );
         fake.flag(&format!("missing-{key_id}"), true);
         let error = session::unlock(&ctx, 60, false).unwrap_err();
         assert_eq!(error.to_string(), DEPOSIT_KEYS);

@@ -688,31 +688,6 @@ fn upgrade_returns_the_cache_that_matches_the_keys() {
     );
 }
 
-/// Codex レビュー 1 回目 P2：ダイジェストの無い古いエージェントの記録でも、ほかの端末の切り替えで
-/// 版だけが進んだ Vault の預け直しを求めない。
-#[test]
-fn legacy_agent_records_do_not_ask_to_redeposit_after_a_switch() {
-    if crate::keyring::keyring_unavailable() {
-        return;
-    }
-    let mut f = Fixture::new(Mode::Keyring);
-    let vid = f.create_vault("dev");
-    let _fake = f.use_fake_agent();
-    let mut account = f.home.account().unwrap();
-    for s in account.agent.as_mut().unwrap().stored.values_mut() {
-        s.metadata = None;
-    }
-    f.home.save_account(&account).unwrap();
-    f.raise_target(TARGET);
-    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
-    session::login(&b, args(&f.server.url)).unwrap();
-
-    let (cache, _) = session::sync_now(&f.home, &f.account).unwrap();
-    let cfg = f.home.account().unwrap().agent.unwrap();
-    assert!(cfg.stored[&vid].metadata.is_some());
-    assert!(cfg.stale_vaults(&cache).is_empty());
-}
-
 /// Codex レビュー 2 回目 P2：同期したページの世代のパラメータが手元に無ければ（サーバを古い
 /// バックアップに戻した）、開けないキャッシュを保存しない。
 #[test]
@@ -763,43 +738,6 @@ fn keys_are_rederived_when_another_process_took_a_new_generation() {
     let (masters, cache) =
         session::upgrade_after_password(&ctx, &first, Some(state), cache, masters);
     crate::keys::open_vault_key_any(None, &masters, &cache.vaults[&vid]).unwrap();
-}
-
-/// Codex レビュー 2 回目 P3：同期で補ったエージェントの記録を、同じコマンドで使う。
-#[test]
-fn agent_keys_use_the_records_updated_by_the_sync() {
-    if crate::keyring::keyring_unavailable() {
-        return;
-    }
-    let mut f = Fixture::new(Mode::Keyring);
-    let vid = f.create_vault("dev");
-    let fake = f.use_fake_agent();
-    fake.set_plaintext(
-        crate::keys::SEALED_VAULT_NAMES,
-        &serde_json::to_vec(&serde_json::json!({ vid.clone(): "dev" })).unwrap(),
-    );
-    let mut account = f.home.account().unwrap();
-    {
-        let cfg = account.agent.as_mut().unwrap();
-        cfg.sealed_vault_names = Some("sealed".into());
-        for s in cfg.stored.values_mut() {
-            s.metadata = None;
-        }
-    }
-    f.home.save_account(&account).unwrap();
-    f.raise_target(TARGET);
-    let b = device(&f, "b", &[PASSWORD, &f.sk_text()]);
-    session::login(&b, args(&f.server.url)).unwrap();
-
-    // 同期の前に読んだ `account` のまま、鍵を開く。
-    let stale = f.home.account().unwrap();
-    let (cache, _) = session::sync_now(&f.home, &stale).unwrap();
-    let ctx = f.ctx(Scripted::new(&[]));
-    let mut keys = session::open_keys(&ctx, &stale).unwrap();
-    assert_eq!(
-        keys.vault_name(&cache.vaults[&vid]).unwrap().as_deref(),
-        Some("dev")
-    );
 }
 
 /// 保留中の Vault Key のローテーションがあれば、この端末からは終えも取りやめもせず、切り替えを

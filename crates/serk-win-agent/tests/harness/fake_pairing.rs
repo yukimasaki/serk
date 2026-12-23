@@ -12,28 +12,28 @@ use serk_core::account_encryption::{
 };
 use serk_core::creator::{CreatorRegistryPin, CreatorSigningKey, SignedVaultWrap};
 use serk_core::local_transfer::{
-    CreatedVaultDeposit, Offer, PairingKey, Scope, Subject, created_vault_key_id, vault_key_id,
-    wrapped_key_digest,
+    CreatedVaultDeposit, Offer, PairingKey, Scope, ServerAccount, Subject, created_vault_key_id,
+    vault_key_id, wrapped_key_digest,
 };
 use serk_core::transfer::TransferSecret;
 use serk_core::vault_creation::{CreatedVault, CreatorSetup, VaultReceiptKey, VaultRecipient};
 use serk_core::{SymmetricKey, generate_vault_key};
 use serk_win_agent::service::test_support::{Harness, SERVICE_ID};
 
-const TAG: &str = "001122334455";
-const TAG2: &str = "aabbccddeeff";
-const GENERATION: u64 = 42;
+pub(super) const TAG: &str = "001122334455";
+pub(super) const TAG2: &str = "aabbccddeeff";
+pub(super) const GENERATION: u64 = 42;
 
 /// 利用者の端末と、受取先の秘密鍵・サーバの証跡の鍵。
-struct World {
-    agent: Harness,
-    setup: CreatorSetup,
+pub(super) struct World {
+    pub(super) agent: Harness,
+    pub(super) setup: CreatorSetup,
     recipient: AccountEncryptionSecret,
     server: VaultReceiptKey,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let agent = Harness::service().unwrap();
         ok(agent.cli(&json!({"v": 2, "cmd": "unlock"})));
         let account_id = URL_SAFE_NO_PAD.encode([2; 16]);
@@ -74,7 +74,7 @@ impl World {
     // ---- WebUI（正しいものと偽のもの） ----
 
     /// `tag` の識別子でペアリングし、受取先を登録する。
-    fn pair(&self, tag: &str, replace: bool) -> PairingKey {
+    pub(super) fn pair(&self, tag: &str, replace: bool) -> PairingKey {
         let pairing = PairingKey::generate().unwrap();
         ok(self.agent.cli(&json!({
             "v": 2, "cmd": "local_pair", "transfer_origin": self.setup.scope.origin,
@@ -115,7 +115,7 @@ impl World {
         }
     }
 
-    fn offer(&self, cmd: &str, scope: &Scope, tag: &str) -> Offer {
+    pub(super) fn offer(&self, cmd: &str, scope: &Scope, tag: &str) -> Offer {
         let begun = self.agent.cli(&json!({
             "v": 2, "cmd": cmd, "transfer_scope": scope, "transfer_account_tag": tag,
         }));
@@ -124,7 +124,7 @@ impl World {
     }
 
     /// WebUI が、ラップと鍵を `:c:` の預託で届ける。鍵がラップの中身かは、サービスには分からない。
-    fn deposit(
+    pub(super) fn deposit(
         &self,
         web: &PairingKey,
         tag: &str,
@@ -185,7 +185,7 @@ impl World {
     }
 
     /// 攻撃者が、自分で作った署名の鍵で作るラップ。
-    fn foreign_wrap(&self, vault: &str, key: &SymmetricKey) -> String {
+    pub(super) fn foreign_wrap(&self, vault: &str, key: &SymmetricKey) -> String {
         let signer = CreatorSigningKey::generate().unwrap();
         let binding = self.binding(vault);
         let wrapped = wrap_vault_key(&self.recipient.public_key(), key, &binding).unwrap();
@@ -196,7 +196,7 @@ impl World {
     }
 
     /// 正しい WebUI が、ラップから開いた鍵。
-    fn open(&self, draft: &CreatedVault) -> SymmetricKey {
+    pub(super) fn open(&self, draft: &CreatedVault) -> SymmetricKey {
         let signed = SignedVaultWrap::parse(&draft.wrapped_key).unwrap();
         self.recipient
             .open_vault_key(signed.wrapped, &self.binding(&draft.id))
@@ -214,7 +214,7 @@ impl World {
     }
 
     /// Windows Hello で Vault を作る。
-    fn create(&self, vault: &str) -> CreatedVault {
+    pub(super) fn create(&self, vault: &str) -> CreatedVault {
         let draft: CreatedVault =
             serde_json::from_value(self.begin(vault)["result"].clone()).unwrap();
         let receipt = self
@@ -230,21 +230,36 @@ impl World {
     }
 
     /// CLI が、対称ラップの Vault の鍵を預ける。
-    fn store_symmetric(&self, vault: &str) {
+    pub(super) fn store_symmetric(&self, vault: &str) {
         ok(self.agent.cli(&json!({
-            "v": 2, "cmd": "store_key", "key_id": vault_key_id(TAG, vault, GENERATION as i64, 1),
+            "v": 2, "cmd": "store_key", "key_id": self.plain_key(vault),
             "vault_id": vault, "material": B64.encode([1; 32]), "persist": true,
         })));
     }
 
-    fn forget(&self, key_id: String) {
+    pub(super) fn account(&self) -> ServerAccount {
+        let scope = &self.setup.scope;
+        ServerAccount::from_origin(&scope.origin, &scope.account_id).unwrap()
+    }
+
+    /// 今の設定のサーバとアカウントの、`:v:` の鍵の ID。
+    pub(super) fn plain_key(&self, vault: &str) -> String {
+        vault_key_id(&self.account(), TAG, vault, GENERATION as i64, 1)
+    }
+
+    /// 今の設定のサーバとアカウントの、`:c:` の鍵の ID。
+    pub(super) fn creator_key(&self, tag: &str, vault: &str) -> String {
+        created_vault_key_id(&self.account(), tag, vault, GENERATION as i64, 1)
+    }
+
+    pub(super) fn forget(&self, key_id: String) {
         let reply = self
             .agent
             .cli(&json!({"v": 2, "cmd": "forget_keys", "key_ids": [key_id]}));
         assert_eq!(reply["result"]["forgotten"], 1, "{reply}");
     }
 
-    fn expose(&self, vault: &str) {
+    pub(super) fn expose(&self, vault: &str) {
         let policy = json!({"vaults": {vault: {"expose_to_extension": true}}});
         self.agent
             .install_policy(1, policy.to_string().as_bytes())
@@ -253,12 +268,14 @@ impl World {
     }
 
     /// 拡張が Vault の鍵を求めたときに、何か渡るか。`v2` は、サーバが公開鍵ラップだと答えた Vault。
-    fn passes(&self, vault: &str, v2: bool) -> bool {
+    pub(super) fn passes(&self, vault: &str, v2: bool) -> bool {
         let recipient = TransferSecret::generate().unwrap().public_key();
         let mut line = json!({
             "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
             "request_nonce": "00112233445566778899aabbccddeeff",
             "vaults": [{"vault_id": vault, "generation": GENERATION, "key_epoch": 1}],
+            "transfer_origin": self.setup.scope.origin,
+            "transfer_account_id": self.setup.scope.account_id,
         });
         if v2 {
             line["v2_vault_ids"] = json!([vault]);
@@ -268,13 +285,9 @@ impl World {
     }
 }
 
-fn ok(reply: Value) -> Value {
+pub(super) fn ok(reply: Value) -> Value {
     assert_eq!(reply["ok"], true, "{reply}");
     reply
-}
-
-fn creator_key(tag: &str, vault: &str) -> String {
-    created_vault_key_id(tag, vault, GENERATION as i64, 1)
 }
 
 /// 妨害 1：対称ラップの Vault に、攻撃者の署名の鍵のラップを預ける。ペアリングをやり直して鍵を消せば戻る。
@@ -294,7 +307,7 @@ fn a_foreign_wrap_cannot_keep_a_symmetric_vault_from_the_extension() {
     assert!(!w.passes("shared", false));
 
     w.pair(TAG, true);
-    w.forget(creator_key(TAG, "shared"));
+    w.forget(w.creator_key(TAG, "shared"));
     assert!(
         w.passes("shared", false),
         "妨害が、ペアリングのやり直しと鍵の削除のあとも残っている"
@@ -311,7 +324,7 @@ fn a_foreign_wrap_cannot_replace_a_vault_created_here() {
     assert!(w.passes(&mine, true));
 
     let fake = w.pair(TAG, true);
-    w.forget(creator_key(TAG, &mine));
+    w.forget(w.creator_key(TAG, &mine));
     let key = generate_vault_key().unwrap();
     let reply = w.deposit(&fake, TAG, &mine, &w.foreign_wrap(&mine, &key), &key);
     assert!(!w.passes(&mine, true), "攻撃者の鍵が拡張に渡った: {reply}");
@@ -327,7 +340,7 @@ fn the_service_does_not_sign_a_wrap_for_an_existing_vault() {
     w.expose("shared");
 
     let fake = w.pair(TAG, true);
-    w.forget(vault_key_id(TAG, "shared", GENERATION as i64, 1));
+    w.forget(w.plain_key("shared"));
     let draft: CreatedVault = serde_json::from_value(w.begin("shared")["result"].clone()).unwrap();
     assert_ne!(draft.id, "shared");
     let key = generate_vault_key().unwrap();
@@ -365,7 +378,7 @@ fn a_creation_with_a_forged_receipt_cannot_keep_a_symmetric_vault_from_the_exten
 
     let restore = fake_registration(&mut w);
     w.pair(TAG2, false);
-    w.forget(vault_key_id(TAG, "shared", GENERATION as i64, 1));
+    w.forget(w.plain_key("shared"));
     assert_ne!(w.create("shared").id, "shared");
     restore(&mut w);
     w.store_symmetric("shared");
@@ -406,7 +419,7 @@ fn a_genuine_wrap_cannot_carry_another_key() {
         w.expose(mine);
 
         let fake = w.pair(tag, replace);
-        w.forget(creator_key(TAG, mine));
+        w.forget(w.creator_key(TAG, mine));
         let key = generate_vault_key().unwrap();
         let reply = w.deposit(&fake, tag, mine, &draft.wrapped_key, &key);
         assert!(
@@ -436,7 +449,7 @@ fn a_registration_of_another_account_key_does_not_drop_the_guard() {
     // 一覧の版が進む（失効など）
     w.setup.checkpoint.version += 1;
     w.pair(TAG, true);
-    w.forget(creator_key(TAG, &mine));
+    w.forget(w.creator_key(TAG, &mine));
     w.store_symmetric(&mine);
     assert!(!w.passes(&mine, false));
 
@@ -467,7 +480,7 @@ fn a_deposit_from_another_origin_does_not_block_a_genuine_deposit() {
         let mine = draft.id.clone();
         w.agent.remove_key_records();
         w.expose(&mine);
-        w.forget(creator_key(TAG, &mine));
+        w.forget(w.creator_key(TAG, &mine));
 
         let genuine = w.setup.clone();
         w.setup.scope.origin = "https://other.example.com".into();
@@ -476,17 +489,10 @@ fn a_deposit_from_another_origin_does_not_block_a_genuine_deposit() {
         ok(w.deposit(&fake, tag, &mine, &draft.wrapped_key, &wrong));
         w.setup = genuine;
         let web = w.pair(TAG, true);
-        let deposit = |w: &World| w.deposit(&web, TAG, &mine, &draft.wrapped_key, &w.open(&draft));
-        if tag == TAG {
-            // 自分の識別子に残った鍵は、自動では置き換えない
-            assert_eq!(deposit(&w)["error"]["code"], "bad_request");
-            w.forget(creator_key(TAG, &mine));
-        } else {
-            let reply = ok(deposit(&w));
-            assert_eq!(reply["result"]["other_account_tags"], json!([TAG2]));
-            w.forget(creator_key(TAG2, &mine));
-        }
-        ok(deposit(&w));
+        // 偽の鍵を消さなくても、正しい鍵を預け直せて、拡張に渡る
+        let reply = ok(w.deposit(&web, TAG, &mine, &draft.wrapped_key, &w.open(&draft)));
+        assert_eq!(reply["result"]["recorded"], true, "{reply}");
+        assert_eq!(reply["result"]["reason"], Value::Null, "{reply}");
         assert!(w.passes(&mine, true));
     }
 }
@@ -497,7 +503,7 @@ fn a_deposit_from_another_origin_must_match_a_vault_created_here() {
     let mut w = World::new();
     w.pair(TAG, false);
     let draft = w.create("mine");
-    w.forget(creator_key(TAG, &draft.id));
+    w.forget(w.creator_key(TAG, &draft.id));
     w.setup.scope.origin = "https://other.example.com".into();
     let fake = w.pair(TAG2, false);
     let wrong = generate_vault_key().unwrap();

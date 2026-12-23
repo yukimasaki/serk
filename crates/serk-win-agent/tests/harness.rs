@@ -4,6 +4,8 @@
 
 #[path = "harness/fake_pairing.rs"]
 mod fake_pairing;
+#[path = "harness/other_accounts.rs"]
+mod other_accounts;
 #[path = "harness/policy_marks.rs"]
 mod policy_marks;
 
@@ -108,6 +110,7 @@ fn installing_a_policy_discards_pending_approvals() {
         "recipient": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, recipient),
         "request_nonce": "00112233445566778899aabbccddeeff",
         "vaults": [{"vault_id": "dev", "generation": 1, "key_epoch": 1}],
+        "transfer_origin": "https://example.com", "transfer_account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
     })
     .to_string();
     let resend = |change_policy: bool| -> Value {

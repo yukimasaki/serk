@@ -16,7 +16,7 @@ import { externalRequest } from "../src/core/checkpointTransfer";
 import { Controller } from "../src/core/controller";
 import type { Request, Response } from "../src/core/messages";
 import { fakePlatform } from "../src/test/fakeChrome";
-import { loginPayload, seedAccount, type Seeded } from "../src/test/seed";
+import { loginPayload, seedAccount, type SeedVault, type Seeded } from "../src/test/seed";
 import { AgentHarness } from "./harness";
 
 const PASSWORD = "correct horse battery staple";
@@ -49,7 +49,8 @@ export class World {
     private readonly page: { origin: string },
   ) {}
 
-  static async start(): Promise<World> {
+  /** `vaults` は、対称ラップの Vault としてサーバに作っておく。 */
+  static async start(vaults: SeedVault[] = []): Promise<World> {
     const dir = tempDir();
     // WebUI のコードは、このプロセスで前に使ったアカウントを覚えている。テストごとに別のアカウントにする
     const email = `${randomId()}@example.com`;
@@ -62,7 +63,7 @@ export class World {
     await agent.cli("unlock");
     const page = { origin: server.url };
     stubPage(page, agent);
-    const seeded = await seedAccount(server.url, email, PASSWORD, [], { keyHierarchy: 2 });
+    const seeded = await seedAccount(server.url, email, PASSWORD, vaults, { keyHierarchy: 2 });
     const api = new ApiClient({ baseUrl: server.url, credentials: "omit" });
     const web = await VaultSession.login(api, email, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
     const platform = fakePlatform();
@@ -145,7 +146,7 @@ export class World {
 
   /** 常駐サービスが Vault の鍵も記録も持たない状態にする（別の端末で作った Vault など）。 */
   async forgetVault(vault: ServerVault): Promise<void> {
-    await this.agent.cli("forget_keys", { key_ids: [createdVaultKeyId(vault)] });
+    await this.agent.cli("forget_keys", { key_ids: [this.vaultKeyId(vault, "c")] });
     await this.agent.removeKeyRecords();
     // 作成の下書きの控えも捨てる
     await this.agent.cli("lock");
@@ -177,21 +178,66 @@ export class World {
     return vault;
   }
 
-  /** `serk agent deposit-vault` の前半：常駐サービスで要求を始め、サーバに中継を頼む。 */
-  async beginDeposit(vault: ServerVault): Promise<LocalTransferOffer> {
-    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
-    const signer = vault.wrapped_key.split(":")[3]!;
+  /** 預けた鍵の ID（`v`：CLI、`w`：WebUI、`c`：公開鍵ラップ。`serk_core::local_transfer::vault_key_id` など）。 */
+  private vaultKeyId(vault: ServerVault, kind: "v" | "w" | "c", account = this.account): string {
+    const be64 = (n: number) => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64BE(BigInt(n));
+      return b;
+    };
+    const digest = createHash("sha256").update("serk/v3/agent-vault-key-id");
+    for (const text of [account.origin, account.account_id, vault.id]) digest.update(be64(Buffer.byteLength(text))).update(text);
+    const hex = digest.update(be64(vault.generation)).update(be64(vault.key_epoch)).digest("hex");
+    return `${TAG}:${kind}:${hex.slice(0, 32)}`;
+  }
+
+  /** `serk unlock`：CLI が対称ラップの Vault の鍵（`:v:`）を預ける。`account` を渡すと、その相手の鍵として預ける。 */
+  async storeVaultKey(vault: ServerVault, account = this.account): Promise<void> {
+    await this.agent.cli("store_key", {
+      key_id: this.vaultKeyId(vault, "v", account),
+      vault_id: vault.id,
+      material: Buffer.from(this.seeded.vaultKeys[vault.id]!).toString("base64"),
+      persist: true,
+    });
+  }
+
+  /** `serk unlock --web`：対称ラップの Vault の鍵を WebUI から預ける（`:w:`）。 */
+  async depositSymmetric(vault: ServerVault): Promise<void> {
     const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_vault_deposit_begin", {
       transfer_account_tag: TAG,
       transfer_scope: {
         origin: this.page.origin,
         account_id: this.account.account_id,
         account_key_id: vault.account_key_id,
-        subject: await createdVaultSubject(vault, setup?.signer_id === signer),
+        subject: { purpose: "vault_key", vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch },
+      },
+    });
+    await this.api.request("POST", "/local-transfer", { body: offer });
+    await this.web.submitLocalVault(offer);
+    await this.finishDeposit(offer.request.request_id);
+  }
+
+  /** `serk agent deposit-vault` の前半：常駐サービスで要求を始め、サーバに中継を頼む。 */
+  async beginDeposit(vault: ServerVault): Promise<LocalTransferOffer> {
+    const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_vault_deposit_begin", {
+      transfer_account_tag: TAG,
+      transfer_scope: {
+        origin: this.page.origin,
+        account_id: this.account.account_id,
+        account_key_id: vault.account_key_id,
+        subject: await this.depositSubject(vault),
       },
     });
     await this.api.request("POST", "/local-transfer", { body: offer });
     return offer;
+  }
+
+  private async depositSubject(vault: ServerVault): Promise<unknown> {
+    if (vault.key_wrap_kind !== "hpke") {
+      return { purpose: "vault_key", vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
+    }
+    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
+    return createdVaultSubject(vault, setup?.signer_id === vault.wrapped_key.split(":")[3]);
   }
 
   /** `serk agent deposit-vault` の後半：WebUI の応答を受け取り、承認して保存する。 */
@@ -205,7 +251,7 @@ export class World {
   async importLogin(vault: ServerVault, title: string): Promise<void> {
     const id = randomId();
     const { envelope } = await this.agent.cli<{ envelope: string }>("encrypt", {
-      key_id: createdVaultKeyId(vault),
+      key_id: this.vaultKeyId(vault, "c"),
       item_id: id,
       revision: 1,
       plaintext: Buffer.from(jsonBytes(loginPayload(title, "alice", "site-password-1"))).toString("base64"),
@@ -223,6 +269,8 @@ export class World {
   /** `serk agent extension-vaults --add`。 */
   async exposeToExtension(vault: ServerVault): Promise<void> {
     await this.agent.cli("set_extension_vaults", {
+      transfer_origin: this.account.origin,
+      transfer_account_id: this.account.account_id,
       add: [{
         vault_id: vault.id,
         generation: vault.generation,
@@ -248,23 +296,6 @@ export class World {
   call(request: Request): Promise<Response> {
     return this.controller.handle(request);
   }
-}
-
-/** `serk_core::local_transfer::created_vault_key_id`。 */
-export function createdVaultKeyId(vault: ServerVault): string {
-  const be64 = (n: number) => {
-    const b = Buffer.alloc(8);
-    b.writeBigUInt64BE(BigInt(n));
-    return b;
-  };
-  const digest = createHash("sha256")
-    .update("serk/v2/agent-vault-key-id")
-    .update(be64(Buffer.byteLength(vault.id)))
-    .update(vault.id)
-    .update(be64(vault.generation))
-    .update(be64(vault.key_epoch))
-    .digest("hex");
-  return `${TAG}:c:${digest.slice(0, 32)}`;
 }
 
 /** WebUI のページのふりをする。拡張への要求は、拡張の検査を通してホストに渡す。 */

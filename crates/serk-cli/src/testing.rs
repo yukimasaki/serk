@@ -342,6 +342,11 @@ impl Fixture {
         else {
             panic!("パスキーの無いアカウントのログインで 202 が返った");
         };
+        home.save_session(&session).unwrap();
+        let account_id = crate::api::Authed::new(&client, session)
+            .account()
+            .unwrap()
+            .account_id;
         let account = Account {
             tag: Account::tag_for(&server.url, EMAIL, home.dir()),
             server: server.url.clone(),
@@ -355,13 +360,12 @@ impl Fixture {
             kdf_known: Vec::new(),
             kdf_candidate: None,
             policy_marks: None,
-            account_id: None,
+            account_id: Some(account_id),
             finalizing_account_key_id: None,
             discarded_account_key_ids: Default::default(),
             recovery_notified: Default::default(),
         };
         home.save_account(&account).unwrap();
-        home.save_session(&session).unwrap();
         home.save_cache(&crate::state::Cache::default()).unwrap();
         Self {
             server,
@@ -463,10 +467,23 @@ impl Fixture {
     /// 新しいサーバに向け直す。
     pub fn restart_server_with(&mut self, settings: serk_server::config::Settings) {
         self.server.restart_with(settings);
+        self.follow_server();
+    }
+
+    /// テストのサーバは、起動し直すと URL が変わる。本物では変わらないので、預けた鍵の控えも新しい URL の
+    /// ものにする。
+    fn follow_server(&mut self) {
         let mut account = self.home.account().unwrap();
+        let before = account.server_account();
         account.server = self.server.url.clone();
+        let now = account.server_account();
+        for stored in account.agent.iter_mut().flat_map(|a| a.stored.values_mut()) {
+            if stored.scope.as_deref() == before.as_ref().map(|a| a.slot()) {
+                stored.scope = now.as_ref().map(|a| a.slot().to_owned());
+            }
+        }
         self.home.save_account(&account).unwrap();
-        self.account = account;
+        self.reload();
     }
 
     /// 管理者が版 2 への切り替え（`SERK_KEY_HIERARCHY_V2`）を有効にし、第 2 段の目標を `target` にして
@@ -476,10 +493,7 @@ impl Fixture {
         settings.kdf_target = Some(target);
         settings.key_hierarchy_v2 = true;
         self.server.restart_with(settings);
-        let mut account = self.home.account().unwrap();
-        account.server = self.server.url.clone();
-        self.home.save_account(&account).unwrap();
-        self.account = account;
+        self.follow_server();
     }
 
     /// サーバの `POST /account/key-hierarchy` を直接呼んで、版 1（世代 0）のアカウントを版 2 にする
@@ -578,6 +592,7 @@ impl Fixture {
         let fake = FakeAgent::new(self.dir.path());
         self.account.mode = Mode::Agent;
         let cache = self.home.load_cache().unwrap();
+        let owner = self.account.server_account().unwrap();
         self.account.agent = Some(AgentConfig {
             bridge: fake.script.clone(),
             pipe: None,
@@ -589,7 +604,7 @@ impl Fixture {
             stored: cache
                 .vaults
                 .values()
-                .map(|v| (v.id.clone(), crate::state::StoredVault::of(v)))
+                .map(|v| (v.id.clone(), crate::state::StoredVault::of(v, &owner)))
                 .collect(),
         });
         self.home.save_account(&self.account).unwrap();
@@ -703,15 +718,17 @@ while IFS= read -r line; do
   if [ -f '{d}/untrusted' ]; then
     case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
   fi
+  [ "$cmd" = unlock ] && : > "{d}/unlocked-$mode"
+  [ "$cmd" = lock ] && rm -f "{d}/unlocked-$mode"
   case "$cmd" in
     ping)
       if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true}}}}\n' "$id"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true,"scoped_key_ids":true}}}}\n' "$id"
       elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
         checks=true; [ ! -f '{d}/old' ] || checks=false
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s}}}}\n' "$id" "$checks"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s,"scoped_key_ids":%s}}}}\n' "$id" "$checks" "$checks"
       fi ;;
     status)
       n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")
@@ -754,7 +771,8 @@ while IFS= read -r line; do
       if [ -f '{d}/old' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
       else
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"forgotten":2,"forgotten_from_disk":2,"was_locked":true,"via":"locked"}}}}\n' "$id"
+        locked=true; [ ! -f "{d}/unlocked-$mode" ] || locked=false
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"forgotten":2,"forgotten_from_disk":2,"was_locked":%s,"via":"x"}}}}\n' "$id" "$locked"
       fi ;;
     authorize)
       if [ -f '{d}/deny' ]; then

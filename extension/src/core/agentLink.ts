@@ -6,7 +6,7 @@
  *
  * - ホストは、常駐エージェントの状態（ロックしているか・ロックと解錠の世代・ポリシーの版・拡張に出す Vault）が
  *   変わるたびに `status` を送ってくる。最初の `status` が届いたら、つながったとみなす
- * - 拡張から送るのは、解錠（受取先の公開鍵・要求のノンス・Vault の一覧）とロックだけ。マスターパスワード・
+ * - 拡張から送るのは、解錠（受取先の公開鍵・要求のノンス・Vault の一覧・サーバの origin とアカウント ID）とロックだけ。マスターパスワード・
  *   Secret Key・鍵・アイテムの値は送らない
  * - 届いたメッセージの形を確かめ、合わないものは捨てる（ホストは同じユーザーのコードに差し替えられうる）
  */
@@ -34,9 +34,12 @@ export type AgentStatus = {
   unlockGeneration: number | null;
   policyVersion: number;
   extensionVaults: string[];
-  /** 常駐サービスが対応している受け渡しの形（ADR 0014 の 9-2）。古いサービスは省くので、無ければ形 1 だけ。 */
+  /** 常駐サービスが対応している受け渡しの形（ADR 0014 の 9-2）。古いサービスは省くので、無ければ形 1 だけ（鍵を求めない）。 */
   transferFormats: number[];
 };
+
+/** 鍵を使う相手（ログイン中のアカウントのサーバの origin と、アカウントの ID。#368）。 */
+export type AgentPeer = { origin: string; accountId: string };
 
 export type AgentVaultRef = { vaultId: string; generation: number; keyEpoch: number };
 
@@ -53,7 +56,7 @@ export type AgentV2Meta = {
   registryDigest: string;
 };
 
-export type AgentVaultResult = AgentVaultRef & { wrapped: string | null; transferFormat: 1 | 2; v2?: AgentV2Meta };
+export type AgentVaultResult = AgentVaultRef & { wrapped: string | null; transferFormat: 2 | 3; v2?: AgentV2Meta };
 
 export type AgentUnlockResult = {
   agentUnlocked: boolean;
@@ -112,6 +115,14 @@ export function supportsTransferV2(status: Pick<AgentStatus, "transferFormats">)
   return status.transferFormats.includes(2);
 }
 
+/**
+ * 常駐サービスが、origin とアカウント ID を結び付けて渡す形 3 に対応しているか（ADR 0014 の 9-2、#368）。
+ * 対応していなければ、どの Vault の鍵も求めない。
+ */
+export function supportsScopedTransfer(status: Pick<AgentStatus, "transferFormats">): boolean {
+  return status.transferFormats.includes(3);
+}
+
 /** 形 2 の応答の Vault 1 つから、照合用のメタデータを読む（ADR 0014 の 9-2）。 */
 function parseV2Meta(v: Record<string, unknown>): AgentV2Meta | null {
   const { origin, account_id, account_key_id, recipient_key_id, recipient_key_epoch, signing_key_id, wrapped_key_sha256, registry_version, registry_digest } = v;
@@ -131,8 +142,10 @@ function parseV2Meta(v: Record<string, unknown>): AgentV2Meta | null {
   };
 }
 
-export function parseUnlockResult(r: unknown, asked: AgentVaultRef[], v2VaultIds: string[] = []): AgentUnlockResult | null {
+export function parseUnlockResult(r: unknown, asked: AgentVaultRef[], peer: AgentPeer, v2VaultIds: string[] = []): AgentUnlockResult | null {
   if (!isObject(r)) return null;
+  // 送った相手と違う応答は使わない（#368）。包んだ鍵の AAD にも、応答の値ではなくこちらの値を入れる
+  if (r.origin !== peer.origin || r.account_id !== peer.accountId) return null;
   const { agent_unlocked, lock_epoch, unlock_generation, policy_version, vaults } = r;
   if (typeof agent_unlocked !== "boolean" || !isCount(lock_epoch) || !isCount(unlock_generation) || !isCount(policy_version)) {
     return null;
@@ -146,10 +159,8 @@ export function parseUnlockResult(r: unknown, asked: AgentVaultRef[], v2VaultIds
     if (!isObject(v) || v.vault_id !== a.vaultId || v.generation !== a.generation || v.key_epoch !== a.keyEpoch) return null;
     if (v.wrapped !== null && typeof v.wrapped !== "string") return null;
     // 求めた形と違う形の応答は、改ざんか取り違えとみなし、開かずに応答ごと捨てる（ADR 0014 の 9-5 #18）
-    const transferFormat = v.transfer_format === undefined ? 1 : v.transfer_format;
-    if (transferFormat !== 1 && transferFormat !== 2) return null;
-    const expectedFormat: 1 | 2 = wantV2.has(a.vaultId) ? 2 : 1;
-    if (transferFormat !== expectedFormat) return null;
+    const transferFormat = wantV2.has(a.vaultId) ? 2 : 3;
+    if (v.transfer_format !== transferFormat) return null;
     let v2: AgentV2Meta | undefined;
     if (v.wrapped !== null && transferFormat === 2) {
       const meta = parseV2Meta(v);
@@ -236,18 +247,20 @@ export class AgentLink {
     return opening;
   }
 
-  /** 拡張に出す Vault の鍵を求める。承認の画面と Windows Hello が出る。`v2VaultIds` の Vault は形 2 で求める（ADR 0014 の 9-2）。 */
-  async unlock(recipient: Uint8Array, requestNonce: string, vaults: AgentVaultRef[], v2VaultIds?: string[]): Promise<AgentUnlockResult> {
+  /** 拡張に出す Vault の鍵を求める。承認の画面と Windows Hello が出る。`v2VaultIds` の Vault は形 2、ほかは形 3 で求める（ADR 0014 の 9-2）。 */
+  async unlock(recipient: Uint8Array, requestNonce: string, peer: AgentPeer, vaults: AgentVaultRef[], v2VaultIds?: string[]): Promise<AgentUnlockResult> {
     const message: Record<string, unknown> = {
       type: "unlock",
       recipient: btoa(String.fromCharCode(...recipient)),
       request_nonce: requestNonce,
+      origin: peer.origin,
+      account_id: peer.accountId,
       vaults: vaults.map((v) => ({ vault_id: v.vaultId, generation: v.generation, key_epoch: v.keyEpoch })),
     };
-    // 古いホストは知らないフィールドのある要求を断るので、形 2 で求める Vault があるときだけ載せる（ADR 0014 の 9-2）
+    // 形 2 で求める Vault があるときだけ載せる（ADR 0014 の 9-2）
     if (v2VaultIds && v2VaultIds.length > 0) message.v2_vault_ids = [...v2VaultIds];
     const result = await this.request(message, UNLOCK_TIMEOUT_MS);
-    const parsed = parseUnlockResult(result, vaults, v2VaultIds);
+    const parsed = parseUnlockResult(result, vaults, peer, v2VaultIds);
     if (!parsed) throw new AgentError("internal", "常駐エージェントの応答の形が違います。");
     return parsed;
   }

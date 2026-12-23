@@ -63,6 +63,33 @@ impl Mock {
     }
 }
 
+impl Mock {
+    /// 預けた鍵と記録の `key_id` を `from` から `to` に替える（前の版が付けた ID で預けた状態にする）。
+    /// 解錠し直すと使われる。鍵が無ければ `false`。
+    pub(super) fn rename_key(&self, from: &str, to: &str) -> bool {
+        use crate::key_records::record_mac;
+        let mut st = self.st();
+        let Some(file) = st.sealed.as_mut() else {
+            return false;
+        };
+        let Some(entry) = file.keys.remove(from) else {
+            return false;
+        };
+        let key = crate::sealed::unseal(&self.luk, from, &entry).unwrap();
+        let moved = crate::sealed::seal(&self.luk, to, &entry.vault_id, &key).unwrap();
+        file.keys.insert(to.to_owned(), moved);
+        if let Some(sealed) = st.key_records.take() {
+            let mut records = sealed.open(&self.luk).unwrap();
+            if let Some(mut record) = records.records.remove(from) {
+                record.mac = B64.encode(record_mac(&self.luk, to, &record.vault_id, &key));
+                records.records.insert(to.to_owned(), record);
+            }
+            st.key_records = Some(records.seal(&self.luk).unwrap());
+        }
+        true
+    }
+}
+
 impl Platform for Mock {
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
         let hook = {

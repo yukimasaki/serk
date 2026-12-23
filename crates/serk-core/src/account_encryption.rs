@@ -486,7 +486,7 @@ mod tests {
         for wrapped in [
             old::VAULT_WRAP,
             v::PRIVATE_WRAP,
-            crate::test_vectors::key_transfer::WRAPPED,
+            crate::test_vectors::key_transfer::WRAPPED_V3,
         ] {
             assert!(matches!(
                 secret.open_vault_key(wrapped, &v::VAULT),

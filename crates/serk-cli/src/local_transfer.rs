@@ -5,7 +5,7 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serk_core::creator::SignedVaultWrap;
-use serk_core::local_transfer::{PairingKey, Scope, Subject, pairing_slot, wrapped_key_digest};
+use serk_core::local_transfer::{PairingKey, Scope, ServerAccount, Subject, wrapped_key_digest};
 use serk_core::vault_creation::CreatorServiceAccount;
 use zeroize::Zeroizing;
 
@@ -27,19 +27,13 @@ fn service(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     Ok(pinned)
 }
 
-fn account_origin(account: &Account) -> anyhow::Result<String> {
-    Ok(url::Url::parse(&account.server)?
-        .origin()
-        .ascii_serialization())
-}
-
-fn account_id<'a>(account: &'a Account, origin: &str) -> anyhow::Result<&'a str> {
+fn server_account(account: &Account) -> anyhow::Result<ServerAccount> {
     let id = account
         .account_id
         .as_deref()
         .context("この端末で `serk login` を実行してください")?;
-    pairing_slot(origin, id).context("WebUI と同じサーバのオリジンでログインしてください")?;
-    Ok(id)
+    ServerAccount::from_server(&account.server, id)
+        .context("WebUI と同じサーバのオリジンでログインしてください")
 }
 
 pub(crate) fn pair_web(ctx: &Ctx, replace: bool, json: bool, manual: bool) -> anyhow::Result<()> {
@@ -60,11 +54,11 @@ pub(crate) fn pair_web_automatic(
     json: bool,
 ) -> anyhow::Result<&'static str> {
     let account = ctx.home.account()?;
-    let origin = account_origin(&account)?;
-    let id = account_id(&account, &origin)?;
+    let peer = server_account(&account)?;
+    let (origin, id) = (peer.origin(), peer.account_id());
     let mut link = service(ctx, &account)?;
     let offer = link
-        .local_pair_begin(&origin, id, &account.tag, replace)
+        .local_pair_begin(origin, id, &account.tag, replace)
         .map_err(|e| match e {
             // 古いサービスは `local_pair_begin` を知らず、`bad_request` で断る（ping の版は変わらない）。
             // `typed` がそれを `Unsupported` に写すので、どちらも同じ案内にする。
@@ -79,7 +73,7 @@ pub(crate) fn pair_web_automatic(
             }
             other => other.into(),
         })?;
-    let page = pair_page(&origin, &offer.request_id, &offer.service_public, replace);
+    let page = pair_page(origin, &offer.request_id, &offer.service_public, replace);
     eprintln!("WebUI でペアリングを承認してください。");
     eprintln!("{page}");
     open_page(&page);
@@ -110,8 +104,8 @@ pub(crate) fn pair_web_automatic(
 /// 今の形：WebUI が作ったペアリングコードを打ち、登録確認コードを WebUI に入力してもらう。
 fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
-    let origin = account_origin(&account)?;
-    let id = account_id(&account, &origin)?;
+    let peer = server_account(&account)?;
+    let (origin, id) = (peer.origin(), peer.account_id());
     let mut link = service(ctx, &account)?;
     eprintln!("WebUI でペアリングコードを生成してください");
     let mode = if replace { "replace" } else { "1" };
@@ -124,8 +118,8 @@ fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let pairing = PairingKey::from_slice(&bytes)?;
     drop(bytes);
     drop(code);
-    let (receipt, leftovers) = link.local_pair(&origin, id, &account.tag, &pairing, replace)?;
-    pairing.verify_receipt(&origin, id, &receipt)?;
+    let (receipt, leftovers) = link.local_pair(origin, id, &account.tag, &pairing, replace)?;
+    pairing.verify_receipt(origin, id, &receipt)?;
     println!("WebUI に次の登録確認コードを入力してください。");
     println!("{receipt}");
     if replace {
@@ -219,11 +213,8 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
 
     let account = ctx.home.account()?;
     let mut link = service(ctx, &account)?;
-    let account_id = account
-        .account_id
-        .as_deref()
-        .context("アカウント ID を確認できません")?;
-    let origin = account_origin(&account)?;
+    let peer = server_account(&account)?;
+    let (origin, account_id) = (peer.origin(), peer.account_id());
     // 承認ログイン直後の端末は Account Key ID をまだ控えていない。WebUI が解錠済みの鍵と
     // 照合できた場合だけサービスが登録するため、サーバ上の値は申告として要求に使える。
     let state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
@@ -257,7 +248,7 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
         Subject::CreatorCheckpoint
     };
     let scope = Scope {
-        origin,
+        origin: origin.to_owned(),
         account_id: account_id.into(),
         account_key_id,
         subject,
@@ -406,8 +397,8 @@ fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> 
 
 pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
-    let origin = account_origin(&account)?;
-    let id = account_id(&account, &origin)?;
+    let peer = server_account(&account)?;
+    let (origin, id) = (peer.origin(), peer.account_id());
     let config = account
         .agent
         .as_ref()
@@ -435,14 +426,14 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         .get(vault_id)
         .context("指定した Vault がありません")?;
     let service_account = CreatorServiceAccount {
-        origin: origin.clone(),
+        origin: origin.to_owned(),
         account_id: id.to_owned(),
         account_tag: account.tag.clone(),
     };
     link.unlock()?;
     let mut scope = Scope {
         subject: deposit_subject(&mut link, &service_account, &account_key_id, vault)?,
-        origin: origin.clone(),
+        origin: origin.to_owned(),
         account_id: id.to_owned(),
         account_key_id,
     };
@@ -515,6 +506,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                     "預託中にこの端末のアカウントが変わりました"
                 );
                 current.ensure_logged_in()?;
+                let owner = server_account(current)?;
                 let config = current
                     .agent
                     .as_mut()
@@ -525,7 +517,9 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                     .get(vault_id)
                     .filter(|stored| stored.has_confirmed_metadata(latest_vault))
                     .cloned()
-                    .unwrap_or_else(|| StoredVault::without_verified_metadata(latest_vault));
+                    .unwrap_or_else(|| {
+                        StoredVault::without_verified_metadata(latest_vault, &owner)
+                    });
                 // 公開鍵ラップの鍵は `:c:` の名前で預かるので、WebUI から預けた印（`:w:`）を付けない
                 stored.web_deposited = latest_vault.wrapping.is_symmetric();
                 config.stored.insert(vault_id.to_owned(), stored);
@@ -533,7 +527,8 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
             })?
             .context("預託中にこの端末の設定が消えました")?;
         Ok(deposited)
-    })();
+    })()
+    .inspect_err(|_| session::forget_after_logout(&ctx.home, &mut link, &account.tag));
     let _ = session::with_api(&ctx.home, &account, |api| {
         api.remove_local_transfer(request_id)
     });

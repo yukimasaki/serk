@@ -211,6 +211,49 @@ pub struct Scope {
     pub subject: Subject,
 }
 
+/// 鍵とペアリングの相手：同期サーバの origin とアカウント ID の組。
+///
+/// [`pairing_slot`] の検査を通った組だけを持つ。サーバの URL から origin を作る式は、ここだけに置く。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAccount {
+    origin: String,
+    account_id: String,
+    slot: String,
+}
+
+impl ServerAccount {
+    /// サーバの URL（パスが付いていてもよい）とアカウント ID から作る。
+    pub fn from_server(server: &str, account_id: &str) -> Result<Self> {
+        let origin = url::Url::parse(server)
+            .map_err(|_| Error::MalformedPayload)?
+            .origin()
+            .ascii_serialization();
+        Self::from_origin(&origin, account_id)
+    }
+
+    /// origin の文字列（正規の形）とアカウント ID から作る。
+    pub fn from_origin(origin: &str, account_id: &str) -> Result<Self> {
+        Ok(Self {
+            slot: pairing_slot(origin, account_id)?,
+            origin: origin.to_owned(),
+            account_id: account_id.to_owned(),
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// この組だけを表す値（[`pairing_slot`]）。
+    pub fn slot(&self) -> &str {
+        &self.slot
+    }
+}
+
 /// スコープのローカル保存先を導く。ペアリング鍵は識別子に含めない。
 pub fn pairing_slot(origin: &str, account_id: &str) -> Result<String> {
     let parsed = url::Url::parse(origin).map_err(|_| Error::MalformedPayload)?;
@@ -530,38 +573,83 @@ impl Reply {
     }
 }
 
-/// WebUI の預託鍵はブラウザ拡張の解錠用 ID から分ける。
-pub fn web_vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
-    let original = vault_key_id(tag, vault_id, generation, key_epoch);
-    original.replacen(":v:", ":w:", 1)
-}
-
-/// Vault の鍵を CLI とサービスで同じ ID に格納する。
-pub fn vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
-    agent_vault_key_id(tag, "v", vault_id, generation, key_epoch)
-}
-
-/// 公開鍵で包んだ Vault は拡張に渡す鍵と名前空間を分ける。
-pub fn created_vault_key_id(tag: &str, vault_id: &str, generation: i64, key_epoch: i64) -> String {
-    agent_vault_key_id(tag, "c", vault_id, generation, key_epoch)
-}
-
-fn agent_vault_key_id(
-    tag: &str,
-    kind: &str,
+/// エージェントに預ける Vault の鍵の ID（`<識別子>:<種別>:<32 桁の 16 進>`）の、最後の部分。
+///
+/// どのサーバのどのアカウントの、どの Vault の、どの世代の鍵かで決まる。別のサーバやアカウントのものとして
+/// 預けられた鍵は、Vault の ID が同じでも別の ID になる（#368）。
+pub fn vault_key_digest(
+    account: &ServerAccount,
     vault_id: &str,
     generation: i64,
     key_epoch: i64,
 ) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"serk/v2/agent-vault-key-id")
-        .chain_update((vault_id.len() as u64).to_be_bytes())
-        .chain_update(vault_id.as_bytes())
+    key_digest(
+        b"serk/v3/agent-vault-key-id",
+        &[&account.origin, &account.account_id, vault_id],
+        generation,
+        key_epoch,
+    )
+}
+
+/// サーバとアカウントを入れる前の形の [`vault_key_digest`]。
+///
+/// 前の版で預けた鍵を見つけるためだけに使う。新しく預ける鍵の ID には使わない。
+pub fn legacy_vault_key_digest(vault_id: &str, generation: i64, key_epoch: i64) -> String {
+    key_digest(
+        b"serk/v2/agent-vault-key-id",
+        &[vault_id],
+        generation,
+        key_epoch,
+    )
+}
+
+fn key_digest(domain: &[u8], texts: &[&str], generation: i64, key_epoch: i64) -> String {
+    let mut hash = Sha256::new().chain_update(domain);
+    for text in texts {
+        hash.update((text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+    }
+    let digest = hash
         .chain_update(generation.to_be_bytes())
         .chain_update(key_epoch.to_be_bytes())
         .finalize();
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{tag}:{kind}:{hex}")
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// CLI が預ける、対称ラップの Vault の鍵の ID。
+pub fn vault_key_id(
+    account: &ServerAccount,
+    tag: &str,
+    vault_id: &str,
+    generation: i64,
+    key_epoch: i64,
+) -> String {
+    let digest = vault_key_digest(account, vault_id, generation, key_epoch);
+    format!("{tag}:v:{digest}")
+}
+
+/// WebUI から預ける、対称ラップの Vault の鍵の ID。拡張に渡すときの扱いが違うので、種別を分ける。
+pub fn web_vault_key_id(
+    account: &ServerAccount,
+    tag: &str,
+    vault_id: &str,
+    generation: i64,
+    key_epoch: i64,
+) -> String {
+    let digest = vault_key_digest(account, vault_id, generation, key_epoch);
+    format!("{tag}:w:{digest}")
+}
+
+/// 公開鍵でラップした Vault の鍵の ID。
+pub fn created_vault_key_id(
+    account: &ServerAccount,
+    tag: &str,
+    vault_id: &str,
+    generation: i64,
+    key_epoch: i64,
+) -> String {
+    let digest = vault_key_digest(account, vault_id, generation, key_epoch);
+    format!("{tag}:c:{digest}")
 }
 
 fn checked_payload_len(len: usize) -> Result<()> {
@@ -600,6 +688,103 @@ fn response_bytes(sender: &[u8; 32], nonce: &[u8; NONCE_LEN], ciphertext: &[u8])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_account_accepts_only_what_a_pairing_accepts() {
+        const ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+        for (server, origin) in [
+            ("https://serk.example.com", "https://serk.example.com"),
+            (
+                "https://Serk.Example.com:443/base",
+                "https://serk.example.com",
+            ),
+            (
+                "https://serk.example.com:8443/",
+                "https://serk.example.com:8443",
+            ),
+            ("http://localhost:3000", "http://localhost:3000"),
+        ] {
+            let account = ServerAccount::from_server(server, ID).unwrap();
+            assert_eq!((account.origin(), account.account_id()), (origin, ID));
+        }
+        for (server, id) in [
+            ("serk.example.com", ID),
+            ("http://serk.example.com", ID),
+            ("file:///tmp", ID),
+            ("https://serk.example.com", ""),
+            ("https://serk.example.com", "AAAA"),
+        ] {
+            assert!(
+                ServerAccount::from_server(server, id).is_err(),
+                "{server} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_account_from_an_origin_requires_the_canonical_form() {
+        const ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+        let account = ServerAccount::from_origin("https://serk.example.com", ID).unwrap();
+        assert_eq!(
+            account,
+            ServerAccount::from_server("https://serk.example.com/base", ID).unwrap()
+        );
+        assert_eq!(
+            account.slot(),
+            pairing_slot("https://serk.example.com", ID).unwrap()
+        );
+        for origin in [
+            "https://serk.example.com/",
+            "https://Serk.example.com",
+            "https://serk.example.com:443",
+            "http://serk.example.com",
+            "",
+        ] {
+            assert!(ServerAccount::from_origin(origin, ID).is_err(), "{origin}");
+        }
+    }
+
+    /// 期待値は、Rust の実装とは別に、Python の `hashlib` で計算した。
+    #[test]
+    fn vault_key_ids_match_the_golden_vector() {
+        const HEX: &str = "d818e2eacd6051829a1c608be14930a9";
+        let account =
+            ServerAccount::from_origin("https://serk.example.com", "d3d3d3d3d3d3d3d3d3d3dw")
+                .unwrap();
+        assert_eq!(vault_key_digest(&account, "vault-a", 1, 2), HEX);
+        assert_eq!(
+            [
+                vault_key_id(&account, "t", "vault-a", 1, 2),
+                web_vault_key_id(&account, "t", "vault-a", 1, 2),
+                created_vault_key_id(&account, "t", "vault-a", 1, 2),
+            ],
+            ["v", "w", "c"].map(|kind| format!("t:{kind}:{HEX}"))
+        );
+        assert_eq!(
+            legacy_vault_key_digest("vault-a", 1, 2),
+            "30c1c98baa933200a56a97112e6e23a5"
+        );
+    }
+
+    #[test]
+    fn vault_key_ids_differ_by_account_vault_and_epoch() {
+        let account = |origin: &str, byte: u8| {
+            ServerAccount::from_origin(origin, &B64.encode([byte; 16])).unwrap()
+        };
+        let base = account("https://a.example.com", 1);
+        let ids: std::collections::BTreeSet<String> = [
+            vault_key_digest(&base, "v", 1, 2),
+            vault_key_digest(&account("https://b.example.com", 1), "v", 1, 2),
+            vault_key_digest(&account("https://a.example.com", 2), "v", 1, 2),
+            vault_key_digest(&base, "w", 1, 2),
+            vault_key_digest(&base, "v", 2, 2),
+            vault_key_digest(&base, "v", 1, 1),
+            vault_key_digest(&base, "v", 2, 1),
+            legacy_vault_key_digest("v", 1, 2),
+        ]
+        .into();
+        assert_eq!(ids.len(), 8);
+    }
 
     #[test]
     fn checkpoint_wire_format_matches_golden_vector() {

@@ -1324,7 +1324,11 @@ pub mod key_transfer {
     pub const REQUEST_NONCE: &str = "00112233445566778899aabbccddeeff";
     /// 受取先の公開鍵の指紋（`transfer::recipient_fingerprint`）。
     pub const RECIPIENT_FINGERPRINT: &str = "d19b f3f0 8278 2c87";
-    pub const WRAPPED: &str = "v1:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:7Uu6eh2jIliiXgmfnOKctTrusasPRsiZvfAmdMQpei3iHHdgKY4Nj6dC2JodGtZs";
+    pub const ORIGIN: &str = "https://serk.example.com";
+    pub const ACCOUNT_ID: &str = "d3d3d3d3d3d3d3d3d3d3dw";
+    /// 形 3 で包んだ値。Rust の実装とは別に、Python で書いた X25519・HKDF-SHA256・XChaCha20-Poly1305 でも
+    /// 同じ値になることを確かめた。
+    pub const WRAPPED_V3: &str = "v3:x25519-xchacha20poly1305:D6poTtKIZ7l_Smot7l34zpdOdrcBjj8iocTPJnhXDyA:MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz:1rs6XCQdaHDtcxrAKYStLUt2RasNJcZSZohIiitlRJ8dgcjapAI2qUBUlIXDNOib";
 }
 
 /// Account Key と、それを包む 3 つの鍵（[`crate::account_key`]。ADR 0017・0018）。

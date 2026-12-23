@@ -36,7 +36,7 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
 ///
 /// 拡張の解錠の署名は、ほかの承認（[`REQUEST_FORMAT`]）と形の名前も署名の区切りも分ける。鍵を外へ
 /// 渡す承認なので、ほかの承認の署名を流用されないようにし、承認ヘルパーも形の名前で見分ける。
-pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v1";
+pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v2";
 /// ブラウザ拡張の解錠の署名の区切り。
 pub const EXTENSION_SIGNATURE_DOMAIN: &[u8] = b"serk-extension-unlock/v1\n";
 /// 承認の要求の期限。
@@ -193,6 +193,11 @@ pub struct Subject {
     /// `extension_unlock` で鍵を渡す Vault（ID・作成世代・鍵の世代）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extension_vaults: Option<Vec<crate::protocol::ExtensionVaultRef>>,
+    /// `extension_unlock` で鍵を使う相手（サーバの origin とアカウント ID。#368）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_account_id: Option<String>,
     /// `extension_unlock` で、ロック中の常駐エージェントも解錠するか。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlock_agent: Option<bool>,
@@ -224,6 +229,8 @@ impl Subject {
             recipient: None,
             request_nonce: None,
             extension_vaults: None,
+            extension_origin: None,
+            extension_account_id: None,
             unlock_agent: None,
             creator_account_id: None,
         }
@@ -244,11 +251,12 @@ impl Subject {
     }
 
     /// ブラウザ拡張への鍵の受け渡し（ADR 0014 の 6）。受取先の公開鍵・要求のノンス・Vault の一覧・
-    /// 常駐エージェントも解錠するかに署名させる。
+    /// 相手（origin とアカウント ID）・常駐エージェントも解錠するかに署名させる。
     pub fn extension_unlock(
         recipient: &[u8],
         request_nonce: &str,
         vaults: &[crate::protocol::ExtensionVaultRef],
+        peer: &serk_core::local_transfer::ServerAccount,
         unlock_agent: bool,
     ) -> Self {
         use base64::Engine;
@@ -256,6 +264,8 @@ impl Subject {
             recipient: Some(base64::engine::general_purpose::STANDARD.encode(recipient)),
             request_nonce: Some(request_nonce.to_string()),
             extension_vaults: Some(vaults.to_vec()),
+            extension_origin: Some(peer.origin().to_string()),
+            extension_account_id: Some(peer.account_id().to_string()),
             unlock_agent: Some(unlock_agent),
             ..Self::empty(ApprovalKind::ExtensionUnlock)
         }

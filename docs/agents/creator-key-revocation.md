@@ -30,6 +30,39 @@
    - `このサーバは --force に対応していません` で止まったら、サーバを更新してから実行します
 4. Vault の鍵も漏れた疑いがあれば、その Vault の鍵もローテーションします。失効で開けなくなった Vault はローテーションできないので、失効の前に行います
 
+## サーバを復元したあとに失効し直す
+
+バックアップのあとに失効させた署名鍵は、復元すると、また使えるように戻ります。常駐エージェントを使うふだんの設定では、`serk account revoke-creator-key` は通りません（`復号に失敗しました` で止まる）。常駐サービスが、復元の前の新しい一覧を控えているためです。別の設定フォルダを使い、常駐サービスにつながずに失効します。
+
+コマンドは、どれも利用者が自分の端末で流します。**すべての行の先頭に `SERK_HOME=...` を付けます。** 付け忘れると、ふだんの設定に対して動きます。
+
+1. 利用者が WebUI で復元を確認し（[バックアップから復元する](../server-container.md#バックアップから復元する) の 6）、［設定］の「署名鍵の確認値」の［エクスポート］で `serk-creator-checkpoint.json` を保存します
+2. まだ無いフォルダを指定して、ログインします
+
+   ```sh
+   SERK_HOME="$HOME/.config/serk-revoke" serk login --server https://serk.example.com --email dev@example.com --no-agent
+   ```
+
+   `署名鍵一覧の確認済みの版がありません` で終わっても、ログインは済んでいるので、次に進みます
+3. 確認値を取り込み、失効します。Windows に保存したファイルは、WSL 側のパス（`/mnt/c/...`）で指定します。署名鍵の ID は、`list-vault-creators` で確かめます
+
+   ```sh
+   SERK_HOME="$HOME/.config/serk-revoke" serk trust-creator-checkpoint <保存したファイル>
+   SERK_HOME="$HOME/.config/serk-revoke" serk account list-vault-creators
+   SERK_HOME="$HOME/.config/serk-revoke" serk account revoke-creator-key <署名鍵の ID>
+   ```
+
+   Vault が残っていて止まったら、上の「署名鍵が漏れたとき」の 2 と同じように決めます。漏えいを疑った鍵なら、心当たりのある Vault だけをローテーションします
+4. 片付けます。`--yes` を付けずに流し、表示されたフォルダが `serk-revoke` なのを確かめてから `y` を入れます
+
+   ```sh
+   SERK_HOME="$HOME/.config/serk-revoke" serk purge
+   ```
+
+   ふだんの設定のセッションと、常駐サービスに預けた鍵は消えません。**`SERK_HOME` を付け忘れると、ふだんの設定で預けた鍵がすべて消えます。** そのときは、Vault ごとに `serk agent deposit-vault <Vault ID>` で預け直します
+
+そのあと、ふだんの設定と拡張の復元に進みます。
+
 ## 終わったあと
 
 - ほかの端末は、次の同期で失効を反映します。常駐エージェントの方式で `署名鍵を、今の署名鍵一覧で確かめられません` と出たら、エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認します。失効していない署名鍵で作った Vault は、そのあと使えます

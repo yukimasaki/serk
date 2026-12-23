@@ -563,9 +563,18 @@ mod tests {
             generation: 1,
             key_epoch: 1,
         }];
-        let subject = Subject::extension_unlock(&[7u8; 32], "n", &vaults, false);
-        let text =
-            ConfirmText::extension_unlock(&["web".to_string()], false, "0000 0000 0000 0000");
+        let peer = serk_core::local_transfer::ServerAccount::from_origin(
+            "https://example.com",
+            "AQEBAQEBAQEBAQEBAQEBAQ",
+        )
+        .unwrap();
+        let subject = Subject::extension_unlock(&[7u8; 32], "n", &vaults, &peer, false);
+        let text = ConfirmText::extension_unlock(
+            &["web".to_string()],
+            &peer,
+            false,
+            "0000 0000 0000 0000",
+        );
         let mut t = PendingTable::default();
         let c = t
             .issue(

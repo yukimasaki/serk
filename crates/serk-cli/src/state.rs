@@ -12,6 +12,7 @@
 //!
 //! 平文のシークレット、Master Key、Vault Key、Secret Key はディスクに書かない。
 
+use serk_core::local_transfer::ServerAccount;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -105,7 +106,11 @@ impl Home {
     }
 
     pub fn load_account(&self) -> anyhow::Result<Option<Account>> {
-        self.read(ACCOUNT)
+        let mut account: Option<Account> = self.read(ACCOUNT)?;
+        if let Some(account) = &mut account {
+            account.check_stored_scopes();
+        }
+        Ok(account)
     }
 
     pub fn account(&self) -> anyhow::Result<Account> {
@@ -132,6 +137,16 @@ impl Home {
         let r = f(&mut account)?;
         self.write(ACCOUNT, &account)?;
         Ok(Some(r))
+    }
+
+    /// `account.json` のロックの中で、今の内容を見て `f` を行う（ファイルは書かない）。そのあいだ、ほかの
+    /// プロセスはログインの設定を保存できない。
+    pub(crate) fn with_account<T>(
+        &self,
+        f: impl FnOnce(Option<Account>) -> T,
+    ) -> anyhow::Result<T> {
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        Ok(f(self.load_account()?))
     }
 
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
@@ -428,6 +443,15 @@ impl Home {
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
+        // `account.json` を使っているプロセスを待ち、消し終えるまで新しいログインを保存させない。鍵束の
+        // ロックは、持ったままほかのロックを取る処理が無いので、このあとに取ってよい。
+        let account_guard = if self.path(ACCOUNT_LOCK).exists() {
+            self.lock(ACCOUNT_LOCK)
+                .map_err(|e| failed.push(format!("{e:#}")))
+                .ok()
+        } else {
+            None
+        };
         let keyring_guard = if self.path(KEYRING_LOCK).exists() {
             match self.lock_keyring() {
                 Ok(guard) => Some(guard),
@@ -446,12 +470,12 @@ impl Home {
             ACCOUNT,
             SESSION_LOCK,
             CACHE_LOCK,
-            ACCOUNT_LOCK,
             CREATOR_PIN,
             CREATOR_PENDING,
             CREATOR_PIN_LOCK,
             VAULT_CREATE,
             VAULT_CREATE_LOCK,
+            ACCOUNT_LOCK,
         ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
@@ -468,13 +492,14 @@ impl Home {
         }
         // 空になったフォルダは消す（ほかのファイルを利用者が置いていれば残す）。
         let _ = std::fs::remove_dir(&self.0);
+        drop(account_guard);
         (removed, failed)
     }
 
     /// ファイル出力のディレクトリロックと独立に、鍵束の操作を直列化する。
     #[cfg(target_os = "linux")]
     pub(crate) fn lock_keyring(&self) -> anyhow::Result<DirLock> {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
 
         let path = self.path(KEYRING_LOCK);
         loop {
@@ -494,20 +519,23 @@ impl Home {
                 }
                 Err(e) => return Err(e).context("鍵束のロックファイルを開けません"),
             };
-            let locked = guard
-                .0
-                .as_ref()
-                .context("鍵束のロックがありません")?
-                .metadata()?;
-            match std::fs::symlink_metadata(&path) {
-                Ok(current) if current.ino() == locked.ino() && current.dev() == locked.dev() => {
-                    return Ok(guard);
-                }
-                // 消去中に古いファイルを開いて待っていた場合は、現在のファイルを開き直す。
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("鍵束のロックファイルを確認できません"),
+            // 消去中に古いファイルを開いて待っていた場合は、現在のファイルを開き直す。
+            if self.is_current_lock(KEYRING_LOCK, &guard)? {
+                return Ok(guard);
             }
+        }
+    }
+
+    /// 取ったロックが、今のパスにあるファイルのものか。待つあいだに [`Home::purge`] が消していれば偽。
+    #[cfg(target_os = "linux")]
+    fn is_current_lock(&self, name: &str, guard: &DirLock) -> anyhow::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = self.path(name);
+        let locked = guard.0.as_ref().context("ロックがありません")?.metadata()?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(current) => Ok(current.ino() == locked.ino() && current.dev() == locked.dev()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("{} を確認できません", path.display())),
         }
     }
 
@@ -525,8 +553,13 @@ impl Home {
     /// いつも `cache.lock` を先に取る（逆の順で取る処理は無い）。
     #[cfg(target_os = "linux")]
     fn lock(&self, name: &str) -> anyhow::Result<DirLock> {
-        self.ensure_dir()?;
-        self.lock_file(name)
+        loop {
+            self.ensure_dir()?;
+            let guard = self.lock_file(name)?;
+            if self.is_current_lock(name, &guard)? {
+                return Ok(guard);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -758,6 +791,14 @@ pub struct StoredVault {
     pub public_wrap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_checkpoint: Option<serk_core::creator::CreatorRegistryPin>,
+    /// どのサーバのどのアカウントの鍵として預けたか（[`ServerAccount::slot`]。#368）。無ければ、サーバと
+    /// アカウントを鍵の ID に入れる前の版で預けた鍵で、今の ID では見つからない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// `scope` が、この端末の設定のサーバとアカウントのものか。`account.json` を読むたびに確かめる
+    /// （[`Account::check_stored_scopes`]）。
+    #[serde(skip)]
+    pub in_scope: bool,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -817,7 +858,8 @@ pub enum KeyMatch {
 }
 
 impl StoredVault {
-    pub fn of(v: &CachedVault) -> Self {
+    /// `account` のサーバとアカウントの鍵として預けた `v`。
+    pub fn of(v: &CachedVault, account: &ServerAccount) -> Self {
         Self {
             generation: v.generation,
             key_epoch: v.key_epoch,
@@ -827,14 +869,16 @@ impl StoredVault {
             web_deposited: false,
             public_wrap: public_wrap_digest(v),
             creator_checkpoint: registry_checkpoint(v),
+            scope: Some(account.slot().to_owned()),
+            in_scope: true,
         }
     }
 
-    pub fn without_verified_metadata(v: &CachedVault) -> Self {
+    pub fn without_verified_metadata(v: &CachedVault, account: &ServerAccount) -> Self {
         Self {
             metadata_unverified: true,
             web_deposited: true,
-            ..Self::of(v)
+            ..Self::of(v, account)
         }
     }
 
@@ -861,8 +905,22 @@ impl StoredVault {
         self.key_match(v) == KeyMatch::Same
     }
 
-    /// 預けた鍵と、この Vault の今の鍵を比べる。
+    /// 預けた鍵と、この Vault の今の鍵を比べる。別のサーバかアカウントのものとして預けた鍵と、前の形の ID で
+    /// 預けた鍵は、今の ID では見つからないので、違う鍵とみなす。
     pub fn key_match(&self, v: &CachedVault) -> KeyMatch {
+        if self.in_scope {
+            self.wrap_match(v)
+        } else {
+            KeyMatch::Changed
+        }
+    }
+
+    /// 預けた ID の形によらず、同じ鍵の、`v` より新しい名前を確かめてあるか（サーバが古い名前を返した疑い）。
+    pub fn is_newer_than(&self, v: &CachedVault) -> bool {
+        self.wrap_match(v) == KeyMatch::Same && self.version > v.version && !self.same_metadata(v)
+    }
+
+    fn wrap_match(&self, v: &CachedVault) -> KeyMatch {
         if self.generation != v.generation
             || self.key_epoch != v.key_epoch
             || self.public_wrap != public_wrap_digest(v)
@@ -891,11 +949,14 @@ impl StoredVault {
     /// 鍵も名前も変わらないので、預け直しを求めない。名前の暗号文で比べ、ダイジェストの無い
     /// 古い設定だけは `version` で比べる。
     pub fn matches(&self, v: &CachedVault) -> bool {
-        self.same_key(v)
-            && match &self.metadata {
-                Some(d) => *d == metadata_digest(&v.encrypted_metadata),
-                None => self.version == v.version,
-            }
+        self.same_key(v) && self.same_metadata(v)
+    }
+
+    fn same_metadata(&self, v: &CachedVault) -> bool {
+        match &self.metadata {
+            Some(d) => *d == metadata_digest(&v.encrypted_metadata),
+            None => self.version == v.version,
+        }
     }
 }
 
@@ -1260,6 +1321,26 @@ impl KdfCandidate {
 }
 
 impl Account {
+    /// サーバの origin とアカウントの ID の組。ID を控えていなければ `None`。
+    pub fn server_account(&self) -> Option<ServerAccount> {
+        ServerAccount::from_server(&self.server, self.account_id.as_deref()?).ok()
+    }
+
+    /// アカウントの ID を控え、預けた鍵の控えがそのアカウントのものかを確かめ直す。
+    pub fn set_account_id(&mut self, id: String) {
+        self.account_id = Some(id);
+        self.check_stored_scopes();
+    }
+
+    /// 預けた鍵の控えが、今のサーバとアカウントのものかを確かめる。
+    fn check_stored_scopes(&mut self) {
+        let account = self.server_account();
+        let slot = account.as_ref().map(ServerAccount::slot);
+        for stored in self.agent.iter_mut().flat_map(|a| a.stored.values_mut()) {
+            stored.in_scope = slot.is_some() && stored.scope.as_deref() == slot;
+        }
+    }
+
     /// 捨てた Account Key の ID に足す（[`MAX_DISCARDED_ACCOUNT_KEYS`] を超えるならエラー）。
     pub fn discard_account_key(&mut self, id: &str) -> anyhow::Result<()> {
         if self.discarded_account_key_ids.contains(id) {
@@ -1663,6 +1744,49 @@ mod tests {
         assert!(!home.dir().exists());
     }
 
+    /// `serk purge` は、ほかのプロセスが `account.json` のロックを持つあいだは、それを消さない（#383）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn purge_waits_for_the_account_lock() {
+        let dir = crate::testing::TempDir::new();
+        let home = Home::new(dir.path().join("home"));
+        home.ensure_dir().unwrap();
+        let guard = home.lock(ACCOUNT_LOCK).unwrap();
+        home.write(ACCOUNT, &"kept").unwrap();
+        std::thread::scope(|scope| {
+            let purge = scope.spawn(|| home.purge());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let kept = home.path(ACCOUNT).exists() && home.path(ACCOUNT_LOCK).exists();
+            drop(guard);
+            let (_, failed) = purge.join().unwrap();
+            assert!(kept, "ロックを待たずに消した");
+            assert_eq!(failed, [""; 0]);
+        });
+        assert!(!home.path(ACCOUNT).exists());
+    }
+
+    /// ロックを待つあいだにファイルが消されて作り直されたら、今のファイルのロックを取り直す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_taken_after_a_purge_is_the_current_one() {
+        let dir = crate::testing::TempDir::new();
+        let home = Home::new(dir.path().join("home"));
+        let guard = home.lock(ACCOUNT_LOCK).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _guard = home.lock(ACCOUNT_LOCK).unwrap();
+                // 今のファイルのロックを持っていれば、別に開いても取れない
+                home.lock_within(ACCOUNT_LOCK, std::time::Duration::ZERO)
+                    .unwrap()
+                    .is_none()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            home.remove(ACCOUNT_LOCK).unwrap();
+            drop(guard);
+            assert!(waiter.join().unwrap());
+        });
+    }
+
     #[test]
     fn purge_removes_corrupt_files_too() {
         let tmp = TempDir::new();
@@ -1715,6 +1839,8 @@ mod tests {
                     web_deposited: false,
                     public_wrap: None,
                     creator_checkpoint: None,
+                    scope: None,
+                    in_scope: true,
                 },
             );
         }

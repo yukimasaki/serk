@@ -32,6 +32,8 @@ use crate::protocol::{
     DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind, is_hidden_char,
     is_valid_id,
 };
+use serk_core::local_transfer::{ServerAccount, legacy_vault_key_digest, vault_key_digest};
+
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
 };
@@ -119,23 +121,24 @@ impl Session {
     fn mark_keys(
         &self,
         account_tag: &str,
-        vault: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
     ) -> Result<Vec<String>, MarkRefusal> {
-        let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
-        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
-        let restored = || {
-            self.keys
-                .iter()
-                .filter(|(_, k)| k.vault_id == vault.vault_id)
+        let vault_id = &target.vault.vault_id;
+        let digest = target.digest();
+        // 前の形の ID の鍵も、今の世代の鍵として値を比べる。
+        let legacy = target.legacy_digest();
+        let is_current = |id: &str| {
+            extension_key_kind(id, &digest).is_some() || extension_key_kind(id, &legacy).is_some()
         };
+        let restored = || self.keys.iter().filter(|(_, k)| k.vault_id == *vault_id);
         let lost = || {
             self.unrestored
                 .iter()
-                .filter(|(_, e)| e.vault_id == vault.vault_id)
+                .filter(|(_, e)| e.vault_id == *vault_id)
         };
         // 値を比べられない鍵があれば、同じ Vault の鍵とみなさない。
         let mut lost_now = lost()
-            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .filter(|(id, _)| is_current(id))
             .map(|(id, _)| extension_key_account_tag(id) == Some(account_tag))
             .peekable();
         if lost_now.peek().is_some() {
@@ -147,26 +150,35 @@ impl Session {
             });
         }
         let current: Vec<_> = restored()
-            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .filter(|(id, _)| is_current(id))
             .map(|(id, k)| (extension_key_account_tag(id), k.key.as_bytes()))
             .collect();
-        let own: Vec<_> = current
+        let own = |id: &str| {
+            extension_key_account_tag(id) == Some(account_tag)
+                && extension_key_kind(id, &digest).is_some()
+        };
+        let key = restored()
+            .find(|(id, _)| own(id))
+            .map(|(_, k)| k.key.as_bytes())
+            .ok_or(MarkRefusal::Missing)?;
+        if current
             .iter()
-            .filter(|(tag, _)| *tag == Some(account_tag))
-            .map(|(_, key)| *key)
-            .collect();
-        let key = *own.first().ok_or(MarkRefusal::Missing)?;
-        if own.iter().any(|other| !ct_eq_bytes(*other, key)) {
+            .any(|(tag, other)| *tag == Some(account_tag) && !ct_eq_bytes(*other, key))
+        {
             return Err(MarkRefusal::DifferentKeys);
         }
         // ほかの識別子（別のアカウントか、同じアカウントの別の設定フォルダ）は、今の世代の同じ鍵を
-        // 持っているときだけ、同じ Vault とみなす。前の世代の鍵だけでは見分けられない。
-        let known = |id: &str| {
-            let tag = extension_key_account_tag(id);
-            current.iter().any(|(t, _)| *t == tag)
-        };
+        // 持っているときだけ、同じ Vault とみなす。前の世代の鍵だけでは見分けられない。サーバの URL が
+        // 違う設定の今の世代の ID は分からないので、値が同じ鍵を 1 つでも持っていればよい。
+        let mut known: BTreeSet<_> = current.iter().map(|(tag, _)| *tag).collect();
+        known.extend(
+            restored()
+                .filter(|(_, k)| ct_eq_bytes(k.key.as_bytes(), key))
+                .map(|(id, _)| extension_key_account_tag(id)),
+        );
         let ids = || restored().map(|(id, _)| id).chain(lost().map(|(id, _)| id));
-        if current.iter().any(|(_, other)| !ct_eq_bytes(*other, key)) || !ids().all(|id| known(id))
+        if current.iter().any(|(_, other)| !ct_eq_bytes(*other, key))
+            || !ids().all(|id| known.contains(&extension_key_account_tag(id)))
         {
             return Err(MarkRefusal::OtherAccount);
         }
@@ -412,13 +424,24 @@ impl ConfirmText {
     /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault（ポリシーの
     /// `display_name` と ID）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
     ///
-    /// `fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
+    /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID）。確かめた値ではないので、
+    /// 「要求された」と書く（#368）。`fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
     /// 拡張のポップアップにも同じ値を出し、利用者が見比べる（#135）。
-    pub fn extension_unlock(names: &[String], unlock_agent: bool, fingerprint: &str) -> Self {
+    pub fn extension_unlock(
+        names: &[String],
+        peer: &ServerAccount,
+        unlock_agent: bool,
+        fingerprint: &str,
+    ) -> Self {
         let mut body = format!(
-            "渡す Vault（{} 件）: {}\n{EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
+            "渡す Vault（{} 件）: {}\n\
+             {EXTENSION_ORIGIN_LABEL}: {}\n\
+             {EXTENSION_ACCOUNT_LABEL}: {}\n\
+             {EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
             names.len(),
-            names.join("、")
+            names.join("、"),
+            peer.origin(),
+            peer.account_id(),
         );
         if unlock_agent {
             body.push_str("\n常駐エージェントも解錠します");
@@ -434,6 +457,10 @@ impl ConfirmText {
 
 /// 拡張の解錠の承認の画面で、受取先の指紋の行の名前。拡張のポップアップも同じ名前で出す。
 pub const EXTENSION_FINGERPRINT_LABEL: &str = "受取先の指紋";
+/// 拡張の解錠の承認の画面で、拡張が申告したサーバの origin とアカウント ID の行の名前。
+/// 承認の画面（`web/src/approval/screen.ts`）も同じ名前で読む。
+pub const EXTENSION_ORIGIN_LABEL: &str = "要求されたサーバ";
+pub const EXTENSION_ACCOUNT_LABEL: &str = "要求されたアカウント ID";
 
 /// 承認ダイアログを出す必要があるときの中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,6 +796,7 @@ impl AgentCore {
     pub fn policy_mark_keys(
         &mut self,
         now: Instant,
+        account: &ServerAccount,
         account_tag: &str,
         vaults: &[ExtensionVaultRef],
     ) -> Result<MarkKeys, EngineError> {
@@ -776,7 +804,7 @@ impl AgentCore {
         let mut targets = Vec::new();
         let mut refused = Vec::new();
         for vault in vaults {
-            match session.mark_keys(account_tag, vault) {
+            match session.mark_keys(account_tag, KeyTarget { account, vault }) {
                 Ok(ids) => targets.extend(ids),
                 Err(reason) => refused.push((vault.vault_id.clone(), reason)),
             }
@@ -1066,11 +1094,10 @@ impl AgentCore {
         &mut self,
         now: Instant,
         key_id: &str,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
     ) -> Result<BTreeSet<String>, EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
-        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        let digest = target.digest();
         Ok(session
             .keys
             .iter()
@@ -1078,8 +1105,8 @@ impl AgentCore {
             .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
             .filter(|(id, vault_id)| {
                 *id != key_id
-                    && **vault_id == target.vault_id
-                    && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+                    && **vault_id == target.vault.vault_id
+                    && extension_key_kind(id, &digest) == Some(ExtensionKeyKind::Creator)
             })
             .filter_map(|(id, _)| extension_key_account_tag(id).map(str::to_owned))
             .collect())
@@ -1089,21 +1116,58 @@ impl AgentCore {
     pub fn has_unrestored_key(
         &mut self,
         now: Instant,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
     ) -> Result<bool, EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
-        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        let digest = target.digest();
         Ok(session.unrestored.iter().any(|(id, entry)| {
-            entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
+            entry.vault_id == target.vault.vault_id && extension_key_kind(id, &digest).is_some()
         }))
+    }
+
+    /// `target` に渡すと決めた `key` と値の違う鍵が、同じ ID の Vault の鍵としてほかに残っているか
+    /// （ADR 0014 の 9-3）。値を比べられない、復元できていない鍵も含む。
+    ///
+    /// 拡張に出す設定は Vault の ID だけで持つので、別のサーバやアカウントの鍵、前の形の ID の鍵も見る。
+    /// 同じサーバ・アカウントの前の世代の鍵は数えない。ローテーションのあとも残り、値が必ず違うため。
+    /// 識別子は申告なので、同じ識別子というだけでは除かない。
+    pub fn has_conflicting_key(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        target: KeyTarget<'_>,
+        key: &SymmetricKey,
+    ) -> Result<bool, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let vault_id = &target.vault.vault_id;
+        let mut others = session
+            .keys
+            .iter()
+            .filter(|(_, k)| {
+                k.vault_id == *vault_id && !ct_eq_bytes(k.key.as_bytes(), key.as_bytes())
+            })
+            .map(|(id, _)| id)
+            .chain(
+                session
+                    .unrestored
+                    .iter()
+                    .filter(|(_, e)| e.vault_id == *vault_id)
+                    .map(|(id, _)| id),
+            )
+            .peekable();
+        if others.peek().is_none() {
+            return Ok(false);
+        }
+        let previous = target.previous_digests();
+        Ok(others
+            .any(|id| extension_key_digest(id).is_none_or(|digest| !previous.contains(digest))))
     }
 
     /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
     pub fn creator_record_for_extension(
         &mut self,
         now: Instant,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
         records: &KeyRecords,
         (registry_version, registry_digest): (u64, [u8; 32]),
         is_current_pairing: impl Fn(&KeyRecord) -> bool,
@@ -1127,14 +1191,15 @@ impl AgentCore {
     /// どれかが違えば `RecordConflict`。鍵は、記録に残る MAC で比べるので、鍵を消したあとでも比べられる。
     ///
     /// アカウントの識別子では絞らない。別の識別子でペアリングして、照合を避けられないようにするため。
-    /// 返す値は、`key_id` の記録が、常駐サービスが自分で作ったものか。
+    /// 記録は、`key_id` ではなく中身の値で探す。前の形の `key_id` の記録も比べるため（#368）。前の形の
+    /// `:c:` の鍵で記録の無いものとは、鍵の値を比べ、違うか比べられなければ `KeyConflict`。
+    /// 返す値は、同じラップと鍵を、常駐サービスが自分で作った記録があるか。
     #[allow(clippy::too_many_arguments)]
     pub fn check_creator_records(
         &mut self,
         now: Instant,
         generation: u64,
-        key_id: &str,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
         wrapped_key_sha256: &[u8; 32],
         signing_key_id: &str,
         key: &SymmetricKey,
@@ -1142,10 +1207,25 @@ impl AgentCore {
         binds: impl Fn(&KeyRecord) -> bool,
     ) -> Result<bool, EngineError> {
         let session = self.session_for(now, generation)?;
-        let Some(sealed) = current else {
-            return Ok(false);
+        let records = match current {
+            Some(sealed) => sealed.open(&session.unlock_key)?,
+            None => KeyRecords::default(),
         };
-        let records = sealed.open(&session.unlock_key)?;
+        let legacy = target.legacy_digest();
+        let is_unrecorded = |id: &str, vault_id: &str| {
+            vault_id == target.vault.vault_id
+                && extension_key_kind(id, &legacy) == Some(ExtensionKeyKind::Creator)
+                && !records.records.contains_key(id)
+        };
+        if session.keys.iter().any(|(id, k)| {
+            is_unrecorded(id, &k.vault_id) && !ct_eq_bytes(k.key.as_bytes(), key.as_bytes())
+        }) || session
+            .unrestored
+            .iter()
+            .any(|(id, entry)| is_unrecorded(id, &entry.vault_id))
+        {
+            return Err(EngineError::KeyConflict);
+        }
         let same = |id: &str, r: &KeyRecord| {
             r.creator.as_ref().is_some_and(|c| {
                 c.wrapped_key_sha256 == *wrapped_key_sha256 && c.signing_key_id == signing_key_id
@@ -1154,14 +1234,15 @@ impl AgentCore {
         if records
             .records
             .iter()
-            .any(|(id, r)| is_creator_record_of(id, r, target) && binds(r) && !same(id, r))
+            .any(|(id, r)| target.is_creator_record(id, r) && binds(r) && !same(id, r))
         {
             return Err(EngineError::RecordConflict);
         }
-        Ok(records
-            .records
-            .get(key_id)
-            .is_some_and(|r| r.route == RecordRoute::CreatorVerified))
+        Ok(records.records.iter().any(|(id, r)| {
+            r.route == RecordRoute::CreatorVerified
+                && target.is_creator_record(id, r)
+                && same(id, r)
+        }))
     }
 
     /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
@@ -1206,54 +1287,10 @@ impl AgentCore {
         Ok(k)
     }
 
-    /// ブラウザ拡張に渡す Vault の鍵を、受取先の公開鍵で包む（ADR 0014 の 6。承認は済んでいること）。
+    /// ブラウザ拡張に渡す Vault の鍵を、種別の記録を使って選び、受取先の公開鍵で形 3 で包む
+    /// （ADR 0014 の 9-1・9-2。承認は済んでいること）。
     ///
-    /// 鍵は、CLI が預けた鍵のうち、Vault の ID と、`key_id` に入った作成世代・鍵の世代
-    /// （[`extension_key_suffix`]）が求めたものと一致するものを使う。見つからなければ、その Vault は
-    /// `None`（鍵の世代が古い・まだ預けていない。CLI で預け直しが要る）。端末鍵（`<識別子>:local`）は
-    /// 末尾の形が違うので渡らない。
-    /// 解錠の世代が `generation` と違えば `SessionChanged`。
-    pub fn wrap_for_extension(
-        &mut self,
-        now: Instant,
-        generation: u64,
-        recipient: &[u8; 32],
-        request_nonce: &str,
-        vaults: &[crate::protocol::ExtensionVaultRef],
-    ) -> Result<Vec<Option<String>>, EngineError> {
-        let session = self.session_for(now, generation)?;
-        vaults
-            .iter()
-            .map(|v| {
-                let suffix = extension_key_suffix(&v.vault_id, v.generation, v.key_epoch);
-                // 同じ末尾の鍵が 2 つ以上あれば（別のアカウントの識別子で預けた偽の鍵かもしれない）、渡さない
-                let mut found = session
-                    .keys
-                    .iter()
-                    .filter(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
-                    .map(|(_, k)| k);
-                let (Some(k), None) = (found.next(), found.next()) else {
-                    return Ok(None);
-                };
-                serk_core::transfer::wrap_for_recipient(
-                    recipient,
-                    &k.key,
-                    &serk_core::transfer::TransferBinding {
-                        vault_id: &v.vault_id,
-                        generation: v.generation,
-                        key_epoch: v.key_epoch,
-                        request_nonce,
-                    },
-                )
-                .map(Some)
-                .map_err(|_| EngineError::Crypto)
-            })
-            .collect()
-    }
-
-    /// ブラウザ拡張に渡す Vault の鍵を、種別の記録を使って選び、受取先の公開鍵で包む
-    /// （ADR 0014 の 9-1。承認は済んでいること）。
-    ///
+    /// `peer` は承認の署名の対象に入った相手で、この相手の鍵だけから選び、AAD にも入れる（#368）。
     /// 鍵の選び方は [`select_extension_key`]。選ばれなかった Vault は `None`。
     /// 解錠の世代が `generation` と違えば `SessionChanged`。
     #[allow(clippy::too_many_arguments)]
@@ -1263,6 +1300,7 @@ impl AgentCore {
         generation: u64,
         recipient: &[u8; 32],
         request_nonce: &str,
+        peer: &ServerAccount,
         vaults: &[ExtensionVaultRef],
         records: &KeyRecords,
         is_current_pairing: impl Fn(&KeyRecord) -> bool,
@@ -1276,19 +1314,24 @@ impl AgentCore {
                     &session.unrestored,
                     &session.unlock_key,
                     records,
-                    v,
+                    KeyTarget {
+                        account: peer,
+                        vault: v,
+                    },
                     &is_current_pairing,
                 ) else {
                     return Ok(None);
                 };
-                serk_core::transfer::wrap_for_recipient(
+                serk_core::transfer::wrap_for_recipient_v3(
                     recipient,
                     &k.key,
-                    &serk_core::transfer::TransferBinding {
+                    &serk_core::transfer::TransferBindingV3 {
                         vault_id: &v.vault_id,
                         generation: v.generation,
                         key_epoch: v.key_epoch,
                         request_nonce,
+                        origin: peer.origin(),
+                        account_id: peer.account_id(),
                     },
                 )
                 .map(Some)
@@ -1314,7 +1357,7 @@ impl AgentCore {
         generation: u64,
         recipient: &[u8; 32],
         request_nonce: &str,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
         records: &KeyRecords,
         registry_version: u64,
         registry_digest: &[u8; 32],
@@ -1337,9 +1380,9 @@ impl AgentCore {
             recipient,
             &selected.key.key,
             &serk_core::transfer::TransferBindingV2 {
-                vault_id: &target.vault_id,
-                generation: target.generation,
-                key_epoch: target.key_epoch,
+                vault_id: &target.vault.vault_id,
+                generation: target.vault.generation,
+                key_epoch: target.vault.key_epoch,
                 request_nonce,
                 origin: &selected.record.origin,
                 account_id: &selected.record.account_id,
@@ -1364,15 +1407,16 @@ impl AgentCore {
     ///
     /// 選び方は [`select_extension_key`]、選ばれなければ `:c:` の
     /// [`select_creator_extension_key`]。`registry` は `:c:` の鍵を選ぶときの一覧の版とダイジェスト
-    /// （無ければ `:c:` は選ばない）。選ばれないときに、`:w:`・`:c:` の鍵だけを預かっているなら、
-    /// 預け直しで直る見込みとして [`ExtensionMetadataKey::Redeposit`] を返す。
+    /// （無ければ `:c:` は選ばない）。選ばれないときに、同じ Vault の ID の `:w:`・`:c:` の鍵を、
+    /// サーバ・アカウントと世代を問わず預かっているなら、預け直しで直る見込みとして
+    /// [`ExtensionMetadataKey::Redeposit`] を返す。
     ///
     /// 解錠の世代が `generation` と違えば `SessionChanged`。
     pub fn extension_metadata_key(
         &mut self,
         now: Instant,
         generation: u64,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
         records: &KeyRecords,
         registry: Option<(u64, [u8; 32])>,
         is_current_pairing: impl Fn(&KeyRecord) -> bool,
@@ -1408,21 +1452,14 @@ impl AgentCore {
                 });
             }
         }
-        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
-        let mut plain = false;
-        let mut exported = false;
-        for (id, key) in &session.keys {
-            if key.vault_id != target.vault_id {
-                continue;
-            }
-            match extension_key_kind(id, hex) {
-                Some(ExtensionKeyKind::Vault) => plain = true,
-                Some(ExtensionKeyKind::Web | ExtensionKeyKind::Creator) => exported = true,
-                None => {}
-            }
-        }
-        Ok(if !plain && exported {
+        let exported = session.keys.iter().any(|(id, key)| {
+            key.vault_id == target.vault.vault_id
+                && matches!(
+                    extension_key_digest(id).and_then(|digest| extension_key_kind(id, digest)),
+                    Some(ExtensionKeyKind::Web | ExtensionKeyKind::Creator)
+                )
+        });
+        Ok(if exported {
             ExtensionMetadataKey::Redeposit
         } else {
             ExtensionMetadataKey::Missing
@@ -1940,21 +1977,107 @@ impl AgentCore {
     }
 }
 
-/// CLI が預ける Vault の鍵の `key_id` の末尾（`:v:<32 桁>`。`serk-cli` の `keys::vault_key_id`）。
+/// どのサーバのどのアカウントの、どの Vault・作成世代・鍵の世代の鍵か。
 ///
-/// `key_id` は `<アカウントの識別子>:v:<SHA-256 の先頭 16 バイト>` で、ハッシュに Vault の ID・作成世代・
-/// 鍵の世代が入る。拡張はアカウントの識別子を知らないので、末尾で探す。
-pub fn extension_key_suffix(vault_id: &str, generation: u64, key_epoch: u64) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::new()
-        .chain_update(b"serk/v2/agent-vault-key-id")
-        .chain_update((vault_id.len() as u64).to_be_bytes())
-        .chain_update(vault_id.as_bytes())
-        .chain_update(generation.to_be_bytes())
-        .chain_update(key_epoch.to_be_bytes())
-        .finalize();
-    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-    format!(":v:{hex}")
+/// `key_id` は `<アカウントの識別子>:<種別>:<末尾>` で、末尾はこの組から決まる
+/// （[`vault_key_digest`]）。拡張は識別子を知らないので、末尾で探す。
+#[derive(Debug, Clone, Copy)]
+pub struct KeyTarget<'a> {
+    pub account: &'a ServerAccount,
+    pub vault: &'a ExtensionVaultRef,
+}
+
+/// 前の世代の鍵とみなすのに、鍵の世代を遡る数。
+const MAX_PREVIOUS_EPOCHS: u64 = 1024;
+
+impl KeyTarget<'_> {
+    /// `key_id` の末尾。
+    fn digest(&self) -> String {
+        self.digest_at(self.vault.key_epoch)
+    }
+
+    fn digest_at(&self, key_epoch: u64) -> String {
+        vault_key_digest(
+            self.account,
+            &self.vault.vault_id,
+            self.vault.generation as i64,
+            key_epoch as i64,
+        )
+    }
+
+    /// サーバとアカウントを入れる前の形の末尾。前の版で預けた鍵を見つけるためだけに使う。
+    fn legacy_digest(&self) -> String {
+        legacy_vault_key_digest(
+            &self.vault.vault_id,
+            self.vault.generation as i64,
+            self.vault.key_epoch as i64,
+        )
+    }
+
+    /// 同じサーバ・アカウントの、前の世代の鍵の末尾。
+    fn previous_digests(&self) -> BTreeSet<String> {
+        let current = self.vault.key_epoch;
+        (current.saturating_sub(MAX_PREVIOUS_EPOCHS)..current)
+            .map(|epoch| self.digest_at(epoch))
+            .collect()
+    }
+
+    /// 記録が、同じサーバ・同じアカウントのものか。
+    pub fn is_same_account(&self, record: &KeyRecord) -> bool {
+        record.origin == self.account.origin() && record.account_id == self.account.account_id()
+    }
+
+    /// 記録が、同じ Vault・作成世代・鍵の世代のものか。
+    pub fn is_same_vault(&self, record: &KeyRecord) -> bool {
+        record.vault_id == self.vault.vault_id
+            && record.generation == self.vault.generation
+            && record.key_epoch == self.vault.key_epoch
+    }
+
+    /// 同じ Vault・世代の、公開鍵ラップ（`:c:`）の記録か。サーバとアカウントは問わない。
+    ///
+    /// `key_id` の末尾では探さない。別のサーバやアカウントの記録と、前の形の `key_id` の記録が、黙って
+    /// 見えなくなるため。`key_id` の種別が `:c:` でなくても、中身が `:c:` の記録
+    /// （[`KeyRecord::is_creator`]）ならそうみなす。
+    fn is_creator_record(&self, id: &str, record: &KeyRecord) -> bool {
+        let is_creator_id = || {
+            extension_key_digest(id).and_then(|digest| extension_key_kind(id, digest))
+                == Some(ExtensionKeyKind::Creator)
+        };
+        self.is_same_vault(record) && (record.is_creator() || is_creator_id())
+    }
+
+    /// `:v:`・`:w:` の鍵を渡さない理由にする `:c:` の記録か（ADR 0014 の 9-1）。
+    ///
+    /// 別のサーバかアカウントの、WebUI から預かった記録だけは数えない。同じユーザーのコードが、好きな
+    /// サーバの名前で偽のペアリングをして作れるため。自分で作った記録と、知らない組み合わせは数える。
+    fn is_blocked_by(&self, id: &str, record: &KeyRecord) -> bool {
+        let foreign_deposit = !self.is_same_account(record)
+            && record.route == RecordRoute::CreatorDeposited
+            && record.creator.is_some();
+        self.is_creator_record(id, record) && !foreign_deposit
+    }
+}
+
+/// テストで使うサーバとアカウント。
+#[cfg(test)]
+pub(crate) fn test_account() -> &'static ServerAccount {
+    static ACCOUNT: std::sync::LazyLock<ServerAccount> = std::sync::LazyLock::new(|| {
+        ServerAccount::from_origin("https://example.com", "AQEBAQEBAQEBAQEBAQEBAQ").unwrap()
+    });
+    &ACCOUNT
+}
+
+/// [`test_account`] の、CLI が預ける Vault の鍵の `key_id` の、識別子を除いた部分。
+#[cfg(test)]
+pub(crate) fn extension_key_suffix(vault_id: &str, generation: u64, key_epoch: u64) -> String {
+    serk_core::local_transfer::vault_key_id(
+        test_account(),
+        "",
+        vault_id,
+        generation as i64,
+        key_epoch as i64,
+    )
 }
 
 /// 拡張に渡す鍵の種別（`key_id` の `:v:` / `:w:` / `:c:`。ADR 0014 の 9-1）。
@@ -1968,7 +2091,7 @@ enum ExtensionKeyKind {
     Creator,
 }
 
-/// `key_id` の種別。`hex` は Vault の ID・作成世代・鍵の世代から作った末尾（[`extension_key_suffix`]）。
+/// `key_id` の種別。`hex` は末尾（[`KeyTarget`]）。
 ///
 /// `key_id` は `<アカウントの識別子>:<種別>:<hex>`。種別が `v`・`w`・`c` 以外か、`hex` が違えば `None`
 /// （端末鍵の `<識別子>:local` などもここで外れる）。
@@ -1984,6 +2107,11 @@ fn extension_key_kind(id: &str, hex: &str) -> Option<ExtensionKeyKind> {
         "c" => Some(ExtensionKeyKind::Creator),
         _ => None,
     }
+}
+
+/// `key_id` の末尾。
+fn extension_key_digest(id: &str) -> Option<&str> {
+    id.rsplit_once(':').map(|(_, digest)| digest)
 }
 
 /// `key_id` の先頭のアカウントの識別子。
@@ -2026,26 +2154,16 @@ pub enum ExtensionMetadataKey {
     Redeposit,
 }
 
-/// `target` の Vault・作成世代・鍵の世代の、公開鍵ラップ（`:c:`）の記録か。
-///
-/// `key_id` の種別が `:c:` でなくても、中身が `:c:` の記録（[`KeyRecord::is_creator`]）ならそうみなす。
-fn is_creator_record_of(id: &str, record: &KeyRecord, target: &ExtensionVaultRef) -> bool {
-    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
-    extension_key_kind(id, hex)
-        .is_some_and(|kind| kind == ExtensionKeyKind::Creator || record.is_creator())
-        && record.vault_id == target.vault_id
-        && record.generation == target.generation
-        && record.key_epoch == target.key_epoch
-}
-
 /// 拡張に渡す Vault の鍵を選ぶ（ADR 0014 の 9-1）。
 ///
-/// 1. `target` の Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の `key_id` を探す
+/// 1. `target` のサーバ・アカウント・Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の
+///    `key_id` を探す。別のサーバやアカウントの鍵は、渡しも、止める理由にもしない（#368）
 /// 2. 復元できなかった鍵（`unrestored`）が 1 つでもあれば `None`（値を比べられない）
-/// 3. `:c:` の鍵か、`:c:` の記録があれば `None`（値が同じでも、`:v:`・`:w:` の形では渡さない）
+/// 3. `:c:` の鍵か、`:c:` の記録（[`KeyTarget`] の `is_blocked_by`）があれば `None`（値が同じでも、
+///    `:v:`・`:w:` の形では渡さない）。前の形の `key_id` の `:c:` の鍵で記録の無いものも、どの
+///    サーバのものか分からないので `None`
 /// 4. `:v:` と `:w:` の候補は、アカウントの識別子がそろい、鍵の値がすべて同じときだけ渡す。
-///    `:v:` があればそれを返す。`:w:` だけなら、記録の MAC・中身・今のペアリングのすべてが
+///    `:v:` があればそれを返す。`:w:` だけなら、記録の MAC・中身・相手・今のペアリングのすべてが
 ///    合うときだけ返す
 ///
 /// `records` からは、3 で数えない記録（ペアリングをやり直す前に WebUI から預かった `:c:` の記録）を、
@@ -2058,7 +2176,7 @@ pub fn select_extension_key<'a>(
     unrestored: &BTreeMap<String, SealedEntry>,
     unlock_key: &UnlockKey,
     records: &KeyRecords,
-    target: &ExtensionVaultRef,
+    target: KeyTarget<'_>,
     is_current_pairing: impl Fn(&KeyRecord) -> bool,
 ) -> Option<&'a StoredKey> {
     select_extension_key_with_id(
@@ -2078,23 +2196,24 @@ fn select_extension_key_with_id<'a>(
     unrestored: &BTreeMap<String, SealedEntry>,
     unlock_key: &UnlockKey,
     records: &KeyRecords,
-    target: &ExtensionVaultRef,
+    target: KeyTarget<'_>,
     is_current_pairing: impl Fn(&KeyRecord) -> bool,
 ) -> Option<(&'a String, &'a StoredKey)> {
-    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+    let digest = target.digest();
+    let vault_id = &target.vault.vault_id;
 
     // 復元できなかった鍵がある Vault は、値を比べられないので渡さない（`:c:` の鍵も同じ扱い）。
-    if unrestored.iter().any(|(id, entry)| {
-        entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
-    }) {
+    if unrestored
+        .iter()
+        .any(|(id, entry)| entry.vault_id == *vault_id && extension_key_kind(id, &digest).is_some())
+    {
         return None;
     }
 
     // 公開鍵ラップの Vault の鍵は、`:v:`・`:w:` の形では渡さない。
     if keys.iter().any(|(id, key)| {
-        key.vault_id == target.vault_id
-            && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+        key.vault_id == *vault_id
+            && extension_key_kind(id, &digest) == Some(ExtensionKeyKind::Creator)
     }) {
         return None;
     }
@@ -2103,16 +2222,27 @@ fn select_extension_key_with_id<'a>(
     if records
         .records
         .iter()
-        .any(|(id, record)| is_creator_record_of(id, record, target))
+        .any(|(id, record)| target.is_blocked_by(id, record))
     {
+        return None;
+    }
+    // 前の形の `key_id` の `:c:` の鍵は、記録が無ければどのサーバのものか分からないので、止める側に倒す。
+    let legacy = target.legacy_digest();
+    let stored = keys.iter().map(|(id, key)| (id, &key.vault_id));
+    let lost = unrestored.iter().map(|(id, entry)| (id, &entry.vault_id));
+    if stored.chain(lost).any(|(id, vault)| {
+        vault == vault_id
+            && extension_key_kind(id, &legacy) == Some(ExtensionKeyKind::Creator)
+            && !records.records.contains_key(id)
+    }) {
         return None;
     }
 
     let candidates: Vec<(&String, ExtensionKeyKind, &StoredKey)> = keys
         .iter()
-        .filter(|(_, key)| key.vault_id == target.vault_id)
+        .filter(|(_, key)| key.vault_id == *vault_id)
         .filter_map(|(id, key)| {
-            let kind = extension_key_kind(id, hex)?;
+            let kind = extension_key_kind(id, &digest)?;
             matches!(kind, ExtensionKeyKind::Vault | ExtensionKeyKind::Web)
                 .then_some((id, kind, key))
         })
@@ -2145,9 +2275,8 @@ fn select_extension_key_with_id<'a>(
     // `:w:` だけなら、すべての候補に、今のペアリングで作られた正しい記録が要る。
     for (id, _, key) in &candidates {
         let record = records.records.get(*id)?;
-        if record.vault_id != target.vault_id
-            || record.generation != target.generation
-            || record.key_epoch != target.key_epoch
+        if !target.is_same_vault(record)
+            || !target.is_same_account(record)
             || record.route != RecordRoute::WebDeposit
             || !record.verify_mac(unlock_key, id, key.key.as_bytes())
             || !is_current_pairing(record)
@@ -2172,14 +2301,14 @@ pub struct SelectedCreatorKey<'a> {
 
 /// 拡張に渡す公開鍵ラップ（`:c:`）の Vault の鍵を選ぶ（ADR 0014 の 9-1・9-2）。
 ///
-/// 1. `target` の Vault の ID・作成世代・鍵の世代に合う鍵が復元できなかった（`unrestored`）なら `None`
+/// 1. `target` のサーバ・アカウント・Vault の ID・作成世代・鍵の世代に合う鍵が復元できなかった（`unrestored`）なら `None`
 /// 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つであること（0 件でも 2 件以上でも `None`。
 ///    違うアカウントの識別子で 2 つ以上ある場合も `None`）
 /// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] か
 ///    [`RecordRoute::CreatorDeposited`] で、作成者の記録が
 ///    [`CreatorState::Verified`] であること（`Revoked`・`Unverified` は `None`）
 /// 4. 記録の MAC が合うこと（`key_id`・Vault の ID・鍵の値を縛る）
-/// 5. 記録の Vault の ID・作成世代・鍵の世代が `target` と同じであること
+/// 5. 記録のサーバの origin・アカウント ID・Vault の ID・作成世代・鍵の世代が `target` と同じであること
 /// 6. 記録の origin・アカウント ID と、作成者の Account Key・受取先の鍵・署名の鍵の ID が
 ///    空でないこと（形 2 の AAD に入れる値）
 /// 7. 記録の一覧の版・ダイジェストが、確かめたときの控え（`registry_version`・`registry_digest`）
@@ -2192,25 +2321,26 @@ pub fn select_creator_extension_key<'a>(
     unrestored: &BTreeMap<String, SealedEntry>,
     unlock_key: &UnlockKey,
     records: &'a KeyRecords,
-    target: &ExtensionVaultRef,
+    target: KeyTarget<'_>,
     registry_version: u64,
     registry_digest: &[u8; 32],
     is_current_pairing: impl Fn(&KeyRecord) -> bool,
 ) -> Option<SelectedCreatorKey<'a>> {
-    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
-    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+    let digest = target.digest();
+    let vault_id = &target.vault.vault_id;
 
     // 1. 復元できなかった鍵がある Vault は、値を比べられないので渡さない。
-    if unrestored.iter().any(|(id, entry)| {
-        entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
-    }) {
+    if unrestored
+        .iter()
+        .any(|(id, entry)| entry.vault_id == *vault_id && extension_key_kind(id, &digest).is_some())
+    {
         return None;
     }
 
     // 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つ。
     let mut creators = keys.iter().filter(|(id, key)| {
-        key.vault_id == target.vault_id
-            && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+        key.vault_id == *vault_id
+            && extension_key_kind(id, &digest) == Some(ExtensionKeyKind::Creator)
     });
     let (key_id, key) = creators.next()?;
     if creators.next().is_some() {
@@ -2235,11 +2365,8 @@ pub fn select_creator_extension_key<'a>(
         return None;
     }
 
-    // 5. 記録の Vault・世代が、拡張の求めたものと同じか。
-    if record.vault_id != target.vault_id
-        || record.generation != target.generation
-        || record.key_epoch != target.key_epoch
-    {
+    // 5. 記録の相手・Vault・世代が、拡張の求めたものと同じか。
+    if !target.is_same_account(record) || !target.is_same_vault(record) {
         return None;
     }
 
@@ -3358,19 +3485,6 @@ mod tests {
     }
 
     #[test]
-    fn extension_key_suffix_matches_the_cli_key_id() {
-        // serk-cli の keys::vault_key_id("t", vault-a・作成世代 1・鍵の世代 2) と同じ値
-        assert_eq!(
-            extension_key_suffix("vault-a", 1, 2),
-            ":v:30c1c98baa933200a56a97112e6e23a5"
-        );
-        assert_ne!(
-            extension_key_suffix("vault-a", 1, 2),
-            extension_key_suffix("vault-a", 2, 1)
-        );
-    }
-
-    #[test]
     fn extension_does_not_export_creator_authenticated_vault_keys() {
         let now = Instant::now();
         let mut core = AgentCore::new(config());
@@ -3394,15 +3508,25 @@ mod tests {
             key_epoch: 2,
         }];
         let wraps = core
-            .wrap_for_extension(
+            .wrap_for_extension_with_records(
                 now,
                 generation,
                 &recipient.public_key(),
                 "fixture-nonce",
+                test_account(),
                 &refs,
+                &KeyRecords::default(),
+                |_| false,
             )
             .unwrap();
         assert_eq!(wraps, vec![None]);
+    }
+
+    fn key_target(vault: &ExtensionVaultRef) -> KeyTarget<'_> {
+        KeyTarget {
+            account: test_account(),
+            vault,
+        }
     }
 
     fn ext_target(vault: &str, generation: u64, key_epoch: u64) -> ExtensionVaultRef {
@@ -3458,7 +3582,7 @@ mod tests {
         use base64::Engine as _;
         KeyRecord {
             origin: "https://example.com".into(),
-            account_id: "acct".into(),
+            account_id: test_account().account_id().into(),
             account_tag: extension_key_account_tag(key_id).unwrap().into(),
             vault_id: vault.into(),
             generation,
@@ -3510,7 +3634,7 @@ mod tests {
         use base64::Engine as _;
         KeyRecord {
             origin: "https://example.com".into(),
-            account_id: "acct".into(),
+            account_id: test_account().account_id().into(),
             account_tag: extension_key_account_tag(key_id).unwrap().into(),
             vault_id: vault.into(),
             generation,
@@ -3534,7 +3658,7 @@ mod tests {
         unrestored: &BTreeMap<String, SealedEntry>,
         unlock_key: &UnlockKey,
         records: &KeyRecords,
-        target: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
         current: bool,
     ) -> Option<u8> {
         select_extension_key(keys, unrestored, unlock_key, records, target, |_| current)
@@ -3554,7 +3678,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
             Some(1)
@@ -3571,7 +3695,14 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(w_id, stored("vault-a", 1));
         assert_eq!(
-            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                key_target(&target),
+                true
+            ),
             Some(1)
         );
     }
@@ -3589,7 +3720,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 true
             ),
             None
@@ -3606,7 +3737,14 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(w_id, stored("vault-a", 1));
         assert_eq!(
-            select(&keys, &BTreeMap::new(), &unlock, &records, &target, false),
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                key_target(&target),
+                false
+            ),
             None
         );
     }
@@ -3621,7 +3759,14 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(w_id, stored("vault-a", 1));
         assert_eq!(
-            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                key_target(&target),
+                true
+            ),
             None
         );
     }
@@ -3640,7 +3785,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
             Some(1)
@@ -3661,7 +3806,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
             None
@@ -3683,7 +3828,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
             None
@@ -3704,7 +3849,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
             None
@@ -3723,7 +3868,14 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert(v_id, stored("vault-a", 1));
         assert_eq!(
-            select(&keys, &BTreeMap::new(), &unlock, &records, &target, true),
+            select(
+                &keys,
+                &BTreeMap::new(),
+                &unlock,
+                &records,
+                key_target(&target),
+                true
+            ),
             None
         );
     }
@@ -3743,9 +3895,71 @@ mod tests {
                 &unrestored,
                 &unlock,
                 &KeyRecords::default(),
-                &target,
+                key_target(&target),
                 false
             ),
+            None
+        );
+    }
+
+    /// 別の相手の `:c:` の記録は、WebUI から預かったものだけを数えない（#368）。
+    #[test]
+    fn only_foreign_deposits_are_ignored_when_selecting_a_symmetric_key() {
+        let unlock = generate_unlock_key().unwrap();
+        let vault = ext_target("vault-a", 1, 2);
+        let target = key_target(&vault);
+        let (v_id, _, _) = ext_ids("vault-a", 1, 2, "acc");
+        let keys = BTreeMap::from([(v_id, stored("vault-a", 1))]);
+        let meta = || Some(creator_meta(CreatorState::Verified));
+        for (route, creator, foreign, passes) in [
+            (RecordRoute::CreatorDeposited, meta(), true, true),
+            (RecordRoute::CreatorDeposited, meta(), false, false),
+            (RecordRoute::CreatorVerified, meta(), true, false),
+            // 知らない組み合わせ
+            (RecordRoute::CreatorDeposited, None, true, false),
+            (RecordRoute::WebDeposit, meta(), true, false),
+        ] {
+            for field in ["origin", "account_id"] {
+                let id = "other:c:0123";
+                let mut record = creator_record(
+                    &unlock,
+                    id,
+                    "vault-a",
+                    1,
+                    2,
+                    &vkey(9),
+                    route,
+                    creator.clone(),
+                );
+                if foreign {
+                    match field {
+                        "origin" => record.origin = "https://other.example.com".into(),
+                        _ => record.account_id = "AgICAgICAgICAgICAgICAg".into(),
+                    }
+                }
+                let records = with_record(id, record);
+                assert_eq!(
+                    select(&keys, &BTreeMap::new(), &unlock, &records, target, true).is_some(),
+                    passes,
+                    "{route:?} {field} {foreign}"
+                );
+            }
+        }
+    }
+
+    /// `:w:` の鍵は、記録の相手が要求と違えば渡さない（#368）。
+    #[test]
+    fn a_web_key_recorded_for_another_account_is_not_selected() {
+        let unlock = generate_unlock_key().unwrap();
+        let vault = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut record = web_record(&unlock, &w_id, "vault-a", 1, 2, &vkey(1));
+        record.origin = "https://other.example.com".into();
+        let records = with_record(&w_id, record);
+        let keys = BTreeMap::from([(w_id, stored("vault-a", 1))]);
+        let target = key_target(&vault);
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, target, true),
             None
         );
     }
@@ -3775,19 +3989,23 @@ mod tests {
                 generation,
                 &recipient.public_key(),
                 "fixture-nonce",
+                test_account(),
                 &refs,
                 &KeyRecords::default(),
                 |_| false,
             )
             .unwrap();
-        let binding = serk_core::transfer::TransferBinding {
+        let binding = serk_core::transfer::TransferBindingV3 {
             vault_id: "dev",
             generation: 1,
             key_epoch: 2,
             request_nonce: "fixture-nonce",
+            origin: test_account().origin(),
+            account_id: test_account().account_id(),
         };
-        let opened =
-            serk_core::transfer::unwrap(&recipient, wraps[0].as_ref().unwrap(), &binding).unwrap();
+        let opened = recipient
+            .unwrap_v3(wraps[0].as_ref().unwrap(), &binding)
+            .unwrap();
         assert_eq!(opened.as_bytes(), vkey(7).as_bytes());
     }
 
@@ -3822,7 +4040,7 @@ mod tests {
                 generation,
                 &recipient.public_key(),
                 "fixture-nonce",
-                &ext_target("dev", 1, 2),
+                key_target(&ext_target("dev", 1, 2)),
                 &records,
                 9,
                 &registry_digest,
@@ -3838,7 +4056,7 @@ mod tests {
             key_epoch: 2,
             request_nonce: "fixture-nonce",
             origin: "https://example.com",
-            account_id: "acct",
+            account_id: test_account().account_id(),
             account_key_id: "acct-key-1",
             recipient_key_id: "recipient-1",
             recipient_key_epoch: 4,
@@ -3877,7 +4095,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 records,
-                &target,
+                key_target(&target),
                 9,
                 &[8u8; 32],
                 |_| true,
@@ -3978,7 +4196,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &records,
-                &target,
+                key_target(&target),
                 9,
                 &[8u8; 32],
                 |_| true,
@@ -3994,7 +4212,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &records,
-                &target,
+                key_target(&target),
                 9,
                 &[8u8; 32],
                 |_| true,
@@ -4012,7 +4230,7 @@ mod tests {
                 &unrestored,
                 &unlock,
                 &records,
-                &target,
+                key_target(&target),
                 9,
                 &[8u8; 32],
                 |_| true,
@@ -4047,7 +4265,7 @@ mod tests {
                 &BTreeMap::new(),
                 &unlock,
                 &records,
-                &target,
+                key_target(&target),
                 version,
                 &digest,
                 |_| current,
@@ -4468,6 +4686,11 @@ mod tests {
                 "extension",
                 ConfirmText::extension_unlock(
                     &["dev".to_string(), "personal".to_string()],
+                    &ServerAccount::from_origin(
+                        "https://serk.example.com",
+                        test_account().account_id(),
+                    )
+                    .unwrap(),
                     true,
                     "d19b f3f0 8278 2c87",
                 ),
@@ -4545,6 +4768,7 @@ mod tests {
                 "拡張の解錠",
                 ConfirmText::extension_unlock(
                     &["web（ウェブ）".to_string(), "dev".to_string()],
+                    test_account(),
                     true,
                     "d19b f3f0 8278 2c87",
                 ),
