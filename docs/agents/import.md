@@ -21,10 +21,11 @@ command -v serk && serk status --json
 `serk status --json` は、次の形の JSON を 1 行で出します（値は例）。文の出力（`--json` なし）は人が読むためのもので、言い回しが変わるので解釈しない。
 
 ```json
-{"logged_in":true,"server":"https://serk.example.com","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31},"undeposited_vaults":[]}
+{"logged_in":true,"server":"https://serk.example.com","origin":"https://serk.example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31},"undeposited_vaults":[]}
 ```
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
+- `origin` と `account_id` は、Windows の承認の画面に出る「サーバ」と「アカウント ID」。アカウントの ID をまだ控えていなければ、2 つとも出ない（`serk sync` で控える）
 - `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
 - `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、WSL の常駐エージェントの方式なら、エージェントが `serk login --approval --server <URL> --email <メール>` を流し、利用者が WebUI の承認の画面でパスキーにより承認する。Linux と `--no-agent` の WSL なら、利用者が自分の端末で同じサーバとメールアドレスの `serk login` を流す
 - `unlocked` が `false` → WSL の常駐エージェントの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。`undeposited_vaults` に ID があれば、使う Vault の鍵を `serk agent deposit-vault <Vault ID>` で 1 つずつ預けてもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
