@@ -206,19 +206,25 @@ export class World {
 
   /** `serk agent deposit-vault` の前半：常駐サービスで要求を始め、サーバに中継を頼む。 */
   async beginDeposit(vault: ServerVault): Promise<LocalTransferOffer> {
-    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
-    const signer = vault.wrapped_key.split(":")[3]!;
     const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_vault_deposit_begin", {
       transfer_account_tag: TAG,
       transfer_scope: {
         origin: this.page.origin,
         account_id: this.account.account_id,
         account_key_id: vault.account_key_id,
-        subject: await createdVaultSubject(vault, setup?.signer_id === signer),
+        subject: await this.depositSubject(vault),
       },
     });
     await this.api.request("POST", "/local-transfer", { body: offer });
     return offer;
+  }
+
+  private async depositSubject(vault: ServerVault): Promise<unknown> {
+    if (vault.key_wrap_kind !== "hpke") {
+      return { purpose: "vault_key", vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
+    }
+    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
+    return createdVaultSubject(vault, setup?.signer_id === vault.wrapped_key.split(":")[3]);
   }
 
   /** `serk agent deposit-vault` の後半：WebUI の応答を受け取り、承認して保存する。 */
