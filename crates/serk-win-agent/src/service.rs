@@ -60,7 +60,7 @@ use crate::engine::{
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
     KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
     account_lines, extension_lines, is_deposited_key_id, is_device_key_id, is_device_vault,
-    sanitize_for_prompt,
+    vault_label,
 };
 use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -1386,13 +1386,9 @@ impl<P: Platform> Service<P> {
             }
             vaults
                 .iter()
-                .map(|v| match &core.config().vault(&v.vault_id).display_name {
-                    Some(n) => format!(
-                        "{}（{}）",
-                        v.vault_id,
-                        crate::engine::sanitize_for_prompt(n, 32)
-                    ),
-                    None => v.vault_id.clone(),
+                .map(|v| {
+                    let policy = core.config().vault(&v.vault_id);
+                    vault_label(&v.vault_id, policy.display_name.as_deref(), 32)
                 })
                 .collect()
         };
@@ -1773,10 +1769,7 @@ impl<P: Platform> Service<P> {
                 continue;
             }
             changed = true;
-            let label = before.display_name.as_ref().map_or_else(
-                || vault.vault_id.clone(),
-                |name| format!("{}（{}）", sanitize_for_prompt(name, 64), vault.vault_id),
-            );
+            let label = vault_label(&vault.vault_id, before.display_name.as_deref(), 64);
             let timed = if before.allow_timed_grant {
                 "、時間付きの許可を無効にする"
             } else {
@@ -1892,8 +1885,8 @@ impl<P: Platform> Service<P> {
 
         let config = core.config().clone();
         let mut next = config.clone();
-        // (Vault の ID, 画面に出す行) と、署名の対象に入れる鍵の ID。
-        let mut added: Vec<(String, String)> = Vec::new();
+        // 画面に出す行と、署名の対象に入れる鍵の ID。
+        let mut added: Vec<String> = Vec::new();
         let mut added_key_ids: Vec<String> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
 
@@ -1982,12 +1975,7 @@ impl<P: Platform> Service<P> {
                         );
                     }
                 };
-                let name = if metadata.name.is_empty() {
-                    v.vault_id.clone()
-                } else {
-                    sanitize_for_prompt(&metadata.name, 32)
-                };
-                added.push((v.vault_id.clone(), name));
+                added.push(vault_label(&v.vault_id, Some(&metadata.name), 32));
                 let mut after = before.clone();
                 after.extension_accounts.push(account.clone());
                 after.expose_to_extension = false;
@@ -2003,13 +1991,8 @@ impl<P: Platform> Service<P> {
             }
             entry.extension_accounts.clear();
             entry.expose_to_extension = false;
-            let label = match &config.vault(vault_id).display_name {
-                Some(name) => {
-                    format!("{}（{}）", sanitize_for_prompt(name, 32), vault_id)
-                }
-                None => vault_id.clone(),
-            };
-            removed.push(label);
+            let policy = config.vault(vault_id);
+            removed.push(vault_label(vault_id, policy.display_name.as_deref(), 32));
         }
 
         if added.is_empty() && removed.is_empty() {
@@ -2047,8 +2030,8 @@ impl<P: Platform> Service<P> {
                     let _ = write!(summary, "\n{}", account_lines(account));
                 }
                 let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
-                for (vault_id, name) in &added {
-                    let _ = write!(summary, "\n- {name}（{vault_id}）");
+                for label in &added {
+                    let _ = write!(summary, "\n- {label}");
                 }
             }
             if !removed.is_empty() {
@@ -3368,7 +3351,7 @@ mod tests {
         assert!(p[0].message(false).contains("不明（申告なし）"));
         let m = p[1].message(false).to_string();
         assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
-        assert!(m.contains("Vault: 本番（prod）"));
+        assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム: db"));
         assert!(m.contains("鍵: prod-key"));
         assert!(m.contains("pid 31 / serk read"));
@@ -3768,7 +3751,7 @@ mod tests {
         let p = f.prompts().last().unwrap().clone();
         let m = p.message(false).to_string();
         assert!(m.contains("預けた鍵の削除"), "{m}");
-        assert!(m.contains("承認が要る Vault: 本番（prod）"), "{m}");
+        assert!(m.contains("承認が要る Vault: prod（本番）"), "{m}");
         assert!(m.contains("消す鍵の数: 2"), "{m}");
         assert!(m.contains("pid 9 / serk logout"), "{m}");
         assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
@@ -6904,6 +6887,18 @@ mod tests {
         assert!(v["result"]["vaults"][0]["wrapped"].is_string(), "{v}");
     }
 
+    /// 作成の画面に出す名前からも、見えない文字と文字の並びを変える文字を除く（#397）。
+    #[test]
+    fn creation_prompt_hides_no_characters_in_the_name() {
+        let c = Creator::new();
+        let line = c
+            .begin_line("hidden")
+            .replace("Development", "a\u{202E}b\u{200B}c\u{2028}d\u{061C}");
+        let request = request_of(&c.signed.challenge(&line));
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("\n\nVault\na b c d\n\n"), "{body:?}");
+    }
+
     /// Vault の ID はサービスが作る。呼び出し側が ID を渡す前の形は、CLI の更新を案内して断る。
     #[test]
     fn creation_uses_a_vault_id_made_by_the_service() {
@@ -7597,13 +7592,13 @@ mod tests {
         let req = request_of(&c);
         let summary = req["prompt"]["body"].as_str().unwrap();
         assert!(
-            summary.contains("本番（prod） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+            summary.contains("prod（本番） — 毎回の承認を必須にする、時間付きの許可を無効にする")
         );
         assert!(
-            summary.contains("既定（fresh） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+            summary.contains("fresh（既定） — 毎回の承認を必須にする、時間付きの許可を無効にする")
         );
         assert!(summary.contains(
-            "ブラウザ用（browser） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+            "browser（ブラウザ用） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
         ));
         assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）:"));
         assert!(summary.contains("Vault（1 件）: other（別アカウント）"));
@@ -8276,7 +8271,7 @@ mod tests {
         assert_eq!(req["subject"]["targets_sha256"].as_str().unwrap().len(), 64);
         let body = req["prompt"]["body"].as_str().unwrap();
         assert!(body.contains("増える Vault（1 件）"), "{body}");
-        assert!(body.contains("開発用（dev）"), "{body}");
+        assert!(body.contains("dev（開発用）"), "{body}");
         assert!(body.contains("ブラウザ拡張に出す Vault（全"), "{body}");
         assert!(
             body.contains(&format!("ポリシーの版: {version} → {}", version + 1)),
@@ -8322,7 +8317,36 @@ mod tests {
         let at = |line: &str| lines.iter().position(|l| *l == line).expect(line);
         let first = at(&format!("サーバ: {PAIR_ORIGIN}"));
         assert_eq!(lines[first + 1], format!("アカウント ID: {PAIR_ACCOUNT}"));
-        assert!(first < at(&format!("- {name}（dev）")), "{body}");
+        assert!(first < at(&format!("- dev（{name}）")), "{body}");
+    }
+
+    /// 名前に別の Vault の ID を書かれても、本当の ID を先に出す（#397）。
+    #[test]
+    fn approval_bodies_show_the_vault_id_before_a_name_with_another_id() {
+        let name = "開発用（PVUtj5kGX1a5Wh4v5hy300）";
+        let f = Signed::new();
+        f.unlock();
+        let policy = |exposed: bool| {
+            let accounts = if exposed {
+                json!([{"origin": PAIR_ORIGIN, "account_id": PAIR_ACCOUNT}])
+            } else {
+                json!([])
+            };
+            json!({"vaults": {"dev": {"display_name": name, "extension_accounts": accounts}}})
+                .to_string()
+        };
+        let body = |c: &crate::approval::ApprovalChallenge| {
+            request_of(c)["prompt"]["body"].as_str().unwrap().to_owned()
+        };
+        f.set_policy(&policy(false));
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let metadata = vault_metadata("dev", name, &[1; 32]);
+        let add = body(&f.challenge(&extension_change_line(&[("dev", 1, 1, metadata)], &[])));
+        assert!(add.contains(&format!("\n- dev（{name}）")), "{add}");
+
+        f.set_policy(&policy(true));
+        let remove = body(&f.challenge(&extension_change_line(&[], &["dev"])));
+        assert!(remove.contains(&format!("\n- dev（{name}）")), "{remove}");
     }
 
     #[test]
@@ -8426,7 +8450,7 @@ mod tests {
         let req = request_of(&c);
         let body = req["prompt"]["body"].as_str().unwrap();
         assert!(body.contains("外れる Vault（1 件）"), "{body}");
-        assert!(body.contains("ウェブ（web）"), "{body}");
+        assert!(body.contains("web（ウェブ）"), "{body}");
         assert_eq!(req["subject"]["policy_base_version"], version);
         assert_eq!(req["subject"]["policy_version"], version + 1);
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
@@ -9087,7 +9111,7 @@ mod tests {
             .to_string();
         assert!(
             body.contains(&format!(
-                "ブラウザ拡張に出す Vault（全 2 件）:\nサーバ: {PAIR_ORIGIN}\nアカウント ID: {PAIR_ACCOUNT}\nVault（2 件）: web（ウェブ）、web2"
+                "ブラウザ拡張に出す Vault（全 2 件）:\nサーバ: {PAIR_ORIGIN}\nアカウント ID: {PAIR_ACCOUNT}\nVault（2 件）: web（ウェブ）、\u{200B}web2"
             )),
             "{body}"
         );

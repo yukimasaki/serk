@@ -1884,7 +1884,7 @@ pub fn is_hidden_char(c: char) -> bool {
         || (c.is_whitespace() && c != ' ')
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
         )
 }
 
@@ -2622,6 +2622,7 @@ mod tests {
             " a",
             "a ",
             "a\u{202E}b",
+            "a\u{061C}",
         ] {
             assert!(!is_display_safe(bad), "{bad:?}");
         }

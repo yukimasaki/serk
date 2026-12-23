@@ -9,7 +9,7 @@ import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, use
 import { Button as M3Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
 import { cn } from "@/lib/m3e/cn";
-import type { BodyRow } from "./body";
+import { type BodyRow, isVaultRow, VAULT_ITEM, vaultLabels } from "./body";
 import {
   ArrowIcon,
   ChevronIcon,
@@ -23,7 +23,7 @@ import {
 } from "./icons";
 import { KeyGate } from "./keys";
 import { type Bridge, type Button, parseIncoming } from "./protocol";
-import { type DetailRow, isLongPeer, isPeerLabel, screenOf } from "./screen";
+import { type DetailRow, isLongPeer, isPeerLabel, screenOf, type Segment } from "./screen";
 
 /** 本人確認のあいだの見出し。 */
 export const VERIFYING_HEADING = "Windows Hello で本人確認しています";
@@ -284,24 +284,14 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
             tabIndex={0}
             data-scroll=""
           >
-            {shape.sentence.map((s, i) =>
-              s.mark ? (
-                <mark key={i}>{s.text}</mark>
-              ) : s.strong ? (
-                <b key={i} className={cn(s.code && "approval-mono")}>
-                  {s.text}
-                </b>
-              ) : (
-                <Fragment key={i}>{s.text}</Fragment>
-              ),
-            )}
+            <Segments of={shape.sentence} />
           </p>
           {shape.notice !== null && (
             <p id="approval-notice" className="approval-notice">
               <VaultIcon />
               {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
               <span tabIndex={0} data-scroll="">
-                {shape.notice}
+                <Segments of={shape.notice} />
               </span>
             </p>
           )}
@@ -376,6 +366,40 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 }
 
+/** 1 文と、畳まずに出す結果。 */
+function Segments({ of }: { of: Segment[] }) {
+  return of.map((s, i) => {
+    const text = s.vaults ? <VaultLabels value={s.text} /> : s.text;
+    if (s.mark) return <mark key={i}>{text}</mark>;
+    if (s.strong) {
+      return (
+        <b key={i} className={cn(s.code && "approval-mono")}>
+          {text}
+        </b>
+      );
+    }
+    return <Fragment key={i}>{text}</Fragment>;
+  });
+}
+
+/**
+ * Vault の ID と名前の並び。名前には別の Vault の ID も、太字や等幅に見える文字も書けるので、ID だけを枠で囲む。
+ * 名前の中の右から左へ書く文字が、隣の ID や区切りの並びを変えないよう、`bdi` で分ける（#397）。
+ */
+function VaultLabels({ value }: { value: string }) {
+  return vaultLabels(value).map(({ id, rest }, i) => (
+    <Fragment key={i}>
+      {i > 0 && "、"}
+      {id !== null && (
+        <bdi dir="ltr" className="approval-mono approval-vault-id">
+          {id}
+        </bdi>
+      )}
+      {rest !== "" && <bdi dir="ltr">{rest}</bdi>}
+    </Fragment>
+  ));
+}
+
 /** 名前と値の行（［詳細］の中身と、拡張の解錠の相手）。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
 function Details({ id, className, rows, dense = false }: { id: string; className?: string; rows: DetailRow[]; dense?: boolean }) {
   return (
@@ -390,7 +414,7 @@ function Details({ id, className, rows, dense = false }: { id: string; className
             )}
           </dt>
           <dd>
-            <span className={cn(r.code && "approval-mono")}>{r.value}</span>
+            <span className={cn(r.code && "approval-mono")}>{r.vaults ? <VaultLabels value={r.value} /> : r.value}</span>
           </dd>
         </div>
       ))}
@@ -422,7 +446,14 @@ function Body({
       {runs(rows).map((run, j) =>
         run.kind === "text" ? (
           <p key={j} className={cn("wrap-anywhere text-on-surface-variant", dense ? "text-[12px] leading-4" : "text-body-large")}>
-            {run.text}
+            {run.text.startsWith(VAULT_ITEM) ? (
+              <>
+                {VAULT_ITEM}
+                <VaultLabels value={run.text.slice(VAULT_ITEM.length)} />
+              </>
+            ) : (
+              run.text
+            )}
           </p>
         ) : (
           <dl
@@ -441,8 +472,10 @@ function Body({
                 <dd className={cn("wrap-anywhere text-on-surface", !dense && "m-0", dense && isPeerLabel(f.label) && "approval-mono")}>
                   {sensitive && f.label === "Vault" ? (
                     <mark className="rounded-xs bg-sensitive-container px-1.5 py-0.5 text-on-sensitive-container [box-decoration-break:clone]">
-                      {f.value}
+                      <VaultLabels value={f.value} />
                     </mark>
+                  ) : isVaultRow(f.label) ? (
+                    <VaultLabels value={f.value} />
                   ) : (
                     f.value
                   )}

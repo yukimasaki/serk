@@ -1,3 +1,4 @@
+import { VAULT_SEPARATOR } from "./body";
 import fixture from "./screens.fixture.json";
 import { type Screen, type ShowView, screenOf } from "./screen";
 
@@ -21,6 +22,7 @@ function flow(name: string): Extract<Screen, { kind: "flow" }> {
 }
 
 const sentence = (s: Extract<Screen, { kind: "flow" }>) => s.sentence.map((p) => p.text).join("");
+const notice = (s: Extract<Screen, { kind: "flow" }>) => s.notice?.map((p) => p.text).join("") ?? null;
 
 describe("screenOf", () => {
   it("通常の読み取り：短い見出しと、確かめた値だけの 1 文。申告は［詳細］に印付きで出す", () => {
@@ -28,7 +30,7 @@ describe("screenOf", () => {
     expect(s.heading).toBe("読み取りの承認");
     expect(s.sensitive).toBe(false);
     expect(sentence(s)).toBe("プログラムが dev のアイテム 0f8c2d1e の読み取りを要求しています");
-    expect(s.sentence.find((p) => p.text === "dev")).toEqual({ text: "dev", strong: true });
+    expect(s.sentence.find((p) => p.text === "dev")).toEqual({ text: "dev", vaults: true });
     expect(s.details).toEqual([
       { label: "呼び出し元", value: "pid 31337 / serk read dev/github-token", tag: "declared", code: true },
       { label: "理由", value: "GitHub の API の動作確認", tag: "declared" },
@@ -37,7 +39,7 @@ describe("screenOf", () => {
     ]);
     expect(s.scope).toBeNull();
     // ポリシーが未承認なことは畳まずに出す
-    expect(s.notice).toBe("ポリシー: 未承認");
+    expect(notice(s)).toBe("ポリシー: 未承認");
   });
 
   it("1 文と見出しには、WSL 側の申告（コマンド・理由・WSL の pid）を入れない", () => {
@@ -54,7 +56,7 @@ describe("screenOf", () => {
     const s = flow("sensitive");
     expect(s.heading).toBe("読み取りの承認");
     expect(s.sensitive).toBe(true);
-    expect(s.sentence.find((p) => p.text === "本番（prod）")).toEqual({ text: "本番（prod）", mark: true });
+    expect(s.sentence.find((p) => p.text === "prod（本番）")).toEqual({ text: "prod（本番）", mark: true, vaults: true });
     expect(s.scope).toBe(
       "［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
     );
@@ -65,7 +67,7 @@ describe("screenOf", () => {
     const s = flow("store");
     expect(s.heading).toBe("鍵の保存の承認");
     expect(s.sensitive).toBe(true);
-    expect(sentence(s)).toBe("プログラムが 本番（prod） の鍵 acc:v:30c1c98b の保存を要求しています");
+    expect(sentence(s)).toBe("プログラムが prod（本番） の鍵 acc:v:30c1c98b の保存を要求しています");
     expect(s.details).toContainEqual({ label: "操作", value: "エージェントに Vault の鍵を保存", code: false });
     expect(s.details).toContainEqual({ label: "呼び出し元", value: "不明（申告なし）", tag: "declared", code: false });
   });
@@ -73,7 +75,7 @@ describe("screenOf", () => {
   it("拡張の解錠：主語は確かめていないので「プログラム」。指紋は畳まない", () => {
     const s = flow("extension");
     expect(s.heading).toBe("ブラウザ拡張の解錠");
-    expect(sentence(s)).toBe("プログラムが Vault 2 件（dev、personal） の鍵を要求しています");
+    expect(sentence(s)).toBe(`プログラムが Vault 2 件（dev（開発用）${VAULT_SEPARATOR}personal） の鍵を要求しています`);
     expect(s.fingerprint).toBe("d19b f3f0 8278 2c87");
     // 相手のサーバとアカウント ID も、［詳細］に畳まずに出す（#368）
     expect(s.peer).toEqual([
@@ -81,8 +83,8 @@ describe("screenOf", () => {
       { label: "要求されたアカウント ID", value: "AQEBAQEBAQEBAQEBAQEBAQ", code: true },
     ]);
     // 常駐エージェントも解錠することは、［詳細］に畳まずに出す
-    expect(s.notice).toBe("常駐エージェントも解錠します");
-    expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
+    expect(notice(s)).toBe("常駐エージェントも解錠します");
+    expect(s.details).toEqual([{ label: "Vault（2 件）", value: `dev（開発用）${VAULT_SEPARATOR}personal`, vaults: true }]);
   });
 
   it("拡張に出す相手の行がある表だけ、行を詰める", () => {
@@ -106,12 +108,18 @@ describe("screenOf", () => {
     expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 1 件（web（仕事、個人）） の鍵を要求しています");
   });
 
+  it("拡張の解錠：件数と ID の数が合わないか、ID で始まらない Vault があれば、全部の行を表で出す", () => {
+    for (const passing of ["渡す Vault（2 件）: a、b", "渡す Vault（1 件）: 開発（a）", `渡す Vault（1 件）: a${VAULT_SEPARATOR}b`]) {
+      expect(screenOf({ heading: "ブラウザ拡張を解錠しますか", lines: [passing, "要求されたサーバ: https://serk.example.com", "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ", "受取先の指紋: 0000 0000 0000 0000"] }).kind, passing).toBe("table");
+    }
+  });
+
   it("拡張の解錠：3 件からも名前の一覧を出す", () => {
     const s = screenOf({
       heading: "ブラウザ拡張を解錠しますか",
-      lines: ["渡す Vault（3 件）: a、b、c", "要求されたサーバ: https://serk.example.com", "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ", "受取先の指紋: 0000 0000 0000 0000"],
+      lines: [`渡す Vault（3 件）: ${["a", "b", "c"].join(VAULT_SEPARATOR)}`, "要求されたサーバ: https://serk.example.com", "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ", "受取先の指紋: 0000 0000 0000 0000"],
     });
-    expect(s.kind === "flow" && sentence(s)).toBe("プログラムが Vault 3 件（a、b、c） の鍵を要求しています");
+    expect(s.kind === "flow" && sentence(s)).toBe(`プログラムが Vault 3 件（${["a", "b", "c"].join(VAULT_SEPARATOR)}） の鍵を要求しています`);
   });
 
   it("常駐エージェントだけの解錠・鍵の削除・端末鍵も、同じ形にする", () => {
@@ -120,7 +128,7 @@ describe("screenOf", () => {
     expect(unlock.details).toEqual([]);
     const forget = flow("forget");
     expect(forget.heading).toBe("鍵の削除の承認");
-    expect(forget.notice).toBe("承認が要る Vault: 本番（prod）");
+    expect(notice(forget)).toBe("承認が要る Vault: prod（本番）");
     expect(sentence(forget)).toBe("プログラムが 鍵 2 件（acc: で始まるもの）の削除を要求しています");
     expect(forget.details.map((r) => r.label)).toEqual([
       "呼び出し元",
@@ -162,7 +170,7 @@ describe("screenOf", () => {
         s.fingerprint ?? "",
         ...(s.peer ?? []).map((r) => r.value),
         s.scope ?? "",
-        s.notice ?? "",
+        notice(s) ?? "",
         ...s.details.map((r) => r.value),
       ].join("\n");
       for (const line of v.lines.filter((l) => l.trim() !== "")) {
