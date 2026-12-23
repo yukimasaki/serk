@@ -4,6 +4,8 @@
 
 #[path = "harness/fake_pairing.rs"]
 mod fake_pairing;
+#[path = "harness/other_accounts.rs"]
+mod other_accounts;
 #[path = "harness/policy_marks.rs"]
 mod policy_marks;
 

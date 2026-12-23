@@ -45,7 +45,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use serk_core::creator::CreatorRegistryPin;
 use serk_core::creator::CreatorSigningKey;
-use serk_core::local_transfer::{Scope, Subject as TransferSubject};
+use serk_core::local_transfer::{Scope, ServerAccount, Subject as TransferSubject};
 use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 use serk_core::{Envelope, SymmetricKey};
 use zeroize::{Zeroize, Zeroizing};
@@ -58,8 +58,8 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
-    MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, extension_line,
-    is_deposited_key_id, is_device_key_id, is_device_vault, sanitize_for_prompt,
+    KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
+    extension_line, is_deposited_key_id, is_device_key_id, is_device_vault, sanitize_for_prompt,
 };
 use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -738,6 +738,8 @@ impl<P: Platform> Service<P> {
                     "vault_metadata": true,
                     // `encrypt` の `current_metadata` を確かめるか（古いエージェントは読み飛ばす）
                     "encrypt_checks_current_metadata": true,
+                    // Vault の鍵の ID に、サーバとアカウントを入れた形を使うか（#368）
+                    "scoped_key_ids": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -868,8 +870,7 @@ impl<P: Platform> Service<P> {
                 request_nonce,
                 vaults,
                 v2_vault_ids,
-                origin,
-                account_id,
+                account,
             } => match self.signed() {
                 Some(s) => self.extension_unlock(
                     s,
@@ -878,10 +879,7 @@ impl<P: Platform> Service<P> {
                     &request_nonce,
                     &vaults,
                     &v2_vault_ids,
-                    crate::protocol::ExtensionPeer {
-                        origin: &origin,
-                        account_id: &account_id,
-                    },
+                    &account,
                     proof,
                 ),
                 None => Response::err(
@@ -891,18 +889,25 @@ impl<P: Platform> Service<P> {
                 ),
             },
             Command::SetPolicyFromMarks {
+                account,
                 account_tag,
                 vaults,
             } => match self.signed() {
-                Some(s) => self.set_policy_from_marks(s, id, &account_tag, &vaults, proof),
+                Some(s) => {
+                    self.set_policy_from_marks(s, id, &account, &account_tag, &vaults, proof)
+                }
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
                     "高機密の印の反映にはサービスモードが必要です",
                 ),
             },
-            Command::SetExtensionVaults { add, remove } => match self.signed() {
-                Some(s) => self.set_extension_vaults(s, id, &add, &remove, proof),
+            Command::SetExtensionVaults {
+                account,
+                add,
+                remove,
+            } => match self.signed() {
+                Some(s) => self.set_extension_vaults(s, id, account.as_ref(), &add, &remove, proof),
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
@@ -1330,8 +1335,8 @@ impl<P: Platform> Service<P> {
     /// 返す。入っていない Vault は形 3 で包む。求めた形と鍵の種別が合わなければ `wrapped` を `null` に
     /// する（形 2 の Vault を形 3 で渡すことはしない）。
     ///
-    /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID。#368）。承認の対象と画面、形 3 の AAD、
-    /// 応答に入れるだけで、鍵を選ぶ条件には使わない。形 2 の AAD には、今までどおり記録の値が入る。
+    /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID。#368）。承認の対象と画面、AAD、応答に
+    /// 入れ、渡す鍵もこの相手のものだけから選ぶ。別の相手の鍵しか無ければ `null` にする。
     #[allow(clippy::too_many_arguments)]
     fn extension_unlock(
         &self,
@@ -1341,7 +1346,7 @@ impl<P: Platform> Service<P> {
         request_nonce: &str,
         vaults: &[crate::protocol::ExtensionVaultRef],
         v2_vault_ids: &[String],
-        peer: crate::protocol::ExtensionPeer<'_>,
+        peer: &ServerAccount,
         proof: Option<&ApprovalProof>,
     ) -> Response {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1467,8 +1472,12 @@ impl<P: Platform> Service<P> {
             }
             // 形 2（ADR 0014 の 9-2）。求めた形が 2 なら、合わなくても形 3 で渡さない
             item["transfer_format"] = json!(2);
+            let target = KeyTarget {
+                account: peer,
+                vault: v,
+            };
             let Some((registry_version, registry_digest)) =
-                self.creator_registry(&mut core, &records, v)
+                self.creator_registry(&mut core, &records, target)
             else {
                 item["wrapped"] = Value::Null;
                 items.push(item);
@@ -1479,7 +1488,7 @@ impl<P: Platform> Service<P> {
                 generation,
                 recipient,
                 request_nonce,
-                v,
+                target,
                 &records,
                 registry_version,
                 &registry_digest,
@@ -1510,8 +1519,8 @@ impl<P: Platform> Service<P> {
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
                 "policy_version": policy_version,
-                "origin": peer.origin,
-                "account_id": peer.account_id,
+                "origin": peer.origin(),
+                "account_id": peer.account_id(),
                 "vaults": items,
             }),
         )
@@ -1528,11 +1537,18 @@ impl<P: Platform> Service<P> {
         &self,
         core: &mut AgentCore,
         records: &KeyRecords,
-        vault: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
     ) -> Option<(u64, [u8; 32])> {
-        let hex =
-            crate::engine::extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
-        let suffix = format!(":c:{}", hex.strip_prefix(":v:")?);
+        let vault = target.vault;
+        let suffix = format!(
+            ":c:{}",
+            serk_core::local_transfer::vault_key_digest(
+                target.account,
+                &vault.vault_id,
+                vault.generation as i64,
+                vault.key_epoch as i64,
+            )
+        );
         let now = self.now();
         // 解錠中に残っている鍵の記録だけを使う（鍵の無くなった古い記録は選ばれない）
         let live: Vec<&KeyRecord> = records
@@ -1540,9 +1556,8 @@ impl<P: Platform> Service<P> {
             .iter()
             .filter(|(key_id, record)| {
                 key_id.ends_with(&suffix)
-                    && record.vault_id == vault.vault_id
-                    && record.generation == vault.generation
-                    && record.key_epoch == vault.key_epoch
+                    && target.is_same_account(record)
+                    && target.is_same_vault(record)
                     && record.creator.is_some()
                     && matches!(
                         core.key_lookup(now, key_id.as_str()),
@@ -1719,6 +1734,7 @@ impl<P: Platform> Service<P> {
         &self,
         s: &Signed,
         id: Option<u64>,
+        account: &ServerAccount,
         account_tag: &str,
         vaults: &[ExtensionVaultRef],
         proof: Option<&ApprovalProof>,
@@ -1726,14 +1742,15 @@ impl<P: Platform> Service<P> {
         // set_policy と同じ順にロックする。署名を待つ間は保持しない。
         let mut current = lock_ignoring_poison(&s.policy_version);
         let mut core = self.core();
-        let (generation, targets) = match core.policy_mark_keys(self.now(), account_tag, vaults) {
-            Ok(MarkKeys::Ready {
-                generation,
-                key_ids,
-            }) => (generation, key_ids),
-            Ok(MarkKeys::Refused(refused)) => return bad(id, &mark_refusal_message(&refused)),
-            Err(e) => return engine_err(id, &e),
-        };
+        let (generation, targets) =
+            match core.policy_mark_keys(self.now(), account, account_tag, vaults) {
+                Ok(MarkKeys::Ready {
+                    generation,
+                    key_ids,
+                }) => (generation, key_ids),
+                Ok(MarkKeys::Refused(refused)) => return bad(id, &mark_refusal_message(&refused)),
+                Err(e) => return engine_err(id, &e),
+            };
         let base = *current;
         let mut config = core.config().clone();
         let mut summary = String::from("serk: 高機密の印を承認ポリシーに反映しますか");
@@ -1832,12 +1849,17 @@ impl<P: Platform> Service<P> {
     /// 必ず並べる）。1 回目は承認の要求を返し、署名つきの送り直しで、署名した本文・元の版・次の版・
     /// 増える Vault の鍵と同じ条件のときだけ保存する。
     ///
+    /// 渡せる鍵は `account`（CLI の設定のサーバとアカウント。#368）のものから選ぶ。ポリシーは Vault の ID だけで
+    /// 持つので、同じ ID の Vault の、値の違う鍵がほかにあれば、別のアカウントのものでも断る。偽の鍵で
+    /// 暗号化した名前を画面に出させ、本物の Vault を出す承認を取らせないため。
+    ///
     /// 増える Vault があるときは解錠を求める（名前の復号にも記録の照合にも要る。9-5 #20）。減らすだけ
     /// ならロック中でも受ける（9-5 #33）。
     fn set_extension_vaults(
         &self,
         s: &Signed,
         id: Option<u64>,
+        account: Option<&ServerAccount>,
         add: &[ExtensionVaultAdd],
         remove: &[String],
         proof: Option<&ApprovalProof>,
@@ -1857,6 +1879,9 @@ impl<P: Platform> Service<P> {
         let mut removed: Vec<String> = Vec::new();
 
         if !add.is_empty() {
+            let Some(account) = account else {
+                return bad(id, crate::protocol::CLI_UPDATE_REQUIRED);
+            };
             let Some(generation) = generation else {
                 return Response::err(
                     id,
@@ -1880,16 +1905,20 @@ impl<P: Platform> Service<P> {
                 if before.expose_to_extension {
                     continue;
                 }
-                let target = ExtensionVaultRef {
+                let vault = ExtensionVaultRef {
                     vault_id: v.vault_id.clone(),
                     generation: v.generation,
                     key_epoch: v.key_epoch,
                 };
-                let registry = self.creator_registry(&mut core, &records, &target);
+                let target = KeyTarget {
+                    account,
+                    vault: &vault,
+                };
+                let registry = self.creator_registry(&mut core, &records, target);
                 let choice = match core.extension_metadata_key(
                     now,
                     generation,
-                    &target,
+                    target,
                     &records,
                     registry,
                     |record| self.is_current_pairing(record),
@@ -1915,6 +1944,19 @@ impl<P: Platform> Service<P> {
                         );
                     }
                 };
+                match core.has_conflicting_key(now, generation, target, &key) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return bad(
+                            id,
+                            &format!(
+                                "同じ ID の Vault の、値の違う鍵が残っています。`serk agent forget --vault {}` で消し、鍵を預け直してから実行してください",
+                                v.vault_id
+                            ),
+                        );
+                    }
+                    Err(e) => return engine_err(id, &e),
+                }
                 let envelope: Envelope = match v.metadata_ciphertext.parse() {
                     Ok(envelope) => envelope,
                     Err(_) => {
@@ -4257,6 +4299,10 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serk_core::webui_pairing::{BrowserPairing, BrowserResponse, CommitReply};
 
+    fn account_of(scope: &Scope) -> ServerAccount {
+        ServerAccount::from_origin(&scope.origin, &scope.account_id).unwrap()
+    }
+
     const PAIR_ORIGIN: &str = "https://example.com";
     const PAIR_ACCOUNT: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
     const PAIR_TAG: &str = "001122334455";
@@ -4559,7 +4605,7 @@ mod tests {
                 .to_string();
         assert_eq!(service.send(&commit)["result"]["stored"], true);
         assert_eq!(code(&service.send(&commit)), "not_found");
-        let key_id = web_vault_key_id(local_tag, "prod", 1, 2);
+        let key_id = web_vault_key_id(&account_of(&scope), local_tag, "prod", 1, 2);
         assert!(
             service
                 .mock
@@ -4664,7 +4710,13 @@ mod tests {
     }
 
     fn deposit_key_id(vault: &str, generation: i64, key_epoch: i64) -> String {
-        serk_core::local_transfer::web_vault_key_id(DEP_TAG, vault, generation, key_epoch)
+        serk_core::local_transfer::web_vault_key_id(
+            crate::engine::test_account(),
+            DEP_TAG,
+            vault,
+            generation,
+            key_epoch,
+        )
     }
 
     #[test]
@@ -5226,8 +5278,13 @@ mod tests {
                 .to_string()
                 .contains(&URL_SAFE_NO_PAD.encode(plain.as_bytes()))
         );
-        let stored_key =
-            serk_core::local_transfer::created_vault_key_id(&setup.account_tag, &draft.id, 42, 1);
+        let stored_key = serk_core::local_transfer::created_vault_key_id(
+            &account_of(&setup.scope),
+            &setup.account_tag,
+            &draft.id,
+            42,
+            1,
+        );
         let query = json!({"v":2, "cmd":"created_vault_metadata", "key_id":stored_key, "envelope":draft.encrypted_metadata});
         assert_eq!(code(&signed.send(&query.to_string())), "not_found");
         let receipt = server_key.issue(&account_id, 42, &draft).unwrap();
@@ -5491,6 +5548,7 @@ mod tests {
 
         fn key_id(&self, id: &str) -> String {
             serk_core::local_transfer::created_vault_key_id(
+                &account_of(&self.setup.scope),
                 &self.setup.account_tag,
                 &self.vault_id(id),
                 42,
@@ -6307,8 +6365,13 @@ mod tests {
 
         /// 対称ラップの Vault として、CLI が鍵を預ける。
         fn store_symmetric(&self, id: &str) {
-            let key_id =
-                serk_core::local_transfer::vault_key_id(&self.setup.account_tag, id, 42, 1);
+            let key_id = serk_core::local_transfer::vault_key_id(
+                &account_of(&self.setup.scope),
+                &self.setup.account_tag,
+                id,
+                42,
+                1,
+            );
             let line = json!({"v": 2, "cmd": "store_key", "key_id": key_id, "vault_id": id,
                 "material": B64.encode([1; 32]), "persist": true});
             assert_eq!(self.signed.approved_if_asked(&line.to_string())["ok"], true);
@@ -6440,6 +6503,36 @@ mod tests {
         }
     }
 
+    /// 前の形の `key_id` の記録とも比べ、同じラップと鍵なら、自分で作ったという印も引き継ぐ（#368）。
+    #[test]
+    fn web_deposit_must_match_records_with_the_former_key_id() {
+        use crate::key_records::RecordRoute;
+        for route in [RecordRoute::CreatorVerified, RecordRoute::CreatorDeposited] {
+            let c = Creator::new();
+            let draft = c.begin("v");
+            assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+            c.change_record("v", |r| r.route = route);
+            let d = c.deposit_of(&draft);
+            let digest = serk_core::local_transfer::legacy_vault_key_digest(&draft.id, 42, 1);
+            let former = format!("{}:c:{digest}", c.setup.account_tag);
+            assert!(c.signed.mock.rename_key(&c.key_id("v"), &former));
+            c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+            c.signed.unlock();
+            let forget = json!({"v": 2, "cmd": "forget_keys", "key_ids": [former]});
+            assert_eq!(
+                c.signed.approved_if_asked(&forget.to_string())["result"]["forgotten"],
+                1
+            );
+
+            let mut swapped = c.deposited_like(&d);
+            swapped.key = serk_core::generate_vault_key().unwrap();
+            assert_eq!(code(&c.deposit(&swapped)), "bad_request");
+            assert!(!c.has_key("v"));
+            assert_eq!(c.deposit(&d)["result"]["recorded"], true);
+            assert_eq!(c.record("v").unwrap().route, route);
+        }
+    }
+
     /// 別の識別子の記録とも比べる。
     #[test]
     fn web_deposit_must_match_records_of_other_account_tags() {
@@ -6448,7 +6541,13 @@ mod tests {
         c.forget("v");
         c.change_records(|r| {
             let record = r.records.remove(&c.key_id("v")).unwrap();
-            let id = serk_core::local_transfer::created_vault_key_id("aabbccddeeff", "v", 42, 1);
+            let id = serk_core::local_transfer::created_vault_key_id(
+                &account_of(&c.setup.scope),
+                "aabbccddeeff",
+                "v",
+                42,
+                1,
+            );
             r.records.insert(id, record);
         });
         // MAC は `key_id` にも結び付くので、移した記録とはどの鍵も合わない
@@ -6477,8 +6576,12 @@ mod tests {
     fn superseded_deposit_records_do_not_stop_adding_a_symmetric_vault() {
         let add = |c: &Creator| {
             let metadata = vault_metadata("v", "Development", &[1; 32]);
-            c.signed
-                .send(&extension_change_line(&[("v", 42, 1, metadata)], &[]))
+            let scope = &c.setup.scope;
+            c.signed.send(&ext_line_for(
+                &extension_change_line(&[("v", 42, 1, metadata)], &[]),
+                &scope.origin,
+                &scope.account_id,
+            ))
         };
         let c = Creator::superseded("v");
         c.signed.set_policy(r#"{"vaults":{}}"#);
@@ -6642,7 +6745,13 @@ mod tests {
         let (approved, id) = c.approve_deposit(&c.deposit_of(&draft));
         assert_eq!(approved["ok"], true);
         // 別の識別子の鍵が増えた（復元できていない鍵として置く）
-        let other = serk_core::local_transfer::created_vault_key_id(SECOND_TAG, &draft.id, 42, 1);
+        let other = serk_core::local_transfer::created_vault_key_id(
+            &account_of(&c.setup.scope),
+            SECOND_TAG,
+            &draft.id,
+            42,
+            1,
+        );
         let mut st = c.signed.mock.st();
         let entry = seal(&c.signed.mock.luk, &other, &draft.id, &[7; 32]).unwrap();
         st.sealed
@@ -6728,7 +6837,13 @@ mod tests {
         c.expose(&["v"]);
         c.change_records(|r| {
             let record = r.records.remove(&c.key_id("v")).unwrap();
-            let id = serk_core::local_transfer::web_vault_key_id(&c.setup.account_tag, "v", 42, 1);
+            let id = serk_core::local_transfer::web_vault_key_id(
+                &account_of(&c.setup.scope),
+                &c.setup.account_tag,
+                "v",
+                42,
+                1,
+            );
             r.records.insert(id, record);
         });
         // 解錠のし直しをはさまない（鍵の無い記録の片付けは、`:c:` の記録を消さない）
@@ -7391,10 +7506,21 @@ mod tests {
     }
 
     fn store_mark_key(f: &Signed, tag: &str, vault: &str, generation: u64, epoch: u64) {
+        store_mark_key_value(f, tag, vault, generation, epoch, [1; 32]);
+    }
+
+    fn store_mark_key_value(
+        f: &Signed,
+        tag: &str,
+        vault: &str,
+        generation: u64,
+        epoch: u64,
+        value: [u8; 32],
+    ) {
         let suffix = crate::engine::extension_key_suffix(vault, generation, epoch);
         let line = json!({
             "v": 2, "cmd": "store_key", "key_id": format!("{tag}{suffix}"), "vault_id": vault,
-            "material": KEY_B64, "persist": true,
+            "material": B64.encode(value), "persist": true,
         })
         .to_string();
         let initial = f.send(&line);
@@ -7414,6 +7540,7 @@ mod tests {
     fn mark_policy_line(vaults: &[(&str, u64, u64)]) -> String {
         json!({
             "v": 2, "cmd": "set_policy_from_marks", "account_tag": MARK_ACCOUNT,
+            "transfer_origin": PAIR_ORIGIN, "transfer_account_id": PAIR_ACCOUNT,
             "vaults": vaults.iter().map(|(id, generation, key_epoch)| {
                 json!({"vault_id":id,"generation":generation,"key_epoch":key_epoch})
             }).collect::<Vec<_>>(),
@@ -7555,7 +7682,7 @@ mod tests {
             "bad_request"
         );
         // 別のアカウントの鍵は世代が異なっていても、Vault ID はポリシーの上では同じになる。
-        store_mark_key(&f, OTHER_MARK_ACCOUNT, "prod", 5, 4);
+        store_mark_key_value(&f, OTHER_MARK_ACCOUNT, "prod", 5, 4, [2; 32]);
         assert_eq!(code(&f.send(&line)), "bad_request");
         assert_eq!(f.policy_version(), 0);
     }
@@ -8053,6 +8180,7 @@ mod tests {
     fn extension_change_line(add: &[(&str, u64, u64, String)], remove: &[&str]) -> String {
         json!({
             "v": 2, "cmd": "set_extension_vaults",
+            "transfer_origin": PAIR_ORIGIN, "transfer_account_id": PAIR_ACCOUNT,
             "add": add
                 .iter()
                 .map(|(vault_id, generation, key_epoch, metadata)| json!({

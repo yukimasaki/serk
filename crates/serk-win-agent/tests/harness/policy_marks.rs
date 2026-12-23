@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use serk_core::account_encryption::AccountEncryptionSecret;
 use serk_core::creator::{CreatorRegistry, CreatorSigner};
 use serk_core::local_transfer::{
-    Offer, PairingKey, Scope, Subject, created_vault_key_id, vault_key_id, web_vault_key_id,
+    Offer, PairingKey, Scope, ServerAccount, Subject, created_vault_key_id,
+    legacy_vault_key_digest, vault_key_id, web_vault_key_id,
 };
 use serk_core::vault_creation::{CreatedVault, CreatorSetup, VaultReceiptKey, VaultRecipient};
 use serk_core::{SymmetricKey, VaultMetadata, encrypt_vault_metadata};
@@ -37,6 +38,10 @@ struct Agent {
 
 fn account_id() -> String {
     URL_SAFE_NO_PAD.encode([2; 16])
+}
+
+fn account() -> ServerAccount {
+    ServerAccount::from_origin(ORIGIN, &account_id()).unwrap()
 }
 
 fn scope(subject: Subject) -> Scope {
@@ -99,7 +104,7 @@ impl Agent {
 
     /// パスワードで開いた鍵を CLI が預ける（`:v:`）。
     fn store(&self, tag: &str, epoch: i64, value: [u8; 32]) -> String {
-        let key_id = vault_key_id(tag, &self.vault(), GENERATION, epoch);
+        let key_id = vault_key_id(&account(), tag, &self.vault(), GENERATION, epoch);
         self.ok(json!({
             "cmd": "store_key", "key_id": key_id, "vault_id": self.vault(),
             "material": B64.encode(value), "persist": true,
@@ -126,7 +131,7 @@ impl Agent {
         let reply = offer.respond(&self.pairing, &scope, now, &value).unwrap();
         self.ok(json!({"cmd": "local_transfer_finish", "transfer_reply": reply}));
         self.ok(json!({"cmd": "local_transfer_commit", "request_nonce": reply.request_id}));
-        let key_id = web_vault_key_id(TAG, &self.vault(), GENERATION, epoch);
+        let key_id = web_vault_key_id(&account(), TAG, &self.vault(), GENERATION, epoch);
         assert!(self.harness.key_ids().contains(&key_id));
         self.remember_metadata(&key_id, value);
         key_id
@@ -176,7 +181,7 @@ impl Agent {
             "cmd": "commit_vault_creation", "creator_account": setup.service_account(),
             "created_vault": draft, "server_generation": GENERATION, "vault_receipt": receipt,
         }));
-        let key_id = created_vault_key_id(TAG, &self.vault(), GENERATION, 1);
+        let key_id = created_vault_key_id(&account(), TAG, &self.vault(), GENERATION, 1);
         assert!(self.harness.key_ids().contains(&key_id));
         self.metadata
             .borrow_mut()
@@ -187,6 +192,7 @@ impl Agent {
     fn marks(&self, epoch: i64) -> Value {
         json!({
             "v": 2, "cmd": "set_policy_from_marks", "account_tag": TAG,
+            "transfer_origin": ORIGIN, "transfer_account_id": account_id(),
             "vaults": [{"vault_id": self.vault(), "generation": GENERATION, "key_epoch": epoch}],
         })
     }
@@ -402,6 +408,42 @@ fn marks_stay_refused_when_the_vault_is_ambiguous() {
     let agent = Agent::new();
     agent.deposit(1, VALUE);
     agent.assert_refused(2);
+}
+
+/// サーバの URL が違う設定と、前の形の ID の鍵は、値が同じなら同じ Vault とみなし、違えば断る（#368）。
+#[test]
+fn marks_compare_keys_of_other_urls_and_former_ids() {
+    let elsewhere = ServerAccount::from_origin("https://other.example.com", &account_id()).unwrap();
+    let ids = |vault: &str| {
+        let former = legacy_vault_key_digest(vault, GENERATION, 1);
+        [
+            vault_key_id(&elsewhere, OTHER_TAG, vault, GENERATION, 1),
+            format!("{OTHER_TAG}:v:{former}"),
+            format!("{TAG}:v:{former}"),
+        ]
+    };
+    let store = |agent: &Agent, i: usize, value: [u8; 32]| {
+        agent.ok(json!({
+            "cmd": "store_key", "key_id": ids(&agent.vault())[i], "vault_id": agent.vault(),
+            "material": B64.encode(value), "persist": true,
+        }));
+    };
+    for i in 0..3 {
+        for (value, applies) in [(VALUE, true), (OTHER_VALUE, false)] {
+            let agent = Agent::new();
+            let key_id = agent.store(TAG, 1, VALUE);
+            store(&agent, i, value);
+            if applies {
+                agent.assert_applies(1, &key_id);
+            } else {
+                agent.assert_refused(1);
+            }
+        }
+    }
+    // 前の形の鍵だけでは、預けたとみなさない
+    let agent = Agent::new();
+    store(&agent, 2, VALUE);
+    agent.assert_refused(1);
 }
 
 /// 値を比べられない鍵が残っていれば断る。

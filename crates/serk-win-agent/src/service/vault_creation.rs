@@ -397,7 +397,12 @@ impl<P: Platform> Service<P> {
         if verified.is_err() {
             return bad(id, "サーバの Vault 作成の証跡を確認できません");
         }
+        let Ok(server_account) = ServerAccount::from_origin(&account.origin, &account.account_id)
+        else {
+            return bad(id, "invalid Vault creation account");
+        };
         let key_id = created_vault_key_id(
+            &server_account,
             &account.account_tag,
             &draft.id,
             server_generation,
