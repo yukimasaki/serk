@@ -952,6 +952,30 @@ impl AgentCore {
         Ok(records.records.values().any(|r| r.vault_id == vault_id))
     }
 
+    /// 同じ Vault・作成世代・鍵の世代の `:c:` の鍵（復元できていない鍵も含む）を、`key_id` のほかに預かっているか。
+    ///
+    /// 2 つあると、どちらも拡張に渡せない（[`select_creator_extension_key`]）。
+    pub fn has_other_creator_key(
+        &mut self,
+        now: Instant,
+        key_id: &str,
+        target: &ExtensionVaultRef,
+    ) -> Result<bool, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        Ok(session
+            .keys
+            .iter()
+            .map(|(id, k)| (id, &k.vault_id))
+            .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
+            .any(|(id, vault_id)| {
+                id != key_id
+                    && *vault_id == target.vault_id
+                    && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+            }))
+    }
+
     /// `:c:` の預託で届いたラップと鍵を、同じ Vault・作成世代・鍵の世代の `:c:` の記録と照らす（ADR 0020 の
     /// 「偽のペアリングでできること」）。`binds` が真を返す記録と、ラップのダイジェスト・署名の鍵の ID・鍵の
     /// どれかが違えば `RecordConflict`。鍵は、記録に残る MAC で比べるので、鍵を消したあとでも比べられる。

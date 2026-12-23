@@ -49,7 +49,8 @@ impl<P: Platform> Service<P> {
     ///
     /// WebUI から預かった `:c:` の記録のうち、ペアリングをやり直す前のものは除く。偽のペアリングで作られた
     /// 記録が、対称ラップの Vault を止め続けないようにするため。署名の鍵の失効を反映していないかもしれない
-    /// 記録は残し、`:v:`・`:w:` を止める理由に数える。記録そのものは消さない。
+    /// 記録は残し、`:v:`・`:w:` を止める理由に数える。ただし、今の登録と Account Key の ID が違う記録は、一覧の版を
+    /// 照らさない。その ID の控えは、記録を作った相手だけが進められるため。記録そのものは消さない。
     pub(super) fn extension_records(&self, id: Option<u64>) -> Result<KeyRecords, Response> {
         let mut records = self.load_extension_records(id)?;
         records.records.retain(|_, record| {
@@ -58,7 +59,7 @@ impl<P: Platform> Service<P> {
                     .creator
                     .as_ref()
                     .is_some_and(|c| c.state == CreatorState::Verified)
-                && self.recorded_registry(record).is_some())
+                && (self.recorded_registry(record).is_some() || self.is_other_account_key(record)))
         });
         Ok(records)
     }
@@ -72,10 +73,45 @@ impl<P: Platform> Service<P> {
             && self.pairing_was_replaced(record)
     }
 
+    /// 今のペアリングで届いた受取先の登録があり、どの登録とも Account Key の ID が違う記録か。
+    ///
+    /// 登録はどの識別子のものでもよい。登録が無いか読めなければ、確かめられないので偽。
+    fn is_other_account_key(&self, record: &KeyRecord) -> bool {
+        let Some(creator) = &record.creator else {
+            return false;
+        };
+        let Ok(scope) = serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
+        else {
+            return false;
+        };
+        let Ok(slots) = self.platform.list_web_pairing_slots(&scope) else {
+            return false;
+        };
+        let mut registered = false;
+        for tag in slots
+            .iter()
+            .filter_map(|slot| slot.strip_prefix(&scope)?.strip_prefix('-'))
+        {
+            match self.current_creator_setup(&CreatorServiceAccount {
+                origin: record.origin.clone(),
+                account_id: record.account_id.clone(),
+                account_tag: tag.to_owned(),
+            }) {
+                Ok(Some((setup, _))) if setup.scope.account_key_id == creator.account_key_id => {
+                    return false;
+                }
+                Ok(Some(_)) => registered = true,
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+        }
+        registered
+    }
+
     /// 承認の画面を出す前に、預託の要求を確かめる。ほかの用途なら何もしない。
     ///
     /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることと、拡張に出せるかの表示が
-    /// 正しいことを見る。
+    /// 正しいことを見る。同じ Vault の鍵を別の識別子で預かっているときも断る（2 つあると、どちらも拡張に渡らない）。
     pub(super) fn check_created_deposit_request(
         &self,
         id: Option<u64>,
@@ -83,6 +119,9 @@ impl<P: Platform> Service<P> {
         account_tag: &str,
     ) -> Result<(), Response> {
         let TransferSubject::CreatedVaultKey {
+            vault_id,
+            generation,
+            key_epoch,
             signer_id,
             extension,
             ..
@@ -97,6 +136,17 @@ impl<P: Platform> Service<P> {
             .map_err(|err| platform_err(id, err))?;
         if (signer.signer_id() == *signer_id) != *extension {
             return Err(bad(id, "extension does not match the creator signer"));
+        }
+        let (key_id, vault) = target(account_tag, vault_id, *generation, *key_epoch);
+        if self
+            .core()
+            .has_other_creator_key(self.now(), &key_id, &vault)
+            .map_err(|err| engine_err(id, &err))?
+        {
+            return Err(bad(
+                id,
+                "この Vault の鍵は、別の CLI の設定で預け済みです。預け直すには、先にその鍵を削除してください",
+            ));
         }
         Ok(())
     }

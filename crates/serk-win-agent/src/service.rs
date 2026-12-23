@@ -6337,6 +6337,72 @@ mod tests {
         assert!(c.passes_as_symmetric("v"));
     }
 
+    /// 今の登録と Account Key の ID が違う、前のペアリングの預託は、その ID の控えだけが進んでいても数えない。
+    #[test]
+    fn superseded_deposits_of_another_account_key_do_not_stop_a_symmetric_vault() {
+        let mut c = Creator::new();
+        c.store_symmetric("v");
+        c.expose(&["v"]);
+        let genuine = c.setup.clone();
+        // 別の識別子と、別の Account Key の ID で登録し、預けたあとに、その ID の控えを進める
+        c.setup.account_tag = "aabbccddeeff".into();
+        c.setup.scope.account_key_id = "99".repeat(16);
+        c.setup.checkpoint.account_key_id = "99".repeat(16);
+        c.pairing = pair_browser(&c.signed, &c.setup.service_account(), false);
+        assert_eq!(c.register()["result"]["stored"], true);
+        c.deposited_vault("v");
+        c.setup.checkpoint.version += 1;
+        assert_eq!(c.register()["result"]["stored"], true);
+        c.forget("v");
+        assert!(!c.passes_as_symmetric("v"));
+
+        c.setup = genuine;
+        c.replace_pairing();
+        // 登録し直すまでは、確かめられないので数える
+        assert!(!c.passes_as_symmetric("v"));
+        assert_eq!(c.register()["result"]["stored"], true);
+        assert!(c.passes_as_symmetric("v"));
+    }
+
+    /// 正しい Account Key のローテーションのあとも、前の Account Key の記録を数え続ける。
+    #[test]
+    fn rotating_the_account_key_keeps_counting_the_old_records() {
+        let mut c = Creator::new();
+        c.deposited_vault("v");
+        c.forget("v");
+        c.store_symmetric("v");
+        c.expose(&["v"]);
+        c.setup.scope.account_key_id = "33".repeat(16);
+        c.setup.checkpoint.account_key_id = "33".repeat(16);
+        c.setup.recipient.generation += 1;
+        assert_eq!(c.register()["result"]["stored"], true);
+        assert!(!c.passes_as_symmetric("v"));
+    }
+
+    /// 同じ Vault の鍵を別の識別子で預かっていれば、承認の画面を出す前に断り、使えているものを止めない。
+    #[test]
+    fn web_deposit_from_a_second_account_tag_is_refused_before_approval() {
+        let mut c = Creator::new();
+        let draft = c.begin("v");
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        c.expose(&["v"]);
+        let first = c.setup.account_tag.clone();
+        c.setup.account_tag = "aabbccddeeff".into();
+        c.pairing = pair_browser(&c.signed, &c.setup.service_account(), false);
+        assert_eq!(c.register()["result"]["stored"], true);
+        let d = c.deposit_of(&draft);
+        let refused = c.begin_deposit(&d.scope);
+        assert_eq!(code(&refused), "bad_request");
+        assert!(refused.to_string().contains("別の CLI の設定で預け済み"));
+        assert!(c.passes_to_extension("v"));
+        // 前の鍵を消せば預けられる
+        c.setup.account_tag = first;
+        c.forget("v");
+        c.setup.account_tag = "aabbccddeeff".into();
+        assert_eq!(c.deposit(&d)["result"]["recorded"], true);
+        assert!(c.passes_to_extension("v"));
+    }
+
     /// 種別が `:w:` の `key_id` に、公開鍵ラップの記録が入っていても、止める理由に数える。
     #[test]
     fn creator_records_under_another_kind_stop_a_symmetric_vault() {
