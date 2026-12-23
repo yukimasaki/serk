@@ -32,6 +32,7 @@ struct Endpoint {
     refusals: Refusals,
     hook: Arc<Mutex<Option<Hook>>>,
     offer: Arc<Mutex<Option<Offer>>>,
+    hidden: Arc<Mutex<Option<String>>>,
 }
 
 /// サービス（`--service`）と user モードのエージェントの両方が動いている Windows の代わり。
@@ -87,6 +88,7 @@ rm -f "{d}/$$.in" "{d}/$$.out"
             refusals: Arc::default(),
             hook: Arc::default(),
             offer: Arc::default(),
+            hidden: Arc::default(),
         };
         // 読み書きで開き、ブリッジが 1 つも無いあいだも FIFO を閉じない。
         let listener = std::fs::OpenOptions::new()
@@ -140,6 +142,11 @@ rm -f "{d}/$$.in" "{d}/$$.out"
     /// `prefix`（[`Self::log`] の形）で始まる要求を断る。`None` で戻す。
     pub fn refuse(&self, prefix: Option<String>) {
         *self.endpoint.refusals.lock().unwrap() = prefix.map(|prefix| (prefix, "internal"));
+    }
+
+    /// `ping` の応答から、対応の印 `capability` を外す（古いエージェントの代わり）。
+    pub fn hide_capability(&self, capability: &str) {
+        *self.endpoint.hidden.lock().unwrap() = Some(capability.to_owned());
     }
 
     /// サービスが、`cmd` の要求に「この Windows ユーザーは登録されていない」と答える。
@@ -252,7 +259,22 @@ impl Endpoint {
             line.push(b'\n');
             return line;
         }
-        let reply = agent.bridge(line, peer);
+        let mut reply = agent.bridge(line, peer);
+        if let Some(name) = self.hidden.lock().unwrap().as_ref() {
+            if text("cmd") == "ping" {
+                let mut pong: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+                assert!(
+                    pong["result"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(name)
+                        .is_some(),
+                    "{pong}"
+                );
+                reply = serde_json::to_vec(&pong).unwrap();
+                reply.push(b'\n');
+            }
+        }
         if text("cmd") == "local_vault_deposit_begin" {
             let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
             if let Ok(offer) = serde_json::from_value(reply["result"]["offer"].clone()) {

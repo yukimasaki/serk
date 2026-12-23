@@ -328,6 +328,7 @@ fn commit(
             service_account(disk)? == pending.account,
             "ログイン中のアカウントが変わりました"
         );
+        let owner = disk.server_account().context(session::ACCOUNT_UNKNOWN)?;
         let config = disk
             .agent
             .as_mut()
@@ -336,7 +337,7 @@ fn commit(
         config.sealed_by_service |= config.has_no_keys();
         config
             .stored
-            .insert(vault.id.clone(), StoredVault::of(vault));
+            .insert(vault.id.clone(), StoredVault::of(vault, &owner));
         Ok(())
     })?;
     Ok((account, recorded))
@@ -587,7 +588,10 @@ mod tests {
             "account_key_id": "aa".repeat(16), "encrypted_metadata": "rotated meta", "wrapped_key": "rotated wrap",
         })).unwrap());
         assert_eq!(recovered_vault(None, &pending, &rotated), None);
-        let stored = StoredVault::of(&rotated);
+        let owner =
+            ServerAccount::from_origin(&pending.account.origin, &pending.account.account_id)
+                .unwrap();
+        let stored = StoredVault::of(&rotated, &owner);
         assert_eq!(
             recovered_vault(Some(&stored), &pending, &rotated),
             Some(Recovery::Stored)
@@ -595,7 +599,11 @@ mod tests {
         let mut replaced = rotated;
         replaced.generation = 8;
         assert_eq!(
-            recovered_vault(Some(&StoredVault::of(&replaced)), &pending, &replaced),
+            recovered_vault(
+                Some(&StoredVault::of(&replaced, &owner)),
+                &pending,
+                &replaced
+            ),
             None
         );
     }

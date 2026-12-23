@@ -506,6 +506,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                     "預託中にこの端末のアカウントが変わりました"
                 );
                 current.ensure_logged_in()?;
+                let owner = server_account(current)?;
                 let config = current
                     .agent
                     .as_mut()
@@ -516,7 +517,9 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                     .get(vault_id)
                     .filter(|stored| stored.has_confirmed_metadata(latest_vault))
                     .cloned()
-                    .unwrap_or_else(|| StoredVault::without_verified_metadata(latest_vault));
+                    .unwrap_or_else(|| {
+                        StoredVault::without_verified_metadata(latest_vault, &owner)
+                    });
                 // 公開鍵ラップの鍵は `:c:` の名前で預かるので、WebUI から預けた印（`:w:`）を付けない
                 stored.web_deposited = latest_vault.wrapping.is_symmetric();
                 config.stored.insert(vault_id.to_owned(), stored);
