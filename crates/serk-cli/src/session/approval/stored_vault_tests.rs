@@ -41,6 +41,8 @@ struct World {
 struct Device<'a> {
     world: &'a World,
     home: Home,
+    /// WebUI とのペアリングの鍵。登録した受取先はペアリングに結び付くので、端末ごとに 1 回だけ作る。
+    pairing: PairingKey,
 }
 
 impl World {
@@ -164,7 +166,11 @@ impl World {
     fn device(&self, name: &str) -> Device<'_> {
         let home = Home::new(self.f.dir.path().join(name));
         home.ensure_dir().unwrap();
-        Device { world: self, home }
+        Device {
+            world: self,
+            home,
+            pairing: PairingKey::generate().unwrap(),
+        }
     }
 
     /// パスワードを一度も使っていない端末（`serk login --approval`。端末鍵なし）。
@@ -231,7 +237,7 @@ impl World {
 }
 
 impl Device<'_> {
-    /// 5〜6 のセットアップ（確認値、Vault 作成用の公開鍵、WebUI とのペアリング）を済ませる。
+    /// セットアップを済ませる：署名鍵の確認値、WebUI とのペアリング、Vault 作成用の受取先の登録の順。
     fn prepare(&self) {
         let world = self.world;
         self.home.save_creator_pin(&world.pin, true).unwrap();
@@ -244,6 +250,17 @@ impl Device<'_> {
         .unwrap();
         let recipient = state.key.unwrap();
         let account = self.home.account().unwrap();
+        let script = world.agent.script.clone();
+        let mut link = crate::agent::Link::service(script, None, Default::default());
+        link.unlock().unwrap();
+        link.local_pair(
+            &world.origin(),
+            &world.account_id,
+            &account.tag,
+            &self.pairing,
+            false,
+        )
+        .unwrap();
         world.agent.disk.state().creator_setups.push(CreatorSetup {
             scope: Scope {
                 origin: world.origin(),
@@ -361,20 +378,7 @@ impl Device<'_> {
     /// `serk agent deposit-vault`。WebUI の役が、要求を確かめて鍵を返す。
     fn deposit(&self, id: &str) -> anyhow::Result<()> {
         let world = self.world;
-        let account = self.home.account().unwrap();
-        let pairing = PairingKey::generate().unwrap();
-        session::link_for(&self.ctx(&[]).0, &account)
-            .and_then(|mut link| {
-                link.unlock()?;
-                Ok(link.local_pair(
-                    &world.origin(),
-                    &world.account_id,
-                    &account.tag,
-                    &pairing,
-                    true,
-                )?)
-            })
-            .unwrap();
+        let pairing = PairingKey::from_slice(self.pairing.as_bytes()).unwrap();
         let vault = world.vault(id);
         let key = world.vault_key(&vault);
         let expected = Scope {
