@@ -49,6 +49,7 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use serk_core::local_transfer::ServerAccount;
 use zeroize::Zeroizing;
 
 use serk_core::envelope::MAX_VAULT_METADATA_ENVELOPE_LEN;
@@ -406,6 +407,8 @@ pub enum Command {
     },
     /// 指定された Vault を、現在のポリシーの上で都度承認にする（サービスモードだけ）。
     SetPolicyFromMarks {
+        /// 印を付けた CLI の設定の、サーバとアカウント（鍵の ID を作るのに使う。#368）。
+        account: ServerAccount,
         account_tag: String,
         vaults: Vec<ExtensionVaultRef>,
     },
@@ -414,6 +417,8 @@ pub enum Command {
     /// 変更後のポリシーは常駐サービスが現行から作る。1 回目は承認の要求を返し、署名つきの送り直しで、
     /// 署名した本文・元の版・次の版・増える Vault の鍵と同じ条件のときだけ保存する。
     SetExtensionVaults {
+        /// 増やす Vault のサーバとアカウント（#368）。減らすだけの要求では無くてもよい。
+        account: Option<ServerAccount>,
         add: Vec<ExtensionVaultAdd>,
         remove: Vec<String>,
     },
@@ -431,22 +436,16 @@ pub enum Command {
         /// 形 2（ADR 0014 の 9-2）で渡す Vault の ID。承認の署名の対象には入れない
         /// （中継の途中で書き換えられても、`:c:` の鍵が渡らないか、拡張が開けないかのどちらかになる）。
         v2_vault_ids: Vec<String>,
-        /// 鍵を使うサーバの origin とアカウント ID（拡張のログイン中のアカウント。#368）。申告の値なので、
-        /// 承認の画面に出して署名の対象に入れ、形 3 の AAD にも入れる。
-        origin: String,
-        account_id: String,
+        /// 鍵を使う相手（拡張のログイン中のサーバとアカウント。#368）。申告の値なので、承認の画面に出して
+        /// 署名の対象に入れ、形 3 の AAD にも入れる。渡す鍵も、この相手のものだけから選ぶ。
+        account: ServerAccount,
     },
-}
-
-/// `extension_unlock` で鍵を使う相手（サーバの origin とアカウント ID の組）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtensionPeer<'a> {
-    pub origin: &'a str,
-    pub account_id: &'a str,
 }
 
 /// `extension_unlock` に相手が無いときの文。相手を送らない古い拡張からの要求で起きる。
 pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張を更新してください";
+/// CLI の要求に相手が無いときの文。相手を送らない古い CLI からの要求で起きる。
+pub const CLI_UPDATE_REQUIRED: &str = "serk の CLI を更新してください";
 
 /// 拡張の受取先の公開鍵（X25519）の長さ。
 pub const EXTENSION_RECIPIENT_LEN: usize = 32;
@@ -1194,6 +1193,18 @@ fn required<T>(v: Option<T>, field: &'static str) -> Result<T, String> {
     v.ok_or_else(|| format!("{field} is required"))
 }
 
+/// 要求のサーバの origin とアカウント ID。無ければ `missing` の文、正規の形でなければ断る。
+fn transfer_account(
+    origin: Option<String>,
+    account_id: Option<String>,
+    missing: &str,
+) -> Result<ServerAccount, String> {
+    let (Some(origin), Some(account_id)) = (origin, account_id) else {
+        return Err(missing.into());
+    };
+    ServerAccount::from_origin(&origin, &account_id).map_err(|_| "invalid transfer scope".into())
+}
+
 impl Command {
     fn from_raw(r: RawRequest<'_>) -> Result<Self, String> {
         let ctx = CallerContext {
@@ -1330,17 +1341,38 @@ impl Command {
                 request_nonce: required(r.request_nonce, "request_nonce")?,
                 vaults: required(r.vaults, "vaults")?,
                 v2_vault_ids: r.v2_vault_ids.unwrap_or_default(),
-                origin: r.transfer_origin.ok_or(EXTENSION_UPDATE_REQUIRED)?,
-                account_id: r.transfer_account_id.ok_or(EXTENSION_UPDATE_REQUIRED)?,
+                account: transfer_account(
+                    r.transfer_origin,
+                    r.transfer_account_id,
+                    EXTENSION_UPDATE_REQUIRED,
+                )?,
             },
             "set_policy_from_marks" => Command::SetPolicyFromMarks {
+                account: transfer_account(
+                    r.transfer_origin,
+                    r.transfer_account_id,
+                    CLI_UPDATE_REQUIRED,
+                )?,
                 account_tag: required(r.account_tag, "account_tag")?,
                 vaults: required(r.vaults, "vaults")?,
             },
-            "set_extension_vaults" => Command::SetExtensionVaults {
-                add: r.add.unwrap_or_default(),
-                remove: r.remove.unwrap_or_default(),
-            },
+            "set_extension_vaults" => {
+                let add = r.add.unwrap_or_default();
+                let named = r.transfer_origin.is_some() || r.transfer_account_id.is_some();
+                Command::SetExtensionVaults {
+                    account: (named || !add.is_empty())
+                        .then(|| {
+                            transfer_account(
+                                r.transfer_origin,
+                                r.transfer_account_id,
+                                CLI_UPDATE_REQUIRED,
+                            )
+                        })
+                        .transpose()?,
+                    add,
+                    remove: r.remove.unwrap_or_default(),
+                }
+            }
             "set_policy" => Command::SetPolicy {
                 policy: required(r.policy, "policy")?,
                 version: r.policy_version,
@@ -1529,12 +1561,8 @@ impl Command {
                 request_nonce,
                 vaults,
                 v2_vault_ids,
-                origin,
-                account_id,
                 ..
             } => {
-                serk_core::local_transfer::pairing_slot(origin, account_id)
-                    .map_err(|_| "invalid transfer scope")?;
                 if request_nonce.len() != EXTENSION_NONCE_HEX_LEN
                     || !request_nonce
                         .bytes()
@@ -1580,6 +1608,7 @@ impl Command {
             Command::SetPolicyFromMarks {
                 account_tag,
                 vaults,
+                ..
             } => {
                 if account_tag.len() != 12
                     || !account_tag
@@ -1612,7 +1641,7 @@ impl Command {
                 }
                 Ok(())
             }
-            Command::SetExtensionVaults { add, remove } => {
+            Command::SetExtensionVaults { add, remove, .. } => {
                 if add.is_empty() && remove.is_empty() {
                     return Err("add or remove is required".into());
                 }
@@ -2058,11 +2087,9 @@ mod tests {
         };
         for origin in ["https://example.com", "http://localhost:3000"] {
             match parse(Some(origin), Some(ACCOUNT)).unwrap() {
-                Command::ExtensionUnlock {
-                    origin: got,
-                    account_id,
-                    ..
-                } => assert_eq!((got.as_str(), account_id.as_str()), (origin, ACCOUNT)),
+                Command::ExtensionUnlock { account, .. } => {
+                    assert_eq!((account.origin(), account.account_id()), (origin, ACCOUNT));
+                }
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -2665,12 +2692,48 @@ mod tests {
         }
     }
 
+    /// 相手（origin とアカウント ID）を送らない古い CLI には、更新を案内する（#368）。減らすだけなら受ける。
+    #[test]
+    fn policy_changes_that_pick_keys_require_the_account() {
+        let parse = |line: Value| {
+            parse_request_version(line.to_string().as_bytes(), SERVICE_PROTOCOL_VERSION)
+                .map(|r| r.command)
+        };
+        let vault = json!({"vault_id": "web", "generation": 1, "key_epoch": 2});
+        let mut add = vault.clone();
+        add["metadata_ciphertext"] = "AAAA".into();
+        for line in [
+            json!({"v": 2, "cmd": "set_extension_vaults", "add": [add]}),
+            json!({"v": 2, "cmd": "set_policy_from_marks", "account_tag": "001122334455", "vaults": [vault]}),
+        ] {
+            let refused = parse(line.clone()).unwrap_err();
+            assert_eq!(refused.error_code(), Some(ErrorCode::BadRequest));
+            assert!(
+                serde_json::to_string(&refused)
+                    .unwrap()
+                    .contains(CLI_UPDATE_REQUIRED)
+            );
+            for (origin, ok) in [
+                ("https://example.com", true),
+                ("https://example.com/", false),
+            ] {
+                let mut line = line.clone();
+                line["transfer_origin"] = origin.into();
+                line["transfer_account_id"] = "AQEBAQEBAQEBAQEBAQEBAQ".into();
+                assert_eq!(parse(line).is_ok(), ok, "{origin}");
+            }
+        }
+        let remove = json!({"v": 2, "cmd": "set_extension_vaults", "remove": ["web"]});
+        assert!(parse(remove).is_ok());
+    }
+
     #[test]
     fn set_extension_vaults_requires_a_well_formed_change() {
         let add = |id: &str| json!({"vault_id": id, "generation": 1, "key_epoch": 2, "metadata_ciphertext": "AAAA"});
         let parse = |add: Value, remove: Value| {
             parse_request_version(
-                json!({"v":2,"cmd":"set_extension_vaults","add":add,"remove":remove})
+                json!({"v":2,"cmd":"set_extension_vaults","add":add,"remove":remove,
+                    "transfer_origin":"https://example.com","transfer_account_id":"AQEBAQEBAQEBAQEBAQEBAQ"})
                     .to_string()
                     .as_bytes(),
                 SERVICE_PROTOCOL_VERSION,
@@ -2680,6 +2743,7 @@ mod tests {
         assert_eq!(
             req.command,
             Command::SetExtensionVaults {
+                account: Some(crate::engine::test_account().clone()),
                 add: vec![ExtensionVaultAdd {
                     vault_id: "web".into(),
                     generation: 1,

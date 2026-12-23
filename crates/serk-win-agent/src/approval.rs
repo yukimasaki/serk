@@ -256,7 +256,7 @@ impl Subject {
         recipient: &[u8],
         request_nonce: &str,
         vaults: &[crate::protocol::ExtensionVaultRef],
-        peer: crate::protocol::ExtensionPeer<'_>,
+        peer: &serk_core::local_transfer::ServerAccount,
         unlock_agent: bool,
     ) -> Self {
         use base64::Engine;
@@ -264,8 +264,8 @@ impl Subject {
             recipient: Some(base64::engine::general_purpose::STANDARD.encode(recipient)),
             request_nonce: Some(request_nonce.to_string()),
             extension_vaults: Some(vaults.to_vec()),
-            extension_origin: Some(peer.origin.to_string()),
-            extension_account_id: Some(peer.account_id.to_string()),
+            extension_origin: Some(peer.origin().to_string()),
+            extension_account_id: Some(peer.account_id().to_string()),
             unlock_agent: Some(unlock_agent),
             ..Self::empty(ApprovalKind::ExtensionUnlock)
         }

@@ -321,7 +321,6 @@ fn sync_locked(
 ) -> anyhow::Result<(Cache, SyncOutcome)> {
     let mut cache = home.load_cache()?;
     let mut known = home.load_known()?;
-    note_legacy_agent_digests(home, &cache);
     let deadline = budget.map(|limit| std::time::Instant::now() + limit);
     let outcome = with_sync_budget(home, account, deadline, |api| {
         crate::sync::sync_until(api, &mut cache, &mut known, deadline)
@@ -345,38 +344,6 @@ fn sync_locked(
         );
     }
     Ok((cache, outcome))
-}
-
-/// 名前の暗号文のダイジェストを持たない古いエージェントの記録に、同期の前のキャッシュから
-/// ダイジェストを補う（世代・鍵の世代・版が預けたときと同じ Vault だけ）。補わないと、ほかの端末が
-/// 第 2 段を切り替えて版だけが進んだときに、預け直しを求めてしまう（ADR 0012 の 6 節）。
-fn note_legacy_agent_digests(home: &Home, cache: &Cache) {
-    let Ok(Some(mut account)) = home.load_account() else {
-        return;
-    };
-    let Some(cfg) = account.agent.as_mut() else {
-        return;
-    };
-    let mut changed = false;
-    for (id, stored) in cfg.stored.iter_mut() {
-        let Some(v) = cache.vaults.get(id) else {
-            continue;
-        };
-        let mut legacy = StoredVault::of(v);
-        legacy.metadata = None;
-        if *stored == legacy {
-            *stored = StoredVault::of(v);
-            changed = true;
-        }
-    }
-    if changed {
-        if let Err(e) = home.save_account(&account) {
-            eprintln!(
-                "警告: エージェントの記録を更新できませんでした（{}）",
-                e.root_cause()
-            );
-        }
-    }
 }
 
 fn newest_generation(home: &Home, account: &Account) -> i64 {
@@ -532,7 +499,7 @@ fn take_account_encryption_key(
                             .is_none_or(|id| id == &info.account_id),
                     "アカウントが切り替わりました"
                 );
-                current.account_id = Some(info.account_id.clone());
+                current.set_account_id(info.account_id.clone());
                 Ok(())
             })?;
             info.account_id
@@ -706,7 +673,8 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
                 link_for(ctx, account)?
             };
             Ok(Keys::Agent(Box::new(
-                keys::AgentKeys::new(link, account.tag.clone(), &cfg).with_home(ctx.home.clone()),
+                keys::AgentKeys::new(link, account.tag.clone(), account.server_account(), &cfg)
+                    .with_home(ctx.home.clone()),
             )))
         }
     }
@@ -1985,6 +1953,10 @@ fn policy_notice(trusted: Option<bool>) {
     }
 }
 
+/// 鍵の ID に入れるサーバとアカウントが分からない。
+pub(crate) const ACCOUNT_UNKNOWN: &str =
+    "アカウントの ID を確かめていません。`serk sync` を実行してから、もう一度実行してください";
+
 fn vault_key_for_deposit(
     home: &Home,
     masters: &Masters,
@@ -2020,7 +1992,9 @@ fn deposit_keys(
     sk: Option<&SecretKey>,
     cache: &Cache,
 ) -> anyhow::Result<()> {
-    account.account_id = Some(crate::account::confirm_account_id(home, account)?);
+    link.require_scoped_key_ids()?;
+    account.set_account_id(crate::account::confirm_account_id(home, account)?);
+    let owner = account.server_account().context(ACCOUNT_UNKNOWN)?;
     let tag = account.tag.clone();
     let previous = account.agent.clone().unwrap_or_default();
     // 先に全 Vault の鍵を取り出し、サービスにある鍵も確かめる。端末鍵を置き換えてから止まると、前の
@@ -2035,7 +2009,7 @@ fn deposit_keys(
             if let Some(stored) = previous.stored.get(&v.id) {
                 // 名前を確かめた版より古い版を、パスワードで開けただけで受け入れない。
                 anyhow::ensure!(
-                    !stored.same_key(v) || stored.version <= v.version || stored.matches(v),
+                    !stored.is_newer_than(v),
                     "Vault {} の名前が、確かめた版 {} より古い版 {} です。サーバが古い名前を返した疑いがあるので、鍵を預け直していません。\
                      サーバを復元したのであれば、`serk agent deposit-vault {}` で預け直してください",
                     v.id,
@@ -2066,7 +2040,7 @@ fn deposit_keys(
             ));
             continue;
         };
-        if !link.check_keys(&[keys::vault_key_id(&tag, v)])? {
+        if !link.check_keys(&[keys::vault_key_id(&owner, &tag, v)])? {
             notify(&format!(
                 "鍵を預けずに飛ばしました。{}",
                 keys::created_vault_guide(&v.id)
@@ -2089,8 +2063,8 @@ fn deposit_keys(
         if marked {
             sensitive.insert(v.id.clone());
         }
-        link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
-        stored.insert(v.id.clone(), StoredVault::of(v));
+        link.store_key(&keys::vault_key_id(&owner, &tag, v), &v.id, &vk, true)?;
+        stored.insert(v.id.clone(), StoredVault::of(v, &owner));
     }
     for (v, record, meta) in kept {
         if let Some(meta) = meta {
@@ -2194,6 +2168,10 @@ pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
 /// `before`（預け始める前に読んだもの。アカウントの ID は、預ける前に確かめた値）から変わっていれば、
 /// 上書きせずに止める。Windows Hello で作った Vault の控えは、消すとパスワードでは戻せない。預けた鍵は、やり直せば同じ状態になる。
 fn save_deposited_keys(home: &Home, before: &Account, deposited: &Account) -> anyhow::Result<()> {
+    let mut before = before.clone();
+    if let Some(id) = &deposited.account_id {
+        before.set_account_id(id.clone());
+    }
     home.update_account(|disk| {
         disk.ensure_logged_in()?;
         anyhow::ensure!(
@@ -4273,6 +4251,7 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
         println!("高機密の印が付いた Vault はありません。");
         return Ok(());
     }
+    let owner = account.server_account().context(ACCOUNT_UNKNOWN)?;
     let targets: Vec<_> = targets.into_values().collect();
     let mut changed = false;
     let mut confirmed_version = None;
@@ -4284,7 +4263,7 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
             shown.join("、")
         ));
         let applied = link
-            .set_policy_from_marks(&account.tag, batch)
+            .set_policy_from_marks(&owner, &account.tag, batch)
             .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
         remember_policy_marks(ctx, &account, batch, &applied)?;
         anyhow::ensure!(
@@ -4376,6 +4355,8 @@ pub fn agent_set_extension_vaults(
     let cache = cache_for_read(ctx, &account)?;
     let store =
         crate::store::Store::new(cache, open_keys(ctx, &account)?).with_home(ctx.home.clone());
+    let owner = account.server_account();
+    anyhow::ensure!(add.is_empty() || owner.is_some(), "{ACCOUNT_UNKNOWN}");
     let mut adds = Vec::with_capacity(add.len());
     for target in add {
         let vault = store.vault(Some(target))?;
@@ -4404,7 +4385,7 @@ pub fn agent_set_extension_vaults(
         };
         removes.push(id);
     }
-    let result = link.set_extension_vaults(&adds, &removes)?;
+    let result = link.set_extension_vaults(owner.as_ref(), &adds, &removes)?;
     let version = result.policy_version;
     if result.applied {
         drop_outdated_marks(ctx, version)?;

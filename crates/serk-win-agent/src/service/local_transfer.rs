@@ -4,7 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serk_core::local_transfer::{PairingKey, Pending, Reply, Scope, Subject as TransferSubject};
+use serk_core::local_transfer::{
+    PairingKey, Pending, Reply, Scope, ServerAccount, Subject as TransferSubject,
+};
 use serk_core::webui_pairing::{PAIRING_LIFETIME_MS, ServicePairing, Verified};
 use zeroize::Zeroizing;
 
@@ -1394,7 +1396,11 @@ impl<P: Platform> Service<P> {
         let Ok(key) = SymmetricKey::from_slice(plaintext) else {
             return bad(id, "invalid Vault Key");
         };
+        let Ok(account) = ServerAccount::from_origin(&scope.origin, &scope.account_id) else {
+            return bad(id, "invalid Vault deposit");
+        };
         let key_id = serk_core::local_transfer::web_vault_key_id(
+            &account,
             account_tag,
             vault_id,
             *generation as i64,

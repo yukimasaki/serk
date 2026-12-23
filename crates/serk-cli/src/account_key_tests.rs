@@ -1201,10 +1201,11 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         "public item"
     );
 
+    let owner = f.home.account().unwrap().server_account().unwrap();
     let mut stale = vault.clone();
     stale.wrapping.recipient_key_generation = Some(2);
     assert!(local.vault_name(&stale).is_err());
-    assert!(!crate::state::StoredVault::of(vault).same_key(&stale));
+    assert!(!crate::state::StoredVault::of(vault, &owner).same_key(&stale));
 
     let mut wrong = cache.clone();
     wrong.account_encryption.as_mut().unwrap().account_id = "other-account".to_owned();
@@ -1265,7 +1266,7 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), &revoked.vaults[&public])
             .is_err()
     );
-    assert!(!crate::state::StoredVault::of(vault).same_key(&revoked.vaults[&public]));
+    assert!(!crate::state::StoredVault::of(vault, &owner).same_key(&revoked.vaults[&public]));
     assert_eq!(f.home.creator_pin().unwrap().unwrap().version, 2);
     assert!(crate::keys::open_vault_key_any(Some(&f.home), &load(&synced), vault).is_err());
 

@@ -252,6 +252,14 @@ impl Harness {
         found
     }
 
+    /// 預けた鍵と記録の `key_id` を替えて、ロックする（前の版が付けた ID で預けた状態にする）。
+    /// 鍵が無ければ `false`。
+    pub fn rename_key(&self, from: &str, to: &str) -> bool {
+        let found = self.mock.rename_key(from, to);
+        self.lock();
+        found
+    }
+
     /// 記録のファイルだけを消す（記録を作る前の版で預けた鍵と同じ状態にする）。
     pub fn remove_key_records(&self) {
         self.mock.st().key_records = None;

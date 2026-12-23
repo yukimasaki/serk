@@ -22,6 +22,7 @@ use crate::state::{AgentConfig, CachedVault, Home, Mode};
 use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
+mod key_ids;
 mod policy_marks;
 
 const TARGET: Argon2Cost = Argon2Cost {
@@ -330,7 +331,7 @@ impl Device<'_> {
         let recipient = state.key.unwrap();
         let setup = CreatorSetup {
             scope: Scope {
-                origin: world.origin(),
+                origin: self.home.account().unwrap().server,
                 account_id: world.account_id.clone(),
                 account_key_id: world.keys.account_key_id.clone(),
                 subject: Subject::CreatorCheckpoint,
@@ -1870,29 +1871,25 @@ fn password_login_keeps_a_record_added_while_ending_the_old_session() {
     let world = World::new();
     world.create_vault("dev");
     let device = world.password_device("password");
-    let made = device.create_vault("made").unwrap();
-    device.write(&made, "api").unwrap();
-    let add = device.add_record_later(&made);
+    let (later, add) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
     let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = added.clone();
     let run = move || {
-        add();
+        add.recv().unwrap()();
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     };
     let url = relay(&world.f.server.url, b"POST /api/v1/auth/logout ", run, None);
-    let set_server = |url: &str| {
-        device
-            .home
-            .update_account(|account| {
-                account.server = url.into();
-                Ok(())
-            })
-            .unwrap();
-    };
-    set_server(&url);
+    // 預けた鍵は、サーバの URL ごとに分かれるので、鍵を作る前に替える
+    device.set_server(&url);
+    device.install_setup(&world.pin);
+    device.unlock_with_password().unwrap();
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "api").unwrap();
+    later
+        .send(Box::new(device.add_record_later(&made)))
+        .unwrap();
     device.login_with_password_through(&url).unwrap();
     assert!(added.load(std::sync::atomic::Ordering::Relaxed));
-    set_server(&world.origin());
     assert!(device.agent_config().stored.contains_key(&made));
     device.read(&made, "api").unwrap();
 }
@@ -1989,7 +1986,8 @@ fn rekey_does_not_undo_a_logout() {
 impl Device<'_> {
     /// サービスに残っている、この端末の Vault の鍵の数。
     fn remaining_vault_keys(&self) -> usize {
-        let tag = self.home.account().unwrap().tag;
+        let account = self.home.account().unwrap();
+        let owner = account.server_account().unwrap();
         let vaults = self.home.load_cache().unwrap().vaults;
         self.world.agent.service.lock();
         let mut link = self.link();
@@ -1997,7 +1995,7 @@ impl Device<'_> {
         vaults
             .values()
             .filter(|vault| {
-                let id = crate::keys::vault_key_id(&tag, vault);
+                let id = crate::keys::vault_key_id(&owner, &account.tag, vault);
                 link.check_keys(&[id]).unwrap()
             })
             .count()
@@ -2325,7 +2323,8 @@ fn rekey_keeps_only_a_usable_record_of_a_created_vault() {
     let forget = |device: &Device<'_>, id: &str| {
         let account = device.home.account().unwrap();
         let vault = device.home.load_cache().unwrap().vaults[id].clone();
-        let key = crate::keys::vault_key_id(&account.tag, &vault);
+        let key =
+            crate::keys::vault_key_id(&account.server_account().unwrap(), &account.tag, &vault);
         assert_eq!(device.link().forget_key_ids(&[key]).unwrap().forgotten, 1);
     };
     let older = |device: &Device<'_>, id: &str| {
@@ -2391,12 +2390,17 @@ fn confirming_a_name_keeps_a_record_added_meanwhile() {
         // ほかのプロセスが、別の Vault の名前を同じ一覧に足す。
         let account = home.account().unwrap();
         let link = crate::agent::Link::service(script, None, Default::default());
-        crate::keys::AgentKeys::new(link, account.tag, &account.agent.unwrap())
-            .with_home(home)
-            .confirm_metadata(&vault)
-            .unwrap()
-            .1
-            .unwrap();
+        crate::keys::AgentKeys::new(
+            link,
+            account.tag.clone(),
+            account.server_account(),
+            &account.agent.unwrap(),
+        )
+        .with_home(home)
+        .confirm_metadata(&vault)
+        .unwrap()
+        .1
+        .unwrap();
     });
     device.write(&web, "api").unwrap();
     assert!(world.agent.interrupted());
@@ -2694,6 +2698,7 @@ fn leftover_keys_are_removed_before_depositing_again() {
 
     let vault = world.vault(&id);
     let foreign = serk_core::local_transfer::vault_key_id(
+        &world.f.home.account().unwrap().server_account().unwrap(),
         "aabbccddeeff",
         &id,
         vault.generation,
@@ -3222,8 +3227,9 @@ fn a_swapped_key_in_user_mode_can_be_repaired_as_guided() {
     let id = world.create_vault("dev");
     world.agent.use_user_mode();
     let device = world.password_device("device");
-    let tag = device.home.account().unwrap().tag;
-    let key = crate::keys::vault_key_id(&tag, &world.vault(&id));
+    let account = device.home.account().unwrap();
+    let owner = account.server_account().unwrap();
+    let key = crate::keys::vault_key_id(&owner, &account.tag, &world.vault(&id));
     let wrong = serk_core::generate_vault_key().unwrap();
     let mut link = device.link();
     assert!(!link.is_service());

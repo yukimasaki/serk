@@ -12,6 +12,7 @@
 //!
 //! 平文のシークレット、Master Key、Vault Key、Secret Key はディスクに書かない。
 
+use serk_core::local_transfer::ServerAccount;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -105,7 +106,11 @@ impl Home {
     }
 
     pub fn load_account(&self) -> anyhow::Result<Option<Account>> {
-        self.read(ACCOUNT)
+        let mut account: Option<Account> = self.read(ACCOUNT)?;
+        if let Some(account) = &mut account {
+            account.check_stored_scopes();
+        }
+        Ok(account)
     }
 
     pub fn account(&self) -> anyhow::Result<Account> {
@@ -786,6 +791,14 @@ pub struct StoredVault {
     pub public_wrap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_checkpoint: Option<serk_core::creator::CreatorRegistryPin>,
+    /// どのサーバのどのアカウントの鍵として預けたか（[`ServerAccount::slot`]。#368）。無ければ、サーバと
+    /// アカウントを鍵の ID に入れる前の版で預けた鍵で、今の ID では見つからない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// `scope` が、この端末の設定のサーバとアカウントのものか。`account.json` を読むたびに確かめる
+    /// （[`Account::check_stored_scopes`]）。
+    #[serde(skip)]
+    pub in_scope: bool,
 }
 
 /// `encrypted_metadata` のダイジェスト（[`StoredVault::metadata`]）。
@@ -845,7 +858,8 @@ pub enum KeyMatch {
 }
 
 impl StoredVault {
-    pub fn of(v: &CachedVault) -> Self {
+    /// `account` のサーバとアカウントの鍵として預けた `v`。
+    pub fn of(v: &CachedVault, account: &ServerAccount) -> Self {
         Self {
             generation: v.generation,
             key_epoch: v.key_epoch,
@@ -855,14 +869,16 @@ impl StoredVault {
             web_deposited: false,
             public_wrap: public_wrap_digest(v),
             creator_checkpoint: registry_checkpoint(v),
+            scope: Some(account.slot().to_owned()),
+            in_scope: true,
         }
     }
 
-    pub fn without_verified_metadata(v: &CachedVault) -> Self {
+    pub fn without_verified_metadata(v: &CachedVault, account: &ServerAccount) -> Self {
         Self {
             metadata_unverified: true,
             web_deposited: true,
-            ..Self::of(v)
+            ..Self::of(v, account)
         }
     }
 
@@ -889,8 +905,22 @@ impl StoredVault {
         self.key_match(v) == KeyMatch::Same
     }
 
-    /// 預けた鍵と、この Vault の今の鍵を比べる。
+    /// 預けた鍵と、この Vault の今の鍵を比べる。別のサーバかアカウントのものとして預けた鍵と、前の形の ID で
+    /// 預けた鍵は、今の ID では見つからないので、違う鍵とみなす。
     pub fn key_match(&self, v: &CachedVault) -> KeyMatch {
+        if self.in_scope {
+            self.wrap_match(v)
+        } else {
+            KeyMatch::Changed
+        }
+    }
+
+    /// 預けた ID の形によらず、同じ鍵の、`v` より新しい名前を確かめてあるか（サーバが古い名前を返した疑い）。
+    pub fn is_newer_than(&self, v: &CachedVault) -> bool {
+        self.wrap_match(v) == KeyMatch::Same && self.version > v.version && !self.same_metadata(v)
+    }
+
+    fn wrap_match(&self, v: &CachedVault) -> KeyMatch {
         if self.generation != v.generation
             || self.key_epoch != v.key_epoch
             || self.public_wrap != public_wrap_digest(v)
@@ -919,11 +949,14 @@ impl StoredVault {
     /// 鍵も名前も変わらないので、預け直しを求めない。名前の暗号文で比べ、ダイジェストの無い
     /// 古い設定だけは `version` で比べる。
     pub fn matches(&self, v: &CachedVault) -> bool {
-        self.same_key(v)
-            && match &self.metadata {
-                Some(d) => *d == metadata_digest(&v.encrypted_metadata),
-                None => self.version == v.version,
-            }
+        self.same_key(v) && self.same_metadata(v)
+    }
+
+    fn same_metadata(&self, v: &CachedVault) -> bool {
+        match &self.metadata {
+            Some(d) => *d == metadata_digest(&v.encrypted_metadata),
+            None => self.version == v.version,
+        }
     }
 }
 
@@ -1288,6 +1321,26 @@ impl KdfCandidate {
 }
 
 impl Account {
+    /// サーバの origin とアカウントの ID の組。ID を控えていなければ `None`。
+    pub fn server_account(&self) -> Option<ServerAccount> {
+        ServerAccount::from_server(&self.server, self.account_id.as_deref()?).ok()
+    }
+
+    /// アカウントの ID を控え、預けた鍵の控えがそのアカウントのものかを確かめ直す。
+    pub fn set_account_id(&mut self, id: String) {
+        self.account_id = Some(id);
+        self.check_stored_scopes();
+    }
+
+    /// 預けた鍵の控えが、今のサーバとアカウントのものかを確かめる。
+    fn check_stored_scopes(&mut self) {
+        let account = self.server_account();
+        let slot = account.as_ref().map(ServerAccount::slot);
+        for stored in self.agent.iter_mut().flat_map(|a| a.stored.values_mut()) {
+            stored.in_scope = slot.is_some() && stored.scope.as_deref() == slot;
+        }
+    }
+
     /// 捨てた Account Key の ID に足す（[`MAX_DISCARDED_ACCOUNT_KEYS`] を超えるならエラー）。
     pub fn discard_account_key(&mut self, id: &str) -> anyhow::Result<()> {
         if self.discarded_account_key_ids.contains(id) {
@@ -1786,6 +1839,8 @@ mod tests {
                     web_deposited: false,
                     public_wrap: None,
                     creator_checkpoint: None,
+                    scope: None,
+                    in_scope: true,
                 },
             );
         }

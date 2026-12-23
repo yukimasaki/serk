@@ -29,26 +29,47 @@ fn account(scope: &Scope, account_tag: &str) -> CreatorServiceAccount {
     }
 }
 
-/// 拡張が求める形で表した、預託の対象の Vault と、その `key_id`。
-fn target(
-    account_tag: &str,
-    vault_id: &str,
-    generation: u64,
-    key_epoch: u64,
-) -> (String, ExtensionVaultRef) {
-    (
-        created_vault_key_id(account_tag, vault_id, generation as i64, key_epoch as i64),
-        ExtensionVaultRef {
-            vault_id: vault_id.to_owned(),
-            generation,
-            key_epoch,
-        },
-    )
+/// 預託の対象の鍵。
+struct DepositTarget {
+    account: ServerAccount,
+    vault: ExtensionVaultRef,
+    key_id: String,
 }
 
-/// 記録が、預託の要求と同じサーバ・同じアカウントのものか。
-fn is_same_account(record: &KeyRecord, scope: &Scope) -> bool {
-    record.origin == scope.origin && record.account_id == scope.account_id
+impl DepositTarget {
+    fn new(
+        id: Option<u64>,
+        scope: &Scope,
+        account_tag: &str,
+        vault_id: &str,
+        generation: u64,
+        key_epoch: u64,
+    ) -> Result<Self, Response> {
+        let account = ServerAccount::from_origin(&scope.origin, &scope.account_id)
+            .map_err(|_| bad(id, "invalid Vault deposit"))?;
+        Ok(Self {
+            key_id: created_vault_key_id(
+                &account,
+                account_tag,
+                vault_id,
+                generation as i64,
+                key_epoch as i64,
+            ),
+            account,
+            vault: ExtensionVaultRef {
+                vault_id: vault_id.to_owned(),
+                generation,
+                key_epoch,
+            },
+        })
+    }
+
+    fn key(&self) -> KeyTarget<'_> {
+        KeyTarget {
+            account: &self.account,
+            vault: &self.vault,
+        }
+    }
 }
 
 impl<P: Platform> Service<P> {
@@ -120,15 +141,15 @@ impl<P: Platform> Service<P> {
             .platform
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
-        let (key_id, vault) = target(account_tag, vault_id, *generation, *key_epoch);
+        let target = DepositTarget::new(id, scope, account_tag, vault_id, *generation, *key_epoch)?;
         let prompts = self.prompts_every_time(vault_id);
         let in_use = if prompts {
             None
         } else {
-            self.record_in_extension_use(id, &vault)?
+            self.record_in_extension_use(id, target.key())?
         };
         if let Some(used) = in_use {
-            if used.account_tag != account_tag && is_same_account(&used, scope) {
+            if used.account_tag != account_tag {
                 let tag = used.account_tag;
                 return Err(bad(
                     id,
@@ -139,12 +160,12 @@ impl<P: Platform> Service<P> {
             }
         }
         // 別の識別子の鍵が残っていれば、預けても拡張に渡らない（ADR 0014 の 9-1）
-        let others = self.other_deposit_tags(id, &key_id, &vault)?;
+        let others = self.other_deposit_tags(id, &target)?;
         Ok(Some(
             signer.signer_id() == *signer_id
                 && others.is_empty()
                 && !prompts
-                && !self.has_unrestored_key(id, &vault)?,
+                && !self.has_unrestored_key(id, target.key())?,
         ))
     }
 
@@ -157,13 +178,9 @@ impl<P: Platform> Service<P> {
     }
 
     /// 同じ Vault・世代に、復元できていない鍵があるか。あれば拡張には渡らない（ADR 0014 の 9-1）。
-    fn has_unrestored_key(
-        &self,
-        id: Option<u64>,
-        vault: &ExtensionVaultRef,
-    ) -> Result<bool, Response> {
+    fn has_unrestored_key(&self, id: Option<u64>, target: KeyTarget<'_>) -> Result<bool, Response> {
         self.core()
-            .has_unrestored_key(self.now(), vault)
+            .has_unrestored_key(self.now(), target)
             .map_err(|err| engine_err(id, &err))
     }
 
@@ -171,11 +188,10 @@ impl<P: Platform> Service<P> {
     fn other_deposit_tags(
         &self,
         id: Option<u64>,
-        key_id: &str,
-        vault: &ExtensionVaultRef,
+        target: &DepositTarget,
     ) -> Result<BTreeSet<String>, Response> {
         self.core()
-            .other_creator_tags(self.now(), key_id, vault)
+            .other_creator_tags(self.now(), &target.key_id, target.key())
             .map_err(|err| engine_err(id, &err))
     }
 
@@ -183,14 +199,14 @@ impl<P: Platform> Service<P> {
     fn record_in_extension_use(
         &self,
         id: Option<u64>,
-        vault: &ExtensionVaultRef,
+        target: KeyTarget<'_>,
     ) -> Result<Option<KeyRecord>, Response> {
         let records = self.extension_records(id)?;
         let mut core = self.core();
-        let Some(registry) = self.creator_registry(&mut core, &records, vault) else {
+        let Some(registry) = self.creator_registry(&mut core, &records, target) else {
             return Ok(None);
         };
-        core.creator_record_for_extension(self.now(), vault, &records, registry, |record| {
+        core.creator_record_for_extension(self.now(), target, &records, registry, |record| {
             self.is_current_pairing(record)
         })
         .map_err(|err| engine_err(id, &err))
@@ -288,7 +304,8 @@ impl<P: Platform> Service<P> {
         // 残っている記録と違うラップか鍵なら断る。WebUI から預かった記録のうち、ペアリングをやり直す前のものと、
         // 別のサーバかアカウントのもの（ここでの `--replace` では古くならない）は、偽のものかもしれないので比べない
         // （比べると、正しい預け直しまで断る）。自分で作った記録とは必ず比べる
-        let (key_id, vault) = target(&deposit.tag, vault_id, *generation, *key_epoch);
+        let target =
+            DepositTarget::new(id, scope, &deposit.tag, vault_id, *generation, *key_epoch)?;
         let current = self
             .platform
             .load_key_records()
@@ -298,8 +315,7 @@ impl<P: Platform> Service<P> {
             .check_creator_records(
                 self.now(),
                 deposit.generation,
-                &key_id,
-                &vault,
+                target.key(),
                 &digest,
                 signer_id,
                 &key,
@@ -307,7 +323,7 @@ impl<P: Platform> Service<P> {
                 |record| {
                     !(self.is_superseded_deposit(record)
                         || (record.route == RecordRoute::CreatorDeposited
-                            && !is_same_account(record, scope)))
+                            && !target.key().is_same_account(record)))
                 },
             )
             .map_err(|err| engine_err(id, &err))?;
@@ -383,32 +399,37 @@ impl<P: Platform> Service<P> {
         else {
             return bad(id, "invalid Vault deposit");
         };
-        let (key_id, vault) = target(&deposit.tag, vault_id, *generation, *key_epoch);
-        let others = match self.other_deposit_tags(id, &key_id, &vault) {
+        let target = match DepositTarget::new(
+            id,
+            &deposit.scope,
+            &deposit.tag,
+            vault_id,
+            *generation,
+            *key_epoch,
+        ) {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
+        let key_id = &target.key_id;
+        let others = match self.other_deposit_tags(id, &target) {
             Ok(others) => others,
             Err(response) => return response,
         };
         let prompts = self.prompts_every_time(vault_id);
-        let unrestored = match self.has_unrestored_key(id, &vault) {
+        let unrestored = match self.has_unrestored_key(id, target.key()) {
             Ok(unrestored) => unrestored,
             Err(response) => return response,
         };
         let mut core = self.core();
         let now = self.now();
-        if let Err(e) = core.check_same_key(now, deposit.generation, &key_id, vault_id, &key) {
+        if let Err(e) = core.check_same_key(now, deposit.generation, key_id, vault_id, &key) {
             return engine_err(id, &e);
         }
         let recorded = record.is_some();
         if let Some(record) = record {
-            if let Err(response) = self.save_key_record(
-                id,
-                &mut core,
-                now,
-                deposit.generation,
-                &key_id,
-                record,
-                &key,
-            ) {
+            if let Err(response) =
+                self.save_key_record(id, &mut core, now, deposit.generation, key_id, record, &key)
+            {
                 return response;
             }
         }
@@ -416,7 +437,7 @@ impl<P: Platform> Service<P> {
         match core.store_key(
             now,
             deposit.generation,
-            &key_id,
+            key_id,
             vault_id,
             key,
             true,

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Context as _;
+use serk_core::local_transfer::ServerAccount;
 use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
@@ -20,19 +21,21 @@ use crate::masterkdf::{Masters, WrapKey};
 use crate::state::{Account, AgentConfig, CachedVault, Home, KeyMatch, Mode, StoredVault};
 
 pub fn deposited_vault_key_id(
+    account: &ServerAccount,
     tag: &str,
     vault: &CachedVault,
     stored: Option<&StoredVault>,
 ) -> String {
     if stored.is_some_and(|stored| stored.web_deposited && stored.same_key(vault)) {
         return serk_core::local_transfer::web_vault_key_id(
+            account,
             tag,
             &vault.id,
             vault.generation,
             vault.key_epoch,
         );
     }
-    vault_key_id(tag, vault)
+    vault_key_id(account, tag, vault)
 }
 
 /// パスワードで預けた鍵（`<識別子>:v:…`）の ID か。
@@ -59,11 +62,21 @@ pub fn device_vault_id(tag: &str) -> String {
 /// Vault の作成世代（`generation`）と鍵の世代（`key_epoch`）も入れる（ADR 0013）。世代ごとに別の
 /// ID にするので、照合した Vault の世代と、エージェントが実際に使う鍵がずれない（解錠と
 /// ローテーションが重なって、古い鍵が新しい世代の ID を上書きすることがない）。
-pub fn vault_key_id(tag: &str, vault: &CachedVault) -> String {
+///
+/// サーバの origin とアカウントの ID も入れる（#368）。同じユーザーのほかのコードが、別のサーバやアカウントの
+/// ものとして預けた鍵と、取り違えないように。
+pub fn vault_key_id(account: &ServerAccount, tag: &str, vault: &CachedVault) -> String {
     if vault.wrapping.is_symmetric() {
-        serk_core::local_transfer::vault_key_id(tag, &vault.id, vault.generation, vault.key_epoch)
+        serk_core::local_transfer::vault_key_id(
+            account,
+            tag,
+            &vault.id,
+            vault.generation,
+            vault.key_epoch,
+        )
     } else {
         serk_core::local_transfer::created_vault_key_id(
+            account,
             tag,
             &vault.id,
             vault.generation,
@@ -533,6 +546,8 @@ type VaultNames = BTreeMap<String, VaultNameValue>;
 pub struct AgentKeys {
     pub link: Link,
     tag: String,
+    /// 鍵の ID に入れる、サーバとアカウント。アカウントの ID を控えていなければ `None`。
+    account: Option<ServerAccount>,
     /// 確認済みの鍵の世代を読む状態のフォルダ（[`check_vault_epoch`] に渡す）。
     home: Option<Home>,
     /// 使う前の照合のたびに読む確認済みの鍵の世代。
@@ -553,10 +568,16 @@ pub struct PreparedMetadata {
 }
 
 impl AgentKeys {
-    pub fn new(link: Link, tag: String, config: &AgentConfig) -> Self {
+    pub fn new(
+        link: Link,
+        tag: String,
+        account: Option<ServerAccount>,
+        config: &AgentConfig,
+    ) -> Self {
         Self {
             link,
             tag,
+            account,
             home: None,
             known: KnownEpochs::default(),
             sealed_names: config.sealed_vault_names.clone(),
@@ -588,6 +609,25 @@ impl AgentKeys {
             vault.id
         );
         Ok(())
+    }
+
+    /// 預けた Vault の鍵の ID。
+    fn vault_key_id(&self, vault: &CachedVault) -> anyhow::Result<String> {
+        let account = self
+            .account
+            .as_ref()
+            .ok_or_else(|| self.key_unavailable(vault))?;
+        Ok(vault_key_id(account, &self.tag, vault))
+    }
+
+    /// 控えのとおりに預けた（CLI からか WebUI からか）Vault の鍵の ID。
+    fn deposited_key_id(&self, vault: &CachedVault) -> anyhow::Result<String> {
+        let account = self
+            .account
+            .as_ref()
+            .ok_or_else(|| self.key_unavailable(vault))?;
+        let stored = self.stored.get(&vault.id);
+        Ok(deposited_vault_key_id(account, &self.tag, vault, stored))
     }
 
     fn key_match(&self, vault: &CachedVault) -> Option<KeyMatch> {
@@ -685,9 +725,9 @@ impl AgentKeys {
         let home = self.home()?;
         let account = home.account()?;
         let key = if stored.web_deposited {
-            deposited_vault_key_id(&self.tag, vault, Some(&stored))
+            self.deposited_key_id(vault)?
         } else {
-            vault_key_id(&self.tag, vault)
+            self.vault_key_id(vault)?
         };
         let metadata = self.decrypt_metadata_with(&key, vault)?;
         let was_confirmed = stored.has_confirmed_metadata(vault);
@@ -737,12 +777,11 @@ impl AgentKeys {
         self.check_epoch(vault)?;
         // 控えの一致だけでは失効を見分けられないので、名前を書く前にも署名鍵を確かめる。
         self.check_creator(vault)?;
-        let stored = self
-            .stored
+        self.stored
             .get(&vault.id)
             .filter(|stored| stored.same_key(vault))
             .ok_or_else(|| self.key_unavailable(vault))?;
-        let key = deposited_vault_key_id(&self.tag, vault, Some(stored));
+        let key = self.deposited_key_id(vault)?;
         let json = serk_core::json::to_vec_zeroizing(metadata)
             .map_err(|_| anyhow::anyhow!("Vault のメタデータを書き出せません"))?;
         self.encrypt_with(&key, vault, "", Kind::VaultMetadata, &json)
@@ -815,7 +854,7 @@ impl AgentKeys {
         payload: &ItemPayload,
     ) -> anyhow::Result<String> {
         self.ensure_current_key(vault)?;
-        let key = deposited_vault_key_id(&self.tag, vault, self.stored.get(&vault.id));
+        let key = self.deposited_key_id(vault)?;
         self.encrypt_with(&key, vault, item_id, kind, &payload_json(payload)?)
     }
 
@@ -1026,7 +1065,7 @@ impl AgentKeys {
             return Ok(None);
         }
         self.ensure_same_key(vault)?;
-        let key = vault_key_id(&self.tag, vault);
+        let key = self.vault_key_id(vault)?;
         let metadata = self
             .link
             .created_vault_metadata(&key, &vault.encrypted_metadata)
@@ -1273,7 +1312,7 @@ impl Keys {
             Keys::Agent(a) => {
                 // ローテーションか作り直しで鍵が替わっていれば、預けた鍵では読めない。
                 a.ensure_same_key(vault)?;
-                let key = deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id));
+                let key = a.deposited_key_id(vault)?;
                 let pt = a
                     .link
                     .decrypt(&key, item_id, Kind::Item(revision), envelope)
@@ -1346,7 +1385,7 @@ impl Keys {
             }
             Keys::Agent(a) => {
                 a.ensure_same_key(vault)?;
-                let key = deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id));
+                let key = a.deposited_key_id(vault)?;
                 let reason = format!(
                     "履歴（版 {revision}）を復号できません。暗号文が改ざんされた疑いがあります"
                 );
@@ -1396,8 +1435,13 @@ mod tests {
         )
     }
 
+    fn test_account() -> ServerAccount {
+        ServerAccount::from_origin("https://serk.example.com", "d3d3d3d3d3d3d3d3d3d3dw").unwrap()
+    }
+
     #[test]
     fn vault_key_ids_are_fixed_length_and_distinct() {
+        let account = test_account();
         let cv = |id: &str, generation: i64, key_epoch: i64| CachedVault {
             id: id.into(),
             encrypted_metadata: String::new(),
@@ -1412,22 +1456,29 @@ mod tests {
             creator_registry: None,
         };
         let long = "x".repeat(128);
-        let a = vault_key_id("0123456789ab", &cv(&long, 1, 1));
+        let a = vault_key_id(&account, "0123456789ab", &cv(&long, 1, 1));
         assert!(a.len() <= 128, "{}", a.len());
-        assert_eq!(a.len(), vault_key_id("0123456789ab", &cv("v", 1, 1)).len());
-        assert_ne!(a, vault_key_id("0123456789ab", &cv(&"x".repeat(127), 1, 1)));
-        assert_ne!(vault_key_id("t", &cv("local", 1, 1)), device_key_id("t"));
-        // 作成世代と鍵の世代ごとに別の ID にする（古い鍵が新しい世代の ID を上書きしない）。
-        let base = vault_key_id("t", &cv("v", 1, 1));
-        assert_ne!(base, vault_key_id("t", &cv("v", 1, 2)));
-        assert_ne!(base, vault_key_id("t", &cv("v", 2, 1)));
-        assert_eq!(base, vault_key_id("t", &cv("v", 1, 1)));
-        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
-        // 常駐エージェントは、拡張が求めた Vault の鍵をこの形から探す（serk-win-agent の
-        // `engine::extension_key_suffix`）。形を変えたら、そちらの同じ値のテストも変える
         assert_eq!(
-            vault_key_id("t", &cv("vault-a", 1, 2)),
-            "t:v:30c1c98baa933200a56a97112e6e23a5"
+            a.len(),
+            vault_key_id(&account, "0123456789ab", &cv("v", 1, 1)).len()
+        );
+        assert_ne!(
+            a,
+            vault_key_id(&account, "0123456789ab", &cv(&"x".repeat(127), 1, 1))
+        );
+        assert_ne!(
+            vault_key_id(&account, "t", &cv("local", 1, 1)),
+            device_key_id("t")
+        );
+        // 作成世代と鍵の世代ごとに別の ID にする（古い鍵が新しい世代の ID を上書きしない）。
+        let base = vault_key_id(&account, "t", &cv("v", 1, 1));
+        assert_ne!(base, vault_key_id(&account, "t", &cv("v", 1, 2)));
+        assert_ne!(base, vault_key_id(&account, "t", &cv("v", 2, 1)));
+        assert_eq!(base, vault_key_id(&account, "t", &cv("v", 1, 1)));
+        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
+        assert_eq!(
+            vault_key_id(&account, "t", &cv("vault-a", 1, 2)),
+            "t:v:d818e2eacd6051829a1c608be14930a9"
         );
     }
 
@@ -1447,6 +1498,8 @@ mod tests {
                 web_deposited: false,
                 public_wrap: None,
                 creator_checkpoint: None,
+                scope: None,
+                in_scope: true,
             },
         );
         let link = Link::new(
@@ -1454,7 +1507,12 @@ mod tests {
             None,
             crate::agent::Caller::default(),
         );
-        let mut keys = Keys::Agent(Box::new(AgentKeys::new(link, "t".into(), &cfg)));
+        let mut keys = Keys::Agent(Box::new(AgentKeys::new(
+            link,
+            "t".into(),
+            Some(test_account()),
+            &cfg,
+        )));
         let payload = ItemPayload::new("secret_bundle", "x");
         // 作り直された（世代が変わった）Vault には、エージェントに呼びに行く前に断る。
         v.generation = 2;
@@ -1489,6 +1547,8 @@ mod tests {
                 web_deposited: false,
                 public_wrap: None,
                 creator_checkpoint: None,
+                scope: None,
+                in_scope: true,
             },
         );
         // 名前の一覧を引きに行けば、ブリッジが無いので起動に失敗する。
@@ -1497,7 +1557,12 @@ mod tests {
             None,
             crate::agent::Caller::default(),
         );
-        let mut keys = Keys::Agent(Box::new(AgentKeys::new(link, "t".into(), &cfg)));
+        let mut keys = Keys::Agent(Box::new(AgentKeys::new(
+            link,
+            "t".into(),
+            Some(test_account()),
+            &cfg,
+        )));
         // 名前を変えた（版が進んだ）・作り直した（世代が変わった）Vault の古い名前は使わない。
         v.version = 2;
         assert_eq!(keys.vault_name(&v).unwrap(), None);

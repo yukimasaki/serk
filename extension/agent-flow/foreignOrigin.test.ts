@@ -10,7 +10,7 @@ import type { ServerVault } from "@web/api/client";
 import { fromBase64Url } from "@web/lib/encoding";
 import { Keyring } from "@web/wasm";
 import { TransferKeypair } from "@web/wasm/pkg/serk_wasm.js";
-import { ACCOUNT_MISMATCH, CREATOR_PIN_REREGISTER, VAULT_KEY_REWRAP } from "../src/core/controller";
+import { ACCOUNT_MISMATCH, AGENT_KEY_STALE, CREATOR_PIN_REREGISTER, VAULT_KEY_REWRAP } from "../src/core/controller";
 import { World } from "./world";
 
 let world: World | undefined;
@@ -88,11 +88,10 @@ it("同じ origin で預けた鍵なら候補に出る（下のテストが、or
 it("別の origin で預けた鍵は、サーバが行を攻撃者のものに替えていても候補に出ない", async () => {
   const { w, vault, replies } = await attack(otherOrigin);
   const { unlocked, items } = await candidates(w);
-  // 常駐サービスは、記録の origin のまま包んで渡している
-  expect(replies[0]).toMatchObject({ vault_id: vault.id, origin: otherOrigin(w), transfer_format: 2 });
-  expect(replies[0]!.wrapped).not.toBeNull();
+  // 常駐サービスは、拡張の origin のものとして預けた鍵が無いので渡さない
+  expect(replies).toMatchObject([{ vault_id: vault.id, transfer_format: 2, wrapped: null }]);
   expect(unlocked.ok).toBe(false);
-  expect(unlocked.view.notices).toContain(ACCOUNT_MISMATCH);
+  expect(unlocked.view.notices).toContain(AGENT_KEY_STALE);
   expect(unlocked.view.vaults).toEqual([]);
   expect(items).toEqual([]);
 });
@@ -116,7 +115,8 @@ it("別の origin で包まれた鍵は、照合を飛ばしても AAD で開け
     type: "unlock",
     recipient: Buffer.from(pair.public_key()).toString("base64"),
     request_nonce: nonce,
-    origin: w.server.url,
+    // 中継が、要求の origin を攻撃者のものに書き換えた
+    origin: otherOrigin(w),
     account_id: w.account.account_id,
     vaults: [{ vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch }],
     v2_vault_ids: [vault.id],
@@ -142,11 +142,13 @@ it("別の origin で包まれた鍵は、照合を飛ばしても AAD で開け
   pair.free();
 });
 
-it("応答の origin を本物のサーバに書き換えても、鍵は開けず候補に出ない", async () => {
+it("中継が要求の origin を攻撃者のものに、応答の origin を本物に書き換えても、鍵は開けず候補に出ない", async () => {
   const { w, vault, replies } = await attack(otherOrigin);
   const seen = w.agent.relay;
+  w.agent.relayRequest = (m) => (m.type === "unlock" ? { ...m, origin: otherOrigin(w) } : m);
   w.agent.relay = (m) => {
     const copy = structuredClone(m);
+    if (repliesOf(copy).length > 0) (copy.result as { origin: string }).origin = w.server.url;
     for (const r of repliesOf(copy)) r.origin = w.server.url;
     return seen(copy);
   };
