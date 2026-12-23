@@ -3921,10 +3921,16 @@ mod tests {
         let mut big = pt.clone();
         big.push(0);
         let line = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}"}}"#,
-            B64.encode(&big)
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}","current_metadata":"{}"}}"#,
+            B64.encode(&big),
+            vault_metadata("dev", "開発用", &[1; 32])
         );
-        assert_eq!(code(&f.call(&line)), "bad_request");
+        let refused = f.call(&line);
+        assert_eq!(code(&refused), "bad_request");
+        assert!(
+            refused.to_string().contains("plaintext must be"),
+            "{refused}"
+        );
     }
 
     #[test]

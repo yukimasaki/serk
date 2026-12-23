@@ -2,6 +2,7 @@
 //!
 //! 鍵は、製品と同じ要求で預ける。`:v:` は `store_key`、`:w:` は WebUI からの預託、`:c:` は Vault の作成。
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -13,6 +14,7 @@ use serk_core::local_transfer::{
     Offer, PairingKey, Scope, Subject, created_vault_key_id, vault_key_id, web_vault_key_id,
 };
 use serk_core::vault_creation::{CreatedVault, CreatorSetup, VaultReceiptKey, VaultRecipient};
+use serk_core::{SymmetricKey, VaultMetadata, encrypt_vault_metadata};
 use serk_win_agent::native_host::resend_with_proof;
 use serk_win_agent::service::test_support::{Harness, SERVICE_ID};
 
@@ -29,6 +31,8 @@ struct Agent {
     pairing: PairingKey,
     /// 対象の Vault の ID。Windows Hello で作ると、サービスが決めた ID に替わる。
     vault: std::cell::RefCell<String>,
+    /// 預けた鍵の ID と、その鍵で作った Vault のメタデータ（暗号化の要求に付ける）。
+    metadata: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
 fn account_id() -> String {
@@ -50,6 +54,7 @@ impl Agent {
             harness: Harness::service().unwrap(),
             pairing: PairingKey::generate().unwrap(),
             vault: "prod".to_owned().into(),
+            metadata: Default::default(),
         };
         agent.unlock();
         agent.ok(json!({
@@ -61,6 +66,20 @@ impl Agent {
 
     fn vault(&self) -> String {
         self.vault.borrow().clone()
+    }
+
+    fn remember_metadata(&self, key_id: &str, value: [u8; 32]) {
+        let metadata = VaultMetadata {
+            name: "本番".into(),
+            description: String::new(),
+            sensitive: true,
+            extra: Default::default(),
+        };
+        let key = SymmetricKey::from_bytes(value);
+        let envelope = encrypt_vault_metadata(&key, &self.vault(), &metadata).unwrap();
+        self.metadata
+            .borrow_mut()
+            .insert(key_id.to_owned(), envelope.to_string());
     }
 
     fn unlock(&self) {
@@ -85,6 +104,7 @@ impl Agent {
             "cmd": "store_key", "key_id": key_id, "vault_id": self.vault(),
             "material": B64.encode(value), "persist": true,
         }));
+        self.remember_metadata(&key_id, value);
         key_id
     }
 
@@ -108,6 +128,7 @@ impl Agent {
         self.ok(json!({"cmd": "local_transfer_commit", "request_nonce": reply.request_id}));
         let key_id = web_vault_key_id(TAG, &self.vault(), GENERATION, epoch);
         assert!(self.harness.key_ids().contains(&key_id));
+        self.remember_metadata(&key_id, value);
         key_id
     }
 
@@ -157,6 +178,9 @@ impl Agent {
         }));
         let key_id = created_vault_key_id(TAG, &self.vault(), GENERATION, 1);
         assert!(self.harness.key_ids().contains(&key_id));
+        self.metadata
+            .borrow_mut()
+            .insert(key_id.clone(), draft.encrypted_metadata);
         key_id
     }
 
@@ -177,7 +201,7 @@ impl Agent {
         self.harness.take_approvals();
         self.ok(json!({
             "cmd": "encrypt", "key_id": key_id, "item_id": "item", "revision": 1,
-            "plaintext": B64.encode(b"value"),
+            "plaintext": B64.encode(b"value"), "current_metadata": self.metadata.borrow()[key_id],
         }));
         self.harness.take_approvals().len()
     }

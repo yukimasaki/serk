@@ -2610,6 +2610,18 @@ impl Device<'_> {
         assert_eq!(self.keys_of(id), ids);
     }
 
+    fn edit_item(&self, id: &str, title: &str) -> anyhow::Result<()> {
+        let options = EditOptions {
+            fields: vec![],
+            generate: vec![],
+            remove: vec![],
+            title: None,
+            kind: None,
+            tags: Some(vec!["edited-tag".to_owned()]),
+        };
+        self.without_password(|ctx| items::item_edit(ctx, Some(id), title, &options))
+    }
+
     /// 案内のとおりに鍵を消して預け直す。
     fn repair_key(&mut self, id: &str, error: &anyhow::Error) {
         let error = format!("{error:#}");
@@ -2673,6 +2685,40 @@ fn a_swapped_key_does_not_encrypt_a_new_item() {
         device.repair_key(id, &error);
         device.write(id, "after").unwrap();
         device.assert_readable(id, "after");
+    });
+}
+
+/// アイテムのある Vault では、書き込む前の復号で止まる。そこでも戻し方を案内する。
+#[test]
+fn a_swapped_key_is_explained_when_the_vault_has_items() {
+    for_each_key_kind(|world, device, id| {
+        device.write(id, "before").unwrap();
+        device.swap_key(id);
+        let created = device.write(id, "during").unwrap_err();
+        let edited = device.edit_item(id, "before").unwrap_err();
+        let revision = device
+            .without_password(|ctx| {
+                let (_, store) = items::open_store(ctx)?;
+                let vault = store.vault(Some(id))?;
+                let item = store.cache.items_in(id, false).next().unwrap();
+                let envelope = &item.encrypted_payload;
+                let read = store.keys().decrypt_revision(&vault, &item.id, 1, envelope);
+                read.map(drop)
+            })
+            .unwrap_err();
+        assert_eq!(world.items(id), 1);
+        for error in [&created, &edited, &revision] {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("改ざん")
+                    && error.contains("鍵が違うときは、`serk agent forget --vault "),
+                "{error}"
+            );
+        }
+        device.repair_key(id, &created);
+        device.assert_readable(id, "before");
+        device.edit_item(id, "before").unwrap();
+        device.write(id, "after").unwrap();
     });
 }
 
@@ -2852,4 +2898,35 @@ fn a_rewritten_local_cache_is_a_known_limit() {
     device.home.save_cache(&cache).unwrap();
     device.write(&id, "during").unwrap();
     assert_eq!(world.items(&id), 1);
+}
+
+/// サービスの無い端末でも、案内のとおりに打てば戻せる。
+#[test]
+fn a_swapped_key_in_user_mode_can_be_repaired_as_guided() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("device");
+    let tag = device.home.account().unwrap().tag;
+    let key = crate::keys::vault_key_id(&tag, &world.vault(&id));
+    let wrong = serk_core::generate_vault_key().unwrap();
+    let mut link = device.link();
+    assert!(!link.is_service());
+    let forgotten = link.forget_key_ids(std::slice::from_ref(&key)).unwrap();
+    assert_eq!(forgotten.forgotten, 1);
+    link.store_key(&key, &id, &wrong, true).unwrap();
+
+    let error = format!("{:#}", device.write(&id, "during").unwrap_err());
+    assert_eq!(world.items(&id), 0);
+    assert!(
+        error.contains("`serk agent forget --user-mode`")
+            && error.contains("`serk unlock --rekey`"),
+        "{error}"
+    );
+    device
+        .without_password(|ctx| session::agent_forget(ctx, None, true))
+        .unwrap();
+    device.unlock_with_password().unwrap();
+    device.write(&id, "after").unwrap();
+    device.assert_readable(&id, "after");
 }

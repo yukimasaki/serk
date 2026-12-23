@@ -770,10 +770,28 @@ impl AgentKeys {
         }
     }
 
+    /// 預けた鍵でアイテムか履歴を復号できなかったときのエラー。原因は見分けられない（確かめるには復号が
+    /// 要り、承認が増える）ので、`reason` に、鍵が違うときの戻し方を続ける。
+    fn item_unreadable(
+        &self,
+        error: AgentError,
+        reason: &str,
+        key: &str,
+        vault: &CachedVault,
+    ) -> anyhow::Error {
+        if !matches!(error, AgentError::CryptoFailed) {
+            return error.into();
+        }
+        anyhow::anyhow!(
+            "{reason}。預けた鍵が入れ替わった疑いもあります。鍵が違うときは、{}",
+            self.replaced_key_guide(key, vault)
+        )
+    }
+
     /// 預けた鍵が違うものに入れ替わっていたときの、戻し方。
     fn replaced_key_guide(&self, key: &str, vault: &CachedVault) -> String {
         if !self.link.is_service() {
-            return "`serk agent forget` で鍵を消してから、`serk unlock --rekey` で預け直してください"
+            return "`serk agent forget --user-mode` で鍵を消してから、`serk unlock --rekey` で預け直してください"
                 .to_owned();
         }
         let id = &vault.id;
@@ -1242,33 +1260,24 @@ impl Keys {
         revision: u64,
         envelope: &str,
     ) -> anyhow::Result<ItemPayload> {
-        let undecryptable = || {
-            anyhow::anyhow!(
-                "アイテム {item_id}（版 {revision}）を復号できません。\
-                 サーバが古い版を現行として返した（巻き戻し）か、暗号文が改ざんされた疑いがあります"
-            )
-        };
+        let reason = format!(
+            "アイテム {item_id}（版 {revision}）を復号できません。\
+             サーバが古い版を現行として返した（巻き戻し）か、暗号文が改ざんされた疑いがあります"
+        );
         match self {
             Keys::Local(k) => {
                 let key = k.vault_key(vault)?;
                 serk_core::decrypt_item(key, &vault.id, item_id, revision, &parse_env(envelope)?)
-                    .map_err(|_| undecryptable())
+                    .map_err(|_| anyhow::anyhow!(reason))
             }
             Keys::Agent(a) => {
                 // ローテーションか作り直しで鍵が替わっていれば、預けた鍵では読めない。
                 a.ensure_same_key(vault)?;
+                let key = deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id));
                 let pt = a
                     .link
-                    .decrypt(
-                        &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
-                        item_id,
-                        Kind::Item(revision),
-                        envelope,
-                    )
-                    .map_err(|e| match e {
-                        AgentError::CryptoFailed => undecryptable(),
-                        e => e.into(),
-                    })?;
+                    .decrypt(&key, item_id, Kind::Item(revision), envelope)
+                    .map_err(|e| a.item_unreadable(e, &reason, &key, vault))?;
                 parse_payload(&pt)
             }
         }
@@ -1337,12 +1346,14 @@ impl Keys {
             }
             Keys::Agent(a) => {
                 a.ensure_same_key(vault)?;
-                let pt = a.link.decrypt(
-                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
-                    item_id,
-                    Kind::History(revision),
-                    envelope,
-                )?;
+                let key = deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id));
+                let reason = format!(
+                    "履歴（版 {revision}）を復号できません。暗号文が改ざんされた疑いがあります"
+                );
+                let pt = a
+                    .link
+                    .decrypt(&key, item_id, Kind::History(revision), envelope)
+                    .map_err(|e| a.item_unreadable(e, &reason, &key, vault))?;
                 parse_payload(&pt)
             }
         }
