@@ -215,6 +215,8 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 - `サーバの公開鍵ラップによる Vault 作成が無効です` か `Windows Hello による Vault の作成を利用できません` で止まったら、利用者に WebUI の［新規 Vault］で作ってもらいます。続けて、エージェントが `serk vault list --json` で ID を確かめ、`serk agent deposit-vault <Vault ID>` を流します。利用者は WebUI と Windows Hello で承認します（6-b の預け方と同じ）
 - 高機密の Vault は、常駐サービスでは作れません（`--sensitive` を付けた作成も同じです）。WebUI の［新規 Vault］で高機密にして作ってもらいます。ただし、下のポリシーの設定は、パスワードでのログインか解錠で預けた鍵にだけ使えます。`serk agent deposit-vault` で預けた Vault では失敗するので、その高機密の Vault への取り込みは保留し、利用者に伝えます
 
+- 名前と高機密の印の変更は、利用者に WebUI で行ってもらいます。`serk login --approval` でログインした端末で `serk vault edit` を流すと、途中で止まり、その Vault に書き込めなくなることがあります（#359）。変えたあとの書き込みが `鍵が古いか、まだ預けていません` で止まったら、利用者の端末で `serk unlock --rekey` を流してもらいます（マスターパスワードと Secret Key を聞かれます）
+
 **Linux と、`--no-agent` の WSL（カーネルの鍵束の方式）**
 
 鍵束が解錠していれば、エージェントが `serk vault create dev` を流せます。ロックされていれば、利用者に端末で `serk unlock` を頼みます（`serk unlock` はパスワードを聞くので、エージェントは流せません）。高機密は `serk vault create dev --sensitive` で作れます。
@@ -267,7 +269,7 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。パスワードで預けるなら、利用者の端末で `serk unlock --rekey` |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
-| `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。当たるのは、鍵のローテーション（`serk vault rotate-key`）と、Windows Hello で作れない Vault の作成（高機密の Vault や、作成に対応していないサーバ。[7](#7-vault-を作る)）。利用者に WebUI で行ってもらう。ふつうの Vault の作成（`serk vault create <名前> --require-windows-hello`）と、名前・高機密の印の変更（`serk vault edit`）は、エージェントが流せる |
+| `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。鍵のローテーション（`serk vault rotate-key`）なら、利用者に WebUI で行ってもらい、終わったら `serk agent deposit-vault <Vault ID>` で鍵を預け直す。Vault の作成なら、`--require-windows-hello` を付けずに流している。ふつうの Vault は [7](#7-vault-を作る) の準備を済ませて `serk vault create <名前> --require-windows-hello` を流し、高機密の Vault と、作成に対応していないサーバでは、利用者に WebUI で作ってもらう |
 | `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
 | `ロックされています。serk unlock を実行してください` | 解錠が切れた。WSL の常駐エージェントはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者の端末で `serk unlock` を流してもらう |
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
