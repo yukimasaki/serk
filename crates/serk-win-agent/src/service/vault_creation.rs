@@ -17,6 +17,7 @@ use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
 use sha2::{Digest as _, Sha256};
 
 use super::*;
+use crate::engine::{MAX_PROMPT_FIELD_CHARS, sanitize_for_prompt};
 use crate::key_records::{CreatorMetadata, CreatorState, RecordRoute};
 
 const DRAFT_TTL: Duration = Duration::from_secs(300);
@@ -226,7 +227,7 @@ impl<P: Platform> Service<P> {
                 "サーバ\n{}\n\nアカウント ID\n{}\n\nVault\n{}\n\n公開鍵 ID\n{}",
                 req.setup.scope.origin,
                 req.setup.scope.account_id,
-                req.name,
+                sanitize_for_prompt(&req.name, MAX_PROMPT_FIELD_CHARS),
                 req.setup.recipient.key_id
             ),
             approve_label: "作成".into(),

@@ -6887,6 +6887,18 @@ mod tests {
         assert!(v["result"]["vaults"][0]["wrapped"].is_string(), "{v}");
     }
 
+    /// 作成の画面に出す名前からも、見えない文字と文字の並びを変える文字を除く（#397）。
+    #[test]
+    fn creation_prompt_hides_no_characters_in_the_name() {
+        let c = Creator::new();
+        let line = c
+            .begin_line("hidden")
+            .replace("Development", "a\u{202E}b\u{200B}c\u{2028}d\u{061C}");
+        let request = request_of(&c.signed.challenge(&line));
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("\n\nVault\na b c d\n\n"), "{body:?}");
+    }
+
     /// Vault の ID はサービスが作る。呼び出し側が ID を渡す前の形は、CLI の更新を案内して断る。
     #[test]
     fn creation_uses_a_vault_id_made_by_the_service() {

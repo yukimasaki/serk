@@ -246,7 +246,17 @@ describe("ApprovalApp", () => {
     }
   });
 
-  it("Vault の ID だけを等幅の太字にし、名前に書いた別の ID は地の文で出す（#397）", () => {
+  it("Vault の ID と名前を、文字の並びが混ざらないように分ける（#397）", () => {
+    const { bridge, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    const lines = fixture.extension.lines.map((l) => (l.startsWith("渡す Vault") ? "渡す Vault（2 件）: 1a（\u05d0\u05d1\u05d2）、\u200B2b（個人）" : l));
+    send({ type: "show", ...fixture.extension, lines });
+    const parts = [...document.querySelectorAll("#approval-sentence bdi")];
+    expect(parts.map((e) => e.textContent)).toEqual(["1a", "（\u05d0\u05d1\u05d2）", "2b", "（個人）"]);
+    expect(parts.every((e) => e.getAttribute("dir") === "ltr")).toBe(true);
+  });
+
+  it("Vault の ID だけに枠を付け、名前に書いた別の ID は地の文で出す（#397）", () => {
     const { bridge, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     const other = "PVUtj5kGX1a5Wh4v5hy300";

@@ -293,9 +293,20 @@
     font-family: var(--font-mono);
   }
 
-  /* Vault の ID は、名前と書体で分ける。名前には別の Vault の ID も書けるため（#397） */
+  /* Vault の ID は、書体に加えて枠と地の色で名前と分ける。太字や等幅に見える文字は、名前にも書けるため（#397）。
+     高機密の印の中でも同じ見た目になるよう、色は印から引き継がない */
   .approval-vault-id {
+    padding: 0 4px;
+    border: 1px solid var(--md-sys-color-outline);
+    border-radius: 4px;
+    background: var(--md-sys-color-surface-container-lowest);
+    color: var(--md-sys-color-on-surface);
     font-weight: 700;
+    line-height: 1.3;
+    /* 「-」で改行して枠が 2 つに割れ、ID が 2 つに見えないように */
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   /* 受取先の指紋は、下の帯（ボタンの列の上）に置き、高さを縮めない */

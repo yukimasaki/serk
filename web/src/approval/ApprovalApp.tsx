@@ -382,13 +382,20 @@ function Segments({ of }: { of: Segment[] }) {
   });
 }
 
-/** Vault の ID と名前の並び。名前には別の Vault の ID も書けるので、ID だけを太字の等幅にする（#397）。 */
+/**
+ * Vault の ID と名前の並び。名前には別の Vault の ID も、太字や等幅に見える文字も書けるので、ID だけを枠で囲む。
+ * 名前の中の右から左へ書く文字が、隣の ID や区切りの並びを変えないよう、`bdi` で分ける（#397）。
+ */
 function VaultLabels({ value }: { value: string }) {
   return vaultLabels(value).map(({ id, rest }, i) => (
     <Fragment key={i}>
       {i > 0 && "、"}
-      {id !== null && <b className="approval-mono approval-vault-id">{id}</b>}
-      {rest}
+      {id !== null && (
+        <bdi dir="ltr" className="approval-mono approval-vault-id">
+          {id}
+        </bdi>
+      )}
+      {rest !== "" && <bdi dir="ltr">{rest}</bdi>}
     </Fragment>
   ));
 }
