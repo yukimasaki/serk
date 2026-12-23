@@ -278,13 +278,14 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         .as_ref()
         .context("エージェントの設定を確認できません")?;
     anyhow::ensure!(
-        config.sealed_by_service
-            || (config.stored.is_empty()
-                && config.sealed_secret_key.is_none()
-                && config.sealed_vault_names.is_none()),
+        config.sealed_by_service || config.has_no_keys() || config.only_created_vaults(),
         "先に `serk agent migrate` でエージェントの鍵をサービスへ移行してください"
     );
     let mut link = service(ctx, &account)?;
+    if !config.sealed_by_service && !config.has_no_keys() {
+        link.unlock()?;
+        session::adopt_service_keys(ctx, &account, &mut link)?;
+    }
     let state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
     anyhow::ensure!(
         state.pending_account_key_id.is_none(),

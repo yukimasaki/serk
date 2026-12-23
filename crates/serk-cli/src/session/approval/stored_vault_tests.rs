@@ -719,8 +719,8 @@ fn older_metadata_does_not_roll_the_stored_record_back() {
         .f
         .server
         .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
-    let _ = device.write(&id, "api");
-    let _ = device.edit(&id, Some("dev"), None);
+    device.write(&id, "api").unwrap_err();
+    device.edit(&id, Some("dev"), None).unwrap_err();
     assert_eq!(device.agent_config().stored[&id], before);
 }
 
@@ -784,7 +784,9 @@ fn migration_works_with_a_vault_created_on_another_device() {
     session::agent_migrate_from(&ctx, PolicySource::None).unwrap();
     let config = device.agent_config();
     assert!(config.sealed_by_service && !config.user_mode_keys);
-    assert!(world.agent.user_disk.key_ids().is_empty());
+    // ロックしてから消すので、端末鍵だけは user モードのエージェントに残る。Vault の鍵は残さない。
+    let left = world.agent.user_disk.key_ids();
+    assert!(left.iter().all(|id| id.ends_with(":local")), "{left:?}");
     device.write(&dev, "api").unwrap();
 }
 
@@ -805,6 +807,10 @@ fn advance_registry(
         .unwrap();
     registry.version += 1;
     change(&mut registry.signers);
+    // 一覧は署名鍵の ID の順に並べる。
+    registry
+        .signers
+        .sort_by(|a, b| a.signer_id.cmp(&b.signer_id));
     let pin = registry.authenticate(&world.keys.account_key).unwrap();
     // パスキーの確認は、このテストでは対象にしない。
     world.f.server.exec("DELETE FROM webauthn_credentials", &[]);
@@ -871,4 +877,293 @@ fn created_vault_stays_closed_after_its_signer_is_revoked() {
     }
     // ほかの Vault は使える。
     device.write(&web, "api").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 直したあとの守り
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn link(&self) -> crate::agent::Link {
+        session::link_for(&self.ctx(&[]).0, &self.home.account().unwrap()).unwrap()
+    }
+
+    fn device_key_id(&self) -> String {
+        crate::keys::device_key_id(&self.home.account().unwrap().tag)
+    }
+
+    fn forget_device_key(&self) {
+        let forgotten = self.link().forget_key_ids(&[self.device_key_id()]).unwrap();
+        assert!(forgotten.forgotten > 0);
+    }
+
+    /// `id` だけを毎回の承認にする。
+    fn prompt_every_time(&self, id: &str) {
+        let policy = serde_json::json!({"vaults": {id: {"require_prompt_every_time": true}}});
+        self.link().set_policy(&policy.to_string(), None).unwrap();
+        self.world.agent.take_approvals();
+    }
+}
+
+/// `:w:` でも、復号できない名前を返されたら書き込まない。
+#[test]
+fn webui_deposited_vault_is_not_written_with_unverified_metadata() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    let other = world.create_vault("other");
+    device.write(&id, "before").unwrap();
+    let before = device.agent_config().stored[&id].clone();
+    let envelope = world.vault(&other).encrypted_metadata;
+    world.put_metadata(&world.vault(&id), &envelope);
+    device.write(&id, "after").unwrap_err();
+    device.edit(&id, Some("renamed"), None).unwrap_err();
+    assert_eq!(device.agent_config().stored[&id], before);
+    assert_eq!(world.vault(&id).encrypted_metadata, envelope);
+}
+
+/// 毎回の承認にした Vault の名前は、解錠では確かめず、書くときに 1 回だけ確かめる。
+#[test]
+fn unlocking_does_not_ask_for_names_of_prompted_vaults() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.write(&id, "before").unwrap();
+    device.prompt_every_time(&id);
+    world.edit_in_webui(&id, Some("renamed"), None);
+
+    world.agent.lock();
+    device.unlock().unwrap();
+    assert_eq!(world.agent.take_approvals(), ["unlock"]);
+    assert_eq!(device.names(&id).unwrap(), (None, None));
+
+    let reads = |approvals: Vec<String>| approvals.iter().filter(|cmd| *cmd == "decrypt").count();
+    device.write(&id, "first").unwrap();
+    let first = reads(world.agent.take_approvals());
+    device.write(&id, "second").unwrap();
+    // 既にあるアイテムのタイトルを読む承認は、アイテムが 1 つ増えたぶんだけ増える。
+    assert_eq!(reads(world.agent.take_approvals()), first);
+}
+
+/// ポリシーの無い端末では、解錠のときに名前と印を確かめ直す。
+#[test]
+fn unlocking_refreshes_names_without_extra_approvals() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let made = device.create_vault("made").unwrap();
+    world.edit_in_webui(&web, Some("web-2"), Some(true));
+    world.edit_in_webui(&made, Some("made-2"), None);
+    world.agent.lock();
+    world.agent.take_approvals();
+    device.unlock().unwrap();
+    assert_eq!(world.agent.take_approvals(), ["unlock"]);
+    device.assert_remembered(&web, "web-2", true);
+    device.assert_remembered(&made, "made-2", false);
+}
+
+/// 端末鍵だけを失った端末は、解錠で名前の一覧を作り直す。
+#[test]
+fn losing_only_the_device_key_is_repaired_by_unlocking() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    device.edit(&web, Some("renamed"), None).unwrap();
+    device.forget_device_key();
+    device.unlock().unwrap();
+    device.assert_remembered(&web, "renamed", false);
+    device.write(&web, "api").unwrap();
+}
+
+/// ほかの鍵で置き換わった端末鍵でも、名前は Vault の鍵で確かめ直す。
+#[test]
+fn a_replaced_device_key_does_not_hide_the_names_forever() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    device.edit(&web, Some("renamed"), None).unwrap();
+    device.forget_device_key();
+    device.plant_device_key();
+    assert_eq!(device.names(&web).unwrap(), (None, None));
+    device.write(&web, "api").unwrap();
+    device.assert_remembered(&web, "renamed", false);
+}
+
+impl Device<'_> {
+    /// 同じ Windows ユーザーのコードが、中身を知っている鍵を端末鍵として預けておく。
+    fn plant_device_key(&self) -> SymmetricKey {
+        let account = self.home.account().unwrap();
+        let known = SymmetricKey::from_bytes([7; 32]);
+        self.link()
+            .store_key(
+                &self.device_key_id(),
+                &crate::keys::device_vault_id(&account.tag),
+                &known,
+                true,
+            )
+            .unwrap();
+        known
+    }
+}
+
+/// 端末鍵はあるが Secret Key の控えが無い端末では、パスワードでの預け直しで端末鍵を作り直す。
+/// 先に預けられていた鍵で Secret Key を封印すると、解錠なしに開かれる。
+#[test]
+fn the_secret_key_is_never_sealed_with_an_existing_device_key() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let known = device.plant_device_key();
+    device.edit(&web, Some("renamed"), None).unwrap();
+    assert!(device.agent_config().sealed_secret_key.is_none());
+
+    device.unlock_with_password().unwrap();
+    let account = device.home.account().unwrap();
+    let sealed = device.agent_config().sealed_secret_key.unwrap();
+    let vault_id = crate::keys::device_vault_id(&account.tag);
+    let aad = serk_core::Aad::item(&vault_id, crate::keys::SEALED_SECRET_KEY, 0);
+    let open = |envelope: &str| serk_core::decrypt(&known, &envelope.parse().unwrap(), &aad);
+    assert!(open(&sealed).is_err());
+    // 確かめ方が正しいこと：同じ鍵で封印した値なら開ける。
+    let control = serk_core::encrypt(&known, b"x", &aad).unwrap().to_string();
+    assert!(open(&control).is_ok());
+}
+
+/// 端末の控えを封印できなければ、サーバを更新する前に止まる。
+#[test]
+fn edit_stops_before_the_server_when_the_record_cannot_be_sealed() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.write(&id, "before").unwrap();
+    let version = world.vault(&id).version;
+    let prefix = format!("svc encrypt {}", device.device_key_id());
+    world.agent.refuse(Some(prefix));
+    device.edit(&id, Some("renamed"), None).unwrap_err();
+    world.agent.refuse(None);
+    assert_eq!(world.vault(&id).version, version);
+    device.edit(&id, Some("renamed"), None).unwrap();
+}
+
+/// user モードのエージェントに端末鍵を作ったら、移行のあとに消せるように記録する。
+#[test]
+fn a_device_key_made_in_user_mode_is_recorded() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    device.forget_device_key();
+    device.change_config(|config| config.user_mode_keys = false);
+    device.edit(&id, Some("renamed"), None).unwrap();
+    assert!(device.agent_config().user_mode_keys);
+    device.assert_remembered(&id, "renamed", false);
+}
+
+/// 控えの一覧の版が今の一覧より新しいか、同じ版で中身が違えば、使わない。
+#[test]
+fn the_registry_checkpoint_only_moves_forward() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    device.deposit_new_vault("web");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "api").unwrap();
+    let original = device.agent_config();
+    for change in [
+        (|pin| pin.version += 1) as fn(&mut CreatorRegistryPin),
+        |pin| pin.digest = "0".repeat(pin.digest.len()),
+    ] {
+        device.change_config(|config| {
+            let stored = config.stored.get_mut(&id).unwrap();
+            change(stored.creator_checkpoint.as_mut().unwrap());
+        });
+        let changed = device.agent_config();
+        device.read(&id, "api").unwrap_err();
+        device.write(&id, "after").unwrap_err();
+        device.edit(&id, Some("renamed"), None).unwrap_err();
+        let _ = device.unlock();
+        assert_eq!(device.agent_config().stored[&id], changed.stored[&id]);
+        device.change_config(|config| *config = original.clone());
+    }
+    device.read(&id, "api").unwrap();
+}
+
+/// 移行していない端末では、サーバに Vault を作る前に止まる。
+#[test]
+fn creation_stops_before_the_server_on_a_device_with_user_mode_keys() {
+    let world = World::new();
+    world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    world.agent.use_service();
+    let error = device.create_vault("made").unwrap_err();
+    assert!(
+        error.to_string().contains("serk agent migrate"),
+        "{error:#}"
+    );
+    assert_eq!(world.f.server.scalar("SELECT COUNT(*) FROM vaults"), 1);
+    assert_eq!(device.agent_config().stored.len(), 1);
+}
+
+/// 控えの無い `:c:` は、鍵の ID がサービスにあっても、預け直しで預けたことにしない。
+#[test]
+fn rekey_does_not_invent_a_record_for_a_created_vault() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let id = device.create_vault("made").unwrap();
+    device.change_config(|config| {
+        config.stored.remove(&id).unwrap();
+    });
+    device.unlock_with_password().unwrap();
+    let config = device.agent_config();
+    assert!(!config.stored.contains_key(&id));
+    let cache = device.home.load_cache().unwrap();
+    assert_eq!(config.undeposited_created_vaults(&cache), [id.as_str()]);
+    let (ctx, _) = device.ctx(&[]);
+    let status = session::status_view(&ctx, true).unwrap().unwrap();
+    assert_eq!(status.undeposited, std::slice::from_ref(&id));
+    // パスワードで預けられない Vault のために、解錠のたびにパスワードを聞かない。
+    device.unlock().unwrap();
+}
+
+/// 名前だけが変わったなら、パスワードで使ってきた端末でも、解錠でパスワードを聞かない。
+#[test]
+fn a_renamed_vault_does_not_need_the_password() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let device = world.password_device("password");
+    world.edit_in_webui(&id, Some("renamed"), None);
+    device.unlock().unwrap();
+    device.assert_remembered(&id, "renamed", false);
+}
+
+/// 控えの鍵がサービスに無ければ、サービスに預けた印を立てない。
+#[test]
+fn a_record_without_its_key_in_the_service_is_not_adopted() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    device.create_vault("made").unwrap();
+    let tag = device.home.account().unwrap().tag;
+    let forgotten = device.link().forget_keys(&format!("{tag}:")).unwrap();
+    assert_eq!(forgotten.forgotten, 1);
+    device.change_config(|config| config.sealed_by_service = false);
+    device.unlock().unwrap_err();
+    assert!(!device.agent_config().sealed_by_service);
+}
+
+/// 前の版の CLI が残した状態でも、2 つ目の Vault の作成と、WebUI からの預託に進める。
+#[test]
+fn device_stopped_after_the_first_creation_can_create_and_deposit() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let first = device.create_vault("first").unwrap();
+    device.change_config(|config| config.sealed_by_service = false);
+    let web = device.deposit_new_vault("web");
+    device.change_config(|config| {
+        config.sealed_by_service = false;
+        config.stored.remove(&web).unwrap();
+    });
+    device.create_vault("second").unwrap();
+    device.write(&first, "api").unwrap();
+    assert!(device.agent_config().sealed_by_service);
 }

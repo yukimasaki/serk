@@ -135,6 +135,10 @@ fn checkpoint_id(scope: &Scope) -> (String, String, String) {
 }
 
 impl Platform for Disk {
+    fn save_policy(&self, _version: u64, _body: &[u8]) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
         Ok(self.unlock_key.clone())
     }
@@ -258,6 +262,7 @@ struct Endpoint {
     service: Arc<Service<Disk>>,
     user: Arc<Service<Disk>>,
     log: Arc<Mutex<Vec<String>>>,
+    approvals: Arc<Mutex<Vec<String>>>,
     refusals: Refusals,
     offer: Arc<Mutex<Option<Offer>>>,
 }
@@ -329,6 +334,7 @@ rm -f "{d}/$$.in" "{d}/$$.out"
                 user_disk.clone(),
             )),
             log: Arc::default(),
+            approvals: Arc::default(),
             refusals: Arc::default(),
             offer: Arc::default(),
         };
@@ -374,6 +380,11 @@ rm -f "{d}/$$.in" "{d}/$$.out"
     /// `<svc|user> <cmd> <key_id>` の形で受けた要求（承認のあとの送り直しは数えない）。
     pub fn log(&self) -> Vec<String> {
         self.endpoint.log.lock().unwrap().clone()
+    }
+
+    /// 前に呼んでからあとに、Windows Hello で承認した要求の `cmd`。
+    pub fn take_approvals(&self) -> Vec<String> {
+        std::mem::take(&mut *self.endpoint.approvals.lock().unwrap())
     }
 
     /// `prefix`（[`Self::log`] の形）で始まる要求を断る。`None` で戻す。
@@ -441,6 +452,8 @@ impl Endpoint {
             .to_owned();
         if request.get("approval").is_none() {
             self.log.lock().unwrap().push(entry.clone());
+        } else {
+            self.approvals.lock().unwrap().push(text("cmd").to_owned());
         }
         if self
             .refusals
