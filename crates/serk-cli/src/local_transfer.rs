@@ -525,7 +525,8 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
             })?
             .context("預託中にこの端末の設定が消えました")?;
         Ok(deposited)
-    })();
+    })()
+    .inspect_err(|_| session::forget_after_logout(&ctx.home, &mut link, &account.tag));
     let _ = session::with_api(&ctx.home, &account, |api| {
         api.remove_local_transfer(request_id)
     });

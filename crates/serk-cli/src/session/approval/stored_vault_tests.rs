@@ -3065,3 +3065,81 @@ fn a_swapped_key_in_user_mode_can_be_repaired_as_guided() {
     device.write(&id, "after").unwrap();
     device.assert_readable(&id, "after");
 }
+
+// ---------------------------------------------------------------------------
+// 9. 鍵を 1 つだけ預ける道の途中の、ログアウトと `serk purge`（#373）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    /// サービスが `cmd` で鍵を保存する直前に、ほかのプロセスが `serk logout` か `serk purge` で鍵を消し終える。
+    fn leave_before(&self, cmd: &str, purge: bool) -> String {
+        let home = self.home.clone();
+        self.world.agent.before(format!("svc {cmd}"), move || {
+            if purge {
+                home.purge();
+            } else {
+                home.update_account(|account| {
+                    account.logged_out = true;
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+        self.home.account().unwrap().tag
+    }
+
+    fn log_in_again(&self) {
+        self.log_in("new");
+        // `serk purge` は、署名鍵の一覧の確認値も消す
+        self.home.save_creator_pin(&self.world.pin, true).unwrap();
+    }
+}
+
+/// Vault の作成の途中で離れたら、鍵を残さない。サーバにできた Vault は、案内のとおりに使えるようになる。
+#[test]
+fn creation_leaves_no_key_after_a_logout_or_a_purge() {
+    for purge in [false, true] {
+        let world = World::new();
+        let device = world.approval_device("new");
+        let tag = device.leave_before("commit_vault_creation", purge);
+        let error = format!("{:#}", device.create("made").unwrap_err());
+        assert!(world.agent.interrupted());
+        assert_eq!(device.service_keys(&tag), [""; 0]);
+        let vaults = world.f.server_state().vaults;
+        assert_eq!(vaults.len(), 1);
+        let id = vaults.keys().next().unwrap();
+        assert!(
+            error.contains("サーバに作成済みです")
+                && error.contains(&format!("`serk agent deposit-vault {id}`")),
+            "{error}"
+        );
+
+        device.log_in_again();
+        assert_eq!(device.home.account().unwrap().tag, tag);
+        device.deposit(id).unwrap();
+        device.write(id, "api").unwrap();
+        if !purge {
+            // 保留の控えも、同じ名前で作り直すと片付く
+            device.create("made").unwrap();
+            assert!(device.home.pending_vault_creation().unwrap().is_none());
+        }
+        assert_eq!(world.f.server_state().vaults.len(), 1);
+    }
+}
+
+/// WebUI からの預託の途中で離れたら、鍵を残さない。ログインし直せば預けられる。
+#[test]
+fn a_deposit_leaves_no_key_after_a_logout_or_a_purge() {
+    for purge in [false, true] {
+        let world = World::new();
+        let id = world.create_vault("web");
+        let device = world.approval_device("new");
+        let tag = device.leave_before("local_transfer_commit", purge);
+        device.deposit(&id).unwrap_err();
+        assert!(world.agent.interrupted());
+        assert_eq!(device.service_keys(&tag), [""; 0]);
+        device.log_in_again();
+        device.deposit(&id).unwrap();
+        device.write(&id, "api").unwrap();
+    }
+}

@@ -2166,7 +2166,7 @@ fn deposit_and_save(
 ///
 /// 同じ識別子でログインしているあいだは消さない。消し終えるまで（承認を待つあいだも）ログインし直せない
 /// ように、`account.json` のロックの中で行う。
-fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
+pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
     let result = home.with_account(|disk| {
         let same = disk.filter(|account| account.tag == tag);
         let hint = match &same {
