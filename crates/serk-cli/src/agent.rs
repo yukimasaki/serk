@@ -225,6 +225,17 @@ pub struct Status {
     pub policy_present: Option<bool>,
 }
 
+impl Status {
+    /// サービスで今使われているポリシーの版番号。ポリシーがまだ無ければ `None`。
+    ///
+    /// 端末の控え（[`crate::state::PolicyMarks`]）の版は、必ずこれと比べる。版番号はポリシーとは別の
+    /// ファイルにあり、ポリシーが無くなっても残ることがある。
+    pub fn applied_policy(&self) -> Option<u64> {
+        self.policy_version
+            .filter(|_| self.policy_present != Some(false))
+    }
+}
+
 /// `unlock` の結果。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Unlocked {

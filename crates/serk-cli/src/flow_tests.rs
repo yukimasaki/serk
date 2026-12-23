@@ -2826,6 +2826,62 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 
+/// 版番号はポリシーとは別のファイルにあるので、ポリシーが無くなっても残ることがある。版が控えと同じでも、
+/// ポリシーが無ければ、毎回の承認を確かめられたことにしない。
+#[test]
+fn a_recorded_version_without_a_policy_does_not_count_as_protected() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vault = f.create_vault("prod");
+    let (item, payload) = f.create_item(&vault, "existing");
+    let envelope = f
+        .server_state()
+        .item(&vault, &item)
+        .unwrap()
+        .encrypted_payload
+        .clone();
+    let fake = f.use_fake_agent();
+    fake.set_item(&item, &payload);
+    fake.set_envelope(&envelope);
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut names = std::collections::BTreeMap::from([(vault.clone(), "prod".to_owned())]);
+    crate::keys::add_marks_to_names(&mut names, &[vault.clone()].into());
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&names).unwrap(),
+    );
+    let mut account = f.home.account().unwrap();
+    let config = account.agent.as_mut().unwrap();
+    config.sealed_vault_names = Some("sealed".into());
+    account.policy_marks = Some(crate::state::PolicyMarks {
+        partial: true,
+        inherited_prompt: Default::default(),
+        version: 7,
+        prompt: [vault.clone()].into(),
+        no_prompt: Default::default(),
+        default_prompt: false,
+    });
+    f.home.save_account(&account).unwrap();
+    std::fs::write(fake.dir.join("policy-version"), "7").unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let source = f.dir.path().join("import.env");
+    std::fs::write(&source, "EXAMPLE=fixture\n").unwrap();
+    let import = || items::import_env(&ctx, Some(&vault), "imported", Some(&source), &[]);
+    let count = || f.server.scalar("SELECT COUNT(*) FROM items");
+
+    let error = format!("{:#}", import().unwrap_err());
+    assert!(error.contains("毎回の承認を確かめられません"), "{error}");
+    assert_eq!(count(), 1);
+    let lines = session::policy_drift_for_tests(&ctx).unwrap().join("\n");
+    assert!(lines.contains("承認なしで読める状態です"), "{lines}");
+
+    std::fs::write(fake.dir.join("policy-present"), "true").unwrap();
+    import().unwrap();
+    assert_eq!(count(), 2);
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
 #[test]
 fn service_batches_marks_and_remembers_inherited_approval() {
     let mut f = Fixture::new(Mode::Keyring);

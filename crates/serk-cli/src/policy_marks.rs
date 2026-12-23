@@ -271,7 +271,7 @@ fn doubt(
         return Err(AgentError::Locked.into());
     }
     let record = ctx.home.account()?.policy_marks;
-    if record.is_some_and(|r| Some(r.version) == status.policy_version && r.prompts(&vault.id)) {
+    if record.is_some_and(|r| Some(r.version) == status.applied_policy() && r.prompts(&vault.id)) {
         return Ok(None);
     }
     let mark = match keys.vault_sensitive(vault)? {

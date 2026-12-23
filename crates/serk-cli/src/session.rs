@@ -4386,13 +4386,6 @@ pub(crate) fn policy_drift_lines_for_tests(
     policy_drift_lines(record, Some(current_version), vaults)
 }
 
-/// サービスで今使われているポリシーの版番号。ポリシーがまだ無ければ `None`。
-fn applied_policy(status: &agent::Status) -> Option<u64> {
-    status
-        .policy_version
-        .filter(|_| status.policy_present != Some(false))
-}
-
 /// `serk agent status` に出す、印とポリシーのずれ。
 #[cfg(test)]
 pub(crate) fn policy_drift_for_tests(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
@@ -4400,7 +4393,7 @@ pub(crate) fn policy_drift_for_tests(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
     let (account, vaults) = account_marks(ctx, false)?;
     Ok(policy_drift_lines(
         account.policy_marks.as_ref(),
-        applied_policy(&status),
+        status.applied_policy(),
         &vaults,
     ))
 }
@@ -4420,7 +4413,7 @@ fn print_policy_drift(ctx: &Ctx, link: &Link, status: &agent::Status) {
     match account_marks(ctx, false) {
         Ok((account, vaults)) => {
             let record = account.policy_marks.as_ref();
-            for line in policy_drift_lines(record, applied_policy(status), &vaults) {
+            for line in policy_drift_lines(record, status.applied_policy(), &vaults) {
                 println!("{line}");
             }
         }
