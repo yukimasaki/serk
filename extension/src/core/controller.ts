@@ -286,7 +286,8 @@ export const AGENT_UNAVAILABLE = "常駐エージェントに接続できませ�
 export const AGENT_SWITCH_DISCARDED = "切り替えの確認が無効になりました。もう一度お試しください。";
 const CANCELLED_BY_LOCK = "ロックされたため、取り消しました。";
 export const AGENT_LOCKED_DURING_APPROVAL = "承認のあいだに常駐エージェントがロックされました。";
-export const AGENT_KEY_STALE = "常駐エージェントの鍵が古い Vault があります。WSL で serk unlock を実行してください。";
+/** 預けていない・世代が古い・CLI と違う URL のサーバの鍵として預けてある（#368）、のどれか。 */
+export const AGENT_KEY_STALE = "常駐エージェントの鍵が古いか、CLI とサーバの URL が違う Vault があります。WSL で serk unlock を実行し、URL を確かめてください。";
 export const AGENT_HELLO_ONLY = "Windows Hello でロックを解除してください。";
 /** 鍵導出のパラメータを持たないアカウント（承認でのログイン）は、マスターパスワードで解錠できない（ADR 0014 の 9-4）。 */
 export const PASSWORD_UNLOCK_UNAVAILABLE = "マスターパスワードではロックを解除できません。ログインし直してください。";

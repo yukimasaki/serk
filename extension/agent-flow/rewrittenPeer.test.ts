@@ -1,6 +1,7 @@
 /**
  * ホストになりすました中継が、要求の相手（サーバの origin とアカウント ID）を書き換えても、拡張が鍵を開けないこと
- * （ADR 0014 の 9-2、#368）。常駐サービスは、書き換えられた相手のまま承認を求めて包む。どの承認も自動で通る。
+ * （ADR 0014 の 9-1・9-2、#368）。常駐サービスは、書き換えられた相手のまま承認を求め、その相手の鍵だけを包む。
+ * どの承認も自動で通る。
  */
 import type { ServerVault } from "@web/api/client";
 import { AGENT_KEY_STALE, NO_VAULT } from "../src/core/controller";
@@ -43,7 +44,14 @@ describe.each(["v", "w"] as const)("`:%s:` の鍵", (kind) => {
   it("要求と応答の両方で相手を書き換えられても開けず、書き換えが無ければ開ける", async () => {
     const { w, vault } = await ready(kind);
     const own = { origin: w.server.url, account_id: w.account.account_id };
-    for (const forged of [{ origin: OTHER_ORIGIN }, { account_id: OTHER_ACCOUNT }]) {
+    // 書き換えた相手のものとして預けた鍵が無ければ渡らない。あれば（値が本物と同じでも）AAD で止まる
+    for (const [forged, planted] of [
+      [{ origin: OTHER_ORIGIN }, false],
+      [{ account_id: OTHER_ACCOUNT }, false],
+      [{ origin: OTHER_ORIGIN }, true],
+      [{ account_id: OTHER_ACCOUNT }, true],
+    ] as const) {
+      if (planted) await w.storeVaultKey(vault, { ...w.account, ...forged });
       const served: Result[] = [];
       w.agent.relayRequest = (m) => (m.type === "unlock" ? { ...m, ...forged } : m);
       w.agent.relay = (m) => {
@@ -53,12 +61,10 @@ describe.each(["v", "w"] as const)("`:%s:` の鍵", (kind) => {
         return { ...m, result: { ...result, ...own } };
       };
       const res = await w.call({ type: "unlockAgent" });
-      // 常駐サービスは、書き換えられた相手のものとして鍵を包んで渡している
       expect(served).toMatchObject([{ ...own, ...forged, vaults: [{ vault_id: vault.id, transfer_format: 3 }] }]);
-      expect(served[0]!.vaults[0]!.wrapped).toEqual(expect.any(String));
+      expect(served[0]!.vaults[0]!.wrapped).toEqual(planted ? expect.any(String) : null);
       expect(w.agent.approvals.at(-1)!.body).toContain(Object.values(forged)[0]);
-      // 応答の照合は通り、AAD で止まる
-      expect(res).toMatchObject({ ok: false, error: NO_VAULT });
+      expect(res).toMatchObject({ ok: false, error: planted ? NO_VAULT : AGENT_KEY_STALE });
       expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
       expect(res.view.items).toEqual([]);
     }
@@ -88,6 +94,37 @@ describe.each(["v", "w"] as const)("`:%s:` の鍵", (kind) => {
       expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
     }
   });
+});
+
+it("`:c:` の鍵は、中継が要求の相手を書き換え、応答では元に戻しても渡らない", async () => {
+  const w = (world = await World.start());
+  await w.pair();
+  await w.registerCreator();
+  const vault = await w.createVault("Windows Hello");
+  await w.importLogin(vault, "Example");
+  await w.exposeToExtension(vault);
+  expect((await w.extensionLogin()).ok).toBe(true);
+  const own = { origin: w.server.url, account_id: w.account.account_id };
+  for (const forged of [{ origin: OTHER_ORIGIN }, { account_id: OTHER_ACCOUNT }]) {
+    const served: Result[] = [];
+    w.agent.relayRequest = (m) => (m.type === "unlock" ? { ...m, ...forged } : m);
+    w.agent.relay = (m) => {
+      const result = resultOf(m);
+      if (!result) return m;
+      served.push(result);
+      return { ...m, result: { ...result, ...own } };
+    };
+    const res = await w.call({ type: "unlockAgent" });
+    // 承認の画面に出した相手のもの以外は渡さない
+    expect(w.agent.approvals.at(-1)!.body).toContain(Object.values(forged)[0]);
+    expect(served).toMatchObject([{ ...own, ...forged, vaults: [{ vault_id: vault.id, transfer_format: 2, wrapped: null }] }]);
+    expect(res).toMatchObject({ ok: false, error: AGENT_KEY_STALE });
+    expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
+  }
+  w.agent.relayRequest = (m) => m;
+  w.agent.relay = (m) => m;
+  expect((await w.call({ type: "unlockAgent" })).ok).toBe(true);
+  expect(w.controller.holdsVaultKey(vault.id)).toBe(true);
 });
 
 it("`:v:`・`:w:`・`:c:` を 1 つの要求で求めても、それぞれ渡る", async () => {

@@ -146,7 +146,7 @@ export class World {
 
   /** 常駐サービスが Vault の鍵も記録も持たない状態にする（別の端末で作った Vault など）。 */
   async forgetVault(vault: ServerVault): Promise<void> {
-    await this.agent.cli("forget_keys", { key_ids: [createdVaultKeyId(vault)] });
+    await this.agent.cli("forget_keys", { key_ids: [this.vaultKeyId(vault, "c")] });
     await this.agent.removeKeyRecords();
     // 作成の下書きの控えも捨てる
     await this.agent.cli("lock");
@@ -178,10 +178,23 @@ export class World {
     return vault;
   }
 
-  /** `serk unlock`：CLI が対称ラップの Vault の鍵（`:v:`）を預ける。 */
-  async storeVaultKey(vault: ServerVault): Promise<void> {
+  /** 預けた鍵の ID（`v`：CLI、`w`：WebUI、`c`：公開鍵ラップ。`serk_core::local_transfer::vault_key_id` など）。 */
+  private vaultKeyId(vault: ServerVault, kind: "v" | "w" | "c", account = this.account): string {
+    const be64 = (n: number) => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64BE(BigInt(n));
+      return b;
+    };
+    const digest = createHash("sha256").update("serk/v3/agent-vault-key-id");
+    for (const text of [account.origin, account.account_id, vault.id]) digest.update(be64(Buffer.byteLength(text))).update(text);
+    const hex = digest.update(be64(vault.generation)).update(be64(vault.key_epoch)).digest("hex");
+    return `${TAG}:${kind}:${hex.slice(0, 32)}`;
+  }
+
+  /** `serk unlock`：CLI が対称ラップの Vault の鍵（`:v:`）を預ける。`account` を渡すと、その相手の鍵として預ける。 */
+  async storeVaultKey(vault: ServerVault, account = this.account): Promise<void> {
     await this.agent.cli("store_key", {
-      key_id: vaultKeyId(vault, "v"),
+      key_id: this.vaultKeyId(vault, "v", account),
       vault_id: vault.id,
       material: Buffer.from(this.seeded.vaultKeys[vault.id]!).toString("base64"),
       persist: true,
@@ -232,7 +245,7 @@ export class World {
   async importLogin(vault: ServerVault, title: string): Promise<void> {
     const id = randomId();
     const { envelope } = await this.agent.cli<{ envelope: string }>("encrypt", {
-      key_id: createdVaultKeyId(vault),
+      key_id: this.vaultKeyId(vault, "c"),
       item_id: id,
       revision: 1,
       plaintext: Buffer.from(jsonBytes(loginPayload(title, "alice", "site-password-1"))).toString("base64"),
@@ -250,6 +263,8 @@ export class World {
   /** `serk agent extension-vaults --add`。 */
   async exposeToExtension(vault: ServerVault): Promise<void> {
     await this.agent.cli("set_extension_vaults", {
+      transfer_origin: this.account.origin,
+      transfer_account_id: this.account.account_id,
       add: [{
         vault_id: vault.id,
         generation: vault.generation,
@@ -275,26 +290,6 @@ export class World {
   call(request: Request): Promise<Response> {
     return this.controller.handle(request);
   }
-}
-
-/** `serk_core::local_transfer::created_vault_key_id`。 */
-export const createdVaultKeyId = (vault: ServerVault) => vaultKeyId(vault, "c");
-
-/** 預けた鍵の ID（`v`：CLI、`w`：WebUI、`c`：公開鍵ラップ）。 */
-function vaultKeyId(vault: ServerVault, kind: "v" | "w" | "c"): string {
-  const be64 = (n: number) => {
-    const b = Buffer.alloc(8);
-    b.writeBigUInt64BE(BigInt(n));
-    return b;
-  };
-  const digest = createHash("sha256")
-    .update("serk/v2/agent-vault-key-id")
-    .update(be64(Buffer.byteLength(vault.id)))
-    .update(vault.id)
-    .update(be64(vault.generation))
-    .update(be64(vault.key_epoch))
-    .digest("hex");
-  return `${TAG}:${kind}:${digest.slice(0, 32)}`;
 }
 
 /** WebUI のページのふりをする。拡張への要求は、拡張の検査を通してホストに渡す。 */
