@@ -551,6 +551,29 @@ mod file {
 
 pub use file::{Existing, SecretFile, read_existing_unlocked};
 
+/// `path` を置くフォルダが `dir` か。シンボリックリンクや相対パスで書いてあっても、同じフォルダなら真。
+///
+/// [`SecretFile::lock`] は置き場所のフォルダをロックするので、ロックしたまま `dir` に書く処理の前に確かめる
+/// （自分のロックを待って終わらなくなる）。
+#[cfg(unix)]
+pub fn is_placed_in(path: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match (std::fs::metadata(parent), std::fs::metadata(dir)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// [`SecretFile`] を作れない OS では、ロックもしない。
+#[cfg(not(unix))]
+pub fn is_placed_in(_: &Path, _: &Path) -> bool {
+    false
+}
+
 /// 出力先の今の内容にかかわらず、`content` を所有者限定の権限で書き出す。
 pub fn write_secret_file(path: &Path, content: &[u8], mode: u32) -> Result<(), OutputError> {
     SecretFile::lock(path)?.replace(content, mode, Expect::Any)
@@ -590,6 +613,16 @@ pub fn pipe_to_command(argv: &[String], cwd: &Path, input: &[u8]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+
+    /// ファイル名だけのパスは、今のフォルダに置く。
+    #[test]
+    fn a_bare_file_name_is_placed_in_the_current_folder() {
+        let here = std::env::current_dir().unwrap();
+        assert!(is_placed_in(Path::new("refs.tsv"), &here));
+        assert!(is_placed_in(Path::new("./refs.tsv"), &here));
+        assert!(!is_placed_in(Path::new("../refs.tsv"), &here));
+        assert!(!is_placed_in(Path::new("missing/refs.tsv"), &here));
+    }
 
     #[test]
     fn replace_refuses_when_destination_changed() {

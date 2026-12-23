@@ -14,6 +14,7 @@ pub mod api;
 pub mod dotenv;
 pub mod engine;
 pub mod exec;
+pub mod hyphen_ids;
 pub mod import;
 pub mod inject;
 pub mod items;

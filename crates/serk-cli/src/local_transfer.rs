@@ -382,16 +382,24 @@ fn relay_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// 預けたあとに出す文。
-fn deposited_message(vault: &CachedVault, deposited: &Deposited) -> String {
+fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> String {
     let mut lines = vec!["Vault の鍵を預けました。".to_owned()];
-    let elsewhere = deposited.reason.as_deref() == Some("created_by_another_service");
-    if !vault.wrapping.is_symmetric() && (elsewhere || deposited.recorded == Some(false)) {
+    let reason = deposited.reason.as_deref();
+    let elsewhere = reason == Some("created_by_another_service");
+    if reason == Some("prompt_every_time") {
+        lines.push(
+            "CLI で使えます。毎回の承認を設定している Vault なので、拡張機能では使えません。"
+                .to_owned(),
+        );
+    } else if !symmetric && (elsewhere || deposited.recorded == Some(false)) {
         lines.push("CLI で使えます。別の端末で作った Vault なので、拡張機能では使えません。拡張機能で使うには、WebUI で鍵をローテーションしてから預け直してください。".to_owned());
     } else if !deposited.other_account_tags.is_empty() {
-        lines.push("CLI で使えます。別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行すると使えるようになります（その設定で預けた鍵はすべて消えます）。".to_owned());
+        lines.push("CLI で使えます。別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行してください（その設定で預けた鍵はすべて消えます）。それでも拡張機能で使えなければ、もう一度預けてください。".to_owned());
         for tag in &deposited.other_account_tags {
             lines.push(format!("serk agent forget {tag}"));
         }
+    } else if reason == Some("unrestored_key") {
+        lines.push(format!("CLI で使えます。この Vault の復元できない鍵が残っているので、拡張機能では使えません。拡張機能で使うには、`serk agent forget --vault {vault_id}` で鍵を削除してから、もう一度預けてください。"));
     }
     lines.join("\n")
 }
@@ -530,7 +538,10 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         api.remove_local_transfer(request_id)
     });
     let deposited: Deposited = result?;
-    println!("{}", deposited_message(vault, &deposited));
+    println!(
+        "{}",
+        deposited_message(vault_id, vault.wrapping.is_symmetric(), &deposited)
+    );
     Ok(())
 }
 
@@ -581,6 +592,39 @@ mod tests {
             unrecorded: Some(vec![]),
         });
         assert!(!none.contains("deposit-vault") && !none.contains("記録の無い"));
+    }
+
+    /// 拡張機能で使えないときは、理由と、直せるなら次の操作を出す。
+    #[test]
+    fn deposits_that_do_not_reach_the_extension_are_explained() {
+        let message = |reason: Option<&str>, recorded, tags: &[&str]| {
+            let deposited = Deposited {
+                recorded: Some(recorded),
+                reason: reason.map(str::to_owned),
+                other_account_tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            };
+            deposited_message("v1", false, &deposited)
+        };
+        assert_eq!(message(None, true, &[]), "Vault の鍵を預けました。");
+        // ほかの理由が重なっていても、直しても使えるようにならない操作は案内しない。
+        for (recorded, tags) in [(true, &[][..]), (true, &["001122334455"]), (false, &[])] {
+            let prompted = message(Some("prompt_every_time"), recorded, tags);
+            assert!(prompted.contains("CLI で使えます") && prompted.contains("毎回の承認"));
+            assert!(prompted.contains("拡張機能では使えません"), "{prompted}");
+            assert!(!prompted.contains("serk agent") && !prompted.contains("ローテーション"));
+        }
+        let broken = message(Some("unrestored_key"), true, &[]);
+        assert!(broken.contains("拡張機能では使えません"), "{broken}");
+        assert!(
+            broken.contains("`serk agent forget --vault v1`"),
+            "{broken}"
+        );
+        // 復元できない鍵も重なっていると、消すだけでは使えないので、言い切らない。
+        let others = message(Some("other_account_tags"), true, &["t"]);
+        assert!(others.contains("serk agent forget t"), "{others}");
+        assert!(!others.contains("使えるようになります"), "{others}");
+        assert!(others.contains("もう一度預けて"), "{others}");
+        assert!(message(Some("created_by_another_service"), false, &[]).contains("別の端末"));
     }
 
     #[test]

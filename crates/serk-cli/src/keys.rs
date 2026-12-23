@@ -584,7 +584,7 @@ impl AgentKeys {
             vault.wrapping.is_symmetric()
                 || has_current_creator_registry(self.home.as_ref(), vault)?,
             "Vault {} を作った署名鍵を、今の署名鍵一覧で確かめられません（一覧が変わったか、失効しています）。\
-             `serk account trust-creator-checkpoint` で確認値を取り込んでから、もう一度実行してください",
+             `serk trust-creator-checkpoint --local` で確認値を取り込んでから、もう一度実行してください",
             vault.id
         );
         Ok(())

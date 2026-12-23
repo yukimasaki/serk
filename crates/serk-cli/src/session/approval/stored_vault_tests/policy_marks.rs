@@ -295,7 +295,7 @@ fn an_import_into_several_vaults_checks_all_of_them_first() {
         from: from.into(),
         to: to.into(),
     };
-    // 状態のフォルダには置かない（対応表の親フォルダは、取り込みが終わるまでロックされる）。
+    // 状態のフォルダは、対応表の置き場所に使えない（#376）。
     let folder = world.f.dir.path().join("refs");
     std::fs::create_dir(&folder).unwrap();
     let table = folder.join("refs.tsv");

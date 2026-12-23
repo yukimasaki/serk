@@ -3410,6 +3410,61 @@ fn bitwarden_import_creates_items_once() {
     );
 }
 
+/// 対応表の置き場所が serk の状態のフォルダなら、取り込みを始める前に断る（#376。対応表のフォルダは取り込みの
+/// あいだロックするので、同じフォルダに状態を書くと終わらない）。書き方が違っても、同じフォルダなら断る。
+#[test]
+fn onepassword_import_refuses_a_ref_map_in_the_state_folder() {
+    use crate::import::onepassword::{Source, VaultMap, fake, import};
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    let f = Fixture::new(Mode::Keyring);
+    let vault = f.create_vault("dev");
+    f.unlock_keyring();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let state = f.home.dir().to_owned();
+    let link = f.dir.path().join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let inside = state.join("maps");
+    std::fs::create_dir(&inside).unwrap();
+    let run = |table: &std::path::Path| {
+        let op = fake::sample();
+        let map = VaultMap {
+            from: "Private".into(),
+            to: "dev".into(),
+        };
+        let result = import(
+            &ctx,
+            &Source::Op(&op),
+            &[map],
+            Some(table),
+            false,
+            crate::import::DefaultMatch::Other,
+        );
+        let calls = op.calls.borrow().len();
+        (result.map(|report| report.ref_count), calls)
+    };
+    for table in [
+        state.join("refs.tsv"),
+        link.join("refs.tsv"),
+        inside.join("..").join("refs.tsv"),
+    ] {
+        let (result, calls) = run(&table);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("対応表の出力先") && error.contains("設定のフォルダ"),
+            "{error}"
+        );
+        assert_eq!(calls, 0, "1Password を読む前に止まる");
+        assert!(!state.join("refs.tsv").exists());
+    }
+    assert_eq!(f.server_state().items_in(&vault, false).count(), 0);
+    // 中のフォルダは、ロックが別なので使える。
+    let (result, _) = run(&inside.join("refs.tsv"));
+    assert!(result.unwrap().unwrap() > 0);
+    assert!(f.server_state().items_in(&vault, false).count() > 0);
+}
+
 /// 取り込みの途中でアカウントのアイテム数の上限に達したら、そこで止まり、上限に達したことと
 /// 空きを作ってから流し直せばよいことを伝える（#192）。
 #[test]
