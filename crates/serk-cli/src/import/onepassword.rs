@@ -2030,6 +2030,14 @@ pub(crate) fn import(
         !maps.is_empty(),
         "取り込む保管庫を `--map <1Password の保管庫>=<serk の Vault>` で指定してください（保管庫の一覧は `--list`）"
     );
+    if let Some(path) = ref_map {
+        // 対応表のフォルダは、取り込みのあいだロックする。状態のフォルダだと、キャッシュなどを書けずに止まる。
+        anyhow::ensure!(
+            !crate::output::is_placed_in(path, ctx.home.dir()),
+            "対応表の出力先に、serk の設定のフォルダは使えません。別のフォルダを指定してください: {}",
+            path.display()
+        );
+    }
     let (data, mut vaults) = match source {
         Source::File(path) => {
             let data = read_1pux(path)?;
