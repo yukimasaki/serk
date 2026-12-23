@@ -1794,3 +1794,87 @@ fn removal_without_created_vaults_says_nothing() {
         "{told:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Windows Hello での作成が途中で止まったとき（Vault の ID は常駐サービスが作る）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn pending_vault(&self) -> String {
+        let pending = self.home.pending_vault_creation().unwrap().unwrap();
+        let id = pending.vault_id().unwrap().to_owned();
+        assert_ne!(pending.request_id, id);
+        id
+    }
+
+    fn create(&self, name: &str) -> anyhow::Result<()> {
+        self.without_password(|ctx| items::vault_create_with_approval(ctx, name, "", false, true))
+    }
+}
+
+/// サーバに送る前に、サービスが決めた ID を控える。止まったあとは、同じ Vault を確定する。
+#[test]
+fn stopped_creation_is_resumed_with_the_same_vault() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    assert!(world.f.server_state().vaults.contains_key(&id));
+    world.agent.refuse(None);
+    device.create("made").unwrap();
+    assert!(device.home.pending_vault_creation().unwrap().is_none());
+    assert_eq!(world.f.server_state().vaults.len(), 1);
+    device.write(&id, "api").unwrap();
+}
+
+/// サーバに届く前に止まっても、どの Vault かが控えに残る。サービスが下書きを失っていれば、新しい ID で作り直す。
+#[test]
+fn creation_starts_over_when_the_draft_and_the_vault_are_both_gone() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let lost = device.pending_vault();
+    world.f.server.exec("DELETE FROM vaults", &[]);
+    world.agent.refuse(None);
+    world.agent.lock();
+    let id = device.create_vault("made").unwrap();
+    assert_ne!(id, lost);
+    assert!(device.home.pending_vault_creation().unwrap().is_none());
+    device.write(&id, "api").unwrap();
+}
+
+/// サーバには Vault があるのにサービスが鍵を失ったら、作り直さず、預け直しを案内する。
+#[test]
+fn creation_does_not_duplicate_a_vault_whose_key_was_lost() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    world.agent.refuse(None);
+    world.agent.lock();
+    for _ in 0..2 {
+        let error = device.create("made").unwrap_err().to_string();
+        assert!(
+            error.contains(&id) && error.contains("サーバに作成済みです"),
+            "{error}"
+        );
+        assert_eq!(device.pending_vault(), id);
+        assert_eq!(world.f.server_state().vaults.len(), 1);
+    }
+}
+
+/// 前の版の CLI が残した控え（`id` だけを持ち、Vault の ID と同じ）を読める。
+#[test]
+fn pending_creation_from_the_previous_version_is_read() {
+    let draft = serde_json::json!({"id": "v", "account_key_id": "k", "key_id": "r",
+        "recipient_generation": 1, "encrypted_metadata": "m", "wrapped_key": "w"});
+    let old = serde_json::json!({
+        "account": {"origin": "https://example.com", "account_id": "a", "account_tag": "t"},
+        "id": "v", "request_digest": "d", "server_generation": null, "draft": draft,
+    });
+    let pending: crate::state::PendingVaultCreation = serde_json::from_value(old).unwrap();
+    assert_eq!((&*pending.request_id, pending.vault_id()), ("v", Some("v")));
+}

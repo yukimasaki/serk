@@ -312,7 +312,7 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     creator_account: Option<&'a serk_core::vault_creation::CreatorServiceAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    vault_creation: Option<&'a serk_core::vault_creation::VaultCreationRequest>,
+    vault_creation: Option<&'a serk_core::vault_creation::NewVaultRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_existing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -832,7 +832,7 @@ impl Link {
 
     pub(crate) fn begin_vault_creation(
         &mut self,
-        creation: &serk_core::vault_creation::VaultCreationRequest,
+        creation: &serk_core::vault_creation::NewVaultRequest,
         resume_existing: bool,
     ) -> Result<serk_core::vault_creation::CreatedVault, AgentError> {
         let mut req = Req::new("begin_vault_creation");
@@ -841,19 +841,25 @@ impl Link {
         self.typed(req)
     }
 
+    /// 作成を確定する。返す値は、ブラウザ拡張に渡すための記録を残せたか。
     pub(crate) fn commit_vault_creation(
         &mut self,
         account: &serk_core::vault_creation::CreatorServiceAccount,
         draft: &serk_core::vault_creation::CreatedVault,
         server_generation: i64,
         receipt: &str,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
+        #[derive(Deserialize)]
+        struct Committed {
+            recorded: bool,
+        }
         let mut req = Req::new("commit_vault_creation");
         req.creator_account = Some(account);
         req.created_vault = Some(draft);
         req.server_generation = Some(server_generation);
         req.vault_receipt = Some(receipt);
-        self.roundtrip(req).map(drop)
+        self.typed::<Committed>(req)
+            .map(|committed| committed.recorded)
     }
 
     pub(crate) fn created_vault_metadata(

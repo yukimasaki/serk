@@ -708,10 +708,20 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingVaultCreation {
     pub account: serk_core::vault_creation::CreatorServiceAccount,
-    pub id: String,
+    /// 作成の要求の ID（再開の目印）。前の版の控えでは、Vault の ID と同じ値。
+    #[serde(alias = "id")]
+    pub request_id: String,
     pub request_digest: String,
     pub server_generation: Option<i64>,
+    /// サービスが作った下書き。Vault の ID もここに入る。サーバに送る前に控える。
     pub draft: Option<serk_core::vault_creation::CreatedVault>,
+}
+
+impl PendingVaultCreation {
+    /// サービスが決めた Vault の ID。下書きを受け取る前は `None`。
+    pub fn vault_id(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.id.as_str())
+    }
 }
 
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで

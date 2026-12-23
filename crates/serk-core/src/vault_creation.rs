@@ -32,15 +32,6 @@ pub struct CreatedVault {
     pub wrapped_key: String,
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VaultCreationRequest {
-    pub setup: CreatorSetup,
-    pub id: String,
-    pub name: String,
-    pub description: String,
-}
-
 /// Vault の作成を常駐サービスに頼む要求。Vault の ID は、常駐サービスが作って応答で返す（ADR 0020）。
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,22 +64,6 @@ pub fn valid_vault_text(name: &str, description: &str) -> bool {
         && name.len() <= 128
         && !name.chars().any(char::is_control)
         && description.len() <= 4096
-}
-
-impl Drop for VaultCreationRequest {
-    fn drop(&mut self) {
-        use zeroize::Zeroize as _;
-        self.name.zeroize();
-        self.description.zeroize();
-    }
-}
-
-impl core::fmt::Debug for VaultCreationRequest {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("VaultCreationRequest")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
