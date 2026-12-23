@@ -18,7 +18,7 @@
 //!   （確かめずにロックする。ロックは安全側の操作のため）
 //! - 拡張が送る `id` は、応答に写す相関 ID で、サービスへの要求の `id` とは別
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::protocol::{
@@ -375,6 +375,14 @@ pub fn error_message(id: u64, code: &str, message: &str) -> Value {
     json!({"type": "result", "id": id, "ok": false, "error": {"code": code, "message": message, "reason": null}})
 }
 
+/// 拡張に出す Vault と、その相手。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ExtensionPermission {
+    pub vault_id: String,
+    pub origin: String,
+    pub account_id: String,
+}
+
 /// 拡張に知らせる状態（`extension_status` の結果のうち、拡張がロックを判断する値）。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentStatus {
@@ -382,7 +390,9 @@ pub struct AgentStatus {
     pub lock_epoch: u64,
     pub unlock_generation: Option<u64>,
     pub policy_version: u64,
-    pub extension_vaults: Vec<String>,
+    /// 拡張に出す Vault と相手の組。省かれたら省いたまま伝え、拡張が止める（ADR 0014 の 9-3、#368）。
+    #[serde(default)]
+    pub extension_permissions: Option<Vec<ExtensionPermission>>,
     /// 常駐サービスが対応している受け渡しの形（`2` / `3`）。古いサービスが省いたときは空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfer_formats: Vec<u32>,
@@ -406,8 +416,10 @@ impl AgentStatus {
             "lock_epoch": self.lock_epoch,
             "unlock_generation": self.unlock_generation,
             "policy_version": self.policy_version,
-            "extension_vaults": self.extension_vaults,
         });
+        if let Some(permissions) = &self.extension_permissions {
+            event["extension_permissions"] = json!(permissions);
+        }
         // 対応している受け渡しの形は、あるときだけ伝える（古いサービスとの組み合わせで拡張が判断する）
         if !self.transfer_formats.is_empty() {
             event["transfer_formats"] = json!(self.transfer_formats);
@@ -773,7 +785,7 @@ mod tests {
         let reply = |locked: bool, epoch: u64, generation: Option<u64>, version: u64| {
             json!({"v":2,"id":1,"ok":true,"result":{
                 "locked": locked, "lock_epoch": epoch, "unlock_generation": generation,
-                "policy_version": version, "extension_vaults": ["w"]}})
+                "policy_version": version, "extension_permissions": []}})
             .to_string()
         };
         let mut t = StatusTracker::default();
@@ -806,19 +818,30 @@ mod tests {
         };
         let with_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
-            "policy_version": 3, "extension_vaults": ["w"], "transfer_formats": [2, 3],
+            "policy_version": 3, "transfer_formats": [2, 3],
+            "extension_permissions": [{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}],
         }));
         assert_eq!(with_formats.transfer_formats, vec![2, 3]);
         // 拡張への知らせにも載せる
         assert_eq!(with_formats.event()["transfer_formats"], json!([2, 3]));
+        assert_eq!(
+            with_formats.event()["extension_permissions"],
+            json!([{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}])
+        );
         // このフィールドを知らない古いサービス（形 1 だけ）の応答
         let without_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
-            "policy_version": 3, "extension_vaults": ["w"],
+            "policy_version": 3,
         }));
         assert!(without_formats.transfer_formats.is_empty());
         // 空なら知らせに載せない
         assert!(without_formats.event().get("transfer_formats").is_none());
+        assert!(
+            without_formats
+                .event()
+                .get("extension_permissions")
+                .is_none()
+        );
         // 変化の判定にも含まれる（形だけが変わったときも知らせる）
         let mut t = StatusTracker::default();
         assert!(t.observe(without_formats).is_some());

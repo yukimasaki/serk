@@ -280,6 +280,14 @@ export class World {
     });
   }
 
+  /** ポリシーで、`vaults` をどの相手の拡張にも出す（許可のほかの守りを確かめるため）。前の許可は消える。 */
+  async permitForAll(vaults: ServerVault[], peers: { origin: string; account_id: string }[]): Promise<void> {
+    const accounts = peers.map(({ origin, account_id }) => ({ origin, account_id }));
+    await this.agent.cli("set_policy", {
+      policy: JSON.stringify({ vaults: Object.fromEntries(vaults.map((v) => [v.id, { extension_accounts: accounts }])) }),
+    });
+  }
+
   /** 拡張に、常駐エージェントにつなぐ形でログインする。 */
   extensionLogin(): Promise<Response> {
     return this.call({

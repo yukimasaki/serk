@@ -395,10 +395,10 @@ pub enum AgentCommand {
     /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
     ExtensionVaults {
-        /// 拡張に出す Vault（名前または ID）。複数回指定できる。
+        /// 拡張に出す Vault（名前または ID）。ログイン中のサーバとアカウントの拡張だけに出す。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         add: Vec<String>,
-        /// 拡張に出さない Vault（名前または ID）。複数回指定できる。
+        /// 拡張に出さない Vault（名前または ID）。どのサーバとアカウントの拡張にも出さなくなる。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         remove: Vec<String>,
         /// 結果を JSON で出す。

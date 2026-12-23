@@ -95,7 +95,9 @@ import {
   supportsScopedTransfer,
   supportsTransferV2,
   type AgentPeer,
+  type AccountAgentStatus,
   type AgentStatus,
+  statusFor,
   type AgentUnlockResult,
   type AgentV2Meta,
   type AgentVaultRef,
@@ -304,7 +306,8 @@ export const SCOPE_CHANGE_SIGNED_OUT = "拡張に出す Vault の変更が完了
 /** ［再試行］で送り直した、範囲を縮める要求が、まだサーバに届かない。 */
 export const SHRINK_RETRY_FAILED = "再試行に失敗しました。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
-export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
+/** ログインするサーバとアカウントに許可した Vault が無い（更新の直後は、許可し直すまで必ずこうなる。#368）。 */
+export const AGENT_NO_VAULT = "拡張に出す Vault がありません。serk agent extension-vaults --add <Vault> で追加してください。";
 /** 常駐サービスが形 3（`:c:` の Vault では形 2）に対応していない（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
 export const AGENT_UPDATE_REQUIRED = "常駐エージェントを更新してください。";
 /** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
@@ -661,6 +664,8 @@ export class Controller {
   private itemOptions = new Map<string, ItemOptions>();
   /** 常駐エージェントとのつなぎ（つなぐ形のアカウントと、ログインのときだけ開く）。 */
   private link: AgentLink | null = null;
+  /** 最後に、アカウントの分に絞った状態（`scopedStatus`）。 */
+  private scoped: { from: AgentStatus; serverUrl: string; accountId: string | null | undefined; status: AccountAgentStatus } | null = null;
   /** 拡張だけで解錠する形で、つなぐ形に切り替えられるかを確かめている最中か（`checkAgent`）。 */
   private agentChecking = false;
   /** 切り替えの前に鍵を試しているか、要求を送っている最中か（二重に始めない。一覧が空になっても、つなぎを閉じずに `startAgentSwitch` に確かめさせる）。 */
@@ -1050,19 +1055,41 @@ export class Controller {
     return this.link;
   }
 
+  /** 今のアカウントから見た、常駐エージェントの状態。つながっていなければ `null`。 */
+  private agentStatus(): AccountAgentStatus | null {
+    const status = this.link?.status ?? null;
+    return status && this.scopedStatus(status);
+  }
+
+  /** 許可の一覧を、今のアカウントの分に絞る。同じ状態とアカウントには、同じ値を返す（変わったかを `===` で見る所があるため）。 */
+  private scopedStatus(status: AgentStatus): AccountAgentStatus {
+    const { serverUrl, accountId } = this.account ?? { serverUrl: "", accountId: null };
+    const last = this.scoped;
+    if (last?.from === status && last.serverUrl === serverUrl && last.accountId === accountId) return last.status;
+    const scoped = statusFor(status, serverOrigin(serverUrl), accountId ?? null);
+    this.scoped = { from: status, serverUrl, accountId, status: scoped };
+    return scoped;
+  }
+
+  /** 常駐エージェントにつなげなかった理由。 */
+  private agentUnavailable(): UserError {
+    return new UserError(this.link?.outdated ? AGENT_UPDATE_REQUIRED : AGENT_UNAVAILABLE);
+  }
+
   /**
    * 常駐エージェントの状態が変わった。鍵を受け取ったあとに、ロックされた・ロックか解錠の世代が変わった・
    * ポリシーの版が変わった、のどれかなら、確かめずにロックする（ロックは安全側の操作）。ポリシーから Vault が
    * 外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
    */
-  private async onAgentStatus(status: AgentStatus): Promise<void> {
+  private async onAgentStatus(received: AgentStatus): Promise<void> {
+    const status = this.scopedStatus(received);
     if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) this.discardSwitchTrial(AGENT_POLICY_CHANGED);
     await this.lockOnAgentChange(status);
     this.requestShrink();
     this.reviewAgentSwitch();
   }
 
-  private async lockOnAgentChange(status: AgentStatus): Promise<void> {
+  private async lockOnAgentChange(status: AccountAgentStatus): Promise<void> {
     const s = this.agentSession;
     if (!this.account?.agent || !this.keyring || !s) return;
     // ロックしていれば解錠の世代は null なので（`parseStatus` が確かめる）、世代の照合でロックも分かる
@@ -1079,19 +1106,30 @@ export class Controller {
     if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
   }
 
-  /** ログインのときに、つなぐ形にするか。常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば状態を返す。 */
-  private async agentForLogin(): Promise<AgentStatus | null> {
+  /**
+   * ログインのときに、つなぐ形にするか。常駐エージェントがあり、ログインするサーバとアカウントの Vault を拡張に出すと
+   * ポリシーで決めていれば、状態を返す。アカウントがまだ分からなければ、`accountId` を `null` にする。
+   */
+  private async agentForLogin(serverUrl: string, accountId: string | null): Promise<AccountAgentStatus | null> {
+    const status = await this.openAgentForLogin(serverUrl, accountId);
+    return status && status.extensionVaults.length > 0 ? status : null;
+  }
+
+  /** `agentForLogin` の、許可した Vault が 1 つも無いときも状態を返すもの。つなぎは、使わないなら閉じる。 */
+  private async openAgentForLogin(serverUrl: string, accountId: string | null): Promise<AccountAgentStatus | null> {
     const link = this.agentLink();
     if (!link) return null;
-    const status = await link.open();
+    const opened = await link.open();
+    const status = opened && statusFor(opened, serverOrigin(serverUrl), accountId);
     if (status && status.extensionVaults.length > 0) return status;
     // ホストはあるが応答が遅い：黙って拡張だけの形に落とさず、やり直してもらう
     if (!status && link.timedOut) throw new UserError(AGENT_SLOW);
+    if (link.outdated) throw this.agentUnavailable();
     // 常駐エージェントが無いか、拡張に出す Vault を決めていない：拡張だけで解錠する形にする。
     // つなぐ形の鍵を持っていたら、ロックの知らせが届かなくなる前にロックする
     if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
     link.close();
-    return null;
+    return status;
   }
 
   /**
@@ -1103,7 +1141,7 @@ export class Controller {
     api: ApiClient;
     fullTokens: Selecting["fullTokens"];
     base: Pick<StoredAccount, "serverUrl" | "email" | "kdf" | "masterKdf" | "accountId">;
-    status: AgentStatus;
+    status: AccountAgentStatus;
     epoch: number;
   }): Promise<void> {
     const { api, fullTokens, base, status, epoch } = args;
@@ -1251,7 +1289,7 @@ export class Controller {
   }
 
   /** `adoptAgentKeys` の続き。待っていたあいだに常駐エージェントの状態が変わっていたら、受け取った鍵を残さない。 */
-  private async settleAgentUnlock(before: AgentStatus, link: AgentLink, req: AgentKeyRequest, received: ReceivedAgentKeys): Promise<void> {
+  private async settleAgentUnlock(before: AccountAgentStatus, link: AgentLink, req: AgentKeyRequest, received: ReceivedAgentKeys): Promise<void> {
     const reason = agentChangeReason(before, received.result, link.status);
     if (reason !== null) {
       await this.lock(reason);
@@ -1271,7 +1309,7 @@ export class Controller {
     api: ApiClient,
     account: StoredAccount,
     known: KnownRevisions | null,
-    status: AgentStatus,
+    status: AccountAgentStatus,
     ids: string[],
     epoch: number,
   ): Promise<AgentKeyRequest> {
@@ -1482,15 +1520,16 @@ export class Controller {
   }
 
   /** つなぐ形のアカウントで、常駐エージェントの状態を読み、拡張用のセッションでサーバを呼べるようにする。 */
-  private async connectAgent(): Promise<{ api: ApiClient; link: AgentLink; status: AgentStatus }> {
+  private async connectAgent(): Promise<{ api: ApiClient; link: AgentLink; status: AccountAgentStatus }> {
     const account = this.account;
     const api = this.api;
     if (!account || !api || account.refreshToken === null) throw new UserError("ログインし直してください。");
     if (!account.agent) throw new UserError("常駐エージェントに接続していません。");
     const epoch = this.epoch;
     const link = this.agentLink();
-    const status = link ? await link.open() : null;
-    if (!link || !status) throw new UserError(AGENT_UNAVAILABLE);
+    await link?.open();
+    const status = this.agentStatus();
+    if (!link || !status) throw this.agentUnavailable();
     this.check(epoch);
     if (!api.signedIn) {
       const s = await this.platform.session.get([SESSION_ACCESS_TOKEN]);
@@ -1505,7 +1544,7 @@ export class Controller {
   // ---- 範囲の変更（ADR 0014 の 9-4） ----
 
   /** 範囲を変える必要があるか。このポリシーの版で取りやめていれば、前の範囲のまま使う。 */
-  private needsScopeChange(status: AgentStatus, notFound: string[] = []): boolean {
+  private needsScopeChange(status: AccountAgentStatus, notFound: string[] = []): boolean {
     const account = this.account;
     return !!account && !this.scopeDeclined(account, status) && scopeChangeNeeded(account, status, notFound);
   }
@@ -1514,7 +1553,7 @@ export class Controller {
    * このポリシーの版で、範囲の変更を取りやめたか。外れた Vault があるあいだは、取りやめた印を使わない（常駐サービスの
    * 入れ直しなどで版の番号が前と重なると、外れたことに気づけないため）。
    */
-  private scopeDeclined(account: StoredAccount, status: AgentStatus): boolean {
+  private scopeDeclined(account: StoredAccount, status: AccountAgentStatus): boolean {
     return account.scopeDeclined === status.policyVersion && !hasDropped(account, status);
   }
 
@@ -1522,7 +1561,7 @@ export class Controller {
    * このポリシーの版の変更を、外れた Vault を範囲から外す要求がサーバに届かないまま、取りやめたか期限が切れたか。
    * 控えが使えない（断られた・残す Vault が無い）ときは偽。
    */
-  private shrinkUnsent(account: StoredAccount, status: AgentStatus): boolean {
+  private shrinkUnsent(account: StoredAccount, status: AccountAgentStatus): boolean {
     const memo = account.scopeShrink;
     if (!memo?.declined || memo.policyVersion !== status.policyVersion) return false;
     return hasDropped(account, status) && !this.endingSignsOut(account, status);
@@ -1538,7 +1577,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null) return false;
     if (account.scopeShrink) return true;
-    const status = this.link?.status ?? null;
+    const status = this.agentStatus();
     if (!status) return false;
     if (account.scopeChange?.dropped) return true;
     const pending = this.scopeApproval();
@@ -1586,7 +1625,8 @@ export class Controller {
     if (!this.account?.agent || this.account.refreshToken === null) return false;
     // 控えと「外れた Vault がある」の印は、今のポリシーを読み直してから使う（つながっていなければ、つないでみる）。
     const reread = this.account.scopeShrink !== undefined || this.account.scopeChange?.dropped === true;
-    const status = this.link?.status ?? (reread ? ((await this.agentLink()?.open()) ?? null) : null);
+    if (reread) await this.agentLink()?.open();
+    const status = this.agentStatus();
     const memo = current().scopeShrink;
     const policy = status ? { version: status.policyVersion, ids: status.extensionVaults } : memo && { version: memo.policyVersion, ids: memo.keep };
     if (!policy || policy.ids.length === 0) return false;
@@ -1669,7 +1709,7 @@ export class Controller {
   }
 
   /** 縮めたあとも、承認の要る変更が残っているか（取りやめた印は見ない）。 */
-  private scopeStillNeeded(account: StoredAccount, status: AgentStatus): boolean {
+  private scopeStillNeeded(account: StoredAccount, status: AccountAgentStatus): boolean {
     return this.scopeNotFound === status.policyVersion || scopeChangeNeeded(account, status);
   }
 
@@ -1683,7 +1723,7 @@ export class Controller {
       return;
     }
     // 変更が済んだあとに届いた取りやめでは、何もしない。
-    const status = this.link?.status ?? null;
+    const status = this.agentStatus();
     if (!this.scopeApproval() && !this.account?.scopeChange && !(status && this.scopeChangeOffered(status))) return;
     this.cancelScopeRequest();
     await this.endScopeChange(null);
@@ -1696,7 +1736,7 @@ export class Controller {
   private async retryShrink(): Promise<void> {
     if (!this.account?.scopeShrink) return;
     await this.shrinkScope();
-    const status = this.link?.status ?? null;
+    const status = this.agentStatus();
     if (this.account && status && this.shrinkUnsent(this.account, status)) throw new UserError(SHRINK_RETRY_FAILED);
   }
 
@@ -1722,9 +1762,9 @@ export class Controller {
     let outdated = false;
     try {
       for (let round = 0; round === 0 || (outdated && round < MAX_SHRINK_ROUNDS); round += 1) {
-        const seen = this.link?.status ?? null;
+        const seen = this.agentStatus();
         shrunk = (await this.shrinkScope()) || shrunk;
-        const now = this.link?.status ?? null;
+        const now = this.agentStatus();
         outdated = now !== seen && now !== null && !!this.account && keepsSome(this.account, now) && this.endingSignsOut(this.account, now);
       }
     } catch (err) {
@@ -1734,7 +1774,7 @@ export class Controller {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null) return;
     const mark = account.scopeChange;
-    const status = this.link?.status ?? null;
+    const status = this.agentStatus();
     // 減らすだけの変更だったので、縮めたことで済んだ。
     if (shrunk && status && !this.scopeStillNeeded(account, status)) return;
     // 上限まで縮め直しても追いつかなければ、ログインを残す（状態が届いたときに、裏で縮める要求を予約してある）。
@@ -1758,7 +1798,7 @@ export class Controller {
    * 範囲の変更を済まないまま終わらせると、ログアウトになるか。外れた Vault があり、縮める要求の控えが使えない
    * （サーバに断られて控えが無い・残す Vault が 1 つも無い）ときだけ真。
    */
-  private endingSignsOut(account: StoredAccount, status: AgentStatus | null): boolean {
+  private endingSignsOut(account: StoredAccount, status: AccountAgentStatus | null): boolean {
     if (!(status ? hasDropped(account, status) : account.scopeChange?.dropped)) return false;
     return !(account.scopeShrink && (!status || keepsSome(account, status)));
   }
@@ -1811,7 +1851,7 @@ export class Controller {
   }
 
   /** 変更が要ると、ポップアップに出すか（404 で気づいたものを含む）。 */
-  private scopeChangeOffered(status: AgentStatus): boolean {
+  private scopeChangeOffered(status: AccountAgentStatus): boolean {
     return this.scopeNotFound === status.policyVersion || this.needsScopeChange(status);
   }
 
@@ -1835,7 +1875,7 @@ export class Controller {
   private scopeChangeView(): View["scopeChange"] {
     const account = this.account;
     if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
-    const status = this.link?.status ?? null;
+    const status = this.agentStatus();
     const signsOut = this.endingSignsOut(account, status) && !standaloneHeld(account)?.refreshToken;
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
@@ -1862,7 +1902,7 @@ export class Controller {
    * 承認が要るなら、待ちを控えて `null` を返す。サーバが「範囲は変わらない」と返したら、無い ID を控えて、
    * 続きに使う `epoch` を返す。
    */
-  private async changeScope(api: ApiClient, status: AgentStatus): Promise<number | null> {
+  private async changeScope(api: ApiClient, status: AccountAgentStatus): Promise<number | null> {
     const requested = [...status.extensionVaults];
     if (this.keyring) {
       const same = sameIds(requested, agentScopeOf(this.account!));
@@ -1933,7 +1973,7 @@ export class Controller {
    * ポリシーの一覧に、このアカウントの Vault が 1 つも無い。外れた Vault があれば前のセッションを失効させ、
    * 無ければ（一覧の Vault がどれもサーバに無いだけなら）「無い」と控えて、セッションを残す。
    */
-  private async rejectEmptyScope(status: AgentStatus): Promise<never> {
+  private async rejectEmptyScope(status: AccountAgentStatus): Promise<never> {
     if (this.account && hasDropped(this.account, status)) {
       await this.expireForRelogin(AGENT_NO_VAULT);
     } else if (this.account) {
@@ -1972,11 +2012,11 @@ export class Controller {
     if (!this.account || this.account.agent || this.agentSwitching) return;
     /** 今の一覧（届いたときのものではない）から、待っている Vault が外れているか。 */
     const outdated = () => {
-      const ids = this.link?.status?.extensionVaults;
+      const ids = this.agentStatus()?.extensionVaults;
       return !!this.account && !this.account.agent && !!ids && !!this.scopeApproval()?.scope.some((id) => !ids.includes(id));
     };
     if (!outdated()) {
-      if (this.link?.status?.extensionVaults.length === 0) this.link.close();
+      if (this.agentStatus()?.extensionVaults.length === 0) this.link?.close();
       return;
     }
     void this.enqueue(async () => {
@@ -1995,7 +2035,7 @@ export class Controller {
     if ((state !== "locked" && state !== "unlocked") || !account || account.agent) return undefined;
     if (this.scopeApproval()) return "pending";
     if (this.agentSwitching) return "trying";
-    const status = this.link?.status;
+    const status = this.agentStatus();
     if (!status) return undefined;
     if (this.agentSwitchTrial?.opened) return "confirm";
     // 一覧がどれも別のアカウントの Vault だと分かっていれば、同じポリシーの版のあいだは案内しない。
@@ -2030,7 +2070,7 @@ export class Controller {
    * 解錠と同じ。受け取った鍵は、開けるかを見たらここで消す。拡張の状態と保存したものは変えない。サーバに無い（404）
    * Vault は、今の形でも開けないので試さない。試す Vault が無ければ `null` を返す。
    */
-  private async tryAgentKeys(api: ApiClient, link: AgentLink, status: AgentStatus, epoch: number): Promise<AgentSwitchTrial | null> {
+  private async tryAgentKeys(api: ApiClient, link: AgentLink, status: AccountAgentStatus, epoch: number): Promise<AgentSwitchTrial | null> {
     const account = this.account!;
     const shared = account.vaultIds.filter((id) => status.extensionVaults.includes(id));
     if (shared.length === 0) return null;
@@ -2088,9 +2128,9 @@ export class Controller {
   }
 
   /** 切り替えを始めたときのポリシーのままか。変わったか、つなぎが切れて分からなければ投げる。 */
-  private checkSwitchPolicy(status: AgentStatus): void {
-    const current = this.link?.status;
-    if (!current) throw new UserError(AGENT_UNAVAILABLE);
+  private checkSwitchPolicy(status: AccountAgentStatus): void {
+    const current = this.agentStatus();
+    if (!current) throw this.agentUnavailable();
     if (current.policyVersion !== status.policyVersion || !sameIds(current.extensionVaults, status.extensionVaults)) {
       throw new UserError(AGENT_POLICY_CHANGED);
     }
@@ -2105,8 +2145,9 @@ export class Controller {
     const signOuts = this.signOuts;
     const epoch = this.epoch;
     const link = this.agentLink();
-    const status = (await link?.open()) ?? null;
-    if (!link || !status) throw new UserError(AGENT_UNAVAILABLE);
+    await link?.open();
+    const status = this.agentStatus();
+    if (!link || !status) throw this.agentUnavailable();
     const api = this.api;
     if (signOuts !== this.signOuts || !api || !this.account?.refreshToken) throw new Cancelled();
     if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
@@ -2213,8 +2254,9 @@ export class Controller {
     this.accountChanged = null;
     const signOuts = this.signOuts;
     // つなぐ形のログインなので、常駐エージェントのポリシーの一覧を範囲の候補にする
-    const status = await this.agentForLogin();
+    const status = await this.openAgentForLogin(url, null);
     if (!status) throw new UserError(AGENT_UNAVAILABLE);
+    if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
     const api = new ApiClient({ baseUrl: url, credentials: "omit" });
     const started = await api.extensionApprovalStart({
       email: address,
@@ -2382,6 +2424,10 @@ export class Controller {
     }
     const identity = { serverUrl, email: issued.email, accountId: issued.account_id };
     const recovery = await this.loadRecoveryNotice(identity, recoveryEventOf(issued));
+    // ログインの要求は、アカウントが分かる前にサーバだけで絞った一覧で作った。同じ版のうちに、このアカウントの分に絞る
+    const status = this.link?.status;
+    const own = status && status.policyVersion === pending.policyVersion ? statusFor(status, serverOrigin(serverUrl), issued.account_id) : null;
+    const scope = own ? pending.scope.filter((id) => own.extensionVaults.includes(id)) : [...pending.scope];
     const account: StoredAccount = {
       kdf: null,
       masterKdf: null,
@@ -2393,9 +2439,9 @@ export class Controller {
       sessionId: issued.session_id,
       vaultIds: [...issued.vault_ids],
       agent: true,
-      agentScope: [...pending.scope],
+      agentScope: scope,
       ...(pending.policyVersion !== undefined && {
-        scopeMissing: scopeMissing(pending.policyVersion, pending.scope, issued.missing_vault_ids ?? []),
+        scopeMissing: scopeMissing(pending.policyVersion, scope, issued.missing_vault_ids ?? []),
       }),
     };
     const known = await this.knownOf(account);
@@ -2925,7 +2971,7 @@ export class Controller {
       }
       // Windows の常駐エージェントがあり、拡張に出す Vault をポリシーで決めていれば、つなぐ形にする（ADR 0014 の 2・6）
       // 復元の確認のあとは、今の形（拡張だけで解錠する形）のまま続ける。
-      const agentStatus = signIn.restore ? null : await this.agentForLogin();
+      const agentStatus = signIn.restore ? null : await this.agentForLogin(identity.serverUrl, identity.accountId ?? null);
       this.check(epoch);
       if (agentStatus) {
         await this.loginWithAgent({
@@ -4939,7 +4985,7 @@ function agentKeyNotices(req: AgentKeyRequest, stale: boolean): string[] {
  * 常駐ホストは「解錠の結果」のあとに「解錠後の状態」を送るため、`agentUnlocked` で要求前の状態のまま（未着）の
  * ときは、変わったとみなさない。
  */
-function agentChange(before: AgentStatus, result: AgentUnlockResult, current: AgentStatus | null): "locked" | "policy" | null {
+function agentChange(before: AccountAgentStatus, result: AgentUnlockResult, current: AgentStatus | null): "locked" | "policy" | null {
   if (!current) return "locked";
   const notYetUpdated = result.agentUnlocked
     && current.locked === before.locked
@@ -4952,7 +4998,7 @@ function agentChange(before: AgentStatus, result: AgentUnlockResult, current: Ag
 }
 
 /** `agentChange` を、利用者に出す文にする。変わっていなければ `null`。 */
-function agentChangeReason(before: AgentStatus, result: AgentUnlockResult, current: AgentStatus | null): string | null {
+function agentChangeReason(before: AccountAgentStatus, result: AgentUnlockResult, current: AgentStatus | null): string | null {
   const changed = agentChange(before, result, current);
   if (changed === null) return null;
   return changed === "locked" ? LOCKED_AGENT : AGENT_POLICY_CHANGED;
@@ -4991,7 +5037,7 @@ function cancelApproval(serverUrl: string, pendingId: string, pollSecret: string
 }
 
 /** ポリシーの一覧に、今の範囲の Vault が 1 つでも残っているか。 */
-function keepsSome(account: StoredAccount, status: AgentStatus): boolean {
+function keepsSome(account: StoredAccount, status: AccountAgentStatus): boolean {
   return account.vaultIds.some((id) => status.extensionVaults.includes(id));
 }
 

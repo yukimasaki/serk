@@ -6,7 +6,7 @@
  * 同じ値になることは `fakeAgent.test.ts` で golden vector と照らして確かめる。
  */
 import { createCipheriv, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto";
-import type { NativePort } from "../core/agentLink";
+import type { AgentPeer, AgentPermission, NativePort } from "../core/agentLink";
 
 const PREFIX = "v3:x25519-xchacha20poly1305:";
 const AAD_DOMAIN = new TextEncoder().encode("serk/v3/extension-key-transfer\0");
@@ -149,7 +149,20 @@ export class FakeAgent {
   }
   private listeners: { message: ((m: unknown) => void)[]; disconnect: (() => void)[] } | null = null;
 
-  constructor(state: FakeAgentState, keys: Record<string, Uint8Array>) {
+  /** `extensionVaults` の相手（拡張がログインするサーバとアカウント）。 */
+  private readonly peer: () => AgentPeer;
+  /** 別の相手への許可。 */
+  others: AgentPermission[] = [];
+  /** 偽なら、許可の一覧を状態に載せない（一覧を伝えないサービスやホスト）。 */
+  sendsPermissions = true;
+
+  /** 相手を付けた許可の一覧。 */
+  private permissions(): AgentPermission[] {
+    return [...this.state.extensionVaults.map((vaultId) => ({ vaultId, ...this.peer() })), ...this.others];
+  }
+
+  constructor(state: FakeAgentState, keys: Record<string, Uint8Array>, peer: () => AgentPeer) {
+    this.peer = peer;
     this.state = state;
     this.keys = new Map(Object.entries(keys).map(([id, k]) => [id, new Map([[1, k]])]));
   }
@@ -206,7 +219,9 @@ export class FakeAgent {
         lock_epoch: s.lockEpoch,
         unlock_generation: s.unlockGeneration,
         policy_version: s.policyVersion,
-        extension_vaults: s.extensionVaults,
+        ...(this.sendsPermissions && {
+          extension_permissions: this.permissions().map((p) => ({ vault_id: p.vaultId, origin: p.origin, account_id: p.accountId })),
+        }),
         ...(this.transferFormats && { transfer_formats: this.transferFormats }),
       }),
     );
@@ -230,8 +245,9 @@ export class FakeAgent {
       return;
     }
     const u = m as unknown as UnlockMessage;
-    // 本物と同じく、拡張に出さない Vault を含む要求は全体を断る
-    if (u.vaults.some((v) => !this.state.extensionVaults.includes(v.vault_id))) {
+    // 本物と同じく、この相手の拡張に出さない Vault を含む要求は全体を断る
+    const permitted = this.permissions().filter((p) => p.origin === u.origin && p.accountId === u.account_id);
+    if (u.vaults.some((v) => !permitted.some((p) => p.vaultId === v.vault_id))) {
       reply({ ok: false, error: { code: "denied", message: "", reason: null } });
       return;
     }

@@ -77,11 +77,11 @@ fn a_lost_key_a_refused_request_and_failed_saves_can_be_staged() {
 fn an_installed_policy_is_applied_by_the_service() {
     let agent = unlocked();
     agent
-        .install_policy(3, br#"{"vaults":{"dev":{"expose_to_extension":true}}}"#)
+        .install_policy(3, br#"{"vaults":{"dev":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]}}}"#)
         .unwrap();
     let status = agent.connect_host();
     assert_eq!(status[0]["policy_version"], 3);
-    assert_eq!(status[0]["extension_vaults"], json!(["dev"]));
+    assert_eq!(status[0]["extension_permissions"][0]["vault_id"], "dev");
     assert!(agent.install_policy(4, b"nope").is_err());
 }
 
@@ -101,7 +101,7 @@ fn user_mode_speaks_the_first_protocol_with_a_trusted_policy() {
 /// 製品と同じく、ポリシーを変えると、前のポリシーで作った承認の要求は使えない。
 #[test]
 fn installing_a_policy_discards_pending_approvals() {
-    const POLICY: &[u8] = br#"{"vaults":{"dev":{"expose_to_extension":true}}}"#;
+    const POLICY: &[u8] = br#"{"vaults":{"dev":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]}}}"#;
     let recipient = serk_core::transfer::TransferSecret::generate()
         .unwrap()
         .public_key();

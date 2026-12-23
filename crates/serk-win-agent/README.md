@@ -258,15 +258,17 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
 
 ### ブラウザ拡張（サービスモードだけ。ADR 0014 の 6、#112）
 
-- ポリシーの Vault ごとの `expose_to_extension: true`（既定は `false`）で、その Vault の鍵をブラウザ拡張に渡してよいことにする。
-  高機密の Vault（`require_prompt_every_time`）は真でも渡さない。`default_vault` には書けない。`set_policy` の承認の
-  画面に、拡張に出す Vault を全件出すので、`set_policy` で設定できるのは 20 件まで（超えると `bad_request`。ポリシーの形の上限は
+- ポリシーの Vault ごとの `extension_accounts`（`[{"origin": "https://serk.example.com", "account_id": "…"}]`、既定は空）で、
+  そのサーバとアカウントのブラウザ拡張に、Vault の鍵を渡してよいことにする。前の `expose_to_extension` は読めるが、許可として
+  数えない（#368）。高機密の Vault（`require_prompt_every_time`）は、書いてあっても渡さない。`default_vault` には書けない。`set_policy` の承認の
+  画面に、拡張に出す Vault を全件出すので、`set_policy` で設定できるのは、相手ごとに数えて 20 件まで（超えると `bad_request`。ポリシーの形の上限は
   拡張用のセッションの範囲と同じ 100 件）
-- `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_vaults`（承認なし）
+- `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_permissions`（`vault_id`・`origin`・`account_id`
+  の一覧）・`transfer_formats`（承認なし）
 - `extension_unlock`：`recipient`（拡張の使い捨ての X25519 の公開鍵、base64）・`request_nonce`（小文字の 16 進 32 桁）・`vaults`
   （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）・`transfer_origin` と `transfer_account_id`（拡張のログイン中の
   サーバの origin とアカウント ID。無いか正規の形でなければ `bad_request`）。相手の 2 つは承認の画面と署名の対象に入り、包んだ鍵の
-  AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。拡張に出さない Vault を含めば `denied`。承認の要求の形は
+  AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。この相手の拡張に出さない Vault を含めば、承認を求めずに `denied`。承認の要求の形は
   `serk-extension-unlock-request/v2`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
   `vaults[].wrapped` に返す（鍵が無い世代は `null`）。ロック中なら、同じ承認で常駐エージェントも解錠する（`agent_unlocked`）
 - ホストは `serk-native-host.exe`。MSI が `%ProgramFiles%\serk\serk-native-host.json` を置き、

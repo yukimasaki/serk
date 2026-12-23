@@ -145,7 +145,18 @@ fn keys_do_not_pass_to_a_request_for_another_account() {
     w.deposit_symmetric(&web, "web");
     let created = w.create("created").id;
     let vaults = [("plain", false), ("web", false), (&created, true)];
-    let policy = json!({"vaults": vaults.map(|(id, _)| (id.to_owned(), json!({"expose_to_extension": true})))
+    // 許可はどの相手にも出す。鍵を選ぶ所だけで分かれることを確かめるため
+    let mut accounts = vec![w.account()];
+    for other in OTHERS {
+        let genuine = w.impersonate(other);
+        accounts.push(w.account());
+        w.setup = genuine;
+    }
+    let accounts: Vec<_> = accounts
+        .iter()
+        .map(|a| json!({"origin": a.origin(), "account_id": a.account_id()}))
+        .collect();
+    let policy = json!({"vaults": vaults.map(|(id, _)| (id.to_owned(), json!({"extension_accounts": accounts})))
         .into_iter().collect::<serde_json::Map<_, _>>()});
     w.agent
         .install_policy(1, policy.to_string().as_bytes())
@@ -301,6 +312,19 @@ fn other_account(other: Other) -> ServerAccount {
     .unwrap()
 }
 
+/// `value` の鍵で暗号化した、Vault のメタデータ。
+fn sealed_name(vault: &str, value: [u8; 32]) -> String {
+    let metadata = VaultMetadata {
+        name: "買い物リスト".into(),
+        description: String::new(),
+        sensitive: false,
+        extra: Default::default(),
+    };
+    encrypt_vault_metadata(&SymmetricKey::from_bytes(value), vault, &metadata)
+        .unwrap()
+        .to_string()
+}
+
 /// CLI からの要求だけで、鍵を預けて拡張に出す端末。
 struct Cli(Harness);
 
@@ -326,59 +350,57 @@ impl Cli {
 
     /// `serk agent extension-vaults --add`。名前は `value` の鍵で暗号化する。
     fn add(&self, account: &ServerAccount, epoch: i64, value: [u8; 32]) -> Value {
-        let metadata = VaultMetadata {
-            name: "買い物リスト".into(),
-            description: String::new(),
-            sensitive: false,
-            extra: Default::default(),
-        };
-        let sealed =
-            encrypt_vault_metadata(&SymmetricKey::from_bytes(value), VAULT, &metadata).unwrap();
+        let sealed = sealed_name(VAULT, value);
         self.0.take_approvals();
         self.0.cli(&json!({
             "v": 2, "cmd": "set_extension_vaults",
             "transfer_origin": account.origin(), "transfer_account_id": account.account_id(),
             "add": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": epoch,
-                "metadata_ciphertext": sealed.to_string()}],
+                "metadata_ciphertext": sealed}],
         }))
     }
 
-    #[track_caller]
-    fn assert_refused(&self, reply: &Value) {
-        assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
-        let message = reply["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains(&format!("serk agent forget --vault {VAULT}")),
-            "{message}"
-        );
-        assert!(self.0.take_approvals().is_empty(), "承認を求めた");
-    }
-
-    /// `serk agent forget --vault`。
-    fn forget_vault(&self) {
-        let reply = ok(self
-            .0
-            .cli(&json!({"v": 2, "cmd": "vault_key_ids", "vault_id": VAULT})));
-        ok(self
-            .0
-            .cli(&json!({"v": 2, "cmd": "forget_keys", "key_ids": reply["result"]["key_ids"]})));
-        assert_eq!(self.0.key_ids(), [""; 0]);
-    }
-
-    fn passes(&self, account: &ServerAccount, epoch: i64) -> bool {
+    fn unlock_extension(&self, account: &ServerAccount, epoch: i64) -> Value {
         let recipient = TransferSecret::generate().unwrap().public_key();
-        let reply = ok(self.0.cli(&json!({
+        self.0.take_approvals();
+        self.0.cli(&json!({
             "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
             "request_nonce": "00112233445566778899aabbccddeeff",
             "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": epoch}],
             "transfer_origin": account.origin(), "transfer_account_id": account.account_id(),
-        })));
+        }))
+    }
+
+    fn passes(&self, account: &ServerAccount, epoch: i64) -> bool {
+        let reply = ok(self.unlock_extension(account, epoch));
         reply["result"]["vaults"][0]["wrapped"].is_string()
+    }
+
+    /// 許可していない相手として、承認を求める前に断る。
+    #[track_caller]
+    fn assert_not_permitted(&self, account: &ServerAccount) {
+        let reply = self.unlock_extension(account, 1);
+        assert_eq!(reply["error"]["code"], "denied", "{account:?}: {reply}");
+        assert!(self.0.take_approvals().is_empty(), "承認を求めた");
+    }
+
+    /// 同じ値の鍵を 2 つの相手で預け、両方に拡張への許可を出す。
+    fn permitted_for_two() -> (Self, [ServerAccount; 2]) {
+        let cli = Self::new();
+        let accounts = [genuine(), other_account(Other::Origin)];
+        for account in &accounts {
+            cli.store(account, TAG, 1, VALUE);
+            assert_eq!(cli.add(account, 1, VALUE)["result"]["applied"], true);
+        }
+        for account in &accounts {
+            assert!(cli.passes(account, 1), "{account:?}");
+        }
+        (cli, accounts)
     }
 }
 
-/// 9・12：別の相手の偽の鍵で本物の Vault の ID を出そうとすると、識別子にかかわらず、承認の前に断る。
-/// 案内のとおりに消して預け直せば、本物は出せる。
+/// 9・12：別の相手の偽の鍵で本物の Vault の ID を出しても、本物の拡張には渡らない。偽の鍵が残っていても、
+/// 本物は出せる。
 #[test]
 fn a_fake_key_of_another_account_cannot_expose_the_genuine_vault() {
     for other in OTHERS {
@@ -387,35 +409,71 @@ fn a_fake_key_of_another_account_cannot_expose_the_genuine_vault() {
             let (real, fake) = (genuine(), other_account(other));
             cli.store(&real, TAG, 1, VALUE);
             cli.store(&fake, tag, 1, FAKE);
-            cli.assert_refused(&cli.add(&fake, 1, FAKE));
-            // 世代を大きく名乗っても、別の相手の鍵は前の世代とみなさない
-            cli.store(&fake, tag, 5, FAKE);
-            cli.assert_refused(&cli.add(&fake, 5, FAKE));
+            assert_eq!(cli.add(&fake, 1, FAKE)["result"]["applied"], true);
+            // 承認の画面には、偽の相手が出る
+            let shown = cli.0.take_approvals();
+            let body = shown[0]["body"].as_str().unwrap();
+            assert!(
+                body.contains(&format!("サーバ: {}\n", fake.origin()))
+                    && body.contains(&format!("アカウント ID: {}\n", fake.account_id())),
+                "{body}"
+            );
+            cli.assert_not_permitted(&real);
 
-            cli.assert_refused(&cli.add(&real, 1, VALUE));
-            cli.forget_vault();
-            cli.store(&real, TAG, 1, VALUE);
             assert_eq!(cli.add(&real, 1, VALUE)["result"]["applied"], true);
             assert!(cli.passes(&real, 1));
         }
     }
 }
 
-/// 値を比べられない（復元できない）鍵と、前の形の ID の値の違う鍵が残っていても断る。
+/// 本物の `:c:` の鍵を消し、別の相手の偽の `:v:` で許可を取っても、預け直した本物は渡らない。
 #[test]
-fn keys_that_cannot_be_told_apart_stop_exposing_a_vault() {
+fn a_fake_key_cannot_expose_a_vault_whose_genuine_key_was_forgotten() {
+    for other in OTHERS {
+        let mut w = World::new();
+        let web = w.pair(TAG, false);
+        let draft = w.create("mine");
+        let mine = draft.id.clone();
+        // 本物の記録も、WebUI から預かったものにする
+        w.agent.remove_key_records();
+        w.forget(w.creator_key(TAG, &mine));
+        let deposit = |w: &World| w.deposit(&web, TAG, &mine, &draft.wrapped_key, &w.open(&draft));
+        ok(deposit(&w));
+        w.forget(w.creator_key(TAG, &mine));
+
+        let genuine = w.impersonate(other);
+        w.store_symmetric(&mine);
+        let fake = w.account();
+        let sealed = sealed_name(&mine, [1; 32]);
+        let reply = ok(w.agent.cli(&json!({
+            "v": 2, "cmd": "set_extension_vaults",
+            "transfer_origin": fake.origin(), "transfer_account_id": fake.account_id(),
+            "add": [{"vault_id": mine, "generation": GENERATION, "key_epoch": 1, "metadata_ciphertext": sealed}],
+        })));
+        assert_eq!(reply["result"]["applied"], true);
+        assert!(w.passes(&mine, false));
+
+        w.setup = genuine;
+        ok(deposit(&w));
+        let reply = w.request_for_extension(&mine, true);
+        assert_eq!(reply["error"]["code"], "denied", "{other:?}: {reply}");
+    }
+}
+
+/// 値を比べられない（復元できない）鍵、前の形の ID の値の違う鍵、サーバを復元して残った進んだ世代の鍵が
+/// あっても、出す Vault を増やせる。
+#[test]
+fn leftover_keys_do_not_stop_exposing_a_vault() {
     let cli = Cli::new();
     cli.store(&genuine(), TAG, 1, VALUE);
-    let fake = cli.store(&other_account(Other::Origin), TAG2, 1, VALUE);
-    assert!(cli.0.corrupt_key(&fake));
-    ok(cli.0.cli(&json!({"v": 2, "cmd": "unlock"})));
-    cli.assert_refused(&cli.add(&genuine(), 1, VALUE));
-
-    let cli = Cli::new();
+    let broken = cli.store(&other_account(Other::Origin), TAG2, 1, VALUE);
+    let former = legacy_vault_key_digest(VAULT, GENERATION as i64, 2);
+    cli.store_as(&format!("{TAG}:v:{former}"), FAKE);
     cli.store(&genuine(), TAG, 2, NEXT);
-    let former = legacy_vault_key_digest(VAULT, GENERATION as i64, 1);
-    cli.store_as(&format!("{TAG}:v:{former}"), VALUE);
-    cli.assert_refused(&cli.add(&genuine(), 2, NEXT));
+    assert!(cli.0.corrupt_key(&broken));
+    ok(cli.0.cli(&json!({"v": 2, "cmd": "unlock"})));
+    assert_eq!(cli.add(&genuine(), 1, VALUE)["result"]["applied"], true);
+    assert!(cli.passes(&genuine(), 1));
 }
 
 /// 10：別の URL の設定や前の形の ID でも、鍵の値が同じなら足せる。
@@ -448,19 +506,6 @@ fn previous_keys_of_the_same_account_do_not_stop_exposing_a_rotated_vault() {
     }
 }
 
-/// サーバを復元して世代が戻ると、進んだ世代の鍵が残るので断る。案内のとおりに消して預け直せば足せる。
-#[test]
-fn a_restored_server_needs_the_newer_key_to_be_forgotten() {
-    let cli = Cli::new();
-    cli.store(&genuine(), TAG, 1, VALUE);
-    cli.store(&genuine(), TAG, 2, NEXT);
-    cli.assert_refused(&cli.add(&genuine(), 1, VALUE));
-    cli.forget_vault();
-    cli.store(&genuine(), TAG, 1, VALUE);
-    assert_eq!(cli.add(&genuine(), 1, VALUE)["result"]["applied"], true);
-    assert!(cli.passes(&genuine(), 1));
-}
-
 /// 同じ Vault の鍵の ID は、相手と種別ごとに違う。
 #[test]
 fn key_ids_differ_by_account() {
@@ -476,4 +521,103 @@ fn key_ids_differ_by_account() {
     })
     .collect();
     assert_eq!(ids.len(), 9);
+}
+
+// ---- 拡張に出す許可は、相手ごとに持つ（ADR 0014 の 9-3） ----
+
+/// 許可した相手と origin かアカウント ID だけが違う要求は、同じ Vault でも断る。
+#[test]
+fn a_permission_is_only_for_the_approved_account() {
+    for other in OTHERS {
+        let cli = Cli::new();
+        let (real, other) = (genuine(), other_account(other));
+        cli.store(&real, TAG, 1, VALUE);
+        cli.store(&other, TAG, 1, VALUE);
+        assert_eq!(cli.add(&real, 1, VALUE)["result"]["applied"], true);
+        let shown = cli.0.take_approvals();
+        let body = shown[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains(&format!("サーバ: {}\n", real.origin()))
+                && body.contains(&format!("アカウント ID: {}\n", real.account_id())),
+            "{body}"
+        );
+        assert!(cli.passes(&real, 1));
+        cli.assert_not_permitted(&other);
+
+        let status = cli.0.connect_host();
+        assert_eq!(
+            status[0]["extension_permissions"],
+            json!([{"vault_id": VAULT, "origin": real.origin(), "account_id": real.account_id()}])
+        );
+    }
+}
+
+/// 相手の無い前の設定（`expose_to_extension`）だけでは渡さない。ほかの設定は残り、許可し直せる。
+#[test]
+fn a_permission_without_an_account_does_not_count() {
+    let cli = Cli::new();
+    cli.store(&genuine(), TAG, 1, VALUE);
+    let policy = json!({"vaults": {
+        VAULT: {"expose_to_extension": true, "display_name": "共有"},
+        "prod": {"expose_to_extension": true, "require_prompt_every_time": true},
+    }});
+    cli.0
+        .install_policy(1, policy.to_string().as_bytes())
+        .unwrap();
+    ok(cli.0.cli(&json!({"v": 2, "cmd": "unlock"})));
+    cli.assert_not_permitted(&genuine());
+    assert_eq!(cli.0.connect_host()[0]["extension_permissions"], json!([]));
+    let approvals = |vault: &str| {
+        cli.0.take_approvals();
+        ok(cli
+            .0
+            .cli(&json!({"v": 2, "cmd": "authorize", "vault_id": vault, "operation": "read"})));
+        cli.0.take_approvals().len()
+    };
+    assert_eq!(approvals("prod"), 1);
+    assert_eq!(approvals(VAULT), 0);
+
+    assert_eq!(cli.add(&genuine(), 1, VALUE)["result"]["applied"], true);
+    assert!(cli.passes(&genuine(), 1));
+    assert_eq!(approvals("prod"), 1);
+}
+
+/// 外すと、どの相手にも渡らない。
+#[test]
+fn removing_a_vault_revokes_every_account() {
+    let (cli, accounts) = Cli::permitted_for_two();
+    let reply = ok(cli
+        .0
+        .cli(&json!({"v": 2, "cmd": "set_extension_vaults", "remove": [VAULT]})));
+    assert_eq!(reply["result"]["applied"], true);
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
+    // 1 つの相手に許可し直しても、もう 1 つには戻らない
+    assert_eq!(cli.add(&accounts[0], 1, VALUE)["result"]["applied"], true);
+    assert!(cli.passes(&accounts[0], 1));
+    cli.assert_not_permitted(&accounts[1]);
+}
+
+/// 高機密の印を反映すると、どの相手にも渡らない。毎回の承認を外しても、許可は戻らない。
+#[test]
+fn marking_a_vault_revokes_every_account() {
+    let (cli, accounts) = Cli::permitted_for_two();
+    let reply = ok(cli.0.cli(&json!({
+        "v": 2, "cmd": "set_policy_from_marks", "account_tag": TAG,
+        "transfer_origin": accounts[0].origin(), "transfer_account_id": accounts[0].account_id(),
+        "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": 1}],
+    })));
+    assert_eq!(reply["result"]["applied"], true);
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
+    let mut policy: Value = serde_json::from_slice(&cli.0.policy().unwrap()).unwrap();
+    policy["vaults"][VAULT]["require_prompt_every_time"] = json!(false);
+    cli.0
+        .install_policy(9, policy.to_string().as_bytes())
+        .unwrap();
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
 }

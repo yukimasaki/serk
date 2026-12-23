@@ -307,7 +307,8 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     let key_id = agent.deposit(1, VALUE);
     let install = |version, prompt: bool| {
         let policy = json!({"vaults": {agent.vault(): {
-            "require_prompt_every_time": prompt, "allow_timed_grant": true, "expose_to_extension": true,
+            "require_prompt_every_time": prompt, "allow_timed_grant": true,
+            "extension_accounts": [{"origin": ORIGIN, "account_id": account_id()}],
         }}});
         agent
             .harness
@@ -327,7 +328,10 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     // 拡張に公開している Vault。
     install(1, false);
     let before = agent.harness.connect_host();
-    assert_eq!(before[0]["extension_vaults"], json!([agent.vault()]));
+    assert_eq!(
+        before[0]["extension_permissions"][0]["vault_id"],
+        agent.vault()
+    );
     let line = hand_over.to_string();
     let pending = agent.harness.bridge(line.as_bytes(), CLI);
     let pending = resend_with_proof(line.as_bytes(), &pending).unwrap();
@@ -344,7 +348,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
         "{body}"
     );
     let after = agent.harness.poll_host();
-    assert_eq!(after[0]["extension_vaults"], json!([]));
+    assert_eq!(after[0]["extension_permissions"], json!([]));
     assert_ne!(after[0]["policy_version"], before[0]["policy_version"]);
     let late: Value = serde_json::from_slice(&agent.harness.bridge(&pending, CLI)).unwrap();
     assert_eq!(late["ok"], false, "{late}");
