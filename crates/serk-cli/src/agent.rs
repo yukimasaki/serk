@@ -315,6 +315,9 @@ pub(crate) struct Deposited {
     pub recorded: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// 同じ Vault の鍵が残っている、ほかの識別子。
+    #[serde(default)]
+    pub other_account_tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
