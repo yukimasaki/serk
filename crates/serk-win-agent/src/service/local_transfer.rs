@@ -9,8 +9,8 @@ use serk_core::webui_pairing::{PAIRING_LIFETIME_MS, ServicePairing, Verified};
 use zeroize::Zeroizing;
 
 use super::{
-    ApprovalProof, ConfirmText, ErrorCode, Platform, PlatformError, Response, Service, Subject,
-    SymmetricKey, bad, decode_secret, engine_err, lock_ignoring_poison, platform_err,
+    AgentCore, ApprovalProof, ConfirmText, ErrorCode, Platform, PlatformError, Response, Service,
+    Subject, SymmetricKey, bad, decode_secret, engine_err, lock_ignoring_poison, platform_err,
 };
 use crate::key_records::{KeyRecord, RecordRoute};
 use crate::protocol::SecretString;
@@ -1145,7 +1145,14 @@ impl<P: Platform> Service<P> {
             );
             return Response::ok(id, serde_json::json!({"approved": true}));
         }
-        let result = self.install_local_transfer(id, &scope, transfer.generation, &plaintext);
+        let result = self.install_local_transfer(
+            id,
+            &scope,
+            transfer.generation,
+            &pairing,
+            pairing_number,
+            &plaintext,
+        );
         if result.body.is_ok() && scope.subject.is_creator_transfer() {
             transfers
                 .completed_checkpoints
@@ -1159,6 +1166,8 @@ impl<P: Platform> Service<P> {
         id: Option<u64>,
         scope: &Scope,
         session_generation: u64,
+        pairing: &PairingKey,
+        pairing_number: u64,
         plaintext: &[u8],
     ) -> Response {
         if let TransferSubject::CreatorRegistration {
@@ -1181,7 +1190,16 @@ impl<P: Platform> Service<P> {
             {
                 return bad(id, "creator setup does not match the approved transfer");
             }
-            return self.install_verified_creator(id, &setup, session_generation);
+            let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
+                return bad(id, "invalid pairing scope");
+            };
+            return self.install_verified_creator(
+                id,
+                &setup,
+                session_generation,
+                pairing_id,
+                pairing_number,
+            );
         }
         match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
@@ -1232,6 +1250,37 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    /// 記録を 1 件足して保存する。鍵を保存する前に、同じ `core` のロックの中で呼ぶ（ADR 0020 の「保存の順」）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn save_key_record(
+        &self,
+        id: Option<u64>,
+        core: &mut AgentCore,
+        now: Instant,
+        session_generation: u64,
+        key_id: &str,
+        record: KeyRecord,
+        key: &SymmetricKey,
+    ) -> Result<(), Response> {
+        let current = self
+            .platform
+            .load_key_records()
+            .map_err(|e| platform_err(id, e))?;
+        let sealed = core
+            .records_with(
+                now,
+                session_generation,
+                key_id,
+                record,
+                key,
+                current.as_ref(),
+            )
+            .map_err(|e| engine_err(id, &e))?;
+        self.platform
+            .save_key_records(&sealed)
+            .map_err(|e| platform_err(id, e))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn store_approved_vault_deposit(
         &self,
@@ -1277,27 +1326,23 @@ impl<P: Platform> Service<P> {
             creator: None,
             mac: String::new(),
         };
-        // 記録のファイルを読む → 記録を足して保存 → 鍵を保存、を同じロックの中で続ける
-        // （2 つの預託が同時に来ても、片方の記録が消えないように）。保存の順は、記録が先、鍵があと
+        // 鍵の衝突を見る → 記録を保存 → 鍵を保存、を同じロックの中で続ける（2 つの預託が同時に来ても、片方の
+        // 記録が消えないように）。違う鍵が届いたときは、記録も鍵も変えない
         let mut core = self.core();
-        let current = match self.platform.load_key_records() {
-            Ok(current) => current,
-            Err(e) => return platform_err(id, e),
-        };
         let now = self.now();
-        let sealed = match core.records_with(
+        if let Err(e) = core.check_same_key(now, session_generation, &key_id, vault_id, &key) {
+            return engine_err(id, &e);
+        }
+        if let Err(response) = self.save_key_record(
+            id,
+            &mut core,
             now,
             session_generation,
             &key_id,
             record,
             &key,
-            current.as_ref(),
         ) {
-            Ok(sealed) => sealed,
-            Err(e) => return engine_err(id, &e),
-        };
-        if let Err(e) = self.platform.save_key_records(&sealed) {
-            return platform_err(id, e);
+            return response;
         }
         let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|e| e.message);
         match core.store_key(

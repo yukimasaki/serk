@@ -13,6 +13,7 @@ pub(super) type Hook = Box<dyn FnOnce() + Send>;
 pub(super) struct MockState {
     pub(super) creators: std::collections::BTreeMap<String, serk_core::creator::CreatorSigningKey>,
     pub(super) creator_setups: Vec<CreatorSetup>,
+    pub(super) creator_setup_sources: Vec<(CreatorServiceAccount, CreatorSetupSource)>,
     pub(super) checkpoints:
         std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
     pub(super) approvals: Vec<Approval>,
@@ -106,6 +107,31 @@ impl Platform for Mock {
             .creator_setups
             .retain(|old| old.service_account() != setup.service_account());
         self.st().creator_setups.push(setup.clone());
+        Ok(())
+    }
+
+    fn load_creator_setup_source(
+        &self,
+        account: &CreatorServiceAccount,
+    ) -> Result<Option<CreatorSetupSource>, PlatformError> {
+        Ok(self
+            .st()
+            .creator_setup_sources
+            .iter()
+            .find(|(owner, _)| owner == account)
+            .map(|(_, source)| source.clone()))
+    }
+
+    fn save_creator_setup_source(
+        &self,
+        account: &CreatorServiceAccount,
+        source: &CreatorSetupSource,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        st.creator_setup_sources
+            .retain(|(owner, _)| owner != account);
+        st.creator_setup_sources
+            .push((account.clone(), source.clone()));
         Ok(())
     }
 

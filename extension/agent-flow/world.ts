@@ -15,7 +15,6 @@ import { fakePlatform } from "../src/test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../src/test/seed";
 import { AgentHarness } from "./harness";
 
-const EMAIL = "user@example.com";
 const PASSWORD = "correct horse battery staple";
 const TAG = "001122334455";
 /** 受け付ける範囲でいちばん軽いコスト（テストを速くする）。 */
@@ -38,11 +37,14 @@ export class World {
     readonly api: ApiClient,
     readonly web: VaultSession,
     readonly controller: Controller,
+    private readonly email: string,
     private readonly cleanup: () => void,
   ) {}
 
   static async start(): Promise<World> {
     const dir = tempDir();
+    // WebUI のコードは、このプロセスで前に使ったアカウントを覚えている。テストごとに別のアカウントにする
+    const email = `${randomId()}@example.com`;
     const server = await startSerkServer(dir.path, {
       SERK_KEY_HIERARCHY_V2: "true",
       SERK_PUBLIC_VAULT_WRAP: "true",
@@ -51,12 +53,12 @@ export class World {
     const agent = new AgentHarness();
     await agent.cli("unlock");
     stubPage(server.url, agent);
-    const seeded = await seedAccount(server.url, EMAIL, PASSWORD, [], { keyHierarchy: 2 });
+    const seeded = await seedAccount(server.url, email, PASSWORD, [], { keyHierarchy: 2 });
     const api = new ApiClient({ baseUrl: server.url, credentials: "omit" });
-    const web = await VaultSession.login(api, EMAIL, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
+    const web = await VaultSession.login(api, email, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
     const platform = fakePlatform();
     platform.connectNative = agent.connect;
-    return new World(server, agent, seeded, api, web, new Controller(platform), () => dir.remove());
+    return new World(server, agent, seeded, api, web, new Controller(platform), email, () => dir.remove());
   }
 
   async stop(): Promise<void> {
@@ -171,7 +173,7 @@ export class World {
     return this.call({
       type: "login",
       serverUrl: this.server.url,
-      email: EMAIL,
+      email: this.email,
       password: PASSWORD,
       secretKey: this.seeded.secretKey,
       storeSecretKey: false,

@@ -13,12 +13,18 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it("記録の無い鍵しか預かっていない Vault は、拡張に出せない", async () => {
+it("Windows Hello で作った Vault のログイン情報が、拡張の候補に出る", async () => {
   const w = (world = await World.start());
   await w.pair();
   await w.registerCreator();
   const vault = await w.createVault("移行先");
   await w.importLogin(vault, "Example");
-  await w.agent.removeKeyRecords();
-  await expect(w.exposeToExtension(vault)).rejects.toThrow("WebUI から預け直してから");
+  await w.exposeToExtension(vault);
+  expect((await w.extensionLogin()).ok).toBe(true);
+  const unlocked = await w.call({ type: "unlockAgent" });
+  expect(unlocked.ok).toBe(true);
+  expect(w.agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toEqual([vault.id]);
+  expect(unlocked.view.vaults).toMatchObject([{ id: vault.id, name: "移行先", state: "ok" }]);
+  const synced = await w.call({ type: "sync" });
+  expect(synced.view.items.map((i) => i.title)).toEqual(["Example"]);
 });
