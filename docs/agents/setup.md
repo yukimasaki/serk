@@ -266,7 +266,7 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | 承認の画面でパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、版 2 でない、Account Key の作り直しが途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者の端末で流してもらう |
 | `エージェントに接続できません` | 常駐エージェントが入っていない・動いていない。5 を済ませる |
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
-| `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。パスワードで預けるなら、利用者の端末で `serk unlock --rekey` |
+| `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。`この Vault の鍵は WebUI から預けられません` と出たら、利用者に WebUI で鍵をローテーションしてもらい、もう一度流す。`--require-windows-hello` で作った Vault が無い端末なら、利用者の端末で `serk unlock --rekey` を流して、パスワードで預けることもできる（ある端末では途中で止まるので流さない。[#359](https://github.com/yukimasaki/serk/issues/359)） |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
 | `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。鍵のローテーション（`serk vault rotate-key`）なら、利用者に WebUI で行ってもらい、終わったら `serk agent deposit-vault <Vault ID>` で鍵を預け直す。Vault の作成なら、`--require-windows-hello` を付けずに流している。ふつうの Vault は [7](#7-vault-を作る) の準備を済ませて `serk vault create <名前> --require-windows-hello` を流し、高機密の Vault と、作成に対応していないサーバでは、利用者に WebUI で作ってもらう |
 | `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
