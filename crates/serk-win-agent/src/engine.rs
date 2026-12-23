@@ -803,6 +803,35 @@ impl AgentCore {
         }
     }
 
+    /// 同じ `key_id` で預かっている鍵があれば、同じ Vault の同じ鍵素材か（定数時間で比べる）を確かめる。
+    /// 違うか、復元できていない鍵なら `KeyConflict`。
+    ///
+    /// 鍵より先に記録を保存する経路は、記録を書き換える前にこれを呼ぶ（[`AgentCore::store_key`] が断る鍵で、
+    /// 正しい記録を上書きしないため）。
+    pub fn check_same_key(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        key: &SymmetricKey,
+    ) -> Result<(), EngineError> {
+        use subtle::ConstantTimeEq as _;
+        let session = self.session_for(now, generation)?;
+        if session.unrestored.contains_key(key_id) {
+            return Err(EngineError::KeyConflict);
+        }
+        match session.keys.get(key_id) {
+            Some(old)
+                if old.vault_id != vault_id
+                    || !bool::from(old.key.as_bytes().ct_eq(key.as_bytes())) =>
+            {
+                Err(EngineError::KeyConflict)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Vault 鍵を預かる（承認は済んでいること）。
     ///
     /// ディスクに保存している鍵の集まりが変わるなら、新しい集まりを封印して `save` に渡し、
@@ -824,28 +853,18 @@ impl AgentCore {
         persist: bool,
         save: &mut dyn FnMut(&SealedFile) -> Result<(), String>,
     ) -> Result<(), EngineError> {
+        self.check_same_key(now, generation, key_id, vault_id, &key)?;
         let session = self.session_for(now, generation)?;
-        if session.unrestored.contains_key(key_id) {
-            return Err(EngineError::KeyConflict);
-        }
-        match session.keys.get(key_id) {
-            Some(old) if old.vault_id != vault_id => return Err(EngineError::KeyConflict),
-            Some(old) => {
-                use subtle::ConstantTimeEq as _;
-                if !bool::from(old.key.as_bytes().ct_eq(key.as_bytes())) {
-                    return Err(EngineError::KeyConflict);
-                }
-                if old.persist == persist {
-                    // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
-                    return Ok(());
-                }
-                // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
-                // 消すのは承認の要る forget_keys の経路だけにする
-                if old.persist {
-                    return Err(EngineError::KeyConflict);
-                }
+        if let Some(old) = session.keys.get(key_id) {
+            if old.persist == persist {
+                // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
+                return Ok(());
             }
-            None => {}
+            // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
+            // 消すのは承認の要る forget_keys の経路だけにする
+            if old.persist {
+                return Err(EngineError::KeyConflict);
+            }
         }
         if persist {
             let mut file = SealedFile::default();

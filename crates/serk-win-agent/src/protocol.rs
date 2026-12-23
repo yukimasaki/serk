@@ -244,9 +244,6 @@ pub enum Command {
     CreatorSetup {
         account: serk_core::vault_creation::CreatorServiceAccount,
     },
-    RegisterVaultCreator {
-        setup: Box<serk_core::vault_creation::CreatorSetup>,
-    },
     BeginVaultCreation {
         request: Box<serk_core::vault_creation::VaultCreationRequest>,
         resume_existing: bool,
@@ -577,8 +574,6 @@ struct RawRequest<'a> {
     account_id: Option<String>,
     #[serde(default)]
     creator_account: Option<serk_core::vault_creation::CreatorServiceAccount>,
-    #[serde(default)]
-    creator_setup: Option<Box<serk_core::vault_creation::CreatorSetup>>,
     #[serde(default, borrow)]
     vault_creation: Option<&'a RawValue>,
     #[serde(default)]
@@ -1185,9 +1180,6 @@ impl Command {
             "creator_setup" => Command::CreatorSetup {
                 account: required(r.creator_account, "creator_account")?,
             },
-            "register_vault_creator" => Command::RegisterVaultCreator {
-                setup: required(r.creator_setup, "creator_setup")?,
-            },
             "begin_vault_creation" => Command::BeginVaultCreation {
                 request: serde_json::from_str(required(r.vault_creation, "vault_creation")?.get())
                     .map_err(|_| "invalid vault_creation")?,
@@ -1377,7 +1369,6 @@ impl Command {
                 check_id("request_id", request_id)
             }
             Command::CreatorSetup { .. }
-            | Command::RegisterVaultCreator { .. }
             | Command::BeginVaultCreation { .. }
             | Command::CommitVaultCreation { .. } => Ok(()),
             Command::CreatedVaultMetadata {
