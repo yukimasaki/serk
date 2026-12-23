@@ -1,10 +1,10 @@
 use std::process::ExitCode;
 
-use clap::Parser as _;
-use serk_cli::{Cli, run};
+use serk_cli::{hyphen_ids, run};
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = hyphen_ids::parse(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    match run(cli) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
