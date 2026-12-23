@@ -169,22 +169,20 @@ impl Session {
         }
         // ほかの識別子（別のアカウントか、同じアカウントの別の設定フォルダ）は、今の世代の同じ鍵を
         // 持っているときだけ、同じ Vault とみなす。前の世代の鍵だけでは見分けられない。サーバの URL が
-        // 違う設定は今の世代の ID が違うので、その識別子の鍵の値がすべて同じなら、同じ Vault とみなす。
-        let known = |id: &str| {
-            let tag = extension_key_account_tag(id);
-            current.iter().any(|(t, _)| *t == tag)
-        };
+        // 違う設定の今の世代の ID は分からないので、値が同じ鍵を 1 つでも持っていればよい。
+        let mut known: BTreeSet<_> = current.iter().map(|(tag, _)| *tag).collect();
+        known.extend(
+            restored()
+                .filter(|(_, k)| ct_eq_bytes(k.key.as_bytes(), key))
+                .map(|(id, _)| extension_key_account_tag(id)),
+        );
+        let ids = || restored().map(|(id, _)| id).chain(lost().map(|(id, _)| id));
         if current.iter().any(|(_, other)| !ct_eq_bytes(*other, key))
-            || !restored().all(|(id, k)| known(id) || ct_eq_bytes(k.key.as_bytes(), key))
-            || !lost().all(|(id, _)| known(id))
+            || !ids().all(|id| known.contains(&extension_key_account_tag(id)))
         {
             return Err(MarkRefusal::OtherAccount);
         }
-        Ok(restored()
-            .map(|(id, _)| id)
-            .chain(lost().map(|(id, _)| id))
-            .cloned()
-            .collect())
+        Ok(ids().cloned().collect())
     }
 
     #[cfg(test)]
@@ -1155,7 +1153,8 @@ impl AgentCore {
     /// どれかが違えば `RecordConflict`。鍵は、記録に残る MAC で比べるので、鍵を消したあとでも比べられる。
     ///
     /// アカウントの識別子では絞らない。別の識別子でペアリングして、照合を避けられないようにするため。
-    /// 記録は、`key_id` ではなく中身の値で探す。前の形の `key_id` の記録も比べるため（#368）。
+    /// 記録は、`key_id` ではなく中身の値で探す。前の形の `key_id` の記録も比べるため（#368）。前の形の
+    /// `:c:` の鍵で記録の無いものとは、鍵の値を比べ、違うか比べられなければ `KeyConflict`。
     /// 返す値は、同じラップと鍵を、常駐サービスが自分で作った記録があるか。
     #[allow(clippy::too_many_arguments)]
     pub fn check_creator_records(
@@ -1170,10 +1169,25 @@ impl AgentCore {
         binds: impl Fn(&KeyRecord) -> bool,
     ) -> Result<bool, EngineError> {
         let session = self.session_for(now, generation)?;
-        let Some(sealed) = current else {
-            return Ok(false);
+        let records = match current {
+            Some(sealed) => sealed.open(&session.unlock_key)?,
+            None => KeyRecords::default(),
         };
-        let records = sealed.open(&session.unlock_key)?;
+        let legacy = target.legacy_digest();
+        let is_unrecorded = |id: &str, vault_id: &str| {
+            vault_id == target.vault.vault_id
+                && extension_key_kind(id, &legacy) == Some(ExtensionKeyKind::Creator)
+                && !records.records.contains_key(id)
+        };
+        if session.keys.iter().any(|(id, k)| {
+            is_unrecorded(id, &k.vault_id) && !ct_eq_bytes(k.key.as_bytes(), key.as_bytes())
+        }) || session
+            .unrestored
+            .iter()
+            .any(|(id, entry)| is_unrecorded(id, &entry.vault_id))
+        {
+            return Err(EngineError::KeyConflict);
+        }
         let same = |id: &str, r: &KeyRecord| {
             r.creator.as_ref().is_some_and(|c| {
                 c.wrapped_key_sha256 == *wrapped_key_sha256 && c.signing_key_id == signing_key_id
@@ -3850,6 +3864,68 @@ mod tests {
                 key_target(&target),
                 false
             ),
+            None
+        );
+    }
+
+    /// 別の相手の `:c:` の記録は、WebUI から預かったものだけを数えない（#368）。
+    #[test]
+    fn only_foreign_deposits_are_ignored_when_selecting_a_symmetric_key() {
+        let unlock = generate_unlock_key().unwrap();
+        let vault = ext_target("vault-a", 1, 2);
+        let target = key_target(&vault);
+        let (v_id, _, _) = ext_ids("vault-a", 1, 2, "acc");
+        let keys = BTreeMap::from([(v_id, stored("vault-a", 1))]);
+        let meta = || Some(creator_meta(CreatorState::Verified));
+        for (route, creator, foreign, passes) in [
+            (RecordRoute::CreatorDeposited, meta(), true, true),
+            (RecordRoute::CreatorDeposited, meta(), false, false),
+            (RecordRoute::CreatorVerified, meta(), true, false),
+            // 知らない組み合わせ
+            (RecordRoute::CreatorDeposited, None, true, false),
+            (RecordRoute::WebDeposit, meta(), true, false),
+        ] {
+            for field in ["origin", "account_id"] {
+                let id = "other:c:0123";
+                let mut record = creator_record(
+                    &unlock,
+                    id,
+                    "vault-a",
+                    1,
+                    2,
+                    &vkey(9),
+                    route,
+                    creator.clone(),
+                );
+                if foreign {
+                    match field {
+                        "origin" => record.origin = "https://other.example.com".into(),
+                        _ => record.account_id = "AgICAgICAgICAgICAgICAg".into(),
+                    }
+                }
+                let records = with_record(id, record);
+                assert_eq!(
+                    select(&keys, &BTreeMap::new(), &unlock, &records, target, true).is_some(),
+                    passes,
+                    "{route:?} {field} {foreign}"
+                );
+            }
+        }
+    }
+
+    /// `:w:` の鍵は、記録の相手が要求と違えば渡さない（#368）。
+    #[test]
+    fn a_web_key_recorded_for_another_account_is_not_selected() {
+        let unlock = generate_unlock_key().unwrap();
+        let vault = ext_target("vault-a", 1, 2);
+        let (_, w_id, _) = ext_ids("vault-a", 1, 2, "acc");
+        let mut record = web_record(&unlock, &w_id, "vault-a", 1, 2, &vkey(1));
+        record.origin = "https://other.example.com".into();
+        let records = with_record(&w_id, record);
+        let keys = BTreeMap::from([(w_id, stored("vault-a", 1))]);
+        let target = key_target(&vault);
+        assert_eq!(
+            select(&keys, &BTreeMap::new(), &unlock, &records, target, true),
             None
         );
     }

@@ -289,13 +289,24 @@ fn agent_mode_deposits_vault_keys_of_a_v2_account() {
     session::unlock(&ctx(&f, &[PASSWORD, &sk], false), 300, true).unwrap();
     let account = f.home.account().unwrap();
     let cache = f.home.load_cache().unwrap();
-    let key_id = crate::keys::vault_key_id(&account.tag, &cache.vaults[&vid]);
+    let key_id = crate::keys::vault_key_id(
+        &account.server_account().unwrap(),
+        &account.tag,
+        &cache.vaults[&vid],
+    );
     assert!(
         fake.key_log().contains(&format!("store_key {key_id}")),
         "{:?}",
         fake.key_log()
     );
-    assert!(account.agent.unwrap().stale_vaults(&cache).is_empty());
+    assert!(
+        account
+            .agent
+            .as_ref()
+            .unwrap()
+            .stale_vaults(&cache)
+            .is_empty()
+    );
     assert_eq!(account.kdf_known[0].key_hierarchy, 2);
 
     // 同じ名前の Vault が無いかを確かめるのに、エージェントで復号する名前の一覧を置く。
@@ -307,7 +318,7 @@ fn agent_mode_deposits_vault_keys_of_a_v2_account() {
     let cache = f.home.load_cache().unwrap();
     let ops = cache.vaults.values().find(|v| v.id != vid).unwrap();
     assert_wrapped_by_account_key(&f, &keys, &ops.id);
-    let key_id = crate::keys::vault_key_id(&account.tag, ops);
+    let key_id = crate::keys::vault_key_id(&account.server_account().unwrap(), &account.tag, ops);
     assert!(
         fake.key_log().contains(&format!("store_key {key_id}")),
         "{:?}",

@@ -874,7 +874,7 @@ fn note_account(
                  心当たりが無ければ、ログインし直す前に、サーバの管理者に確かめてください\
                  （違うアカウントにログインすると、この端末に預けた前のアカウントの鍵を引き継ぎません）"
             ),
-            _ => a.account_id = Some(info.account_id.clone()),
+            _ => a.set_account_id(info.account_id.clone()),
         }
         if a.email != info.email {
             a.email.clone_from(&info.email);

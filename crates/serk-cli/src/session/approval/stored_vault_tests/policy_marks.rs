@@ -91,6 +91,7 @@ fn a_refusal_from_the_service_reaches_the_user() {
     device.edit(&id, None, Some(true)).unwrap();
     let vault = world.vault(&id);
     let key = serk_core::local_transfer::web_vault_key_id(
+        &device.home.account().unwrap().server_account().unwrap(),
         &device.home.account().unwrap().tag,
         &id,
         vault.generation,

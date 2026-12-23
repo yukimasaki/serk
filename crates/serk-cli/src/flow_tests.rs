@@ -1675,8 +1675,10 @@ fn agent_key_ids_follow_the_vault_generation_and_key_epoch() {
     let masters = f.masters();
     session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
     let vault = cache.vaults[&vid].clone();
-    let id = crate::keys::vault_key_id(&f.account.tag, &vault);
+    let id =
+        crate::keys::vault_key_id(&f.account.server_account().unwrap(), &f.account.tag, &vault);
     let next = crate::keys::vault_key_id(
+        &f.account.server_account().unwrap(),
         &f.account.tag,
         &crate::state::CachedVault {
             key_epoch: vault.key_epoch + 1,
@@ -2684,7 +2686,8 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
         !log.iter()
             .any(|line| line.starts_with("store_key") || line == "decrypt secret-key")
     );
-    let target_key = crate::keys::vault_key_id(&account.tag, &before);
+    let target_key =
+        crate::keys::vault_key_id(&account.server_account().unwrap(), &account.tag, &before);
     let device_key = crate::keys::device_key_id(&account.tag);
     for line in fake.key_log() {
         let (_, key) = line.split_once(' ').unwrap();

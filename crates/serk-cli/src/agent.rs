@@ -579,6 +579,7 @@ pub struct Link {
     vault_metadata: bool,
     /// `encrypt` の `current_metadata` を確かめるエージェントか（`ping` の応答）。
     checks_current_metadata: bool,
+    scoped_key_ids: bool,
 }
 
 struct Proc {
@@ -610,6 +611,7 @@ impl Link {
             user_fallback: true,
             vault_metadata: false,
             checks_current_metadata: false,
+            scoped_key_ids: false,
         }
     }
 
@@ -654,6 +656,7 @@ impl Link {
         self.version = 1;
         self.vault_metadata = false;
         self.checks_current_metadata = false;
+        self.scoped_key_ids = false;
         eprintln!(
             "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
@@ -874,11 +877,26 @@ impl Link {
             vault_metadata: bool,
             #[serde(default)]
             encrypt_checks_current_metadata: bool,
+            #[serde(default)]
+            scoped_key_ids: bool,
         }
         let capabilities = serde_json::from_slice::<Capabilities>(&pong).ok();
         self.vault_metadata = capabilities.as_ref().is_some_and(|c| c.vault_metadata);
+        self.scoped_key_ids = capabilities.as_ref().is_some_and(|c| c.scoped_key_ids);
         self.checks_current_metadata =
             capabilities.is_some_and(|c| c.encrypt_checks_current_metadata);
+        Ok(())
+    }
+
+    /// 古いエージェントは、サーバとアカウントを入れた ID の鍵を拡張に渡せず、サービスの側で預かる鍵は前の形の
+    /// ID にするので、Vault の鍵を預ける前に止める（#368）。
+    pub(crate) fn require_scoped_key_ids(&mut self) -> Result<(), AgentError> {
+        if !self.scoped_key_ids {
+            self.ping()?;
+        }
+        if !self.scoped_key_ids {
+            return Err(AgentError::Unsupported("サーバとアカウントごとの鍵の保管"));
+        }
         Ok(())
     }
 
@@ -917,6 +935,7 @@ impl Link {
         creation: &serk_core::vault_creation::NewVaultRequest,
         resume_existing: bool,
     ) -> Result<serk_core::vault_creation::CreatedVault, AgentError> {
+        self.require_scoped_key_ids()?;
         let mut req = Req::new("begin_vault_creation");
         req.vault_creation = Some(creation);
         req.resume_existing = resume_existing.then_some(true);
@@ -998,6 +1017,7 @@ impl Link {
         scope: &serk_core::local_transfer::Scope,
         account_tag: &str,
     ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        self.require_scoped_key_ids()?;
         self.begin_local_transfer("local_vault_deposit_begin", scope, account_tag)
     }
 
@@ -1095,6 +1115,7 @@ impl Link {
     /// ポリシー本文を受け取らず、サービス内で指定 Vault の都度承認を有効にする。
     pub fn set_policy_from_marks(
         &mut self,
+        account: &serk_core::local_transfer::ServerAccount,
         account_tag: &str,
         vaults: &[PolicyMarkVault],
     ) -> Result<AppliedPolicyMarks, AgentError> {
@@ -1103,6 +1124,8 @@ impl Link {
             return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
         }
         let mut req = Req::new(CMD);
+        req.transfer_origin = Some(account.origin());
+        req.transfer_account_id = Some(account.account_id());
         req.account_tag = Some(account_tag);
         req.vaults = Some(vaults);
         let raw = self
@@ -1124,6 +1147,7 @@ impl Link {
     /// 承認されたときだけ適用する。適用したかと、今のポリシーの版番号を返す。user モードでは送らずに断る。
     pub fn set_extension_vaults(
         &mut self,
+        account: Option<&serk_core::local_transfer::ServerAccount>,
         add: &[ExtensionVaultAddArg],
         remove: &[String],
     ) -> Result<AppliedExtensionVaults, AgentError> {
@@ -1132,6 +1156,8 @@ impl Link {
             return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
         }
         let mut req = Req::new(CMD);
+        req.transfer_origin = account.map(|a| a.origin());
+        req.transfer_account_id = account.map(|a| a.account_id());
         if !add.is_empty() {
             req.add = Some(add);
         }

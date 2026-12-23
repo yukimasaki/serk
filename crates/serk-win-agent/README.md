@@ -77,7 +77,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 - 実行ファイルには comctl32 v6 のマニフェスト（`res/serk-win-agent.manifest`）を埋め込む。GNU のターゲットでは `build.rs` が MinGW-w64 の `windres`（環境変数 `WINDRES` で変えられる）を使う
 - 秘密のフィールド（`material`・`plaintext`）は、エスケープ（`\`）を含まない JSON の文字列で送る。エスケープを含む表記は `bad_request`（展開すると、ゼロ化できない内部バッファに値が書かれるため。base64 はエスケープを要しない）
 - `item_id` は承認画面に省略せずに出す。見えない文字（制御文字、半角スペース以外の空白類、双方向・幅の無い書式文字）と前後の空白を含む `item_id` は `bad_request`
-- `ping` の結果には、受け付ける平文と 1 行の上限（`max_plaintext_bytes`・`max_line_bytes`）が入る（古いエージェントには無い）。`encrypt_checks_current_metadata` は、`encrypt` の `current_metadata` を確かめるエージェントだけが `true` を返す
+- `ping` の結果には、受け付ける平文と 1 行の上限（`max_plaintext_bytes`・`max_line_bytes`）が入る（古いエージェントには無い）。`encrypt_checks_current_metadata` は、`encrypt` の `current_metadata` を確かめるエージェントだけが `true` を返す。`scoped_key_ids` は、
+  Vault の鍵の `key_id` にサーバの origin とアカウント ID を入れた形を使うエージェントだけが `true` を返す（CLI は、無ければ鍵を預けない）
 - `unlock` は、要求を受けた時点より後に `lock` が来たら、順番待ちのあいだでもダイアログの最中でも取りやめる
 - ブリッジとエージェントの `--pipe` は、ローカルの Named Pipe の名前（`\\.\pipe\<英数字と - _ .>`）だけを受け付ける。ブリッジは開いたハンドルが Named Pipe のクライアント側であることも確かめ、違えば何も書かずに閉じる
 
