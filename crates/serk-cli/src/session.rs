@@ -1069,17 +1069,18 @@ pub(crate) fn finish_login(
         &device,
         args.recovery_code,
     )?;
-    let previous = ctx.home.load_account().ok().flatten();
-    let candidate = agent
-        .as_ref()
-        .zip(previous.as_ref().filter(|p| p.server == server))
-        .and_then(|((cfg, link), previous)| inherited_agent(cfg, link, previous));
+    let inherit = |disk: Option<&Account>| {
+        let previous = disk.filter(|p| p.server == server)?;
+        let (config, link) = agent.as_ref()?;
+        Some((inherited_agent(config, link, previous)?, previous.clone()))
+    };
     // 引き継げる控えがあれば、端末の設定を書き換える前に、ログインしたアカウントの ID を照らす。
     // 確かめられなければ、前の設定のまま止める。
-    let (session, account_id) = if candidate.is_some() {
-        let mut api = Authed::new(client, session);
+    let mut api = Authed::new(client, session);
+    let mut account_id = None;
+    if inherit(ctx.home.load_account().ok().flatten().as_ref()).is_some() {
         match api.account() {
-            Ok(info) => (api.session, Some(info.account_id)),
+            Ok(info) => account_id = Some(info.account_id),
             Err(e) => {
                 let _ = api.logout();
                 return Err(api_error(e)).context(
@@ -1087,50 +1088,64 @@ pub(crate) fn finish_login(
                 );
             }
         }
-    } else {
-        (session, None)
-    };
-    // 同じメールアドレスで作り直されたアカウントなら、前の鍵の控えは使わない。
-    let inherited = candidate
-        .zip(previous.as_ref().filter(|p| p.account_id == account_id))
-        .map(|(config, previous)| (config, previous.tag.clone()));
-    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
-    if let (Ok(Some(_)), Ok(Some(old))) = (ctx.home.load_session(), ctx.home.load_account()) {
-        let _ = with_api(&ctx.home, &old, |api| api.logout());
     }
-    let mode = if agent.is_some() {
-        Mode::Agent
-    } else {
-        Mode::Keyring
+    let (mut previous, mut confirmed) = (None, false);
+    // 通信のあいだに、ほかのプロセスが控えを足したり、ログアウトしたりしていることがある。引き継ぐかは、
+    // 書き換えるときの内容で決める。
+    let saved = ctx.home.replace_account(|disk| {
+        previous = disk.cloned();
+        let inherited = inherit(disk);
+        anyhow::ensure!(
+            inherited.is_none() || account_id.is_some(),
+            "ログインのあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+        );
+        // 同じメールアドレスで作り直されたアカウントなら、前の鍵の控えは使わない。
+        let inherited = inherited.filter(|(_, p)| p.account_id == account_id);
+        confirmed = inherited.is_some();
+        let (agent_config, tag) = match inherited {
+            Some((config, previous)) => (Some(config), previous.tag),
+            None => (
+                agent.as_ref().map(|(config, _)| config.clone()),
+                Account::tag_for(&server, &email, ctx.home.dir()),
+            ),
+        };
+        Ok(Account {
+            tag,
+            server: server.clone(),
+            email,
+            kdf,
+            device_name: device,
+            mode: if agent.is_some() {
+                Mode::Agent
+            } else {
+                Mode::Keyring
+            },
+            agent: agent_config,
+            logged_out: false,
+            approval_login: false,
+            // 第 2 段のパラメータは、同じアカウントなら前の値が残る。
+            kdf_known: Vec::new(),
+            kdf_candidate: None,
+            policy_marks: None,
+            account_id: account_id.clone(),
+            finalizing_account_key_id: None,
+            discarded_account_key_ids: Default::default(),
+            recovery_notified: Default::default(),
+        })
+    });
+    let account = match saved {
+        Ok(account) => account,
+        Err(e) => {
+            let _ = api.logout();
+            return Err(e);
+        }
     };
-    let (agent_config, tag) = match inherited {
-        Some((config, tag)) => (Some(config), tag),
-        None => (
-            agent.as_ref().map(|(cfg, _)| cfg.clone()),
-            Account::tag_for(&server, &email, ctx.home.dir()),
-        ),
-    };
-    let account = Account {
-        tag,
-        server,
-        email,
-        kdf,
-        device_name: device,
-        mode,
-        agent: agent_config,
-        logged_out: false,
-        approval_login: false,
-        kdf_known: Vec::new(),
-        kdf_candidate: None,
-        policy_marks: None,
-        account_id,
-        finalizing_account_key_id: None,
-        discarded_account_key_ids: Default::default(),
-        recovery_notified: Default::default(),
-    };
-    // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
-    ctx.home.save_account(&account)?;
-    ctx.home.save_session(&session)?;
+    let old_session = ctx.home.load_session().ok().flatten();
+    ctx.home.save_session(&api.session)?;
+    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
+    if let Some((old, previous)) = old_session.zip(previous.as_ref()) {
+        let _ = Authed::new(&Client::new(&previous.server), old).logout();
+    }
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
     let verify = masterkdf::verify_with_first(&first);
     // 取る前の控えと照らして取り込む（第 2 段を知らないサーバ（404）なら何もしない）。
@@ -1146,7 +1161,8 @@ pub(crate) fn finish_login(
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
     // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
     // 変えたあとにログインし直しても、前の名前の鍵を残さない。
-    crate::account::track_account_id(&ctx.home, true)?;
+    // 控えを引き継いだときは ID を照らしてあるので、違う ID が返ったら止める。
+    crate::account::track_account_id(&ctx.home, !confirmed)?;
     if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
         ctx.home.update_master_kdf(|a| {
             if a.account_id == prev.account_id {

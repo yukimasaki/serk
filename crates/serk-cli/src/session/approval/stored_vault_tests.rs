@@ -1291,15 +1291,21 @@ fn writing_continues_when_the_verified_record_is_not_saved() {
 impl Device<'_> {
     /// 端末に残っている状態のまま、パスワードで `serk login` する。
     fn login_with_password(&self) -> anyhow::Result<()> {
+        self.login_with_password_through(&self.world.f.server.url)
+    }
+
+    /// [`Self::login_with_password`] の、サインインとアカウントの確かめだけを `url` に送る。
+    fn login_with_password_through(&self, url: &str) -> anyhow::Result<()> {
         let world = self.world;
         // パスキーの承認は、このテストでは対象にしない。
         world.f.server.exec("DELETE FROM webauthn_credentials", &[]);
         let (ctx, _) = self.ctx(&[]);
         let agent = super::prepare_agent(&ctx, Mode::Agent, None)?;
         let kdf = world.f.account.kdf.clone();
+        let server = self.home.account()?.server;
         let first = session::first_stage(&world.f.account.kdf_params()?, PASSWORD, &world.f.sk)?;
         let args = session::LoginArgs {
-            server: world.origin(),
+            server: server.clone(),
             email: Some(EMAIL.into()),
             device_name: None,
             no_agent: false,
@@ -1308,8 +1314,8 @@ impl Device<'_> {
         };
         session::finish_login(
             &ctx,
-            &Client::new(&world.f.server.url),
-            world.origin(),
+            &Client::new(url),
+            server,
             EMAIL.into(),
             kdf,
             first,
@@ -1470,6 +1476,176 @@ fn an_interrupted_login_after_an_email_change_keeps_the_record() {
     std::fs::remove_dir(&session).unwrap();
 
     device.login_with_password().unwrap();
+    device.read(&made, "api").unwrap();
+}
+
+/// サーバ `url` への中継を立て、最初の `GET /account` を送る直前に `run` を呼ぶ。中継の URL を返す。
+fn before_account_request(url: &str, run: impl FnOnce() + Send + 'static) -> String {
+    relay(url, b"GET /api/v1/account ", run, None)
+}
+
+/// サーバ `url` への中継を立て、`request` で始まる最初の要求を送る直前に `run` を呼ぶ。`replace` が
+/// あれば、返事の中の 1 つ目の文字列を、同じ長さの
+/// 2 つ目に置き換える。
+fn relay(
+    url: &str,
+    request: &'static [u8],
+    run: impl FnOnce() + Send + 'static,
+    replace: Option<(String, String)>,
+) -> String {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let server = url.strip_prefix("http://").unwrap().to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let hook = std::sync::Arc::new(std::sync::Mutex::new(Some(run)));
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, hook) = (client.unwrap(), hook.clone());
+            let replace = replace.clone();
+            let mut server = TcpStream::connect(&server).unwrap();
+            let (mut replies, mut back) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(n @ 1..) = replies.read(&mut buffer) {
+                    if let Some((from, to)) = &replace {
+                        assert_eq!(from.len(), to.len());
+                        let found = buffer[..n]
+                            .windows(from.len())
+                            .position(|part| part == from.as_bytes());
+                        if let Some(at) = found {
+                            buffer[at..at + to.len()].copy_from_slice(to.as_bytes());
+                        }
+                    }
+                    if back.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut buffer = [0; 16 * 1024];
+                while let Ok(n @ 1..) = client.read(&mut buffer) {
+                    if buffer[..n].starts_with(request) {
+                        if let Some(run) = hook.lock().unwrap().take() {
+                            run();
+                        }
+                    }
+                    if server.write_all(&buffer[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// アカウントを確かめるあいだに、ほかのプロセスが足した控えを失わない。
+#[test]
+fn password_login_keeps_a_record_added_during_the_account_check() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "api").unwrap();
+    let add = device.add_record_later(&made);
+    device
+        .login_with_password_through(&before_account_request(&world.f.server.url, add))
+        .unwrap();
+    assert!(device.agent_config().stored.contains_key(&made));
+    device.read(&made, "api").unwrap();
+    device.write(&dev, "api").unwrap();
+}
+
+/// アカウントを確かめるあいだにログアウトしたか、別のアカウントに替わったら、控えを引き継がない。
+#[test]
+fn password_login_checks_the_record_again_after_the_account_check() {
+    for change in [
+        (|account| account.logged_out = true) as fn(&mut crate::state::Account),
+        |account| account.account_id = Some("AAAAAAAAAAAAAAAAAAAAAA".into()),
+    ] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("password");
+        let made = device.create_vault("made").unwrap();
+        let sealed = device.agent_config().sealed_secret_key;
+        let home = device.home.clone();
+        let run = move || {
+            home.update_account(|account| {
+                change(account);
+                Ok(())
+            })
+            .unwrap();
+        };
+        device
+            .login_with_password_through(&before_account_request(&world.f.server.url, run))
+            .unwrap();
+        let config = device.agent_config();
+        assert!(!config.stored.contains_key(&made));
+        assert_ne!(config.sealed_secret_key, sealed);
+    }
+}
+
+/// 控えを引き継いだあとに、サーバが違うアカウントの ID を返したら、控えを捨てずに止める。
+#[test]
+fn password_login_stops_when_the_account_id_changes_after_the_check() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    let other = "AAAAAAAAAAAAAAAAAAAAAA".to_owned();
+    device
+        .home
+        .update_account(|account| {
+            account.account_id = Some(other.clone());
+            Ok(())
+        })
+        .unwrap();
+    let url = relay(
+        &world.f.server.url,
+        b"GET /api/v1/account ",
+        || (),
+        Some((world.account_id.clone(), other.clone())),
+    );
+    let error = device.login_with_password_through(&url).unwrap_err();
+    assert!(error.to_string().contains("ID が変わりました"), "{error:#}");
+    assert_eq!(device.home.account().unwrap().account_id, Some(other));
+    assert!(device.agent_config().stored.contains_key(&made));
+}
+
+/// 前のセッションをログアウトするあいだに、ほかのプロセスが足した控えも失わない。
+#[test]
+fn password_login_keeps_a_record_added_while_ending_the_old_session() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "api").unwrap();
+    let add = device.add_record_later(&made);
+    let added = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = added.clone();
+    let run = move || {
+        add();
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let url = relay(&world.f.server.url, b"POST /api/v1/auth/logout ", run, None);
+    let set_server = |url: &str| {
+        device
+            .home
+            .update_account(|account| {
+                account.server = url.into();
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_server(&url);
+    device.login_with_password_through(&url).unwrap();
+    assert!(added.load(std::sync::atomic::Ordering::Relaxed));
+    set_server(&world.origin());
+    assert!(device.agent_config().stored.contains_key(&made));
     device.read(&made, "api").unwrap();
 }
 
