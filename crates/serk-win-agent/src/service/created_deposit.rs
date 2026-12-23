@@ -98,7 +98,7 @@ impl<P: Platform> Service<P> {
 
     /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることを見て、預けた鍵を拡張に出せるかを
     /// 返す。同じ Vault の鍵を別の識別子で預かっていて、いま拡張に渡せるときは断る（2 つになると、どちらも渡らず、
-    /// 使えていたものが止まるため）。ほかの用途なら `None`。
+    /// 使えていたものが止まるため）。毎回の承認の Vault は拡張に渡らないので、断らない。ほかの用途なら `None`。
     fn created_deposit_extension(
         &self,
         id: Option<u64>,
@@ -121,7 +121,13 @@ impl<P: Platform> Service<P> {
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
         let (key_id, vault) = target(account_tag, vault_id, *generation, *key_epoch);
-        if let Some(used) = self.record_in_extension_use(id, &vault)? {
+        let prompts = self.prompts_every_time(vault_id);
+        let in_use = if prompts {
+            None
+        } else {
+            self.record_in_extension_use(id, &vault)?
+        };
+        if let Some(used) = in_use {
             if used.account_tag != account_tag && is_same_account(&used, scope) {
                 let tag = used.account_tag;
                 return Err(bad(
@@ -134,7 +140,31 @@ impl<P: Platform> Service<P> {
         }
         // 別の識別子の鍵が残っていれば、預けても拡張に渡らない（ADR 0014 の 9-1）
         let others = self.other_deposit_tags(id, &key_id, &vault)?;
-        Ok(Some(signer.signer_id() == *signer_id && others.is_empty()))
+        Ok(Some(
+            signer.signer_id() == *signer_id
+                && others.is_empty()
+                && !prompts
+                && !self.has_unrestored_key(id, &vault)?,
+        ))
+    }
+
+    /// 毎回の承認の Vault か。拡張には渡さない（ADR 0014 の 6）。
+    fn prompts_every_time(&self, vault_id: &str) -> bool {
+        self.core()
+            .config()
+            .vault(vault_id)
+            .require_prompt_every_time
+    }
+
+    /// 同じ Vault・世代に、復元できていない鍵があるか。あれば拡張には渡らない（ADR 0014 の 9-1）。
+    fn has_unrestored_key(
+        &self,
+        id: Option<u64>,
+        vault: &ExtensionVaultRef,
+    ) -> Result<bool, Response> {
+        self.core()
+            .has_unrestored_key(self.now(), vault)
+            .map_err(|err| engine_err(id, &err))
     }
 
     /// 同じ Vault・世代の `:c:` の鍵を預かっている、ほかの識別子。
@@ -358,6 +388,11 @@ impl<P: Platform> Service<P> {
             Ok(others) => others,
             Err(response) => return response,
         };
+        let prompts = self.prompts_every_time(vault_id);
+        let unrestored = match self.has_unrestored_key(id, &vault) {
+            Ok(unrestored) => unrestored,
+            Err(response) => return response,
+        };
         let mut core = self.core();
         let now = self.now();
         if let Err(e) = core.check_same_key(now, deposit.generation, &key_id, vault_id, &key) {
@@ -388,11 +423,15 @@ impl<P: Platform> Service<P> {
             &mut save,
         ) {
             Ok(()) => {
-                // 拡張に出せない理由（CLI が案内に使う）
-                let reason = if !recorded {
+                // 拡張に出せない理由（CLI が案内に使う）。毎回の承認は、ほかの理由を直しても変わらないので先に見る
+                let reason = if prompts {
+                    Some("prompt_every_time")
+                } else if !recorded {
                     Some("created_by_another_service")
+                } else if !others.is_empty() {
+                    Some("other_account_tags")
                 } else {
-                    (!others.is_empty()).then_some("other_account_tags")
+                    unrestored.then_some("unrestored_key")
                 };
                 let mut result = json!({"stored": true, "recorded": recorded, "reason": reason});
                 if !others.is_empty() {

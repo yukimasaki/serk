@@ -110,9 +110,7 @@ pub(crate) fn create_if_supported(
             Some(Recovery::Edited) => {
                 ctx.home.clear_pending_vault_creation()?;
                 if same_request {
-                    anyhow::bail!(
-                        "Vault {vault_id} は作成後に編集されました。解錠して現在の鍵を預け直してください"
-                    );
+                    anyhow::bail!(edited_guide(vault_id));
                 }
                 previous = None;
             }
@@ -263,10 +261,7 @@ pub(crate) fn create_if_supported(
                 println!("Vault は作成済みです（{}）", returned.id);
                 return Ok(true);
             }
-            Recovery::Edited => anyhow::bail!(
-                "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
-                draft.id
-            ),
+            Recovery::Edited => anyhow::bail!(edited_guide(&draft.id)),
         }
     }
     let mut vault = checked_created_vault(returned, &draft)?;
@@ -384,10 +379,7 @@ fn already_created(
         }
         Some(Recovery::Edited) => {
             ctx.home.clear_pending_vault_creation()?;
-            anyhow::bail!(
-                "Vault {} は作成後に編集されました。解錠して現在の鍵を預け直してください",
-                vault.id
-            )
+            anyhow::bail!(edited_guide(&vault.id))
         }
         None => anyhow::bail!(
             "Vault {} はサーバに作成済みです。`serk agent deposit-vault {0}` で鍵を預け直してください",
@@ -526,6 +518,13 @@ fn request_digest(id: &str, name: &str, description: &str) -> String {
 enum Recovery {
     Stored,
     Edited,
+}
+
+/// 作成を終える前に編集された Vault の案内。Windows Hello で作った Vault の鍵は、解錠では預け直せない。
+fn edited_guide(vault_id: &str) -> String {
+    format!(
+        "Vault {vault_id} は作成後に編集されました。`serk agent deposit-vault {vault_id}` で鍵を預けてください"
+    )
 }
 
 fn recovered_vault(
