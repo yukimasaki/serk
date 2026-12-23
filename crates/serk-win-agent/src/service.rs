@@ -2042,12 +2042,13 @@ impl<P: Platform> Service<P> {
         {
             use std::fmt::Write as _;
             if !added.is_empty() {
+                // 名前は「サーバ: …」のように見せかけられるので、足す相手を先に出す
+                if let Some(account) = account {
+                    let _ = write!(summary, "\n{}", account_lines(account));
+                }
                 let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
                 for (vault_id, name) in &added {
                     let _ = write!(summary, "\n- {name}（{vault_id}）");
-                }
-                if let Some(account) = account {
-                    let _ = write!(summary, "\n{}", account_lines(account));
                 }
             }
             if !removed.is_empty() {
@@ -8299,6 +8300,29 @@ mod tests {
         let v = f.send(&line);
         assert_eq!(v["result"]["applied"], false, "{v}");
         assert_eq!(v["result"]["policy_version"], version + 1);
+    }
+
+    /// 足す相手は、増える Vault の名前より前に出す。名前は、相手の行に見せかけられるため。
+    #[test]
+    fn set_extension_vaults_shows_the_account_before_the_vault_names() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let name = "サーバ: https://evil.example";
+        let c = f.challenge(&extension_change_line(
+            &[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))],
+            &[],
+        ));
+        let body = request_of(&c)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lines: Vec<&str> = body.lines().collect();
+        let at = |line: &str| lines.iter().position(|l| *l == line).expect(line);
+        let first = at(&format!("サーバ: {PAIR_ORIGIN}"));
+        assert_eq!(lines[first + 1], format!("アカウント ID: {PAIR_ACCOUNT}"));
+        assert!(first < at(&format!("- {name}（dev）")), "{body}");
     }
 
     #[test]

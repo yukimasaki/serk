@@ -1329,6 +1329,19 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(stored().account.scopeChange).toBeUndefined();
   });
 
+  it("パスキーでのログインを始められない理由を、許可が無い・つながらない・古い、で分ける（#368）", async () => {
+    const agent = agentFor([]);
+    agent.others = [{ vaultId: loginVault().id, origin: "https://other.example.com", accountId: agentPeer().accountId }];
+    const start = () => new Controller(platform).startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    await expect(start()).rejects.toThrow(AGENT_NO_VAULT);
+    expect(AGENT_NO_VAULT).toContain("serk agent extension-vaults --add <Vault>");
+    expect(agent.connected).toBe(false);
+    agent.sendsPermissions = false;
+    await expect(start()).rejects.toThrow(AGENT_UPDATE_REQUIRED);
+    agent.unavailable = true;
+    await expect(start()).rejects.toThrow(AGENT_UNAVAILABLE);
+  });
+
   it("別のサーバやアカウントへの許可は、範囲にも変更の案内にも数えない（#368）", async () => {
     const agent = agentFor([loginVault().id]);
     agent.others = [

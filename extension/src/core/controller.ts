@@ -306,7 +306,8 @@ export const SCOPE_CHANGE_SIGNED_OUT = "拡張に出す Vault の変更が完了
 /** ［再試行］で送り直した、範囲を縮める要求が、まだサーバに届かない。 */
 export const SHRINK_RETRY_FAILED = "再試行に失敗しました。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
-export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
+/** ログインするサーバとアカウントに許可した Vault が無い（更新の直後は、許可し直すまで必ずこうなる。#368）。 */
+export const AGENT_NO_VAULT = "拡張に出す Vault がありません。serk agent extension-vaults --add <Vault> で追加してください。";
 /** 常駐サービスが形 3（`:c:` の Vault では形 2）に対応していない（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
 export const AGENT_UPDATE_REQUIRED = "常駐エージェントを更新してください。";
 /** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
@@ -1108,6 +1109,12 @@ export class Controller {
    * ポリシーで決めていれば、状態を返す。アカウントがまだ分からなければ、`accountId` を `null` にする。
    */
   private async agentForLogin(serverUrl: string, accountId: string | null): Promise<AccountAgentStatus | null> {
+    const status = await this.openAgentForLogin(serverUrl, accountId);
+    return status && status.extensionVaults.length > 0 ? status : null;
+  }
+
+  /** `agentForLogin` の、許可した Vault が 1 つも無いときも状態を返すもの。つなぎは、使わないなら閉じる。 */
+  private async openAgentForLogin(serverUrl: string, accountId: string | null): Promise<AccountAgentStatus | null> {
     const link = this.agentLink();
     if (!link) return null;
     const opened = await link.open();
@@ -1120,7 +1127,7 @@ export class Controller {
     // つなぐ形の鍵を持っていたら、ロックの知らせが届かなくなる前にロックする
     if (this.account?.agent && this.keyring) await this.lock(AGENT_DISCONNECTED);
     link.close();
-    return null;
+    return status;
   }
 
   /**
@@ -2245,8 +2252,9 @@ export class Controller {
     this.accountChanged = null;
     const signOuts = this.signOuts;
     // つなぐ形のログインなので、常駐エージェントのポリシーの一覧を範囲の候補にする
-    const status = await this.agentForLogin(url, null);
+    const status = await this.openAgentForLogin(url, null);
     if (!status) throw new UserError(AGENT_UNAVAILABLE);
+    if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
     const api = new ApiClient({ baseUrl: url, credentials: "omit" });
     const started = await api.extensionApprovalStart({
       email: address,
