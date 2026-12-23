@@ -188,7 +188,8 @@ describe.each([
     expect(w.agent.approvals.at(-1)!.body).toContain(evil.origin);
     expect(w.agent.approvals.at(-1)!.body).toContain(evil.account_id);
     expect(res.ok).toBe(false);
-    // 照合で止まったのではなく、AAD で開けなかった
+    // 照合で止まったのではなく、AAD で開けなかった。アカウント ID だけが違う `:c:` は、AAD のほかの値（Account Key・
+    // 受取先・一覧のダイジェスト）も違うので、アカウント ID が AAD に無くても止まる（1 項目ずつは serk-core のテストで見る）
     for (const mismatch of [ACCOUNT_MISMATCH, VAULT_KEY_REWRAP, CREATOR_PIN_REREGISTER]) {
       expect(res.view.notices).not.toContain(mismatch);
     }
