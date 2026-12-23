@@ -2,7 +2,7 @@
 
 - 状態: 決定
 - 日付: 2026-12-10
-- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、#168、#163、#154、#167
+- 関連: [ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0006](0006-aead-cipher-xchacha20-poly1305.md)、[ADR 0012](0012-kdf-cost-upgrade-on-login.md)、[ADR 0013](0013-vault-key-rotation.md)、[ADR 0014](0014-browser-extension-scope-and-threat-model.md)、[ADR 0015](0015-passkey-second-factor.md)、[ADR 0016](0016-account-lifecycle.md)、[ADR 0023](0023-extension-passkey-prf-unlock.md)（提案。拡張での利用。#233）、#168、#163、#154、#167
 
 ## 背景
 
@@ -32,7 +32,7 @@ WebAuthn の PRF 拡張（[Web Authentication Level 3 の 10.1.4](https://www.w3
 | スマホ（ハイブリッド）：iPhone | 使える | iOS 18.4 以上。18.0〜18.3 で作った値は 18.4 以降で戻せない。2026 年 4 月にも値がずれた報告がある | Apple の回答で確かめた。残るずれは未確認 |
 | スマホ（ハイブリッド）：Windows の Chrome から | Windows 次第 | Windows の API が v7 以上なら、Chrome はハイブリッドを Windows に任せる | 振り分けはコードで確かめた。PRF が通るかは推測 |
 | セキュリティキー（YubiKey 5・Bio など hmac-secret 対応） | 使える | Chrome 116 以上。Windows では Windows の API を通す | 確かめた |
-| Chrome 拡張のページから Web の RP ID で呼ぶ | 呼べる | Chrome 122 以上で、`https://<RP ID>` へのホスト権限を持つ拡張 | RP ID はコードで確かめた。PRF も通るかは推測 |
+| Chrome 拡張のページから Web の RP ID で呼ぶ | 呼べる | Chrome 122 以上で、`https://<RP ID>` へのホスト権限を持つ拡張。RP ID が親ドメインのときは、Chromium 149 以降ではそのドメインへの権限が要る | RP ID も PRF も、仮想認証器で確かめた（2026-12-23 追記、#233。Chromium 145〜159 の 6 つの版）。実物の認証器は未確認 |
 
 ここから、この ADR は次を前提にする。
 
@@ -242,7 +242,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 ### 8. CLI と Chrome 拡張では使わない
 
 - **CLI**：CLI はブラウザを持たず、自分では WebAuthn を呼べない。ADR 0015 の 3-2 のように WebUI の承認の画面に回す形にすると、WebUI が開いた Account Key（か PRF の値）を、サーバを通して CLI に渡すことになる。CLI の一時的な公開鍵で封じればサーバには読まれないが、デバイス認可の形では、攻撃者が自分の CLI で始めた要求を利用者に承認させると、攻撃者に Account Key が渡る（ADR 0015 の 7 のフィッシングは、攻撃者が先に Auth Key を持っている必要があったが、こちらは何も要らない）。CLI は、Windows では常駐エージェントの Windows Hello で Vault Key を開く形（ADR 0004）が既にあり、PIN だけで使うという目的はそちらで満たせる。CLI では PRF の解錠を使わない
-- **Chrome 拡張**：Chrome 122 から、`https://<RP ID>` へのホスト権限を持つ拡張のページは、その RP ID でパスキーを呼べる（背景の表。ADR 0015 の 3-2 の C は、確かめていない案だった）。ただし、拡張がそのホスト権限を持つには、利用者が拡張に WebUI のサーバのホストを許す必要があり、拡張の ID はストアと開発用の入れ方で変わる。PRF も通るかは試していない。拡張は、Windows では常駐エージェントにつなぐ形（ADR 0014 の 6）で Windows Hello を使え、つながない形では Secret Key を保存してマスターパスワードだけを聞く（ADR 0014 の 5）。拡張での PRF の解錠は「今後」に置き、拡張のページから PRF の値が取れることを e2e で確かめてから、別の Issue で決める
+- **Chrome 拡張**：Chrome 122 から、`https://<RP ID>` へのホスト権限を持つ拡張のページは、その RP ID でパスキーを呼べる（背景の表。ADR 0015 の 3-2 の C は、確かめていない案だった）。ただし、拡張がそのホスト権限を持つには、利用者が拡張に WebUI のサーバのホストを許す必要があり、拡張の ID はストアと開発用の入れ方で変わる。PRF も通るかは試していない。拡張は、Windows では常駐エージェントにつなぐ形（ADR 0014 の 6）で Windows Hello を使え、つながない形では Secret Key を保存してマスターパスワードだけを聞く（ADR 0014 の 5）。拡張での PRF の解錠は「今後」に置き、拡張のページから PRF の値が取れることを e2e で確かめてから、別の Issue で決める（2026-12-23 追記、#233：仮想認証器では、WebUI と同じ値が取れた。[ADR 0023](0023-extension-passkey-prf-unlock.md) に、Account Key を拡張に入れず、選んだ Vault の鍵だけを拡張の手元で包む形を提案した。実物の認証器で確かめるまで決定にしない）
 
 ### 9. 実装の段取り
 
@@ -275,7 +275,7 @@ PRF Wrap Key      = HKDF-SHA256(IKM = prf_out, salt = Secret Key, info = "serk/v
 ## 今後
 
 - 復旧キー（#163）：Account Key に復旧キーのラップを足す。別の ADR
-- Chrome 拡張での PRF の解錠（Chrome 122 からの、ホスト権限で Web の RP ID を名乗る仕組みで、PRF の値が取れるかを確かめてから）
+- Chrome 拡張での PRF の解錠（Chrome 122 からの、ホスト権限で Web の RP ID を名乗る仕組みで、PRF の値が取れるかを確かめてから）。[ADR 0023](0023-extension-passkey-prf-unlock.md) で提案中
 - 同期するパスキーと同期しないパスキーを、サーバの側で見分けて扱いを変える（WebAuthn の backup eligible のフラグ。たとえば、同期するパスキーでは PRF を有効にさせない設定）
 
 ## 参考

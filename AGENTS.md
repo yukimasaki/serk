@@ -43,6 +43,7 @@ serk を使う側の手順（利用者に頼まれてセットアップや移行
 - [ADR 0020](docs/adr/0020-vault-creation-with-windows-agent.md)：Windows 常駐エージェントを使う環境での Vault の作成。アカウントの公開鍵で新しい Vault Key をラップし、作成者を常駐サービスの署名で確かめる。拡張への検証結果の引き渡し
 - [ADR 0021](docs/adr/0021-cli-login-and-unlock-by-approval.md)：WebUI のパスキーの承認で CLI にログインし、Windows Hello で Vault を解錠する。WebUI からの Vault Key の預託
 - [ADR 0022](docs/adr/0022-linux-unlock-keyring.md)：Linux の期限付きの解錠鍵を、アカウント専用の鍵束に置く
+- [ADR 0023](docs/adr/0023-extension-passkey-prf-unlock.md)（提案。実機で確かめるまで実装しない）：ブラウザ拡張のロックをパスキーの PRF で解除する。選んだ Vault の鍵だけを拡張の手元で包み、ログインには使わない
 
 ## セキュリティ・暗号実装の原則
 

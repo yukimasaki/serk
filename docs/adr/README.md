@@ -26,3 +26,4 @@
 | [0020](0020-vault-creation-with-windows-agent.md) | Windows 常駐エージェントを使う環境での Vault の作成 | 決定（2026-12-18 追記） | 2026-12-11 |
 | [0021](0021-cli-login-and-unlock-by-approval.md) | WebUI の承認で CLI にログインし、Windows Hello で Vault を解錠する | 決定 | 2026-12-11 |
 | [0022](0022-linux-unlock-keyring.md) | 期限付きの解錠鍵をアカウント専用の鍵束に置く | 決定 | 2026-12-11 |
+| [0023](0023-extension-passkey-prf-unlock.md) | ブラウザ拡張のロックを、パスキー（PRF）で解除する | 提案 | 2026-12-23 |

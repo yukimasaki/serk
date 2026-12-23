@@ -2,7 +2,7 @@
 
 - 状態: 決定（2026-12-18 追記。#271）
 - 日付: 2026-12-09
-- 関連: [ADR 0001](0001-project-scope-and-naming.md)（この ADR で改訂）、[ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、#96、#92、#95、[ADR 0020](0020-vault-creation-with-windows-agent.md)、[ADR 0021](0021-cli-login-and-unlock-by-approval.md)、#271（2026-12-18 追記。9）
+- 関連: [ADR 0001](0001-project-scope-and-naming.md)（この ADR で改訂）、[ADR 0003](0003-zero-knowledge-crypto-and-key-derivation.md)、[ADR 0004](0004-windows-hello-wsl-ipc-and-approval.md)、[ADR 0011](0011-isolate-win-agent-from-same-user-code.md)、#96、#92、#95、[ADR 0020](0020-vault-creation-with-windows-agent.md)、[ADR 0021](0021-cli-login-and-unlock-by-approval.md)、#271（2026-12-18 追記。9）、[ADR 0023](0023-extension-passkey-prf-unlock.md)（提案。#233）
 
 ## 背景
 
@@ -61,6 +61,7 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
 
 - 拡張だけで解錠するとき（Windows 以外、または常駐エージェントにつながないとき）は、マスターパスワードと Secret Key から Master Key を導き、選んだ Vault の Vault Key だけを開いたら Master Key を捨てる（ゼロ化する）。解錠しているあいだ拡張が持つのは、選んだ Vault の Vault Key と、サーバのセッションのトークンだけ
 - ただし、解錠の操作のあいだは Master Key が拡張のメモリに入る。そのあいだに拡張のメモリを読める攻撃者は、選んでいない Vault の鍵も開ける。拡張だけで解錠する形では、Vault の絞りは「ふだん拡張のメモリにある鍵」を減らす守りで、乗っ取られた拡張から高機密の Vault を守る境界ではない（7）
+- **パスキー（PRF）でのロックの解除**（2026-12-23 追記、#233。提案で、まだ決めていない）：[ADR 0023](0023-extension-passkey-prf-unlock.md) は、選んだ Vault の Vault Key だけを PRF の値から作った鍵で包んで拡張の手元に置き、ロックの解除で Master Key も Account Key も拡張に入れない形を提案している。ログインには使わない
 - **選ぶ画面**：Vault の名前（メタデータ）は、その Vault の Vault Key で暗号化してある。選ぶ画面に名前を出すときに限り、Master Key で全 Vault の Vault Key を一時的に開いて名前を復号する。選び終えたら、選ばなかった Vault の Vault Key と、復号した名前を捨てる（鍵はゼロ化する）。選ぶ画面は、拡張だけで動く形で、拡張でマスターパスワードと Secret Key を入れたときにだけ出す（最初のログインと、選び直すとき）
 - 常駐エージェントにつなぐとき（6）は、拡張は Vault Key を Master Key から開かない。常駐エージェントが Windows Hello で解錠し、拡張に出してよい Vault の Vault Key だけを渡す
 - **サーバのセッション**：Vault Key だけではサーバに認証できない。サーバのセッションを始めるには、マスターパスワードと Secret Key から導く Auth Key が要る（ADR 0007）。そこで、常駐エージェントにつなぐ形でも、拡張を入れて最初のログインと、セッションのリフレッシュトークンが失効したあとのログインは、拡張でマスターパスワードと Secret Key を聞いて行う。このときだけ、拡張だけで解錠するときと同じく Master Key と Auth Key が拡張のメモリに入る（Vault Key は開かずに捨てる）。セッションが生きているあいだの解錠（ブラウザを開き直したあと、ロックのあと）は、Windows Hello だけで行う。リフレッシュトークンは `chrome.storage.local` に置く。常駐エージェントに Auth Key やセッションを持たせ、拡張でのログインを無くすかは未決（末尾の「未決」の 1）（2026-12-18 追記：つなぐ形では、最初のログインと失効のあとのログインも、WebUI のパスキーの承認で始められるように改めた。このとき Master Key と Auth Key は拡張のメモリに入らない。9-4。#271）
@@ -140,6 +141,7 @@ ADR 0001 は、ブラウザ拡張による自動入力を初期スコープの�
 - **Master Key・Secret Key・マスターパスワード**：拡張のどの保存場所にも置かない（Secret Key は下の例外がある）
 - **`chrome.storage.local` を絞る**：`chrome.storage.local` は、既定で content script からも読める。拡張は、Secret Key、拡張用のセッションのリフレッシュトークン、巻き戻しの基準を置く前に、`chrome.storage.local.setAccessLevel` で `TRUSTED_CONTEXTS` に絞る。2026-12-09 に #110 の e2e（`extension/e2e/extension.spec.ts`）で、テストだけで読み込ませた content script から確かめた。Chrome for Testing 159 で、`chrome.storage.local.get` と `chrome.storage.session.get` はどちらも「Access to storage is not allowed from this context.」で断られ、ログイン・Vault の選択・ロック・解錠のあいだに書いた値の `onChanged` の知らせは 1 件も届かなかった。拡張のページと service worker は、何かを書く前に両方の保存場所を絞る（service worker が起きるたびに絞り、絞れなければ何も書かない）。ただし、拡張を入れた直後に service worker が絞る前に開いたページの content script は、`chrome.storage.local` を読めた（中身はまだ空）。2026-12-09 に #111 の e2e（`extension/e2e/storage-access.spec.ts`）で、絞った設定はブラウザをまたいで残ることを確かめた。ログインして値を置いたプロファイルを、service worker を外した写し（同じ場所に置くので拡張の ID と保存場所は同じ）で開き直すと、service worker が一度も起きていないのに、content script からの `chrome.storage.local.get` は断られた（絞ったことの無いプロファイルでは、同じ写しの content script が読めた）。拡張を入れた直後に開いたページの content script も、3 回とも断られた（読めたとしても、まだ何も置いていない）。製品の content script は保存場所を読まない（e2e でビルドした content script に `chrome.storage` の参照が無いことも確かめる）。service worker は、念のため `runtime.onStartup` でもブラウザの起動のたびに起き、最初に絞る
 - **Secret Key**：拡張だけで解錠する形では、最初の解錠のときに `chrome.storage.local` に置き、以後の解錠ではマスターパスワードだけを聞く。利用者は「置かない」を選べ、選んだときは解錠のたびに Secret Key も聞く。Secret Key の役目はサーバが漏れたときのオフラインの総当たりを防ぐこと（ADR 0003 の 2）で、端末に置いても、端末とサーバの両方が漏れないかぎりその役目は保たれる。ブラウザのプロファイルを読める同じ OS ユーザーのコードは Secret Key を得る（7）。常駐エージェントにつなぐ形では、Secret Key を拡張に置かない（常駐エージェントが鍵を渡し、最初のログインのときだけ聞く）（2026-12-09 に決めた。#96）
+- **パスキー（PRF）で包んだ Vault Key**（2026-12-23 追記、#233。提案で、まだ決めていない）：[ADR 0023](0023-extension-passkey-prf-unlock.md) が決定になれば、拡張だけで解錠する形で、暗号文だけを `chrome.storage.local` に置く。捨てるきっかけは同 ADR の 8、端末と PIN の両方を取られたときの限界は同 ADR の 9
 - **平文**：復号したアイテムは service worker のメモリにだけ置き、保存場所に書かない。暗号文の手元のキャッシュ（ADR 0009 の 2 と同じ形）は、#110 では置かない。service worker が起きるたびと解錠のたびに、範囲の Vault を全件同期し直す（拡張に出すのはログイン情報の Vault だけで、件数が少ないため）。件数が増えて同期が遅くなったら、暗号文だけを置く形を決め直す
 - **ロック**：次のどれかで、鍵束をゼロ化し、`chrome.storage.session` の鍵を消し（拡張だけの形）、復号した平文を捨てる
   - 操作しないまま決めた時間が経ったとき（既定 15 分。WebUI の自動ロックと同じ選択肢）。`chrome.alarms` で数える
