@@ -293,11 +293,11 @@ serk vault list --json    # "vaults" に "name":"dev" があること
    serk agent extension-vaults --add <Vault ID> --add <Vault ID>
    ```
 
-   利用者には、Windows の承認の画面で次を見てもらいます。エージェントは、比べる値を先に伝えます
+   利用者には、Windows の承認の画面で次を見てもらいます。エージェントは、比べる値を先に伝えます（`origin` と `account_id` が無ければ、先に `serk sync` を流します）
 
    - 増える Vault の **ID**（名前だけでは確かめられない）
-   - 「サーバ」：`serk status --json` の `server` と同じ
-   - 「アカウント ID」：`python3 -c 'import json,os; print(json.load(open(os.path.expanduser(os.environ.get("SERK_HOME","~/.config/serk")+"/account.json")))["account_id"])'` の値と同じ（秘密の値ではない）
+   - 「サーバ」：`serk status --json` の `origin` と同じ
+   - 「アカウント ID」：`serk status --json` の `account_id` と同じ。利用者は、WebUI の［設定］の「アカウント ID」でも見比べられる（秘密の値ではない）
 5. 利用者に拡張を開いてもらい、［Windows Hello でロックを解除］を押してもらいます。承認の画面の「要求されたサーバ」と「要求されたアカウント ID」が 4 と同じこと、「受取先の指紋」が拡張の表示と同じことを見て、［解錠］を押してもらいます。どれかが違えば［拒否］してもらい、そこで止めます
 
 - **拡張にログインするサーバの URL は、CLI と同じにします**（`serk status --json` の `server`）。`localhost` と `127.0.0.1` のように、同じサーバでも書き方が違うと別のサーバとみなし、鍵は渡りません
