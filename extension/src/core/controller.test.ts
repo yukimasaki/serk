@@ -36,6 +36,7 @@ import {
   LOCKED_DEVICE,
   LOCKED_IDLE,
   NO_VAULT,
+  RELOGIN_FOR_ACCOUNT_ID,
   REVOCATION_MAX_AGE_MS,
   ROLLBACK,
   SCOPE_CHANGE_EXPIRED,
@@ -1006,6 +1007,11 @@ describe("ワンタイムパスワード（#273）", () => {
 });
 
 describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
+  // 鍵を求めるにはアカウントの ID が要る（#368）
+  beforeEach(() => {
+    server.accountApi = true;
+  });
+
   const flush = () => new Promise((r) => setTimeout(r, 0));
 
   function agentFor(vaultIds: string[]): FakeAgent {
@@ -1020,7 +1026,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
   /**
    * 形 2（ADR 0014 の 9-2）に対応した常駐サービスとホストのふり（`serveV2`）。
    */
-  function agentForV2(vaultIds: string[], formats = [1, 2]): FakeAgentV2 {
+  function agentForV2(vaultIds: string[], formats = [2, 3]): FakeAgentV2 {
     const agent = agentFor(vaultIds);
     return serveV2(agent, platform, { server, baseUrl: BASE, email: EMAIL }, formats);
   }
@@ -1039,14 +1045,10 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     await addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, loginVault().id);
 
     // 形 1 だけの古い常駐サービス：署名を拡張では検証できない :c: の Vault は範囲に入れない
-    agentFor([loginVault().id, secretVault().id]);
+    agentFor([loginVault().id, secretVault().id]).transferFormats = null;
     const c = new Controller(platform);
     await agentLogin(c);
     expect(stored().account.vaultIds).toEqual([secretVault().id]);
-    const opened = await call(c, { type: "unlockAgent" });
-    expect(opened.ok).toBe(true);
-    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
-    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
 
     // 形 2 に対応する常駐サービス：署名を常駐サービスが確かめ、拡張は応答を照合するので、:c: も範囲に入れて開く
     const agent = agentForV2([loginVault().id, secretVault().id]);
@@ -1281,21 +1283,50 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect((await call(c2, loginRequest())).view.status).toBe("selecting");
   });
 
-  it("形 2 に対応しない常駐サービスには、公開鍵ラップの Vault の指定を送らず、更新を案内する（9-5 #10）", async () => {
+  it("形 3 に対応しない常駐サービスには、どの Vault の鍵も求めず、更新を案内する（9-5 #10、#368）", async () => {
     server.accountApi = true;
+    for (const formats of [[1, 2], [2], null]) {
+      const agent = agentFor([loginVault().id, secretVault().id]);
+      agent.transferFormats = formats;
+      const c = new Controller(platform);
+      await agentLogin(c);
+      server.requests.length = 0;
+      expect(await call(c, { type: "unlockAgent" })).toMatchObject({ ok: false, error: AGENT_UPDATE_REQUIRED });
+      expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
+      // Vault の行も読まない
+      expect(server.requests.filter((r) => r.path.includes("/vaults/"))).toEqual([]);
+      expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+      await call(c, { type: "logout" });
+    }
+  });
+
+  it("アカウントの ID を控えていなければ、どの Vault の鍵も求めず、ログインし直しを案内する（#368）", async () => {
+    server.accountApi = false;
     const agent = agentFor([loginVault().id, secretVault().id]);
     const c = new Controller(platform);
     await agentLogin(c);
-    // ログインのあとで、サーバの行が公開鍵ラップになった（範囲と常駐サービスはそのまま）。
-    makePublicWrap(server, EMAIL, loginVault().id);
-    const res = await call(c, { type: "unlockAgent" });
-    expect(res.ok).toBe(true);
-    expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toBeUndefined();
-    expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
+    expect(stored().account.accountId ?? null).toBeNull();
+    expect(await call(c, { type: "unlockAgent" })).toMatchObject({ ok: false, error: RELOGIN_FOR_ACCOUNT_ID });
+    expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
-    expect(c.holdsVaultKey(secretVault().id)).toBe(true);
-    // 形 2 の指定を送れないので、常駐エージェントの更新を案内する（ADR 0014 の 9-2 の版の組み合わせ）
-    expect(res.view.notices).toContain(AGENT_UPDATE_REQUIRED);
+  });
+
+  it("鍵を求めるときに、ログイン中のアカウントの origin とアカウント ID を送り、形 3 をその値で開く（#368）", async () => {
+    server.accountApi = true;
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    const spy = vi.spyOn(Keyring.prototype, "import_transferred_v3");
+    try {
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      expect(spy.mock.calls[0]!.slice(5, 7)).toEqual([new URL(BASE).origin, server.user(EMAIL).accountId]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(agent.received.filter((m) => m.type === "unlock")).toMatchObject([
+      { origin: new URL(BASE).origin, account_id: server.user(EMAIL).accountId },
+    ]);
   });
 
   it("形 2 に対応する常駐サービスには :c: の Vault を形 2 で求め、9-2 の照合が 1 つでも外れたら開かない", async () => {
@@ -3799,27 +3830,22 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
         expect(agent.connected).toBe(false);
       });
 
-      it("形 2 に対応しない常駐サービスで、公開鍵ラップの Vault を使っていれば、始めずに更新を案内する", async () => {
-        for (const formats of [[1], [1, 2]]) {
-          const { c, api, before } = await standalone([loginVault().id]);
-          // 公開鍵ラップの Vault を選んだ記録
-          c["account"] = {
-            ...c["account"]!,
-            accountEncryption: { last_generation: 1, key: null } as unknown as NonNullable<ReturnType<typeof stored>["account"]["accountEncryption"]>,
-          };
-          agentForV2([loginVault().id], formats);
-          await open(c);
-          const res = await call(c, { type: "agentSwitchStart" });
-          if (formats.includes(2)) {
-            expect(res.ok).toBe(true);
-            expect(res.view.agent).toBe("connected");
-          } else {
+      it("形 3 に対応しない常駐サービスなら、公開鍵ラップの Vault が無くても、始めずに更新を案内する", async () => {
+        // 今の範囲と重なる Vault が無いときは、鍵を試さない。それでも始めない
+        for (const policy of [[loginVault().id], [secretVault().id]]) {
+          for (const formats of [null, [2], [1, 2]]) {
+            const { c, agent, api, before } = await standalone(policy);
+            agent.transferFormats = formats;
+            agent.set({});
+            await open(c);
+            const res = await call(c, { type: "agentSwitchStart" });
             expect(res).toMatchObject({ ok: false, error: AGENT_UPDATE_REQUIRED });
             expect(res.view).toMatchObject({ status: "unlocked", agent: null });
+            expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
             expect(scopeCalls(api)).toEqual([]);
             expect(stored().account.secretKey).toEqual(before.secretKey);
+            await call(c, { type: "logout" });
           }
-          await call(c, { type: "logout" });
         }
       });
 

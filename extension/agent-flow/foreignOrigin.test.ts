@@ -116,6 +116,8 @@ it("別の origin で包まれた鍵は、照合を飛ばしても AAD で開け
     type: "unlock",
     recipient: Buffer.from(pair.public_key()).toString("base64"),
     request_nonce: nonce,
+    origin: w.server.url,
+    account_id: w.account.account_id,
     vaults: [{ vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch }],
     v2_vault_ids: [vault.id],
   })) as Record<string, unknown>;

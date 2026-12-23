@@ -2111,7 +2111,7 @@ mod tests {
                 v2_vault_ids,
                 ..
             } => {
-                // 承認の署名の対象は形 1 のまま
+                // 承認の署名の対象の `vaults` は変わらない
                 assert_eq!(vaults.len(), 1);
                 assert_eq!(v2_vault_ids, vec!["w", "other"]);
             }

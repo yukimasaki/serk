@@ -26,6 +26,7 @@ import {
   AGENT_KEY_STALE,
   AGENT_POLICY_CHANGED,
   AGENT_UNAVAILABLE,
+  AGENT_UPDATE_REQUIRED,
   Controller,
   RESTORE_AGENT_V1,
   RESTORE_DISCARDED,
@@ -273,6 +274,17 @@ describe.each(CASES)("復元の確認（%s、%sを変える前に復元）", (w,
     expect((await hello(again)).view).toMatchObject({ status: "unlocked", restored: { confirmed: true, accountKey: what !== "アイテム" } });
     expect(titles(again)).toEqual(["古い"]);
   });
+});
+
+it("常駐サービスが形 3 に対応していなければ、鍵を求めずに更新を案内する（#368）", async () => {
+  const { c } = await stopped("Vault の鍵");
+  const requests = unlockRequests();
+  for (const formats of [null, [2], [1, 2]]) {
+    agent.transferFormats = formats;
+    agent.set({});
+    expect(await unchanged(c, () => confirm(c))).toMatchObject({ error: AGENT_UPDATE_REQUIRED });
+    expect(unlockRequests()).toBe(requests);
+  }
 });
 
 describe("段の出し方", () => {

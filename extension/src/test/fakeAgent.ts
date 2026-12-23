@@ -8,9 +8,9 @@
 import { createCipheriv, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes } from "node:crypto";
 import type { NativePort } from "../core/agentLink";
 
-const PREFIX = "v1:x25519-xchacha20poly1305:";
-const AAD_DOMAIN = new TextEncoder().encode("serk/v1/extension-key-transfer\0");
-const HKDF_INFO = new TextEncoder().encode("serk/v1/extension-key-transfer/key");
+const PREFIX = "v3:x25519-xchacha20poly1305:";
+const AAD_DOMAIN = new TextEncoder().encode("serk/v3/extension-key-transfer\0");
+const HKDF_INFO = new TextEncoder().encode("serk/v3/extension-key-transfer/key");
 const PKCS8_X25519 = Buffer.from("302e020100300506032b656e04220420", "hex");
 const SPKI_X25519 = Buffer.from("302a300506032b656e032100", "hex");
 
@@ -68,9 +68,9 @@ function u64(n: number): Uint8Array {
 
 const b64url = (b: Uint8Array) => Buffer.from(b).toString("base64url");
 
-export type Binding = { vaultId: string; generation: number; keyEpoch: number; requestNonce: string };
+export type Binding = { vaultId: string; generation: number; keyEpoch: number; requestNonce: string; origin: string; accountId: string };
 
-/** `serk_core::transfer::wrap_with` と同じ包み方。 */
+/** `serk_core::transfer::wrap_for_recipient_v3_with_ephemeral` と同じ包み方。 */
 export function wrapWith(senderSecret: Uint8Array, nonce: Uint8Array, recipient: Uint8Array, key: Uint8Array, b: Binding): string {
   const priv = createPrivateKey({ key: Buffer.concat([PKCS8_X25519, senderSecret]), format: "der", type: "pkcs8" });
   const senderPub = new Uint8Array(createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32));
@@ -79,9 +79,21 @@ export function wrapWith(senderSecret: Uint8Array, nonce: Uint8Array, recipient:
   const salt = Buffer.concat([senderPub, recipient]);
   const k = new Uint8Array(hkdfSync("sha256", shared, salt, HKDF_INFO, 32));
   const enc = new TextEncoder();
-  const vault = enc.encode(b.vaultId);
-  const rn = enc.encode(b.requestNonce);
-  const aad = Buffer.concat([AAD_DOMAIN, u64(vault.length), vault, u64(b.generation), u64(b.keyEpoch), u64(rn.length), rn, recipient, senderPub]);
+  const text = (s: string) => {
+    const bytes = enc.encode(s);
+    return Buffer.concat([u64(bytes.length), bytes]);
+  };
+  const aad = Buffer.concat([
+    AAD_DOMAIN,
+    text(b.vaultId),
+    u64(b.generation),
+    u64(b.keyEpoch),
+    text(b.requestNonce),
+    text(b.origin),
+    text(b.accountId),
+    recipient,
+    senderPub,
+  ]);
   const ct = xchachaSeal(k, nonce, key, aad);
   return `${PREFIX}${b64url(senderPub)}:${b64url(nonce)}:${b64url(ct)}`;
 }
@@ -98,7 +110,7 @@ export type FakeAgentState = {
   extensionVaults: string[];
 };
 
-type UnlockMessage = { id: number; type: "unlock"; recipient: string; request_nonce: string; vaults: { vault_id: string; generation: number; key_epoch: number }[] };
+type UnlockMessage = { id: number; type: "unlock"; recipient: string; request_nonce: string; origin: string; account_id: string; vaults: { vault_id: string; generation: number; key_epoch: number }[] };
 
 /**
  * ホストと常駐エージェントのふり。`connect()` が Port を返し、つないだら状態を送る。
@@ -115,6 +127,8 @@ export class FakeAgent {
   connects = 0;
   /** 次に包むとき、この鍵を使う（偽の鍵を返すテスト）。 */
   wrongKey: Uint8Array | null = null;
+  /** 対応している受け渡しの形。`null` なら、古いサービスと同じく状態に載せない。 */
+  transferFormats: number[] | null = [2, 3];
   /** つながらない（ホストが登録されていない）。 */
   unavailable = false;
   /** つながるが状態を送らない（ホストの起動が遅い）。 */
@@ -193,6 +207,7 @@ export class FakeAgent {
         unlock_generation: s.unlockGeneration,
         policy_version: s.policyVersion,
         extension_vaults: s.extensionVaults,
+        ...(this.transferFormats && { transfer_formats: this.transferFormats }),
       }),
     );
   }
@@ -230,9 +245,10 @@ export class FakeAgent {
       const key = this.wrongKey ?? this.keys.get(v.vault_id)?.get(v.key_epoch);
       return {
         ...v,
+        transfer_format: 3,
         wrapped:
           key
-            ? wrapForRecipient(recipient, key, { vaultId: v.vault_id, generation: v.generation, keyEpoch: v.key_epoch, requestNonce: u.request_nonce })
+            ? wrapForRecipient(recipient, key, { vaultId: v.vault_id, generation: v.generation, keyEpoch: v.key_epoch, requestNonce: u.request_nonce, origin: u.origin, accountId: u.account_id })
             : null,
       };
     });
@@ -243,6 +259,8 @@ export class FakeAgent {
         lock_epoch: this.state.lockEpoch,
         unlock_generation: this.state.unlockGeneration,
         policy_version: this.state.policyVersion,
+        origin: u.origin,
+        account_id: u.account_id,
         vaults,
       },
     });

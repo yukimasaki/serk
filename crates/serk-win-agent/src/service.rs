@@ -8265,7 +8265,7 @@ mod tests {
         let a = st();
         assert_eq!(a["locked"], false, "{a}");
         assert_eq!(a["policy_version"], 1);
-        // 対応している受け渡しの形（ADR 0014 の 9-2）。形 1 と形 2 の両方
+        // 対応している受け渡しの形（ADR 0014 の 9-2）。形 1 は名乗らない
         assert_eq!(a["transfer_formats"], json!([2, 3]), "{a}");
         // 高機密の prod は、expose_to_extension でも出さない
         assert_eq!(a["extension_vaults"], json!(["web", "web2"]));
