@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { clipboardGuard } from "../lib/clipboard";
 import { DELETE_OUTCOME_UNKNOWN, newSecretKey, OutcomeUnknownError, type VaultSession } from "../vault/session";
 import { loadWasm } from "../wasm";
 import { AccountRows, DeleteAccountRow } from "./AccountSettings";
@@ -51,6 +52,16 @@ describe("マスターパスワードの変更の画面", () => {
     expect(screen.getByText(KIT_OUTDATED)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "緊急キットを印刷" })).toBeEnabled();
     expect(session.changePassword).toHaveBeenCalledWith("current password!", sk, "new long password", expect.any(Function));
+  });
+
+  it("アカウント ID を出し、コピーできる", async () => {
+    const copyPlain = vi.spyOn(clipboardGuard, "copyPlain").mockResolvedValue(undefined);
+    render(<AccountRows session={stubSession({ accountId: "AQEBAQEBAQEBAQEBAQEBAQ" })} />);
+    expect(screen.getByText("アカウント ID")).toBeInTheDocument();
+    expect(screen.getByText("AQEBAQEBAQEBAQEBAQEBAQ")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "アカウント ID をコピー" }));
+    expect(await screen.findByText("コピーしました")).toBeInTheDocument();
+    expect(copyPlain).toHaveBeenCalledWith("AQEBAQEBAQEBAQEBAQEBAQ");
   });
 
   it("古いサーバ（account_id が無い）では、アカウントの行を出さない", () => {
