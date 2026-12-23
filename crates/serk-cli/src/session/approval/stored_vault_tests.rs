@@ -1698,7 +1698,12 @@ fn password_login_stops_when_the_account_id_changes_after_the_check() {
         Some((world.account_id.clone(), other.clone())),
     );
     let error = device.login_with_password_through(&url).unwrap_err();
-    assert!(error.to_string().contains("ID が変わりました"), "{error:#}");
+    let text = error.to_string();
+    assert!(text.contains("ID が変わりました"), "{error:#}");
+    assert!(
+        text.contains("`serk login`") && text.contains("サーバの管理者"),
+        "{error:#}"
+    );
     assert_eq!(device.home.account().unwrap().account_id, Some(other));
     assert!(device.agent_config().stored.contains_key(&made));
 }
@@ -2263,6 +2268,25 @@ fn creation_starts_over_when_the_draft_and_the_vault_are_both_gone() {
     let id = device.create_vault("made").unwrap();
     assert_ne!(id, lost);
     assert!(device.home.pending_vault_creation().unwrap().is_none());
+    device.write(&id, "api").unwrap();
+}
+
+/// 止まったあとに WebUI で編集された Vault は、案内のとおりに鍵を預ければ使える。
+#[test]
+fn a_vault_edited_before_the_creation_finished_can_be_deposited_as_guided() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    world.agent.refuse(None);
+    world.edit_in_webui(&id, Some("renamed"), None);
+    let error = device.create("made").unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("`serk agent deposit-vault {id}`")) && !error.contains("解錠"),
+        "{error}"
+    );
+    device.deposit(&id).unwrap();
     device.write(&id, "api").unwrap();
 }
 

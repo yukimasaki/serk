@@ -6121,6 +6121,45 @@ mod tests {
         }
     }
 
+    /// 毎回の承認か、復元できない鍵のために拡張へ渡らないときも、「使用できます」と出さず、理由を返す。
+    #[test]
+    fn web_deposit_tells_why_the_extension_cannot_use_the_key() {
+        let decided = |c: &Creator, d: &Deposit| {
+            let begun = c.begin_deposit(&d.scope);
+            begun["result"]["offer"]["request"]["scope"]["subject"]["extension"].clone()
+        };
+        for by_default in [false, true] {
+            let c = Creator::new();
+            let d = c.deposit_of(&c.old_vault("old"));
+            assert_eq!(decided(&c, &d), true);
+            let prompt = json!({"require_prompt_every_time": true});
+            let policy = if by_default {
+                json!({"default_vault": prompt, "vaults": {}})
+            } else {
+                json!({"vaults": {c.vault_id("old"): prompt}})
+            };
+            c.signed.set_policy(&policy.to_string());
+            assert_eq!(decided(&c, &d), false);
+            let result = c.deposit(&d)["result"].clone();
+            assert_eq!(result["recorded"], true, "{result}");
+            assert_eq!(result["reason"], "prompt_every_time");
+        }
+
+        let c = Creator::new();
+        let key = serk_core::generate_vault_key().unwrap();
+        let d = c.signed_deposit("v", &key, &c.own_signer());
+        c.store_symmetric("v");
+        for entry in (c.signed.mock.st().sealed.as_mut().unwrap().keys).values_mut() {
+            entry.ciphertext = B64.encode([0; 48]);
+        }
+        c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+        c.signed.unlock();
+        assert_eq!(decided(&c, &d), false);
+        assert_eq!(c.deposit(&d)["result"]["reason"], "unrestored_key");
+        c.expose(&["v"]);
+        assert!(!c.passes_to_extension("v"));
+    }
+
     /// `--replace` の応答に、預け直しが要る Vault が入る。
     #[test]
     fn replacing_the_pairing_lists_the_vaults_to_deposit_again() {

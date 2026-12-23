@@ -134,7 +134,31 @@ impl<P: Platform> Service<P> {
         }
         // 別の識別子の鍵が残っていれば、預けても拡張に渡らない（ADR 0014 の 9-1）
         let others = self.other_deposit_tags(id, &key_id, &vault)?;
-        Ok(Some(signer.signer_id() == *signer_id && others.is_empty()))
+        Ok(Some(
+            signer.signer_id() == *signer_id
+                && others.is_empty()
+                && !self.prompts_every_time(vault_id)
+                && !self.has_unrestored_key(id, &vault)?,
+        ))
+    }
+
+    /// 毎回の承認の Vault か。拡張には渡さない（ADR 0014 の 6）。
+    fn prompts_every_time(&self, vault_id: &str) -> bool {
+        self.core()
+            .config()
+            .vault(vault_id)
+            .require_prompt_every_time
+    }
+
+    /// 同じ Vault・世代に、復元できていない鍵があるか。あれば拡張には渡らない（ADR 0014 の 9-1）。
+    fn has_unrestored_key(
+        &self,
+        id: Option<u64>,
+        vault: &ExtensionVaultRef,
+    ) -> Result<bool, Response> {
+        self.core()
+            .has_unrestored_key(self.now(), vault)
+            .map_err(|err| engine_err(id, &err))
     }
 
     /// 同じ Vault・世代の `:c:` の鍵を預かっている、ほかの識別子。
@@ -358,6 +382,11 @@ impl<P: Platform> Service<P> {
             Ok(others) => others,
             Err(response) => return response,
         };
+        let prompts = self.prompts_every_time(vault_id);
+        let unrestored = match self.has_unrestored_key(id, &vault) {
+            Ok(unrestored) => unrestored,
+            Err(response) => return response,
+        };
         let mut core = self.core();
         let now = self.now();
         if let Err(e) = core.check_same_key(now, deposit.generation, &key_id, vault_id, &key) {
@@ -388,11 +417,15 @@ impl<P: Platform> Service<P> {
             &mut save,
         ) {
             Ok(()) => {
-                // 拡張に出せない理由（CLI が案内に使う）
-                let reason = if !recorded {
+                // 拡張に出せない理由（CLI が案内に使う）。毎回の承認は、ほかの理由を直しても変わらないので先に見る
+                let reason = if prompts {
+                    Some("prompt_every_time")
+                } else if !recorded {
                     Some("created_by_another_service")
+                } else if !others.is_empty() {
+                    Some("other_account_tags")
                 } else {
-                    (!others.is_empty()).then_some("other_account_tags")
+                    unrestored.then_some("unrestored_key")
                 };
                 let mut result = json!({"stored": true, "recorded": recorded, "reason": reason});
                 if !others.is_empty() {

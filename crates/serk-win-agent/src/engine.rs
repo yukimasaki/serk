@@ -1085,6 +1085,20 @@ impl AgentCore {
             .collect())
     }
 
+    /// 同じ Vault・作成世代・鍵の世代の鍵に、復元できていないものがあるか（識別子と種別は問わない）。
+    pub fn has_unrestored_key(
+        &mut self,
+        now: Instant,
+        target: &ExtensionVaultRef,
+    ) -> Result<bool, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        Ok(session.unrestored.iter().any(|(id, entry)| {
+            entry.vault_id == target.vault_id && extension_key_kind(id, hex).is_some()
+        }))
+    }
+
     /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
     pub fn creator_record_for_extension(
         &mut self,
