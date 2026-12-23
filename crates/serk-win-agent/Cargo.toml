@@ -25,6 +25,14 @@ path = "src/bin/serk-approver.rs"
 name = "serk-native-host"
 path = "src/bin/serk-native-host.rs"
 
+[[example]]
+name = "agent-harness"
+required-features = ["test-support"]
+
+[[test]]
+name = "harness"
+required-features = ["test-support"]
+
 [dependencies]
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -46,6 +54,9 @@ dev-tools = []
 # 承認と解錠の画面を WebView2 で出す（#67。docs/design/67-webview2-approval.md）。
 # PR 1 では土台だけで、確認のウィンドウはまだ TaskDialog のまま。既定は off
 webview-ui = ["dep:webview2-com", "dep:windows-wv"]
+# 本物の `Service` を Linux で動かすテストの部品（`examples/agent-harness.rs`）。Windows Hello の承認を自動で通すので、
+# 配布物では使えない（Windows 向けか release のビルドは `src/lib.rs` で止まり、CI の `check-test-support.py` でも見る）
+test-support = []
 
 [build-dependencies]
 # 承認の画面（feature webview-ui）の Vite のマニフェストを読む（build.rs）
