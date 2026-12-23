@@ -13,8 +13,9 @@ pub use serk_win_agent::service::test_support::SERVICE_ID;
 
 use crate::agent::{AgentMode, test_mode};
 
-/// 要求のうち、`<svc|user> <cmd> <key_id>` が 1 つ目の文字列で始まるものを、2 つ目のコードで断る。
-type Refusals = Arc<Mutex<Option<(String, &'static str)>>>;
+/// 要求のうち、`<svc|user> <cmd> <key_id>` が 1 つ目の文字列で始まるものを、2 つ目のコードで断る。3 つ目が
+/// 真なら、1 回だけ断る。
+type Refusals = Arc<Mutex<Option<(String, &'static str, bool)>>>;
 
 /// 決めた要求を受けたときに、処理する前に 1 回だけ呼ぶ（ほかのプロセスの割り込みの代わり）。
 type Hook = (
@@ -141,7 +142,12 @@ rm -f "{d}/$$.in" "{d}/$$.out"
 
     /// `prefix`（[`Self::log`] の形）で始まる要求を断る。`None` で戻す。
     pub fn refuse(&self, prefix: Option<String>) {
-        *self.endpoint.refusals.lock().unwrap() = prefix.map(|prefix| (prefix, "internal"));
+        *self.endpoint.refusals.lock().unwrap() = prefix.map(|prefix| (prefix, "internal", false));
+    }
+
+    /// [`Self::refuse`] の、次の 1 回だけ断る版。
+    pub fn refuse_once(&self, prefix: String) {
+        *self.endpoint.refusals.lock().unwrap() = Some((prefix, "internal", true));
     }
 
     /// `ping` の応答から、対応の印 `capability` を外す（古いエージェントの代わり）。
@@ -151,7 +157,8 @@ rm -f "{d}/$$.in" "{d}/$$.out"
 
     /// サービスが、`cmd` の要求に「この Windows ユーザーは登録されていない」と答える。
     pub fn unenroll_at(&self, cmd: &str) {
-        *self.endpoint.refusals.lock().unwrap() = Some((format!("svc {cmd}"), "not_enrolled"));
+        *self.endpoint.refusals.lock().unwrap() =
+            Some((format!("svc {cmd}"), "not_enrolled", false));
     }
 
     /// `prefix`（[`Self::log`] の形）で始まる次の要求を処理する前に、`run` を呼ぶ。
@@ -243,13 +250,17 @@ impl Endpoint {
         if let Some((_, _, run)) = hook {
             run();
         }
-        let refused = self
-            .refusals
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(prefix, _)| entry.starts_with(prefix.as_str()))
-            .map(|(_, code)| *code);
+        let refused = {
+            let mut refusals = self.refusals.lock().unwrap();
+            let matched = refusals
+                .as_ref()
+                .filter(|(prefix, ..)| entry.starts_with(prefix.as_str()))
+                .map(|(_, code, once)| (*code, *once));
+            if let Some((_, true)) = matched {
+                *refusals = None;
+            }
+            matched.map(|(code, _)| code)
+        };
         if let Some(code) = refused {
             let mut line = serde_json::to_vec(&serde_json::json!({
                 "v": request["v"], "id": request["id"], "ok": false,
