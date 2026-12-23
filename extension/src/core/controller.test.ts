@@ -55,6 +55,8 @@ import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_A
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
+/** 常駐エージェントのポリシーで、拡張に出す Vault を許可した相手。 */
+const agentPeer = () => ({ origin: BASE, accountId: server.user(EMAIL).accountId });
 const PASSWORD = "correct horse battery staple";
 
 let server: FakeServer;
@@ -1017,7 +1019,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
   function agentFor(vaultIds: string[]): FakeAgent {
     const agent = new FakeAgent(
       { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: vaultIds },
-      seeded.vaultKeys,
+      seeded.vaultKeys, agentPeer,
     );
     platform.connectNative = agent.connect;
     return agent;
@@ -1299,6 +1301,52 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(c.holdsVaultKey(secretVault().id)).toBe(false);
       await call(c, { type: "logout" });
     }
+  });
+
+  it("許可の相手を伝えない常駐エージェントやホストでは、更新を案内して止める（#368）", async () => {
+    const agent = agentFor([loginVault().id, secretVault().id]);
+    agent.sendsPermissions = false;
+    const c = new Controller(platform);
+    // 拡張だけで解錠する形にも落とさない
+    expect(await call(c, loginRequest({ reselect: false }))).toMatchObject({ ok: false, error: AGENT_UPDATE_REQUIRED });
+    await expect(c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension")).rejects.toThrow(AGENT_UPDATE_REQUIRED);
+    expect(agent.connected).toBe(false);
+
+    // 解錠中に伝えなくなったらロックする。Vault がすべて外れたとはみなさず、ログインと範囲は残す
+    agent.sendsPermissions = true;
+    expect((await agentLogin(c)).ok).toBe(true);
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    const before = stored().account;
+    agent.sendsPermissions = false;
+    agent.set({ policyVersion: 2 });
+    await flush();
+    expect(c.view().status).toBe("locked");
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    agent.received.length = 0;
+    expect(await call(c, { type: "unlockAgent" })).toMatchObject({ ok: false, error: AGENT_UPDATE_REQUIRED });
+    expect(agent.received).toEqual([]);
+    expect(stored().account).toMatchObject({ vaultIds: before.vaultIds, agentScope: before.agentScope, sessionId: before.sessionId });
+    expect(stored().account.scopeChange).toBeUndefined();
+  });
+
+  it("別のサーバやアカウントへの許可は、範囲にも変更の案内にも数えない（#368）", async () => {
+    const agent = agentFor([loginVault().id]);
+    agent.others = [
+      { vaultId: secretVault().id, origin: "https://other.example.com", accountId: agentPeer().accountId },
+      { vaultId: secretVault().id, origin: BASE, accountId: "acct-other" },
+    ];
+    const c = new Controller(platform);
+    await agentLogin(c);
+    expect(stored().account).toMatchObject({ vaultIds: [loginVault().id], agentScope: [loginVault().id] });
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+
+    // 自分の許可が別のアカウントに移ったら、外れたとみなす
+    agent.others = [{ vaultId: loginVault().id, origin: BASE, accountId: "acct-other" }];
+    agent.set({ extensionVaults: [secretVault().id], policyVersion: 2 });
+    await flush();
+    expect(c.view().status).toBe("locked");
+    expect((await call(c, { type: "getState" })).view.scopeChange).toMatchObject({ state: "needed" });
   });
 
   it("アカウントの ID を返さない古いサーバでは、どの Vault の鍵も求めず、サーバの版が古いことを知らせる（#368）", async () => {
@@ -1677,6 +1725,26 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     const unlock = await call(c, { type: "unlock", password: PASSWORD, secretKey: seeded.secretKey });
     expect(unlock.ok).toBe(false);
     if (!unlock.ok) expect(unlock.error).toBe(AGENT_HELLO_ONLY);
+  });
+
+  it("承認でのログインでは、アカウントが決まってから、ほかのアカウントへの許可を範囲から除く（#368）", async () => {
+    const agent = agentFor([loginVault().id]);
+    agent.others = [
+      { vaultId: "same-server", origin: BASE, accountId: "acct-other" },
+      { vaultId: "other-server", origin: "https://other.example.com", accountId: agentPeer().accountId },
+    ];
+    const approval = approvalApi();
+    approval.respond((path) => {
+      if (path === "/auth/extension-approvals/start") return json(200, STARTED);
+      if (path === "/auth/extension-approvals/poll") return json(200, { ...issued([loginVault().id]), missing_vault_ids: ["same-server"] });
+      return null;
+    });
+    const c = new Controller(platform);
+    await c.startAgentPasskeyLogin(BASE, EMAIL, "test-extension");
+    expect(approval.calls[0]!.body).toMatchObject({ vault_ids: [loginVault().id, "same-server"] });
+    expect(await c.pollAgentPasskeyLogin("pending-1", "poll-secret-1")).toBe("issued");
+    expect(stored().account).toMatchObject({ vaultIds: [loginVault().id], agentScope: [loginVault().id], scopeMissing: { ids: [] } });
+    expect((await call(c, { type: "getState" })).view.scopeChange).toBeUndefined();
   });
 
   it("承認でのログインでも、同じアカウントの第 2 段の控えは残す", async () => {
@@ -5202,7 +5270,7 @@ describe("復旧キーでの再設定（1 回目のレビューの指摘）", ()
     server.user(EMAIL).recoveryUsedAt = AT;
     platform.connectNative = new FakeAgent(
       { locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [loginVault().id] },
-      seeded.vaultKeys,
+      seeded.vaultKeys, agentPeer,
     ).connect;
     const c = new Controller(platform);
     const login = await call(c, loginRequest({ reselect: false }));

@@ -39,6 +39,8 @@ import { parseAccount } from "./storage";
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
+/** 常駐エージェントのポリシーで、拡張に出す Vault を許可した相手。 */
+const agentPeer = () => ({ origin: BASE, accountId: server.user(EMAIL).accountId });
 const PASSWORD = "correct horse battery staple";
 const NEW_PASSWORD = "another horse battery staple";
 const ITEMS: RestoreScope = { accountKey: false, vaults: 0, creators: false, items: 1 };
@@ -185,7 +187,7 @@ async function connected(vaults: () => string[] = () => [chosen().id]): Promise<
     { name: "開発", items: [{ title: "ほか", username: "bob", password: "site-password-3" }] },
   ], { keyHierarchy: 2 });
   publish();
-  agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: vaults() }, seeded.vaultKeys);
+  agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: vaults() }, seeded.vaultKeys, agentPeer);
   if (wrap === "公開鍵ラップ") serveV2(agent, platform, { server, baseUrl: BASE, email: EMAIL });
   else platform.connectNative = agent.connect;
   const c = new Controller(platform);

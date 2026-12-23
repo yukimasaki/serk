@@ -32,6 +32,8 @@ import { heldAccounts, parseAccount, type StoredAccount } from "./storage";
 
 const BASE = "http://127.0.0.1:8080";
 const EMAIL = "user@example.com";
+/** 常駐エージェントのポリシーで、拡張に出す Vault を許可した相手。 */
+const agentPeer = () => ({ origin: BASE, accountId: server.user(EMAIL).accountId });
 const PASSWORD = "correct horse battery staple";
 const NEW_PASSWORD = "another horse battery staple";
 const ITEMS: RestoreScope = { accountKey: false, vaults: 0, creators: false, items: 1 };
@@ -1287,7 +1289,7 @@ describe("service worker が止まったとき", () => {
 describe("確認できない形", () => {
   it("つなぐ形の記録があれば、常駐エージェントが無いときのログインで Vault が古くても、入口を出さない", async () => {
     await seed();
-    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
+    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys, agentPeer);
     platform.connectNative = agent.connect;
     const c = new Controller(platform);
     await call(c, loginRequest({ reselect: false }));
@@ -1308,7 +1310,7 @@ describe("確認できない形", () => {
 
   it("拡張だけの形で確認したら、常駐エージェントがあっても、つなぐ形に替えない", async () => {
     const { c } = await stopped();
-    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys);
+    const agent = new FakeAgent({ locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, extensionVaults: [chosen().id] }, seeded.vaultKeys, agentPeer);
     platform.connectNative = agent.connect;
     expect((await confirm(c)).view).toMatchObject({ status: "unlocked", agent: null });
     expect(record().secretKey).not.toBeNull();

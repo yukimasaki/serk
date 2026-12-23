@@ -25,6 +25,10 @@ const resultOf = (m: Record<string, unknown>) => {
   return result?.vaults ? (result as Result) : undefined;
 };
 
+/** 書き換えた相手にも許可が出ている状態にする（許可で止まらず、鍵を選ぶ所と AAD まで進むように）。 */
+const permitRewritten = (w: World, vault: ServerVault) =>
+  w.permitForAll([vault], [w.account, { ...w.account, origin: OTHER_ORIGIN }, { ...w.account, account_id: OTHER_ACCOUNT }]);
+
 /** 対称ラップの Vault を 1 つ、`kind` の経路で預けて拡張に出し、拡張でログインした状態。 */
 async function ready(kind: "v" | "w"): Promise<{ w: World; vault: ServerVault }> {
   const w = (world = await World.start([{ name: "仕事", items: [login("Example")] }]));
@@ -35,7 +39,7 @@ async function ready(kind: "v" | "w"): Promise<{ w: World; vault: ServerVault }>
     await w.pair();
     await w.depositSymmetric(vault);
   }
-  await w.exposeToExtension(vault);
+  await permitRewritten(w, vault);
   expect((await w.extensionLogin()).ok).toBe(true);
   return { w, vault };
 }
@@ -102,7 +106,7 @@ it("`:c:` の鍵は、中継が要求の相手を書き換え、応答では元�
   await w.registerCreator();
   const vault = await w.createVault("Windows Hello");
   await w.importLogin(vault, "Example");
-  await w.exposeToExtension(vault);
+  await permitRewritten(w, vault);
   expect((await w.extensionLogin()).ok).toBe(true);
   const own = { origin: w.server.url, account_id: w.account.account_id };
   for (const forged of [{ origin: OTHER_ORIGIN }, { account_id: OTHER_ACCOUNT }]) {
@@ -125,6 +129,24 @@ it("`:c:` の鍵は、中継が要求の相手を書き換え、応答では元�
   w.agent.relay = (m) => m;
   expect((await w.call({ type: "unlockAgent" })).ok).toBe(true);
   expect(w.controller.holdsVaultKey(vault.id)).toBe(true);
+});
+
+it("書き換えた相手に許可が無ければ、鍵があっても、承認を求めずに断る", async () => {
+  const w = (world = await World.start([{ name: "仕事", items: [login("Example")] }]));
+  const vault = await w.api.vault(w.seeded.vaults[0]!.id);
+  await w.storeVaultKey(vault);
+  await w.exposeToExtension(vault);
+  expect((await w.extensionLogin()).ok).toBe(true);
+  for (const forged of [{ origin: OTHER_ORIGIN }, { account_id: OTHER_ACCOUNT }]) {
+    await w.storeVaultKey(vault, { ...w.account, ...forged });
+    w.agent.relayRequest = (m) => (m.type === "unlock" ? { ...m, ...forged } : m);
+    const approvals = w.agent.approvals.length;
+    expect((await w.call({ type: "unlockAgent" })).ok).toBe(false);
+    expect(w.agent.approvals).toHaveLength(approvals);
+    expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
+  }
+  w.agent.relayRequest = (m) => m;
+  expect((await w.call({ type: "unlockAgent" })).ok).toBe(true);
 });
 
 it("`:v:`・`:w:`・`:c:` を 1 つの要求で求めても、それぞれ渡る", async () => {

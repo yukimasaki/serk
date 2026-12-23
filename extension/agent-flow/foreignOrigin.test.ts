@@ -53,9 +53,9 @@ async function attack(origin: (w: World) => string): Promise<Attack> {
   await w.web.submitLocalVault((await w.web.localVaultOffer(id)).offer);
   expect((await w.finishDeposit(id)).recorded).toBe(true);
   await w.importLogin(forged, "偽のログイン情報");
-  // 拡張に出す設定は、前からあったものとする
-  await w.exposeToExtension(forged);
   w.openPage(w.server.url);
+  // 本物の相手への許可は、前からあったものとする。攻撃者の相手への許可は、攻撃者が取れる
+  await w.permitForAll([genuine, forged], [w.account, { ...w.account, origin: evil }]);
 
   const replies: Reply[] = [];
   w.agent.relay = (m) => {
