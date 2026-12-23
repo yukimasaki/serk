@@ -254,8 +254,8 @@ impl Platform for Disk {
     }
 }
 
-/// 要求のうち、`<svc|user> <cmd> <key_id>` がこの文字列で始まるものを断る。
-type Refusals = Arc<Mutex<Vec<String>>>;
+/// 要求のうち、`<svc|user> <cmd> <key_id>` が 1 つ目の文字列で始まるものを、2 つ目のコードで断る。
+type Refusals = Arc<Mutex<Option<(String, &'static str)>>>;
 
 /// 決めた要求を受けたときに、処理する前に 1 回だけ呼ぶ（ほかのプロセスの割り込みの代わり）。
 type Hook = (String, Box<dyn FnOnce() + Send>);
@@ -394,7 +394,12 @@ rm -f "{d}/$$.in" "{d}/$$.out"
 
     /// `prefix`（[`Self::log`] の形）で始まる要求を断る。`None` で戻す。
     pub fn refuse(&self, prefix: Option<String>) {
-        *self.endpoint.refusals.lock().unwrap() = prefix.into_iter().collect();
+        *self.endpoint.refusals.lock().unwrap() = prefix.map(|prefix| (prefix, "internal"));
+    }
+
+    /// サービスが、`cmd` の要求に「この Windows ユーザーは登録されていない」と答える。
+    pub fn unenroll_at(&self, cmd: &str) {
+        *self.endpoint.refusals.lock().unwrap() = Some((format!("svc {cmd}"), "not_enrolled"));
     }
 
     /// `prefix`（[`Self::log`] の形）で始まる次の要求を処理する前に、`run` を呼ぶ。
@@ -478,16 +483,17 @@ impl Endpoint {
         if let Some((_, run)) = hook {
             run();
         }
-        if self
+        let refused = self
             .refusals
             .lock()
             .unwrap()
-            .iter()
-            .any(|prefix| entry.starts_with(prefix))
-        {
+            .as_ref()
+            .filter(|(prefix, _)| entry.starts_with(prefix.as_str()))
+            .map(|(_, code)| *code);
+        if let Some(code) = refused {
             let mut line = serde_json::to_vec(&serde_json::json!({
                 "v": request["v"], "id": request["id"], "ok": false,
-                "error": {"code": "internal", "message": "refused by the test"},
+                "error": {"code": code, "message": "refused by the test"},
             }))
             .unwrap();
             line.push(b'\n');

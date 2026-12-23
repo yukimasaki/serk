@@ -163,6 +163,25 @@ impl World {
         .unwrap();
     }
 
+    /// サーバが、`old` の名前と版をもう一度返すようにする。
+    fn serve_again(&self, old: &CachedVault) {
+        self.f.server.exec(
+            &format!(
+                "UPDATE vaults SET encrypted_metadata = ?, version = {} WHERE id = ?",
+                old.version
+            ),
+            &[&old.encrypted_metadata, &old.id],
+        );
+        // 差分の同期が、前の版の行をもう一度返すようにする。
+        self.f.server.exec(
+            "UPDATE vaults SET sync_cursor = (SELECT sync_seq + 1 FROM users)",
+            &[],
+        );
+        self.f
+            .server
+            .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    }
+
     fn device(&self, name: &str) -> Device<'_> {
         let home = Home::new(self.f.dir.path().join(name));
         home.ensure_dir().unwrap();
@@ -707,22 +726,7 @@ fn older_metadata_does_not_roll_the_stored_record_back() {
     let old = world.vault(&id);
     device.edit(&id, Some("renamed"), None).unwrap();
     let before = device.agent_config().stored[&id].clone();
-    world.f.server.exec(
-        &format!(
-            "UPDATE vaults SET encrypted_metadata = ?, version = {} WHERE id = ?",
-            old.version
-        ),
-        &[&old.encrypted_metadata, &id],
-    );
-    // 差分の同期が、前の版の行をもう一度返すようにする。
-    world.f.server.exec(
-        "UPDATE vaults SET sync_cursor = (SELECT sync_seq + 1 FROM users)",
-        &[],
-    );
-    world
-        .f
-        .server
-        .exec("UPDATE users SET sync_seq = sync_seq + 1", &[]);
+    world.serve_again(&old);
     device.write(&id, "api").unwrap_err();
     device.edit(&id, Some("dev"), None).unwrap_err();
     assert_eq!(device.agent_config().stored[&id], before);
@@ -1277,4 +1281,500 @@ fn writing_continues_when_the_verified_record_is_not_saved() {
     unblock_account(&device.home);
     device.write(&id, "second").unwrap();
     device.assert_remembered(&id, "renamed", false);
+}
+
+// ---------------------------------------------------------------------------
+// パスワードでのログインし直しと、預け直しの重なり
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    /// 端末に残っている状態のまま、パスワードで `serk login` する。
+    fn login_with_password(&self) -> anyhow::Result<()> {
+        let world = self.world;
+        // パスキーの承認は、このテストでは対象にしない。
+        world.f.server.exec("DELETE FROM webauthn_credentials", &[]);
+        let (ctx, _) = self.ctx(&[]);
+        let agent = super::prepare_agent(&ctx, Mode::Agent, None)?;
+        let kdf = world.f.account.kdf.clone();
+        let first = session::first_stage(&world.f.account.kdf_params()?, PASSWORD, &world.f.sk)?;
+        let args = session::LoginArgs {
+            server: world.origin(),
+            email: Some(EMAIL.into()),
+            device_name: None,
+            no_agent: false,
+            timeout: 300,
+            recovery_code: false,
+        };
+        session::finish_login(
+            &ctx,
+            &Client::new(&world.f.server.url),
+            world.origin(),
+            EMAIL.into(),
+            kdf,
+            first,
+            world.f.sk.clone(),
+            agent,
+            &args,
+        )
+    }
+
+    /// `:c:` の控え `stored` を、ほかのプロセスが足した形で `account.json` に書く。
+    fn add_record_later(&self, id: &str) -> impl FnOnce() + Send + 'static {
+        let (home, id) = (self.home.clone(), id.to_owned());
+        let stored = self.agent_config().stored[&id].clone();
+        self.change_config(|config| {
+            config.stored.remove(&id);
+        });
+        move || {
+            home.update_account(|account| {
+                let config = account.agent.as_mut().unwrap();
+                config.stored.insert(id, stored);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// ログアウトせずにパスワードでログインし直しても、Windows Hello で作った Vault を使い続けられる。
+#[test]
+fn password_login_keeps_the_created_vault() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "before").unwrap();
+
+    device.login_with_password().unwrap();
+    device.read(&made, "before").unwrap();
+    device.write(&made, "after").unwrap();
+    device.write(&dev, "api").unwrap();
+    device.assert_remembered(&made, "made", false);
+}
+
+/// 承認ログインだけで使ってきた端末で、最初の Vault を作ったあと（前の版の CLI が印を立てなかった
+/// 状態）でも、パスワードでのログインと預け直しが、その Vault を失わせない。
+#[test]
+fn password_login_and_rekey_keep_the_first_created_vault() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.create_vault("first").unwrap();
+    device.write(&id, "api").unwrap();
+    device.change_config(|config| config.sealed_by_service = false);
+    device.login_with_password().unwrap();
+    device.read(&id, "api").unwrap();
+
+    device.change_config(|config| {
+        config.sealed_by_service = false;
+        config.sealed_secret_key = None;
+        config.sealed_vault_names = None;
+    });
+    device.unlock_with_password().unwrap();
+    device.read(&id, "api").unwrap();
+}
+
+/// 途中で止まったログインのあとでも、やり直せば控えが残る。
+#[test]
+fn an_interrupted_password_login_keeps_the_record() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "api").unwrap();
+    world.agent.refuse(Some("svc unlock".into()));
+    device.login_with_password().unwrap_err();
+    world.agent.refuse(None);
+    device.login_with_password().unwrap();
+    device.read(&made, "api").unwrap();
+}
+
+/// 別のアカウント・ログアウトしたあと・user モードのエージェントの控えは、ログインで引き継がない。
+#[test]
+fn password_login_does_not_inherit_an_unrelated_record() {
+    for change in [
+        (|account| account.account_id = Some("AAAAAAAAAAAAAAAAAAAAAA".into()))
+            as fn(&mut crate::state::Account),
+        |account| account.account_id = None,
+        |account| account.logged_out = true,
+        |account| account.agent.as_mut().unwrap().sealed_by_service = false,
+    ] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("password");
+        let made = device.create_vault("made").unwrap();
+        let sealed = device.agent_config().sealed_secret_key;
+        device
+            .home
+            .update_account(|account| {
+                change(account);
+                Ok(())
+            })
+            .unwrap();
+        device.login_with_password().unwrap();
+        let config = device.agent_config();
+        assert!(!config.stored.contains_key(&made));
+        assert_ne!(config.sealed_secret_key, sealed);
+        assert_eq!(
+            device.home.account().unwrap().account_id.as_ref(),
+            Some(&world.account_id)
+        );
+    }
+}
+
+/// 預け直しのあいだに、ほかのプロセスが控えを足したら、上書きせずに止め、やり直しで直る。
+#[test]
+fn rekey_does_not_overwrite_a_record_added_meanwhile() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    let device = world.password_device("password");
+    let made = device.create_vault("made").unwrap();
+    device.write(&made, "api").unwrap();
+    let tag = device.home.account().unwrap().tag;
+    let add = device.add_record_later(&made);
+    world.agent.before(format!("svc store_key {tag}:v:"), add);
+    let error = device.unlock_with_password().unwrap_err();
+    assert!(world.agent.interrupted());
+    assert!(error.to_string().contains("もう一度"), "{error:#}");
+
+    device.read(&made, "api").unwrap();
+    device.write(&dev, "api").unwrap();
+    device.unlock_with_password().unwrap();
+    device.read(&made, "api").unwrap();
+}
+
+/// 端末鍵を作り直したあとで保存を止めても、前の控えのまま使え、名前は確かめ直せる。
+#[test]
+fn a_refused_rekey_after_replacing_the_device_key_leaves_a_usable_device() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let made = device.create_vault("made").unwrap();
+    device.edit(&web, Some("renamed"), None).unwrap();
+    device.write(&made, "api").unwrap();
+    // Secret Key の控えが無いので、預け直しで端末鍵が作り直される。
+    let add = device.add_record_later(&made);
+    let key = device.device_key_id();
+    world.agent.before(format!("svc encrypt {key}"), add);
+    device.unlock_with_password().unwrap_err();
+    assert!(world.agent.interrupted());
+
+    device.unlock().unwrap();
+    device.read(&made, "api").unwrap();
+    device.write(&web, "api").unwrap();
+    device.edit(&web, None, Some(true)).unwrap();
+    device.assert_remembered(&web, "renamed", true);
+    device.unlock_with_password().unwrap();
+    device.read(&made, "api").unwrap();
+}
+
+/// 預け直しのあいだにログアウトしたら、ログアウトの印を戻さない。
+#[test]
+fn rekey_does_not_undo_a_logout() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let tag = device.home.account().unwrap().tag;
+    let home = device.home.clone();
+    world
+        .agent
+        .before(format!("svc store_key {tag}:v:"), move || {
+            home.update_account(|account| {
+                account.logged_out = true;
+                Ok(())
+            })
+            .unwrap();
+        });
+    device.unlock_with_password().unwrap_err();
+    assert!(device.home.account().unwrap().logged_out);
+}
+
+/// 名前の一覧を封印したあとは、サーバの更新でも控えの保存でも、エージェントを使わない。
+#[test]
+fn edit_does_not_use_the_agent_after_sealing_the_record() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.edit(&id, Some("renamed"), None).unwrap();
+    let last = format!("svc encrypt {}", device.device_key_id());
+    assert_eq!(world.agent.log().last(), Some(&last));
+    device.assert_remembered(&id, "renamed", false);
+}
+
+/// パスワードでの解錠でも、確かめた版より古い名前を受け入れない。
+#[test]
+fn password_unlock_does_not_accept_older_metadata() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let device = world.password_device("password");
+    let old = world.vault(&id);
+    device.edit(&id, Some("renamed"), None).unwrap();
+    let before = device.agent_config().stored[&id].clone();
+    world.serve_again(&old);
+    device.unlock_with_password().unwrap_err();
+    assert_eq!(device.agent_config().stored[&id], before);
+}
+
+/// ポリシーのある端末でも、WebUI で付けた印を確かめてから、毎回の承認を設定できる。
+#[test]
+fn applying_marks_checks_the_selected_vault_first() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let other = world.create_vault("other");
+    let device = world.password_device("password");
+    device.prompt_every_time(&other);
+    world.edit_in_webui(&id, None, Some(true));
+    device
+        .without_password(|ctx| session::agent_apply_policy_marks(ctx, std::slice::from_ref(&id)))
+        .unwrap();
+    device.write(&id, "api").unwrap();
+    world.agent.take_approvals();
+    device.read(&id, "api").unwrap();
+    assert!(!world.agent.take_approvals().is_empty());
+}
+
+/// 鍵を預けてあるのに毎回の承認を設定できない Vault に、鍵の預け直しを勧めない。
+#[test]
+fn marks_that_cannot_be_applied_are_explained() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let made = device.create_vault("made").unwrap();
+    for id in [web, made] {
+        world.edit_in_webui(&id, None, Some(true));
+        let error = device
+            .without_password(|ctx| {
+                session::agent_apply_policy_marks(ctx, std::slice::from_ref(&id))
+            })
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("今は毎回の承認を設定できません"), "{text}");
+        assert!(
+            text.contains(&id) && !text.contains("deposit-vault"),
+            "{text}"
+        );
+        assert!(!text.contains("--rekey"), "{text}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 外すと落ちることを確かめる守り
+// ---------------------------------------------------------------------------
+
+/// サービスが途中で「登録されていない」と答えても、user モードのエージェントに切り替えない。
+#[test]
+fn unlocking_never_falls_back_to_user_mode() {
+    for adopted in [true, false] {
+        let world = World::new();
+        let device = world.approval_device("new");
+        device.create_vault("first").unwrap();
+        device.change_config(|config| config.sealed_by_service = adopted);
+        world.agent.lock();
+        world.agent.unenroll_at("unlock");
+        device.unlock().unwrap_err();
+        let log = world.agent.log();
+        assert!(!log.iter().any(|l| l.starts_with("user ")), "{log:?}");
+        assert_eq!(device.agent_config().sealed_by_service, adopted);
+    }
+}
+
+/// サービスに鍵があると確かめるあいだに設定が変わったら、サービスに預けた印を立てない。
+#[test]
+fn a_config_changed_during_the_check_is_not_adopted() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.create_vault("first").unwrap();
+    device.change_config(|config| config.sealed_by_service = false);
+    let home = device.home.clone();
+    world.agent.before("svc check_keys".into(), move || {
+        home.update_account(|account| {
+            // ほかのプロセスが、user モードのエージェントに鍵を預けた。
+            let config = account.agent.as_mut().unwrap();
+            let mut stored = config.stored[&id].clone();
+            stored.public_wrap = None;
+            config.stored.insert("user-mode".into(), stored);
+            Ok(())
+        })
+        .unwrap();
+    });
+    device.unlock().unwrap_err();
+    assert!(world.agent.interrupted());
+    assert!(!device.agent_config().sealed_by_service);
+}
+
+/// 預け直しで `:c:` の控えを残すのは、控えが今の鍵のもので、その鍵がこのサービスにあるときだけ。
+#[test]
+fn rekey_keeps_only_a_usable_record_of_a_created_vault() {
+    let forget = |device: &Device<'_>, id: &str| {
+        let account = device.home.account().unwrap();
+        let vault = device.home.load_cache().unwrap().vaults[id].clone();
+        let key = crate::keys::vault_key_id(&account.tag, &vault);
+        assert_eq!(device.link().forget_key_ids(&[key]).unwrap().forgotten, 1);
+    };
+    let older = |device: &Device<'_>, id: &str| {
+        device.change_config(|config| config.stored.get_mut(id).unwrap().generation += 1);
+    };
+    let user_mode = |device: &Device<'_>, _: &str| {
+        device.change_config(|config| config.sealed_by_service = false);
+    };
+    for change in [&forget as &dyn Fn(&Device<'_>, &str), &older, &user_mode] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("password");
+        let id = device.create_vault("made").unwrap();
+        change(&device, &id);
+        device.unlock_with_password().unwrap();
+        assert!(!device.agent_config().stored.contains_key(&id));
+    }
+}
+
+/// 印から作ったポリシーのままなら、毎回の承認にしていない Vault の名前だけを、解錠で確かめ直す。
+#[test]
+fn unlocking_uses_the_recorded_policy_to_avoid_approvals() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let prompted = device.deposit_new_vault("prompted");
+    let plain = device.deposit_new_vault("plain");
+    world.edit_in_webui(&prompted, None, Some(true));
+    device.unlock().unwrap();
+    let base = device.home.dir().join("base-policy.json");
+    std::fs::write(&base, r#"{"vaults":{}}"#).unwrap();
+    device
+        .without_password(|ctx| {
+            session::agent_set_policy_from_marks(ctx, &base, None, false, false)
+        })
+        .unwrap();
+    world.edit_in_webui(&prompted, Some("prompted-2"), None);
+    world.edit_in_webui(&plain, Some("plain-2"), None);
+
+    world.agent.lock();
+    world.agent.take_approvals();
+    device.unlock().unwrap();
+    assert_eq!(world.agent.take_approvals(), ["unlock"]);
+    assert_eq!(device.names(&prompted).unwrap(), (None, None));
+    device.assert_remembered(&plain, "plain-2", false);
+}
+
+/// 名前の一覧を封印するあいだに、ほかのプロセスが控えを足しても消さない。
+#[test]
+fn confirming_a_name_keeps_a_record_added_meanwhile() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let made = device.create_vault("made").unwrap();
+    device.edit(&web, None, Some(false)).unwrap();
+    world.edit_in_webui(&web, Some("renamed"), None);
+    let add = device.add_record_later(&made);
+    let key = device.device_key_id();
+    world.agent.before(format!("svc encrypt {key}"), add);
+    device.write(&web, "api").unwrap();
+    assert!(world.agent.interrupted());
+    assert!(device.agent_config().stored.contains_key(&made));
+    device.assert_remembered(&web, "renamed", false);
+}
+
+// ---------------------------------------------------------------------------
+// ログアウトと消去の案内
+// ---------------------------------------------------------------------------
+
+/// `run` のあいだに利用者へ知らせた文。
+fn notices(run: impl FnOnce()) -> Vec<String> {
+    session::NOTICES.with(|notices| notices.borrow_mut().clear());
+    run();
+    session::NOTICES.with(|notices| notices.borrow_mut().split_off(0))
+}
+
+/// 控えのある Windows Hello の Vault の ID と、預け直しが要ることを、1 回だけ知らせる。
+fn assert_removal_notice(notices: &[String], made: &[&str], others: &[&str]) {
+    let about: Vec<_> = notices
+        .iter()
+        .filter(|text| text.contains("WebUI からの預け直しが要ります"))
+        .collect();
+    assert_eq!(about.len(), 1, "{notices:?}");
+    assert!(about[0].contains("パスワードでは預けられません"));
+    assert!(made.iter().all(|id| about[0].contains(id)), "{about:?}");
+    assert!(!others.iter().any(|id| about[0].contains(id)), "{about:?}");
+}
+
+/// ログアウトは、承認も入力も求めずに終え、戻せない Vault を知らせる。次のパスワードでのログインでは、
+/// その Vault を飛ばして、戻し方を知らせる。
+#[test]
+fn logout_tells_which_vaults_need_a_new_deposit() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    let device = world.password_device("password");
+    let first = device.create_vault("first").unwrap();
+    let second = device.create_vault("second").unwrap();
+    world.agent.take_approvals();
+    let requests = world.agent.log().len();
+
+    let told = notices(|| device.without_password(session::logout).unwrap());
+    assert_removal_notice(&told, &[&first, &second], &[&dev]);
+    assert!(world.agent.take_approvals().is_empty());
+    let log = world.agent.log();
+    assert!(
+        !log[requests..].iter().any(|l| l.contains("decrypt")),
+        "{log:?}"
+    );
+    assert!(device.agent_config().stored.is_empty());
+
+    let told = notices(|| device.login_with_password().unwrap());
+    for id in [&first, &second] {
+        let guides = told
+            .iter()
+            .filter(|text| text.contains(&format!("serk agent deposit-vault {id}")))
+            .count();
+        assert_eq!(guides, 1, "{told:?}");
+        device.read(id, "api").unwrap_err();
+    }
+    assert!(!told.iter().any(|text| text.contains(&dev)), "{told:?}");
+    device.write(&dev, "api").unwrap();
+}
+
+/// エージェントにつながらなくても、ログアウトを止めずに知らせる。
+#[test]
+fn logout_is_not_stopped_by_the_agent() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.create_vault("made").unwrap();
+    world.agent.refuse(Some("svc ".into()));
+    let told = notices(|| device.without_password(session::logout).unwrap());
+    assert_removal_notice(&told, &[&id], &[]);
+    assert!(device.home.account().unwrap().logged_out);
+}
+
+#[test]
+fn purge_tells_which_vaults_need_a_new_deposit() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let id = device.create_vault("made").unwrap();
+    let told = notices(|| {
+        device
+            .without_password(|ctx| session::purge_steps(ctx, true).map(drop))
+            .unwrap();
+    });
+    assert_removal_notice(&told, &[&id], &[&web]);
+}
+
+/// Windows Hello で作った Vault が無ければ、何も足さない。
+#[test]
+fn removal_without_created_vaults_says_nothing() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let told = notices(|| device.without_password(session::logout).unwrap());
+    assert!(
+        !told.iter().any(|text| text.contains("預け直し")),
+        "{told:?}"
+    );
+    device.login_with_password().unwrap();
+    let told = notices(|| {
+        device
+            .without_password(|ctx| session::purge_steps(ctx, true).map(drop))
+            .unwrap();
+    });
+    assert!(
+        !told.iter().any(|text| text.contains("預け直し")),
+        "{told:?}"
+    );
 }

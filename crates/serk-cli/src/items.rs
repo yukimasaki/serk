@@ -607,6 +607,8 @@ pub fn vault_edit(
     };
     let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
     let changed = new_name.is_some_and(|n| n != meta.name) || mark_changed;
+    // 変えなかったときの控えは、名前を確かめたときに保存してある。
+    let mut saved = !changed;
     let updated = if changed {
         if let Some(n) = new_name {
             n.clone_into(&mut meta.name);
@@ -652,7 +654,9 @@ pub fn vault_edit(
             updated.creator_registry.clone_from(&v.creator_registry);
             if let Some(prepared) = prepared {
                 // 保存できなければ、このあとの控えの保存でやり直す。
-                let _ = agent.commit_metadata(&ctx.home, &account, prepared, &updated);
+                saved = agent
+                    .commit_metadata(&ctx.home, &account, prepared, &updated)
+                    .unwrap_or(false);
             }
         }
         after_write(ctx, &account);
@@ -662,7 +666,7 @@ pub fn vault_edit(
     };
     // サーバ側は更新できても端末の控えは保存できないことがある。同じ編集を ID でやり直せば
     // サーバへの書き込みは繰り返さず、控えだけを更新できる。
-    if let EditKey::Agent(agent) = &mut key {
+    if let (EditKey::Agent(agent), false) = (&mut key, saved) {
         let remembered = agent
             .remember_vault_metadata(&ctx.home, &account, &updated, &meta)
             .with_context(|| {

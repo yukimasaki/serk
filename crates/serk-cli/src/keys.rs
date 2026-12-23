@@ -690,10 +690,14 @@ impl AgentKeys {
         self.stored
             .insert(vault.id.clone(), stored.confirmed(vault));
         if metadata.sensitive && !was_confirmed {
+            let next = if stored.web_deposited || !vault.wrapping.is_symmetric() {
+                "この Vault には、`serk agent set-policy --from-marks --vault` では今は設定できません".to_owned()
+            } else {
+                format!("`serk agent set-policy --from-marks --vault {}`", vault.id)
+            };
             eprintln!(
-                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません\
-                 （`serk agent set-policy --from-marks --vault {}`）",
-                vault.id, vault.id
+                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません（{next}）",
+                vault.id
             );
         }
         Ok((metadata, saved))
@@ -1128,6 +1132,34 @@ impl Keys {
                 decrypt_vault_meta(&key, vault).map(|m| Some(m.sensitive))
             }
             Keys::Agent(a) => a.current_sensitive(vault),
+        }
+    }
+
+    /// 分からない高機密の印を、Vault の鍵で確かめる。承認の画面が出ることがある。
+    pub fn confirm_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
+        match self {
+            Keys::Local(_) => self.vault_sensitive(vault),
+            Keys::Agent(a) => {
+                let (metadata, saved) = a.confirm_metadata(vault)?;
+                if let Err(e) = saved {
+                    eprintln!(
+                        "警告: Vault {} の名前と高機密の印を保存できませんでした（{e:#}）",
+                        vault.id
+                    );
+                }
+                Ok(Some(metadata.sensitive))
+            }
+        }
+    }
+
+    /// 鍵を、パスワードとは別の道で預けた Vault か（WebUI からの預託、Windows Hello での作成）。
+    pub fn is_deposited_elsewhere(&self, vault: &CachedVault) -> bool {
+        match self {
+            Keys::Local(_) => false,
+            Keys::Agent(a) => a
+                .stored
+                .get(&vault.id)
+                .is_some_and(|stored| stored.web_deposited || !vault.wrapping.is_symmetric()),
         }
     }
 
