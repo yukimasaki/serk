@@ -135,9 +135,19 @@ impl Home {
     }
 
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
+        self.replace_account(|_| Ok(account.clone())).map(drop)
+    }
+
+    /// `account.json` のロックの中で、今の内容から作ったアカウントに置き換え、保存したものを返す。
+    /// 引き継ぐ値は [`Home::save_account`] と同じ。`build` がエラーを返したら書かない。
+    pub(crate) fn replace_account(
+        &self,
+        build: impl FnOnce(Option<&Account>) -> anyhow::Result<Account>,
+    ) -> anyhow::Result<Account> {
         let _guard = self.lock(ACCOUNT_LOCK)?;
-        let mut account = account.clone();
-        if let Some(disk) = self.load_account()? {
+        let disk = self.load_account()?;
+        let mut account = build(disk.as_ref())?;
+        if let Some(disk) = disk {
             if disk.server == account.server && disk.email == account.email {
                 account.kdf_known = disk.kdf_known;
                 account.kdf_candidate = disk.kdf_candidate;
@@ -158,7 +168,8 @@ impl Home {
                 *mine = (*mine).max(at);
             }
         }
-        self.write(ACCOUNT, &account)
+        self.write(ACCOUNT, &account)?;
+        Ok(account)
     }
 
     /// `account.json` の第 2 段のパラメータを、ロックの中で読み直してから変えて保存する。

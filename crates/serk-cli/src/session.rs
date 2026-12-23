@@ -1032,7 +1032,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
 ///
 /// Windows Hello で作った Vault の鍵は、パスワードでは預け直せない。控えを捨てると、鍵がサービスに
 /// 残っていても使えなくなる。ログアウトしておらず、控えがサービスのもので、今もサービスにつないで
-/// いるときだけ引き継ぐ。アカウントの ID は、呼び出し側がログインのあとに照らす。
+/// いるときだけ引き継ぐ。アカウントの ID は、呼び出し側が照らす。
 fn inherited_agent(config: &AgentConfig, link: &Link, previous: &Account) -> Option<AgentConfig> {
     let old = previous.agent.as_ref()?;
     (previous.mode == Mode::Agent
@@ -1069,46 +1069,83 @@ pub(crate) fn finish_login(
         &device,
         args.recovery_code,
     )?;
-    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
-    if let (Ok(Some(_)), Ok(Some(old))) = (ctx.home.load_session(), ctx.home.load_account()) {
-        let _ = with_api(&ctx.home, &old, |api| api.logout());
+    let inherit = |disk: Option<&Account>| {
+        let previous = disk.filter(|p| p.server == server)?;
+        let (config, link) = agent.as_ref()?;
+        Some((inherited_agent(config, link, previous)?, previous.clone()))
+    };
+    // 引き継げる控えがあれば、端末の設定を書き換える前に、ログインしたアカウントの ID を照らす。
+    // 確かめられなければ、前の設定のまま止める。
+    let mut api = Authed::new(client, session);
+    let mut account_id = None;
+    if inherit(ctx.home.load_account().ok().flatten().as_ref()).is_some() {
+        match api.account() {
+            Ok(info) => account_id = Some(info.account_id),
+            Err(e) => {
+                let _ = api.logout();
+                return Err(api_error(e)).context(
+                    "ログインしたアカウントを確かめられないので、端末の設定を変えずに止めました",
+                );
+            }
+        }
     }
-    let mode = if agent.is_some() {
-        Mode::Agent
-    } else {
-        Mode::Keyring
+    let (mut previous, mut confirmed) = (None, false);
+    // 通信のあいだに、ほかのプロセスが控えを足したり、ログアウトしたりしていることがある。引き継ぐかは、
+    // 書き換えるときの内容で決める。
+    let saved = ctx.home.replace_account(|disk| {
+        previous = disk.cloned();
+        let inherited = inherit(disk);
+        anyhow::ensure!(
+            inherited.is_none() || account_id.is_some(),
+            "ログインのあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+        );
+        // 同じメールアドレスで作り直されたアカウントなら、前の鍵の控えは使わない。
+        let inherited = inherited.filter(|(_, p)| p.account_id == account_id);
+        confirmed = inherited.is_some();
+        let (agent_config, tag) = match inherited {
+            Some((config, previous)) => (Some(config), previous.tag),
+            None => (
+                agent.as_ref().map(|(config, _)| config.clone()),
+                Account::tag_for(&server, &email, ctx.home.dir()),
+            ),
+        };
+        Ok(Account {
+            tag,
+            server: server.clone(),
+            email,
+            kdf,
+            device_name: device,
+            mode: if agent.is_some() {
+                Mode::Agent
+            } else {
+                Mode::Keyring
+            },
+            agent: agent_config,
+            logged_out: false,
+            approval_login: false,
+            // 第 2 段のパラメータは、同じアカウントなら前の値が残る。
+            kdf_known: Vec::new(),
+            kdf_candidate: None,
+            policy_marks: None,
+            account_id: account_id.clone(),
+            finalizing_account_key_id: None,
+            discarded_account_key_ids: Default::default(),
+            recovery_notified: Default::default(),
+        })
+    });
+    let account = match saved {
+        Ok(account) => account,
+        Err(e) => {
+            let _ = api.logout();
+            return Err(e);
+        }
     };
-    let previous = ctx.home.load_account().ok().flatten();
-    let fresh_tag = Account::tag_for(&server, &email, ctx.home.dir());
-    let fresh_agent = agent.as_ref().map(|(cfg, _)| cfg.clone());
-    let inherited = agent
-        .as_ref()
-        .zip(previous.as_ref().filter(|p| p.server == server))
-        .and_then(|((cfg, link), previous)| inherited_agent(cfg, link, previous));
-    let account = Account {
-        tag: match (&inherited, &previous) {
-            (Some(_), Some(previous)) => previous.tag.clone(),
-            _ => fresh_tag.clone(),
-        },
-        server,
-        email,
-        kdf,
-        device_name: device,
-        mode,
-        agent: inherited.clone().or_else(|| fresh_agent.clone()),
-        logged_out: false,
-        approval_login: false,
-        kdf_known: Vec::new(),
-        kdf_candidate: None,
-        policy_marks: None,
-        account_id: None,
-        finalizing_account_key_id: None,
-        discarded_account_key_ids: Default::default(),
-        recovery_notified: Default::default(),
-    };
-    // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
-    ctx.home.save_account(&account)?;
-    ctx.home.save_session(&session)?;
+    let old_session = ctx.home.load_session().ok().flatten();
+    ctx.home.save_session(&api.session)?;
+    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
+    if let Some((old, previous)) = old_session.zip(previous.as_ref()) {
+        let _ = Authed::new(&Client::new(&previous.server), old).logout();
+    }
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
     let verify = masterkdf::verify_with_first(&first);
     // 取る前の控えと照らして取り込む（第 2 段を知らないサーバ（404）なら何もしない）。
@@ -1124,18 +1161,8 @@ pub(crate) fn finish_login(
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
     // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
     // 変えたあとにログインし直しても、前の名前の鍵を残さない。
-    crate::account::track_account_id(&ctx.home, true)?;
-    if inherited.is_some() {
-        let expected = previous.as_ref().and_then(|p| p.account_id.clone());
-        ctx.home.update_master_kdf(|a| {
-            // 同じサーバとメールアドレスで作り直されたアカウント。前の鍵の控えは使わない。
-            if a.account_id != expected {
-                a.agent = fresh_agent;
-                a.tag = fresh_tag;
-            }
-            Ok(())
-        })?;
-    }
+    // 控えを引き継いだときは ID を照らしてあるので、違う ID が返ったら止める。
+    crate::account::track_account_id(&ctx.home, !confirmed)?;
     if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
         ctx.home.update_master_kdf(|a| {
             if a.account_id == prev.account_id {
@@ -1144,6 +1171,8 @@ pub(crate) fn finish_login(
             Ok(())
         })?;
     }
+    // `tag` とメールアドレスは、上で変わっていることがある。
+    let account = ctx.home.account()?;
     // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
@@ -1183,18 +1212,18 @@ pub(crate) fn finish_login(
     match link {
         None => keyring_unlock(&ctx.home, &ctx.home.account()?, &masters, &sk, args.timeout)?,
         Some(mut link) => {
-            adopt_before_deposit(ctx, &mut link)?;
+            adopt_before_deposit(ctx, &link)?;
             let before = ctx.home.account()?;
             let mut account = before.clone();
-            deposit_keys(
+            deposit_and_save(
                 &ctx.home,
                 &mut link,
+                &before,
                 &mut account,
                 &masters,
                 Some(&sk),
                 &cache,
             )?;
-            save_deposited_keys(&ctx.home, &before, account.agent)?;
         }
     }
     let account = ctx.home.account()?;
@@ -2117,11 +2146,40 @@ fn deposit_keys(
     Ok(())
 }
 
+/// 鍵を預け直して保存する。あいだにログアウトされて止まったら、預けた鍵を残さない。
+fn deposit_and_save(
+    home: &Home,
+    link: &mut Link,
+    before: &Account,
+    account: &mut Account,
+    masters: &Masters,
+    sk: Option<&SecretKey>,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    deposit_keys(home, link, account, masters, sk, cache)
+        .and_then(|()| save_deposited_keys(home, before, account.agent.clone()))
+        .inspect_err(|_| forget_after_logout(home, link, &before.tag))
+}
+
+/// ログアウトが鍵を消したあとに預けた鍵を消す。消す範囲は `serk logout` と同じ。
+fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
+    let logged_out =
+        matches!(home.load_account(), Ok(Some(disk)) if disk.logged_out && disk.tag == tag);
+    if !logged_out {
+        return;
+    }
+    if let Err(e) = forget_tag_keys(link, tag) {
+        notify(&format!(
+            "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。もう一度 `serk logout` を実行してください"
+        ));
+    }
+}
+
 /// 預け直しの結果を保存する。
 ///
 /// 鍵を預けるあいだに、ほかのプロセスが Vault を作ったり、ログアウトしたりしていることがある。
 /// `before`（預け始める前に読んだもの）から変わっていれば、上書きせずに止める。Windows Hello で作った
-/// Vault の控えは、消すとパスワードでは戻せない。預けた鍵は害が無く、やり直せば同じ状態になる。
+/// Vault の控えは、消すとパスワードでは戻せない。預けた鍵は、やり直せば同じ状態になる。
 fn save_deposited_keys(
     home: &Home,
     before: &Account,
@@ -2144,14 +2202,17 @@ fn save_deposited_keys(
 
 /// 鍵を預け直す前に、サービスに預けた印を立て忘れた端末を直す（[`adopt_service_keys`]）。直せなければ、
 /// 控えは引き継がれない。
-fn adopt_before_deposit(ctx: &Ctx, link: &mut Link) -> anyhow::Result<()> {
+fn adopt_before_deposit(ctx: &Ctx, link: &Link) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     let forgotten = account
         .agent
         .as_ref()
         .is_some_and(|config| !config.sealed_by_service && config.only_created_vaults());
     if forgotten && link.is_service() {
-        if let Err(e) = adopt_service_keys(ctx, &account, link) {
+        // user モードのエージェントに聞き直さないように、サービスに固定した接続で確かめる。
+        let adopted = link_for(ctx, &account)
+            .and_then(|link| adopt_service_keys(ctx, &account, &mut link.pin_service_mode()));
+        if let Err(e) = adopted {
             eprintln!("警告: 前に預けた鍵を確かめられませんでした（{e:#}）");
         }
     }
@@ -2332,8 +2393,7 @@ pub fn deposit_vault_keys(
     let before = ctx.home.account()?;
     account.agent.clone_from(&before.agent);
     let mut link = link_for(ctx, account)?;
-    deposit_keys(&ctx.home, &mut link, account, masters, None, cache)?;
-    save_deposited_keys(&ctx.home, &before, account.agent.clone())
+    deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache)
 }
 
 /// `serk unlock`。
@@ -2431,7 +2491,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let mut link = link_for(ctx, &account)?;
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
-            adopt_before_deposit(ctx, &mut link)?;
+            adopt_before_deposit(ctx, &link)?;
             let mut account = ctx.home.account()?;
             // 名前だけが変わった Vault は、預けた鍵で確かめれば、パスワードも預け直しも要らない。
             if !rekey && link.is_service() {
@@ -2506,15 +2566,15 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     print_undeposited(&cfg, &cache);
                     println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
                 } else {
-                    deposit_keys(
+                    deposit_and_save(
                         &ctx.home,
                         &mut link,
+                        &before,
                         &mut account,
                         &masters,
                         Some(&sk),
                         &cache,
                     )?;
-                    save_deposited_keys(&ctx.home, &before, account.agent)?;
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
             } else {
