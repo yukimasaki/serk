@@ -260,7 +260,10 @@ impl World {
     }
 
     pub(super) fn expose(&self, vault: &str) {
-        let policy = json!({"vaults": {vault: {"expose_to_extension": true}}});
+        let account = self.account();
+        let policy = json!({"vaults": {vault: {"extension_accounts": [
+            {"origin": account.origin(), "account_id": account.account_id()},
+        ]}}});
         self.agent
             .install_policy(1, policy.to_string().as_bytes())
             .unwrap();

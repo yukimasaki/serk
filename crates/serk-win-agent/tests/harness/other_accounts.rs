@@ -145,7 +145,18 @@ fn keys_do_not_pass_to_a_request_for_another_account() {
     w.deposit_symmetric(&web, "web");
     let created = w.create("created").id;
     let vaults = [("plain", false), ("web", false), (&created, true)];
-    let policy = json!({"vaults": vaults.map(|(id, _)| (id.to_owned(), json!({"expose_to_extension": true})))
+    // 許可はどの相手にも出す。鍵を選ぶ所だけで分かれることを確かめるため
+    let mut accounts = vec![w.account()];
+    for other in OTHERS {
+        let genuine = w.impersonate(other);
+        accounts.push(w.account());
+        w.setup = genuine;
+    }
+    let accounts: Vec<_> = accounts
+        .iter()
+        .map(|a| json!({"origin": a.origin(), "account_id": a.account_id()}))
+        .collect();
+    let policy = json!({"vaults": vaults.map(|(id, _)| (id.to_owned(), json!({"extension_accounts": accounts})))
         .into_iter().collect::<serde_json::Map<_, _>>()});
     w.agent
         .install_policy(1, policy.to_string().as_bytes())
@@ -308,15 +319,42 @@ impl Cli {
         assert_eq!(self.0.key_ids(), [""; 0]);
     }
 
-    fn passes(&self, account: &ServerAccount, epoch: i64) -> bool {
+    fn unlock_extension(&self, account: &ServerAccount, epoch: i64) -> Value {
         let recipient = TransferSecret::generate().unwrap().public_key();
-        let reply = ok(self.0.cli(&json!({
+        self.0.take_approvals();
+        self.0.cli(&json!({
             "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
             "request_nonce": "00112233445566778899aabbccddeeff",
             "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": epoch}],
             "transfer_origin": account.origin(), "transfer_account_id": account.account_id(),
-        })));
+        }))
+    }
+
+    fn passes(&self, account: &ServerAccount, epoch: i64) -> bool {
+        let reply = ok(self.unlock_extension(account, epoch));
         reply["result"]["vaults"][0]["wrapped"].is_string()
+    }
+
+    /// 許可していない相手として、承認を求める前に断る。
+    #[track_caller]
+    fn assert_not_permitted(&self, account: &ServerAccount) {
+        let reply = self.unlock_extension(account, 1);
+        assert_eq!(reply["error"]["code"], "denied", "{account:?}: {reply}");
+        assert!(self.0.take_approvals().is_empty(), "承認を求めた");
+    }
+
+    /// 同じ値の鍵を 2 つの相手で預け、両方に拡張への許可を出す。
+    fn permitted_for_two() -> (Self, [ServerAccount; 2]) {
+        let cli = Self::new();
+        let accounts = [genuine(), other_account(Other::Origin)];
+        for account in &accounts {
+            cli.store(account, TAG, 1, VALUE);
+            assert_eq!(cli.add(account, 1, VALUE)["result"]["applied"], true);
+        }
+        for account in &accounts {
+            assert!(cli.passes(account, 1), "{account:?}");
+        }
+        (cli, accounts)
     }
 }
 
@@ -419,4 +457,103 @@ fn key_ids_differ_by_account() {
     })
     .collect();
     assert_eq!(ids.len(), 9);
+}
+
+// ---- 拡張に出す許可は、相手ごとに持つ（ADR 0014 の 9-3） ----
+
+/// 許可した相手と origin かアカウント ID だけが違う要求は、同じ Vault でも断る。
+#[test]
+fn a_permission_is_only_for_the_approved_account() {
+    for other in OTHERS {
+        let cli = Cli::new();
+        let (real, other) = (genuine(), other_account(other));
+        cli.store(&real, TAG, 1, VALUE);
+        cli.store(&other, TAG, 1, VALUE);
+        assert_eq!(cli.add(&real, 1, VALUE)["result"]["applied"], true);
+        let shown = cli.0.take_approvals();
+        let body = shown[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains(&format!("サーバ: {}\n", real.origin()))
+                && body.contains(&format!("アカウント ID: {}\n", real.account_id())),
+            "{body}"
+        );
+        assert!(cli.passes(&real, 1));
+        cli.assert_not_permitted(&other);
+
+        let status = cli.0.connect_host();
+        assert_eq!(
+            status[0]["extension_permissions"],
+            json!([{"vault_id": VAULT, "origin": real.origin(), "account_id": real.account_id()}])
+        );
+    }
+}
+
+/// 相手の無い前の設定（`expose_to_extension`）だけでは渡さない。ほかの設定は残り、許可し直せる。
+#[test]
+fn a_permission_without_an_account_does_not_count() {
+    let cli = Cli::new();
+    cli.store(&genuine(), TAG, 1, VALUE);
+    let policy = json!({"vaults": {
+        VAULT: {"expose_to_extension": true, "display_name": "共有"},
+        "prod": {"expose_to_extension": true, "require_prompt_every_time": true},
+    }});
+    cli.0
+        .install_policy(1, policy.to_string().as_bytes())
+        .unwrap();
+    ok(cli.0.cli(&json!({"v": 2, "cmd": "unlock"})));
+    cli.assert_not_permitted(&genuine());
+    assert_eq!(cli.0.connect_host()[0]["extension_permissions"], json!([]));
+    let approvals = |vault: &str| {
+        cli.0.take_approvals();
+        ok(cli
+            .0
+            .cli(&json!({"v": 2, "cmd": "authorize", "vault_id": vault, "operation": "read"})));
+        cli.0.take_approvals().len()
+    };
+    assert_eq!(approvals("prod"), 1);
+    assert_eq!(approvals(VAULT), 0);
+
+    assert_eq!(cli.add(&genuine(), 1, VALUE)["result"]["applied"], true);
+    assert!(cli.passes(&genuine(), 1));
+    assert_eq!(approvals("prod"), 1);
+}
+
+/// 外すと、どの相手にも渡らない。
+#[test]
+fn removing_a_vault_revokes_every_account() {
+    let (cli, accounts) = Cli::permitted_for_two();
+    let reply = ok(cli
+        .0
+        .cli(&json!({"v": 2, "cmd": "set_extension_vaults", "remove": [VAULT]})));
+    assert_eq!(reply["result"]["applied"], true);
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
+    // 1 つの相手に許可し直しても、もう 1 つには戻らない
+    assert_eq!(cli.add(&accounts[0], 1, VALUE)["result"]["applied"], true);
+    assert!(cli.passes(&accounts[0], 1));
+    cli.assert_not_permitted(&accounts[1]);
+}
+
+/// 高機密の印を反映すると、どの相手にも渡らない。毎回の承認を外しても、許可は戻らない。
+#[test]
+fn marking_a_vault_revokes_every_account() {
+    let (cli, accounts) = Cli::permitted_for_two();
+    let reply = ok(cli.0.cli(&json!({
+        "v": 2, "cmd": "set_policy_from_marks", "account_tag": TAG,
+        "transfer_origin": accounts[0].origin(), "transfer_account_id": accounts[0].account_id(),
+        "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": 1}],
+    })));
+    assert_eq!(reply["result"]["applied"], true);
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
+    let mut policy: Value = serde_json::from_slice(&cli.0.policy().unwrap()).unwrap();
+    policy["vaults"][VAULT]["require_prompt_every_time"] = json!(false);
+    cli.0
+        .install_policy(9, policy.to_string().as_bytes())
+        .unwrap();
+    for account in &accounts {
+        cli.assert_not_permitted(account);
+    }
 }

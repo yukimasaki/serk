@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serk_core::local_transfer::ServerAccount;
 use thiserror::Error;
 
 use crate::protocol::is_valid_id;
@@ -32,7 +33,7 @@ pub const DEFAULT_MAX_GRANT: Duration = Duration::from_secs(15 * 60);
 pub const MAX_UNLOCK_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// `display_name` の上限（文字数）。
 pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
-/// 拡張に出せる Vault の数の上限。サーバの拡張用のセッションの範囲の上限（1〜100 件）と同じ。
+/// 拡張に出す許可（Vault と相手の組）の数の上限。サーバの拡張用のセッションの範囲の上限（1〜100 件）と同じ。
 pub const MAX_EXTENSION_VAULTS: usize = 100;
 
 /// 解錠のときに Windows Hello をどう使うか。
@@ -74,12 +75,52 @@ pub struct VaultPolicy {
     /// 見ない（`max_grant_secs` の範囲で、高機密の Vault にも時間付きの許可を提示する）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_timed_grant: bool,
-    /// サービスモードで、この Vault の鍵をブラウザ拡張に渡してよいか（ADR 0014 の 6）。
+    /// サービスモードで、この Vault の鍵をブラウザ拡張に渡してよい相手（ADR 0014 の 6・9-3）。
     ///
-    /// 既定は偽。高機密の Vault（`require_prompt_every_time`）では、真でも渡さない。`default_vault` には
+    /// 既定は空。高機密の Vault（`require_prompt_every_time`）では、あっても渡さない。`default_vault` には
     /// 書けない（拡張に出す Vault は、ID で 1 つずつ書く）。user モードは見ない（拡張につながない）。
+    #[serde(
+        default,
+        with = "extension_accounts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extension_accounts: Vec<ServerAccount>,
+    /// 相手を持たない前の形の許可。読めるが、許可として数えない（#368）。読めなくすると、ほかの設定まで
+    /// 使えなくなるので残す。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expose_to_extension: bool,
+}
+
+/// `extension_accounts` の JSON の形（`[{"origin": …, "account_id": …}]`）。
+mod extension_accounts {
+    use super::{Deserialize, Serialize, ServerAccount};
+    use serde::{Deserializer, Serializer, de::Error as _};
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        origin: String,
+        account_id: String,
+    }
+
+    pub fn serialize<S: Serializer>(accounts: &[ServerAccount], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(accounts.iter().map(|a| Entry {
+            origin: a.origin().to_owned(),
+            account_id: a.account_id().to_owned(),
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ServerAccount>, D::Error> {
+        let mut accounts = Vec::new();
+        for entry in Vec::<Entry>::deserialize(d)? {
+            let account = ServerAccount::from_origin(&entry.origin, &entry.account_id)
+                .map_err(|_| D::Error::custom("invalid extension account"))?;
+            if !accounts.contains(&account) {
+                accounts.push(account);
+            }
+        }
+        Ok(accounts)
+    }
 }
 
 /// エージェント全体のポリシー。
@@ -120,10 +161,12 @@ pub enum PolicyError {
     #[error("display_name は 1〜{MAX_DISPLAY_NAME_CHARS} 文字で、制御文字を含めないでください")]
     DisplayName,
     #[error(
-        "default_vault に expose_to_extension は書けません（拡張に出す Vault は vaults に ID で書いてください）"
+        "default_vault に extension_accounts は書けません（拡張に出す Vault は vaults に ID で書いてください）"
     )]
     DefaultExtension,
-    #[error("拡張に出す Vault（expose_to_extension）は {MAX_EXTENSION_VAULTS} 件までです")]
+    #[error(
+        "拡張に出す Vault（extension_accounts）は、相手ごとに数えて {MAX_EXTENSION_VAULTS} 件までです"
+    )]
     TooManyExtensionVaults,
 }
 
@@ -174,7 +217,7 @@ impl PolicyConfig {
         }
         let default_vault = f.default_vault.unwrap_or_default();
         check_display_name(&default_vault)?;
-        if default_vault.expose_to_extension {
+        if default_vault.expose_to_extension || !default_vault.extension_accounts.is_empty() {
             return Err(PolicyError::DefaultExtension);
         }
         for (id, p) in &f.vaults {
@@ -190,7 +233,7 @@ impl PolicyConfig {
             default_vault,
             vaults: f.vaults,
         };
-        if config.extension_vaults().len() > MAX_EXTENSION_VAULTS {
+        if config.extension_permissions().count() > MAX_EXTENSION_VAULTS {
             return Err(PolicyError::TooManyExtensionVaults);
         }
         Ok(config)
@@ -207,14 +250,12 @@ impl PolicyConfig {
         })
     }
 
-    /// ブラウザ拡張に鍵を渡してよい Vault の ID（`expose_to_extension` が真で、高機密でないもの）。
-    /// ID の順に並ぶ。
-    pub fn extension_vaults(&self) -> Vec<&str> {
+    /// ブラウザ拡張に鍵を渡してよい Vault と相手の組（高機密の Vault を除く）。Vault の ID の順に並ぶ。
+    pub fn extension_permissions(&self) -> impl Iterator<Item = (&str, &ServerAccount)> {
         self.vaults
             .iter()
-            .filter(|(_, p)| p.expose_to_extension && !p.require_prompt_every_time)
-            .map(|(id, _)| id.as_str())
-            .collect()
+            .filter(|(_, p)| !p.require_prompt_every_time)
+            .flat_map(|(id, p)| p.extension_accounts.iter().map(|a| (id.as_str(), a)))
     }
 
     /// ポリシーの MAC が無い・合わないときに使う、安全側のポリシー。
@@ -231,6 +272,7 @@ impl PolicyConfig {
                 require_prompt_every_time: true,
                 display_name: None,
                 allow_timed_grant: false,
+                extension_accounts: Vec::new(),
                 expose_to_extension: false,
             },
             vaults: BTreeMap::new(),
@@ -247,38 +289,73 @@ impl PolicyConfig {
 mod tests {
     use super::*;
 
+    fn account(origin: &str) -> serde_json::Value {
+        serde_json::json!({"origin": origin, "account_id": "AQEBAQEBAQEBAQEBAQEBAQ"})
+    }
+
+    fn parse(policy: serde_json::Value) -> Result<PolicyConfig, PolicyError> {
+        PolicyConfig::from_json(&serde_json::to_vec(&policy).unwrap())
+    }
+
     #[test]
-    fn extension_vaults_are_listed_by_id_and_never_sensitive() {
-        let p = PolicyConfig::from_json(
-            br#"{"vaults":{
-                "web":{"expose_to_extension":true},
-                "prod":{"require_prompt_every_time":true,"expose_to_extension":true},
-                "dev":{}
-            }}"#,
-        )
+    fn extension_permissions_are_pairs_and_never_sensitive() {
+        let (a, b) = (
+            account("https://a.example.com"),
+            account("https://b.example.com"),
+        );
+        let policy = parse(serde_json::json!({"vaults": {
+            "web": {"extension_accounts": [a, b, a]},
+            "prod": {"require_prompt_every_time": true, "extension_accounts": [a]},
+            "former": {"expose_to_extension": true, "display_name": "前の形"},
+            "dev": {},
+        }}))
         .unwrap();
-        assert_eq!(p.extension_vaults(), vec!["web"]);
-        assert!(
-            PolicyConfig::from_json(b"{}")
-                .unwrap()
-                .extension_vaults()
-                .is_empty()
-        );
+        let pairs = |p: &PolicyConfig| -> Vec<(String, String)> {
+            p.extension_permissions()
+                .map(|(id, a)| (id.to_owned(), a.origin().to_owned()))
+                .collect()
+        };
+        let want = ["https://a.example.com", "https://b.example.com"]
+            .map(|origin| ("web".to_owned(), origin.to_owned()));
+        assert_eq!(pairs(&policy), want);
+        // 前の形は残るが数えない
+        let saved = PolicyConfig::from_json(&policy.to_json().unwrap()).unwrap();
+        assert_eq!(saved, policy);
+        assert!(saved.vault("former").expose_to_extension);
+        assert_eq!(pairs(&policy.safe_fallback()), []);
+    }
+
+    #[test]
+    fn extension_accounts_must_be_valid_and_bounded() {
+        for bad in [
+            serde_json::json!({"origin": "https://a.example.com/", "account_id": "AQEBAQEBAQEBAQEBAQEBAQ"}),
+            serde_json::json!({"origin": "http://a.example.com", "account_id": "AQEBAQEBAQEBAQEBAQEBAQ"}),
+            serde_json::json!({"origin": "https://a.example.com", "account_id": "me"}),
+            serde_json::json!({"origin": "https://a.example.com"}),
+        ] {
+            let policy = serde_json::json!({"vaults": {"web": {"extension_accounts": [bad]}}});
+            assert!(matches!(parse(policy), Err(PolicyError::Json(_))), "{bad}");
+        }
+        for default in [
+            serde_json::json!({"extension_accounts": [account("https://a.example.com")]}),
+            serde_json::json!({"expose_to_extension": true}),
+        ] {
+            assert_eq!(
+                parse(serde_json::json!({ "default_vault": default })),
+                Err(PolicyError::DefaultExtension)
+            );
+        }
+        // 上限は、Vault の数ではなく相手との組の数で数える
+        let accounts = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| account(&format!("https://s{i}.example.com")))
+                .collect()
+        };
+        let web =
+            |n| parse(serde_json::json!({"vaults": {"web": {"extension_accounts": accounts(n)}}}));
+        assert!(web(MAX_EXTENSION_VAULTS).is_ok());
         assert_eq!(
-            PolicyConfig::from_json(br#"{"default_vault":{"expose_to_extension":true}}"#),
-            Err(PolicyError::DefaultExtension)
-        );
-        let many: BTreeMap<String, serde_json::Value> = (0..=MAX_EXTENSION_VAULTS)
-            .map(|i| {
-                (
-                    format!("v{i}"),
-                    serde_json::json!({"expose_to_extension": true}),
-                )
-            })
-            .collect();
-        let body = serde_json::to_vec(&serde_json::json!({ "vaults": many })).unwrap();
-        assert_eq!(
-            PolicyConfig::from_json(&body),
+            web(MAX_EXTENSION_VAULTS + 1),
             Err(PolicyError::TooManyExtensionVaults)
         );
     }

@@ -1731,7 +1731,7 @@ impl AgentCore {
             format!("ポリシーの版: {current_version} → {new_version}"),
         );
         lines.extend(timed_grant_lines(new)?);
-        lines.push(extension_line(new)?);
+        lines.push(extension_lines(new)?);
         Ok(lines.join("\n"))
     }
 
@@ -2441,34 +2441,52 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// サービスモードで、ブラウザ拡張に鍵を渡してよい Vault（`expose_to_extension`）の行（ADR 0014 の 6）。
+/// サービスモードで、ブラウザ拡張に鍵を渡してよい Vault と相手（`extension_accounts`）の行（ADR 0014 の 6）。
 ///
-/// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
-/// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-pub(crate) fn extension_line(c: &PolicyConfig) -> Result<String, String> {
-    let listed: Vec<String> = c
-        .extension_vaults()
-        .into_iter()
-        .map(|id| match &c.vault(id).display_name {
-            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
-            None => id.to_string(),
-        })
-        .collect();
-    if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
+/// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。Vault と相手の組で
+/// 数え、[`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
+pub(crate) fn extension_lines(c: &PolicyConfig) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let count = c.extension_permissions().count();
+    if count > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
-            "ブラウザ拡張に出す Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
-            listed.len()
+            "ブラウザ拡張に出す Vault が、サーバとアカウントごとに数えて {count} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）"
         ));
     }
-    Ok(format!(
-        "ブラウザ拡張に出す Vault（全 {} 件）: {}",
-        listed.len(),
-        if listed.is_empty() {
-            "なし".to_string()
-        } else {
-            listed.join("、")
+    if count == 0 {
+        return Ok("ブラウザ拡張に出す Vault（全 0 件）: なし".to_string());
+    }
+    let mut by_account: Vec<(&ServerAccount, Vec<String>)> = Vec::new();
+    for (id, account) in c.extension_permissions() {
+        let label = match &c.vault(id).display_name {
+            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
+            None => id.to_string(),
+        };
+        match by_account.iter_mut().find(|(a, _)| *a == account) {
+            Some((_, labels)) => labels.push(label),
+            None => by_account.push((account, vec![label])),
         }
-    ))
+    }
+    let mut lines = format!("ブラウザ拡張に出す Vault（全 {count} 件）:");
+    for (account, labels) in by_account {
+        let _ = write!(
+            lines,
+            "\n{}\nVault（{} 件）: {}",
+            account_lines(account),
+            labels.len(),
+            labels.join("、")
+        );
+    }
+    Ok(lines)
+}
+
+/// 拡張に出す相手の 2 行。origin とアカウント ID は検査済みなので、改行などは入らない。
+pub(crate) fn account_lines(account: &ServerAccount) -> String {
+    format!(
+        "サーバ: {}\nアカウント ID: {}",
+        account.origin(),
+        account.account_id()
+    )
 }
 
 /// ダイアログに 1 行で出す文字列から、改行に当たる文字・制御文字・双方向の書式文字・幅の無い文字を
@@ -2724,6 +2742,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: Some("本番".into()),
                 allow_timed_grant: false,
+                extension_accounts: Vec::new(),
                 expose_to_extension: false,
             },
         );
@@ -4289,6 +4308,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: None,
                     allow_timed_grant: false,
+                    extension_accounts: Vec::new(),
                     expose_to_extension: false,
                 },
             );
@@ -4477,6 +4497,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: None,
                 allow_timed_grant: false,
+                extension_accounts: Vec::new(),
                 expose_to_extension: false,
             },
         );

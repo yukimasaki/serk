@@ -226,6 +226,11 @@ impl Harness {
             .map_err(|e| e.message)
     }
 
+    /// 保存されているポリシーの本文。
+    pub fn policy(&self) -> Option<Vec<u8>> {
+        self.mock.st().policy.as_ref().map(|(_, body)| body.clone())
+    }
+
     /// 鍵を 1 つ失った状態にする。保存した鍵から消してロックするので、次の解錠から無くなる。あったら真。
     pub fn remove_key(&self, key_id: &str) -> bool {
         let removed = self
