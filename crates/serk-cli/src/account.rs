@@ -811,7 +811,10 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
     let (_, notify) = home.update_master_kdf(|a| {
         match &a.account_id {
             Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
-                "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました"
+                "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました。\
+                 アカウントを作り直したのなら、もう一度 `serk login` を実行してください。\
+                 心当たりが無ければ、ログインし直す前に、サーバの管理者に確かめてください\
+                 （違うアカウントにログインすると、この端末に預けた前のアカウントの鍵を引き継ぎません）"
             ),
             _ => a.account_id = Some(info.account_id.clone()),
         }
