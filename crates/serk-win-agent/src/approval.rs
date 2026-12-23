@@ -696,7 +696,8 @@ pub fn verify(
 }
 
 /// テスト用：ソフトウェアの RSA 鍵で、承認ヘルパーの代わりに署名する。
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
 pub mod testing {
     use std::sync::OnceLock;
 

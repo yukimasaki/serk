@@ -108,6 +108,8 @@ jobs:
           loader="${out_dirs[0]}/x64/WebView2Loader.dll"
           echo "$WEBVIEW2_LOADER_SHA256  $loader" | sha256sum -c -
           cp "$loader" dist-win/WebView2Loader.dll
+      - name: 承認を自動で通すテストの部品が入っていないか
+        run: python3 .github/check-test-support.py && python3 .github/check-test-support.py --exe dist-win/*.exe
       - name: 実行ファイルが WebView2Loader.dll を import していないか
         # ローダーは画面を出すときだけ動的に読み込む。サービスのプロセスに読み込ませない（#67）
         run: |
@@ -209,6 +211,8 @@ jobs:
           tool: cargo-about@0.9.3
       - name: 第三者ライセンスの一覧を作る
         run: bun third-party/generate.mjs --profile linux-cli --out THIRD-PARTY-NOTICES.txt
+      - name: 承認を自動で通すテストの部品が入っていないか
+        run: python3 .github/check-test-support.py --exe target/release/serk
       - name: tar.gz にまとめる
         run: |
           version="${{ needs.version.outputs.version }}"

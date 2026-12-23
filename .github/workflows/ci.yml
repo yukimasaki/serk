@@ -72,12 +72,24 @@ jobs:
       - name: cargo fmt --check
         if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo fmt --all --check
+      - name: 承認を自動で通すテストの部品が、配布物に入らないことの検査
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
+        run: python3 .github/check-test-support.py
       - name: cargo clippy
         if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy -p serk-win-agent --features test-support --all-targets -- -D warnings
       - name: cargo test（workspace、ネイティブの golden vector を含む）
         if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
         run: cargo test --workspace
+      # 部品を使う実行ファイルに印の文字列が残ることを確かめる（Release の検査が、空振りしないように）
+      - name: cargo test（serk-win-agent、feature test-support）
+        if: ${{ !cancelled() && steps.checks.outputs.rust == 'true' && steps.stable.outcome == 'success' }}
+        run: |
+          cargo test -p serk-win-agent --features test-support --test harness
+          cargo build -p serk-win-agent --features test-support --example agent-harness
+          python3 .github/check-test-support.py --harness target/debug/examples/agent-harness
       - name: cargo test（serk-core、ネイティブの golden vector）
         if: ${{ !cancelled() && steps.checks.outputs.vectors == 'true' && steps.stable.outcome == 'success' && steps.checks.outputs.rust != 'true' }}
         run: cargo test -p serk-core
