@@ -23,12 +23,12 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** serk-server を空の SQLite で起こし、health が返るまで待つ。 */
-export async function startSerkServer(dir: string): Promise<ServerHandle> {
+/** serk-server を空の SQLite で起こし、health が返るまで待つ。`settings` は足す環境変数。 */
+export async function startSerkServer(dir: string, settings: Record<string, string> = {}): Promise<ServerHandle> {
   const port = await freePort();
   const bin = process.env.SERK_SERVER_BIN ?? resolve(root, "../target/debug/serk-server");
   const child: ChildProcess = spawn(bin, [], {
-    env: { ...process.env, SERK_BIND: `127.0.0.1:${port}`, SERK_DATABASE_URL: `sqlite://${join(dir, "e2e.db")}?mode=rwc` },
+    env: { ...process.env, SERK_BIND: `127.0.0.1:${port}`, SERK_DATABASE_URL: `sqlite://${join(dir, "e2e.db")}?mode=rwc`, ...settings },
     stdio: "ignore",
   });
   const url = `http://127.0.0.1:${port}`;

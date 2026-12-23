@@ -1052,8 +1052,7 @@ fn unverify_names(config: &mut AgentConfig) {
 pub fn created_vault_guide(vault_id: &str) -> String {
     format!(
         "Vault {vault_id} は Windows Hello で作った Vault なので、鍵をパスワードでは預けられません。\
-         `serk agent deposit-vault {vault_id}` を実行してください。断られたら、WebUI で鍵をローテーションしてから、\
-         もう一度実行してください"
+         `serk agent deposit-vault {vault_id}` を実行してください"
     )
 }
 

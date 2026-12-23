@@ -38,8 +38,10 @@ const MAC_LABEL: &[u8] = b"serk-win-agent/v1/key-record";
 pub enum RecordRoute {
     /// ペアリング済みの WebUI からの預託。
     WebDeposit,
-    /// 作成者の検証を済ませた公開鍵ラップ（`:c:`）。
+    /// 常駐サービスが自分で作った公開鍵ラップ（`:c:`）。ラップと鍵の対応を、サービス自身が知っている。
     CreatorVerified,
+    /// ペアリング済みの WebUI から預かった公開鍵ラップ（`:c:`）。鍵がラップの中身であることは、WebUI の検証に頼る。
+    CreatorDeposited,
 }
 
 /// 公開鍵ラップの記録の検証の状態。
@@ -90,6 +92,20 @@ pub struct KeyRecord {
     pub creator: Option<CreatorMetadata>,
 }
 
+/// 受取先の公開鍵の登録（`CreatorSetup`）が、どのペアリングで届いたかの控え（ADR 0020）。
+///
+/// `CreatorSetup` は知らないフィールドを断るので、形を変えずに別のファイルに置く。前の版の常駐サービスは、この
+/// ファイルを読まない。登録だけが書き換わったときは、`setup_sha256` が合わず、控えは使えなくなる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatorSetupSource {
+    /// 登録（`CreatorSetup` の JSON）の SHA-256。
+    pub setup_sha256: [u8; 32],
+    /// 登録を認証したペアリングの ID。
+    pub pairing_id: String,
+    /// そのペアリングの、やり直しの番号。
+    pub pairing_number: u64,
+}
+
 impl KeyRecord {
     /// 記録の MAC を、定数時間で照合する。
     ///
@@ -110,7 +126,10 @@ impl KeyRecord {
 
     /// 公開鍵ラップ（`:c:`）の記録か。経路か、検証の記録のどちらかがあればそうみなす。
     pub fn is_creator(&self) -> bool {
-        self.route == RecordRoute::CreatorVerified || self.creator.is_some()
+        matches!(
+            self.route,
+            RecordRoute::CreatorVerified | RecordRoute::CreatorDeposited
+        ) || self.creator.is_some()
     }
 }
 
@@ -354,6 +373,12 @@ mod tests {
         assert_eq!(r.route, RecordRoute::WebDeposit);
         assert_eq!(r.creator, None);
         assert!(!r.is_creator());
+        // 経路だけでも `:c:` とみなす。
+        for route in [RecordRoute::CreatorVerified, RecordRoute::CreatorDeposited] {
+            let mut by_route = r.clone();
+            by_route.route = route;
+            assert!(by_route.is_creator());
+        }
         // creator の記録があるだけでも `:c:` とみなす。
         let mut with_creator = r.clone();
         with_creator.creator = Some(CreatorMetadata {

@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "harness/fake_pairing.rs"]
+mod fake_pairing;
 #[path = "harness/policy_marks.rs"]
 mod policy_marks;
 

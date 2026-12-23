@@ -184,6 +184,12 @@ jobs:
         if: ${{ !cancelled() && steps.checks.outputs.extension == 'true' && steps.bun.outcome == 'success' }}
         working-directory: extension
         run: bun install --frozen-lockfile
+      # 拡張の検査を選ばない変更（常駐サービスだけの変更）でも、常駐サービスとつなぐテストには拡張の依存が要る。
+      - name: Bun の依存をインストール（常駐サービスとつなぐテスト用）
+        id: agent-flow-deps
+        if: ${{ !cancelled() && steps.checks.outputs.agent_flow == 'true' && steps.checks.outputs.extension != 'true' && steps.bun.outcome == 'success' }}
+        working-directory: extension
+        run: bun install --frozen-lockfile
       # WASM のビルドが Cargo.lock を更新する前に、両配布物のライセンス一覧を作る。
       - uses: taiki-e/install-action@v2
         id: cargo-about
@@ -280,6 +286,17 @@ jobs:
         id: e2e-server
         if: ${{ !cancelled() && steps.extension-build.outcome == 'success' && (steps.web-build.outcome == 'success' || steps.e2e-web.outcome == 'success') }}
         run: cargo build -p serk-server
+      - name: 常駐サービスとつなぐテスト（serk-server・常駐サービス・WebUI・拡張）
+        if: ${{ !cancelled() && steps.checks.outputs.agent_flow == 'true' && (steps.extension-deps.outcome == 'success' || steps.agent-flow-deps.outcome == 'success') && (steps.web-build.outcome == 'success' || steps.e2e-web.outcome == 'success') }}
+        # 鍵の導出が速い release のサーバがあれば、それを使う
+        run: |
+          if [ "${{ steps.release-build.outcome }}" = success ]; then
+            export SERK_SERVER_BIN="$PWD/target/release/serk-server"
+          else
+            cargo build -p serk-server
+          fi
+          cargo build -p serk-win-agent --features test-support --example agent-harness
+          cd extension && bun run test:agent
       # self-hosted の runner には sudo が無く、Chromium のシステムライブラリは runner の側で入れてある。
       - name: Playwright の Chromium を入れる
         id: chromium

@@ -19,7 +19,6 @@ use serk_win_agent::service::test_support::{Harness, SERVICE_ID};
 const ORIGIN: &str = "https://example.com";
 const TAG: &str = "aabbccddeeff";
 const OTHER_TAG: &str = "112233445566";
-const VAULT: &str = "prod";
 const GENERATION: i64 = 42;
 const VALUE: [u8; 32] = [1; 32];
 const OTHER_VALUE: [u8; 32] = [2; 32];
@@ -28,6 +27,8 @@ const CLI: u32 = 7;
 struct Agent {
     harness: Harness,
     pairing: PairingKey,
+    /// 対象の Vault の ID。Windows Hello で作ると、サービスが決めた ID に替わる。
+    vault: std::cell::RefCell<String>,
 }
 
 fn account_id() -> String {
@@ -48,6 +49,7 @@ impl Agent {
         let agent = Self {
             harness: Harness::service().unwrap(),
             pairing: PairingKey::generate().unwrap(),
+            vault: "prod".to_owned().into(),
         };
         agent.unlock();
         agent.ok(json!({
@@ -55,6 +57,10 @@ impl Agent {
             "transfer_account_tag": TAG, "material": B64.encode(agent.pairing.as_bytes()),
         }));
         agent
+    }
+
+    fn vault(&self) -> String {
+        self.vault.borrow().clone()
     }
 
     fn unlock(&self) {
@@ -74,9 +80,9 @@ impl Agent {
 
     /// パスワードで開いた鍵を CLI が預ける（`:v:`）。
     fn store(&self, tag: &str, epoch: i64, value: [u8; 32]) -> String {
-        let key_id = vault_key_id(tag, VAULT, GENERATION, epoch);
+        let key_id = vault_key_id(tag, &self.vault(), GENERATION, epoch);
         self.ok(json!({
-            "cmd": "store_key", "key_id": key_id, "vault_id": VAULT,
+            "cmd": "store_key", "key_id": key_id, "vault_id": self.vault(),
             "material": B64.encode(value), "persist": true,
         }));
         key_id
@@ -85,7 +91,7 @@ impl Agent {
     /// WebUI から預ける（`:w:`）。
     fn deposit(&self, epoch: i64, value: [u8; 32]) -> String {
         let scope = scope(Subject::VaultKey {
-            vault_id: VAULT.into(),
+            vault_id: self.vault(),
             generation: GENERATION as u64,
             key_epoch: epoch as u64,
         });
@@ -100,7 +106,7 @@ impl Agent {
         let reply = offer.respond(&self.pairing, &scope, now, &value).unwrap();
         self.ok(json!({"cmd": "local_transfer_finish", "transfer_reply": reply}));
         self.ok(json!({"cmd": "local_transfer_commit", "request_nonce": reply.request_id}));
-        let key_id = web_vault_key_id(TAG, VAULT, GENERATION, epoch);
+        let key_id = web_vault_key_id(TAG, &self.vault(), GENERATION, epoch);
         assert!(self.harness.key_ids().contains(&key_id));
         key_id
     }
@@ -140,29 +146,30 @@ impl Agent {
         self.harness.install_creator_setup(&setup).unwrap();
         let draft: CreatedVault = serde_json::from_value(self.ok(json!({
             "cmd": "begin_vault_creation",
-            "vault_creation": {"setup": setup, "id": VAULT, "name": "本番", "description": ""},
+            "vault_creation": {"setup": setup, "request_id": "request", "name": "本番", "description": ""},
         })))
         .unwrap();
+        self.vault.replace(draft.id.clone());
         let receipt = server.issue(&account_id(), GENERATION, &draft).unwrap();
         self.ok(json!({
             "cmd": "commit_vault_creation", "creator_account": setup.service_account(),
             "created_vault": draft, "server_generation": GENERATION, "vault_receipt": receipt,
         }));
-        let key_id = created_vault_key_id(TAG, VAULT, GENERATION, 1);
+        let key_id = created_vault_key_id(TAG, &self.vault(), GENERATION, 1);
         assert!(self.harness.key_ids().contains(&key_id));
         key_id
     }
 
-    fn marks(epoch: i64) -> Value {
+    fn marks(&self, epoch: i64) -> Value {
         json!({
             "v": 2, "cmd": "set_policy_from_marks", "account_tag": TAG,
-            "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": epoch}],
+            "vaults": [{"vault_id": self.vault(), "generation": GENERATION, "key_epoch": epoch}],
         })
     }
 
     fn apply(&self, epoch: i64) -> Value {
         self.harness.take_approvals();
-        self.send(Self::marks(epoch))
+        self.send(self.marks(epoch))
     }
 
     /// 預けた鍵を使う（アイテムの暗号化）。承認を求められた回数を返す。
@@ -189,7 +196,7 @@ impl Agent {
         assert_eq!(approvals.len(), 1, "{approvals:?}");
         let body = approvals[0]["body"].as_str().unwrap();
         assert!(
-            body.contains(VAULT) && body.contains("毎回の承認を必須にする"),
+            body.contains(&self.vault()) && body.contains("毎回の承認を必須にする"),
             "{body}"
         );
         assert_eq!(self.approvals_to_use(key_id), 1);
@@ -269,7 +276,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     let agent = Agent::new();
     let key_id = agent.deposit(1, VALUE);
     let install = |version, prompt: bool| {
-        let policy = json!({"vaults": {VAULT: {
+        let policy = json!({"vaults": {agent.vault(): {
             "require_prompt_every_time": prompt, "allow_timed_grant": true, "expose_to_extension": true,
         }}});
         agent
@@ -283,13 +290,13 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     let hand_over = json!({
         "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
         "request_nonce": "00112233445566778899aabbccddeeff",
-        "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": 1}],
+        "vaults": [{"vault_id": agent.vault(), "generation": GENERATION, "key_epoch": 1}],
     });
 
     // 拡張に公開している Vault。
     install(1, false);
     let before = agent.harness.connect_host();
-    assert_eq!(before[0]["extension_vaults"], json!([VAULT]));
+    assert_eq!(before[0]["extension_vaults"], json!([agent.vault()]));
     let line = hand_over.to_string();
     let pending = agent.harness.bridge(line.as_bytes(), CLI);
     let pending = resend_with_proof(line.as_bytes(), &pending).unwrap();
@@ -318,7 +325,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
 
     // 時間付きの許可を認めていた高機密の Vault。
     install(3, true);
-    let timed = json!({"v": 2, "cmd": "authorize", "vault_id": VAULT, "operation": "write", "grant_secs": 60});
+    let timed = json!({"v": 2, "cmd": "authorize", "vault_id": agent.vault(), "operation": "write", "grant_secs": 60});
     let line = timed.to_string();
     let old = agent.harness.bridge(line.as_bytes(), CLI);
     let old = resend_with_proof(line.as_bytes(), &old).unwrap();
@@ -336,7 +343,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
 fn marks_are_bound_to_the_deposited_keys() {
     let agent = Agent::new();
     agent.deposit(1, VALUE);
-    let line = Agent::marks(1).to_string();
+    let line = agent.marks(1).to_string();
     let asked = agent.harness.bridge(line.as_bytes(), CLI);
     let signed =
         resend_with_proof(line.as_bytes(), &asked).expect("WebUI から預けた鍵でも承認を求める");
@@ -426,7 +433,7 @@ fn refusals_name_the_vault_and_the_reason() {
         ),
     ] {
         let message = agent.assert_refused(1);
-        if !message.contains(&format!("Vault {VAULT}: "))
+        if !message.contains(&format!("Vault {}: ", agent.vault()))
             || !message.contains(reason)
             || message.contains("--rekey")
         {
@@ -441,7 +448,7 @@ fn refusals_name_the_vault_and_the_reason() {
 fn one_refused_vault_leaves_the_whole_policy_unchanged() {
     let agent = Agent::new();
     let key_id = agent.deposit(1, VALUE);
-    let mut request = Agent::marks(1);
+    let mut request = agent.marks(1);
     for id in ["lost-1", "lost-2", "lost-3"] {
         let vault = json!({"vault_id": id, "generation": 1, "key_epoch": 1});
         request["vaults"].as_array_mut().unwrap().push(vault);
@@ -457,7 +464,10 @@ fn one_refused_vault_leaves_the_whole_policy_unchanged() {
     ] {
         assert!(message.contains(part), "{message}");
     }
-    assert!(!message.contains(&format!("Vault {VAULT}: ")), "{message}");
+    assert!(
+        !message.contains(&format!("Vault {}: ", agent.vault())),
+        "{message}"
+    );
     assert!(agent.harness.take_approvals().is_empty());
     assert_eq!(agent.policy_version(), 0);
     assert_eq!(agent.approvals_to_use(&key_id), 0);
@@ -471,9 +481,10 @@ fn a_refusal_fits_in_the_message_the_cli_shows() {
         let vaults: Vec<_> = (0..5)
             .map(|i| json!({"vault_id": format!("{i:0>id_chars$}"), "generation": 1, "key_epoch": 1}))
             .collect();
-        let mut request = Agent::marks(1);
+        let agent = Agent::new();
+        let mut request = agent.marks(1);
         request["vaults"] = json!(vaults);
-        let reply = Agent::new().send(request);
+        let reply = agent.send(request);
         reply["error"]["message"].as_str().unwrap().to_owned()
     };
     let uuid = refusal(36);

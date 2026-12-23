@@ -192,9 +192,24 @@ impl Harness {
             .map(|enrolled| (enrolled.signer_id, enrolled.public_key))
     }
 
-    /// 受取先の登録（`serk account register-vault-creator`）を済ませた状態にする。
+    /// 受取先の登録（`serk account register-vault-creator`）を、今のペアリングで済ませた状態にする。
+    /// ペアリングが無ければ、それも済ませる。
     pub fn install_creator_setup(&self, setup: &CreatorSetup) -> Result<(), PlatformError> {
-        self.mock.save_creator_setup(setup)?;
+        let invalid = |_| PlatformError::new(ErrorCode::BadRequest, "登録の形が違います");
+        let (origin, account_id) = (&setup.scope.origin, &setup.scope.account_id);
+        let scope = serk_core::local_transfer::pairing_slot(origin, account_id).map_err(invalid)?;
+        let slot = format!("{scope}-{}", setup.account_tag);
+        let pairing = match self.mock.load_web_pairing(&slot)? {
+            Some(pairing) => pairing,
+            None => {
+                let pairing = serk_core::local_transfer::PairingKey::generate().map_err(invalid)?;
+                self.mock.save_web_pairing(&slot, &pairing)?;
+                pairing
+            }
+        };
+        let id = pairing.service_id(origin, account_id).map_err(invalid)?;
+        let number = self.mock.load_pairing_numbers()?.current(&scope);
+        self.svc.save_registration(setup, id, number)?;
         self.mock
             .save_creator_checkpoint(&setup.scope, &setup.checkpoint)
     }
