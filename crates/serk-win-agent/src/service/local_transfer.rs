@@ -27,17 +27,17 @@ pub(super) struct LocalTransfers {
     completed_checkpoints: HashMap<String, (Scope, u64)>,
     approved_vaults: HashMap<String, ApprovedDeposit>,
 }
-struct ApprovedDeposit {
-    tag: String,
-    scope: Scope,
-    generation: u64,
+pub(super) struct ApprovedDeposit {
+    pub(super) tag: String,
+    pub(super) scope: Scope,
+    pub(super) generation: u64,
     lock_epoch: u64,
     expires_at_ms: u64,
     /// 応答の認証に使ったペアリングの ID（`ServicePairing` の `service_id`）。
-    pairing_id: String,
+    pub(super) pairing_id: String,
     /// 応答の認証に使ったペアリングの、やり直しの番号。
-    pairing_number: u64,
-    plaintext: Zeroizing<Vec<u8>>,
+    pub(super) pairing_number: u64,
+    pub(super) plaintext: Zeroizing<Vec<u8>>,
 }
 
 impl LocalTransfers {
@@ -74,6 +74,8 @@ pub(super) struct WebuiPairing {
 struct CompletedPairing {
     origin: String,
     account_id: String,
+    /// 前の登録を解除したか（`--replace`）。
+    replaced: bool,
     expires: Instant,
 }
 
@@ -510,7 +512,52 @@ impl<P: Platform> Service<P> {
             }
             Err(err) => return platform_err(id, err),
         }
-        Response::ok(id, serde_json::json!({"paired": true, "receipt": receipt}))
+        let mut result = serde_json::json!({"paired": true, "receipt": receipt});
+        if replace {
+            result["redeposit"] = self.vaults_to_redeposit(origin, account_id);
+            result["unrecorded"] = self.vaults_with_unrecorded_keys();
+        }
+        Response::ok(id, result)
+    }
+
+    /// ペアリングをやり直したあと、WebUI から鍵を預け直すまで拡張に渡らない Vault の ID（ADR 0020 の
+    /// 「ペアリングをやり直したとき」）。ロック中か、記録を読めないときは `null`（分からない）。
+    fn vaults_to_redeposit(&self, origin: &str, account_id: &str) -> serde_json::Value {
+        let mut core = self.core();
+        let now = self.now();
+        if core.generation(now).is_err() {
+            return serde_json::Value::Null;
+        }
+        let Ok(records) = self.load_extension_records(None) else {
+            return serde_json::Value::Null;
+        };
+        let vaults: std::collections::BTreeSet<&str> = records
+            .records
+            .iter()
+            .filter(|(key_id, record)| {
+                record.origin == origin
+                    && record.account_id == account_id
+                    && matches!(core.key_lookup(now, key_id), Ok((Some(_), _)))
+                    && !self.is_current_pairing(record)
+            })
+            .map(|(_, record)| record.vault_id.as_str())
+            .collect();
+        serde_json::json!(vaults)
+    }
+
+    /// 記録の無い `:w:`・`:c:` の鍵が残っている Vault の ID。別の端末で作った Vault の鍵か、偽のペアリングで
+    /// 預けられた鍵で、どちらかは見分けられない。拡張には渡らず、同じ Vault の `:v:` も止めうる。
+    /// ロック中か、記録を読めないときは `null`（分からない）。
+    fn vaults_with_unrecorded_keys(&self) -> serde_json::Value {
+        let mut core = self.core();
+        let now = self.now();
+        if core.generation(now).is_err() {
+            return serde_json::Value::Null;
+        }
+        self.load_extension_records(None)
+            .ok()
+            .and_then(|records| core.unrecorded_deposits(now, &records).ok())
+            .map_or(serde_json::Value::Null, |vaults| serde_json::json!(vaults))
     }
 
     /// ペアリングを始める（#277。CLI だけが送れ、ホストは受け付けない）。コードを打つ今の
@@ -846,6 +893,7 @@ impl<P: Platform> Service<P> {
             CompletedPairing {
                 origin: pending.origin.clone(),
                 account_id: pending.account_id.clone(),
+                replaced,
                 expires: now + Duration::from_millis(PAIRING_LIFETIME_MS),
             },
         );
@@ -877,24 +925,29 @@ impl<P: Platform> Service<P> {
         };
         let mut state = lock_ignoring_poison(&signed.webui_pairing);
         state.purge(self.now(), now_ms());
-        let status = if state
+        if state
             .pending
             .as_ref()
             .is_some_and(|p| p.request_id == request_id)
         {
-            "pending"
-        } else if state.completed.contains_key(request_id) {
-            "paired"
-        } else {
-            "gone"
+            return Response::ok(id, serde_json::json!({"status": "pending"}));
+        }
+        let Some(completed) = state.completed.get(request_id) else {
+            return Response::ok(id, serde_json::json!({"status": "gone"}));
         };
-        Response::ok(id, serde_json::json!({"status": status}))
+        let mut result = serde_json::json!({"status": "paired"});
+        if completed.replaced {
+            result["redeposit"] =
+                self.vaults_to_redeposit(&completed.origin, &completed.account_id);
+            result["unrecorded"] = self.vaults_with_unrecorded_keys();
+        }
+        Response::ok(id, result)
     }
 
     pub(super) fn local_transfer_begin(
         &self,
         id: Option<u64>,
-        scope: Scope,
+        mut scope: Scope,
         account_tag: String,
         vault_deposit: bool,
     ) -> Response {
@@ -902,7 +955,7 @@ impl<P: Platform> Service<P> {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
         };
         let supported = if vault_deposit {
-            matches!(scope.subject, TransferSubject::VaultKey { .. })
+            scope.subject.is_vault_deposit()
         } else {
             scope.subject.is_creator_transfer()
         };
@@ -932,6 +985,10 @@ impl<P: Platform> Service<P> {
             {
                 return bad(id, "invalid creator signer");
             }
+        }
+        // 承認の画面を出す前に、預かれない要求を断る
+        if let Err(response) = self.prepare_created_deposit(id, &mut scope, &account_tag) {
+            return response;
         }
         let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {
             return bad(id, "invalid pairing scope");
@@ -1084,6 +1141,26 @@ impl<P: Platform> Service<P> {
                 approve_label: "鍵を預ける".to_owned(),
                 timed_label: None,
             },
+            TransferSubject::CreatedVaultKey {
+                vault_id,
+                key_epoch,
+                extension,
+                ..
+            } => ConfirmText {
+                heading: "Vault の鍵をこの端末に預けますか".to_owned(),
+                body: format!(
+                    "サーバ\n{}\n\nアカウント ID\n{}\n\nVault ID\n{vault_id}\n\n鍵の世代\n{key_epoch}\n\nブラウザ拡張\n{}",
+                    request.scope.origin,
+                    request.scope.account_id,
+                    if *extension {
+                        "使用できます"
+                    } else {
+                        "使用できません"
+                    }
+                ),
+                approve_label: "鍵を預ける".to_owned(),
+                timed_label: None,
+            },
             TransferSubject::CreatorCheckpoint | TransferSubject::CreatorRegistration { .. } => {
                 ConfirmText {
                     heading: if matches!(
@@ -1126,23 +1203,30 @@ impl<P: Platform> Service<P> {
             Ok(plaintext) => plaintext,
             Err(_) => return Response::err(id, ErrorCode::Denied, "WebUI の応答を確認できません"),
         };
-        if matches!(scope.subject, TransferSubject::VaultKey { .. }) {
+        if scope.subject.is_vault_deposit() {
             let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
                 return bad(id, "invalid pairing scope");
             };
-            transfers.approved_vaults.insert(
-                reply.request_id.clone(),
-                ApprovedDeposit {
-                    tag: transfer.account_tag,
-                    scope,
-                    generation: transfer.generation,
-                    lock_epoch: transfer.lock_epoch,
-                    expires_at_ms: expiry,
-                    pairing_id,
-                    pairing_number,
-                    plaintext,
-                },
-            );
+            let deposit = ApprovedDeposit {
+                tag: transfer.account_tag,
+                scope,
+                generation: transfer.generation,
+                lock_epoch: transfer.lock_epoch,
+                expires_at_ms: expiry,
+                pairing_id,
+                pairing_number,
+                plaintext,
+            };
+            // 一覧の版は暗号化された応答の中にあるので、承認のあとに確かめる。保存の直前にもう一度確かめる
+            if let TransferSubject::CreatedVaultKey { .. } = &deposit.scope.subject {
+                let _serial = lock_ignoring_poison(&self.creator_lock);
+                if let Err(response) = self.check_created_deposit(id, &deposit) {
+                    return response;
+                }
+            }
+            transfers
+                .approved_vaults
+                .insert(reply.request_id.clone(), deposit);
             return Response::ok(id, serde_json::json!({"approved": true}));
         }
         let result = self.install_local_transfer(
@@ -1220,6 +1304,9 @@ impl<P: Platform> Service<P> {
                 ErrorCode::Denied,
                 "預託の承認が期限切れか、常駐エージェントがロックされました",
             );
+        }
+        if let TransferSubject::CreatedVaultKey { .. } = &transfer.scope.subject {
+            return self.store_created_vault_deposit(id, &transfer);
         }
         self.store_approved_vault_deposit(
             id,

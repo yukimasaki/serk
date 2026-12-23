@@ -6,8 +6,10 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use serk_core::creator::{CreatorRegistry, CreatorRegistryPin, CreatorSigner};
-use serk_core::local_transfer::{PairingKey, Scope, Subject};
+use serk_core::creator::{CreatorRegistry, CreatorRegistryPin, CreatorSigner, SignedVaultWrap};
+use serk_core::local_transfer::{
+    CreatedVaultDeposit, PairingKey, Scope, Subject, wrapped_key_digest,
+};
 use serk_core::vault_creation::{CreatorSetup, VaultRecipient};
 use serk_core::{SymmetricKey, VaultMetadata};
 use serk_server::config::{Argon2Cost, Settings};
@@ -194,21 +196,6 @@ impl World {
 
     /// パスワードを一度も使っていない端末（`serk login --approval`。端末鍵なし）。
     fn approval_device(&self, name: &str) -> Device<'_> {
-        self.f.server.exec(
-            "INSERT OR IGNORE INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
-             SELECT id, x'01', '{}', 'test', 0 FROM users",
-            &[],
-        );
-        let db = self.f.server.db();
-        PAUSE.with(|pause| {
-            *pause.borrow_mut() = Box::new(move |_| {
-                db.exec(
-                    "UPDATE cli_approval_requests
-                     SET user_id = (SELECT id FROM users), credential_id = (SELECT id FROM webauthn_credentials),
-                         auth_epoch = (SELECT auth_epoch FROM users), last_poll_at = NULL",
-                );
-            });
-        });
         let device = self.device(name);
         let (ctx, _) = device.ctx(&[]);
         // 初めてのログインでは、エージェントの設定は接続先だけ。
@@ -216,8 +203,7 @@ impl World {
             .unwrap()
             .unwrap();
         assert!(config.stored.is_empty() && !config.sealed_by_service && !config.user_mode_keys);
-        login_to_agent(&ctx, &Client::new(&self.f.server.url), EMAIL, name, config).unwrap();
-        PAUSE.with(|pause| *pause.borrow_mut() = Box::new(|_| {}));
+        device.log_in(name);
         device.prepare();
         device
     }
@@ -256,18 +242,60 @@ impl World {
 }
 
 impl Device<'_> {
+    /// `serk login --approval`。
+    fn log_in(&self, name: &str) {
+        self.world.f.server.exec(
+            "INSERT OR IGNORE INTO webauthn_credentials (user_id, credential_id, passkey, name, created_at)
+             SELECT id, x'01', '{}', 'test', 0 FROM users",
+            &[],
+        );
+        let db = self.world.f.server.db();
+        PAUSE.with(|pause| {
+            *pause.borrow_mut() = Box::new(move |_| {
+                db.exec(
+                    "UPDATE cli_approval_requests
+                     SET user_id = (SELECT id FROM users), credential_id = (SELECT id FROM webauthn_credentials),
+                         auth_epoch = (SELECT auth_epoch FROM users), last_poll_at = NULL",
+                );
+            });
+        });
+        let (ctx, _) = self.ctx(&[]);
+        let (config, _) = super::prepare_agent(&ctx, Mode::Agent, None)
+            .unwrap()
+            .unwrap();
+        login_to_agent(
+            &ctx,
+            &Client::new(&self.world.f.server.url),
+            EMAIL,
+            name,
+            config,
+        )
+        .unwrap();
+        PAUSE.with(|pause| *pause.borrow_mut() = Box::new(|_| {}));
+    }
+
+    /// `serk agent pair-web --replace` と、受取先の登録し直し。
+    fn replace_pairing(&mut self) {
+        let world = self.world;
+        self.pairing = PairingKey::generate().unwrap();
+        let tag = self.home.account().unwrap().tag;
+        let mut link = self.link().pin_service_mode();
+        link.unlock().unwrap();
+        link.local_pair(
+            &world.origin(),
+            &world.account_id,
+            &tag,
+            &self.pairing,
+            true,
+        )
+        .unwrap();
+        self.install_setup(&world.pin);
+    }
+
     /// セットアップを済ませる：署名鍵の確認値、WebUI とのペアリング、Vault 作成用の受取先の登録の順。
     fn prepare(&self) {
         let world = self.world;
         self.home.save_creator_pin(&world.pin, true).unwrap();
-        let (state, capabilities) = session::with_api(&world.f.home, &world.f.account, |api| {
-            Ok((
-                api.account_encryption()?,
-                api.vault_creation_capabilities()?,
-            ))
-        })
-        .unwrap();
-        let recipient = state.key.unwrap();
         let account = self.home.account().unwrap();
         let script = world.agent.script.clone();
         let mut link = crate::agent::Link::service(script, None, Default::default());
@@ -280,6 +308,24 @@ impl Device<'_> {
             false,
         )
         .unwrap();
+        self.install_setup(&world.pin);
+    }
+
+    /// `pin` を確認値にして、Vault 作成用の受取先を登録する。
+    fn install_setup(&self, pin: &CreatorRegistryPin) {
+        self.install_setup_for(&self.home.account().unwrap().tag, pin);
+    }
+
+    fn install_setup_for(&self, tag: &str, pin: &CreatorRegistryPin) {
+        let world = self.world;
+        let (state, capabilities) = session::with_api(&world.f.home, &world.f.account, |api| {
+            Ok((
+                api.account_encryption()?,
+                api.vault_creation_capabilities()?,
+            ))
+        })
+        .unwrap();
+        let recipient = state.key.unwrap();
         let setup = CreatorSetup {
             scope: Scope {
                 origin: world.origin(),
@@ -287,13 +333,13 @@ impl Device<'_> {
                 account_key_id: world.keys.account_key_id.clone(),
                 subject: Subject::CreatorCheckpoint,
             },
-            account_tag: account.tag,
+            account_tag: tag.to_owned(),
             recipient: VaultRecipient {
                 key_id: recipient.key_id,
                 generation: recipient.generation,
                 public_key: recipient.public_key,
             },
-            checkpoint: world.pin.clone(),
+            checkpoint: pin.clone(),
             signer_id: world.agent_signer(),
             receipt_public_key: capabilities.receipt_public_key,
         };
@@ -397,19 +443,47 @@ impl Device<'_> {
 
     /// `serk agent deposit-vault`。WebUI の役が、要求を確かめて鍵を返す。
     fn deposit(&self, id: &str) -> anyhow::Result<()> {
+        let key = self.world.vault_key(&self.world.vault(id));
+        self.deposit_key(id, &key)
+    }
+
+    /// WebUI の役が `key` を返す。公開鍵ラップの Vault では、ラップの全文と一覧の確認値も添える。
+    fn deposit_key(&self, id: &str, key: &SymmetricKey) -> anyhow::Result<()> {
         let world = self.world;
         let pairing = PairingKey::from_slice(self.pairing.as_bytes()).unwrap();
         let vault = world.vault(id);
-        let key = world.vault_key(&vault);
+        let (generation, key_epoch) = (vault.generation as u64, vault.key_epoch as u64);
+        let (subject, payload) = if vault.wrapping.is_symmetric() {
+            let subject = Subject::VaultKey {
+                vault_id: id.to_owned(),
+                generation,
+                key_epoch,
+            };
+            (subject, key.as_bytes().to_vec())
+        } else {
+            let signer = SignedVaultWrap::parse(&vault.wrapped_key)
+                .unwrap()
+                .signer_id
+                .to_owned();
+            let subject = Subject::CreatedVaultKey {
+                vault_id: id.to_owned(),
+                generation,
+                key_epoch,
+                recipient_key_id: vault.wrapping.recipient_key_id.clone().unwrap(),
+                recipient_generation: vault.wrapping.recipient_key_generation.unwrap(),
+                extension: signer == world.agent_signer(),
+                signer_id: signer,
+                wrapped_key_sha256: wrapped_key_digest(&vault.wrapped_key),
+            };
+            let pin = world.f.home.creator_pin().unwrap().unwrap();
+            let deposit = CreatedVaultDeposit::new(key, vault.wrapped_key.clone(), pin);
+            (subject, deposit.to_vec().unwrap().to_vec())
+        };
         let expected = Scope {
             origin: world.origin(),
             account_id: world.account_id.clone(),
             account_key_id: world.keys.account_key_id.clone(),
-            subject: Subject::VaultKey {
-                vault_id: id.to_owned(),
-                generation: vault.generation as u64,
-                key_epoch: vault.key_epoch as u64,
-            },
+            subject,
         };
         let session = world.f.home.load_session().unwrap().unwrap();
         let bearer = format!("Bearer {}", session.access_token.as_str());
@@ -434,9 +508,18 @@ impl Device<'_> {
                     continue;
                 }
                 let now = crate::api::now_ms() as u64;
-                let reply = offer
-                    .respond(&pairing, &expected, now, key.as_bytes())
-                    .unwrap();
+                let mut expected = expected.clone();
+                // 拡張に出せるかは、WebUI もサービスの答えをそのまま使う
+                if let (
+                    Subject::CreatedVaultKey { extension, .. },
+                    Subject::CreatedVaultKey {
+                        extension: answer, ..
+                    },
+                ) = (&mut expected.subject, &offer.request.scope.subject)
+                {
+                    *extension = *answer;
+                }
+                let reply = offer.respond(&pairing, &expected, now, &payload).unwrap();
                 let sent = http
                     .post(format!("{url}/reply"))
                     .header("authorization", &bearer)
@@ -465,7 +548,9 @@ impl World {
     fn agent_signer(&self) -> String {
         let registry =
             session::with_api(&self.f.home, &self.f.account, |api| api.creator_registry());
-        registry.unwrap().unwrap().signers[0].signer_id.clone()
+        let registry = registry.unwrap().unwrap();
+        let own = registry.signers.iter().find(|s| s.service_id == SERVICE_ID);
+        own.unwrap().signer_id.clone()
     }
 }
 
@@ -1793,4 +1878,372 @@ fn removal_without_created_vaults_says_nothing() {
         !told.iter().any(|text| text.contains("預け直し")),
         "{told:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Windows Hello での作成が途中で止まったとき（Vault の ID は常駐サービスが作る）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn pending_vault(&self) -> String {
+        let pending = self.home.pending_vault_creation().unwrap().unwrap();
+        let id = pending.vault_id().unwrap().to_owned();
+        assert_ne!(pending.request_id, id);
+        id
+    }
+
+    fn create(&self, name: &str) -> anyhow::Result<()> {
+        self.without_password(|ctx| items::vault_create_with_approval(ctx, name, "", false, true))
+    }
+}
+
+/// サーバに送る前に、サービスが決めた ID を控える。止まったあとは、同じ Vault を確定する。
+#[test]
+fn stopped_creation_is_resumed_with_the_same_vault() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    assert!(world.f.server_state().vaults.contains_key(&id));
+    world.agent.refuse(None);
+    device.create("made").unwrap();
+    assert!(device.home.pending_vault_creation().unwrap().is_none());
+    assert_eq!(world.f.server_state().vaults.len(), 1);
+    device.write(&id, "api").unwrap();
+}
+
+/// サーバに届く前に止まっても、どの Vault かが控えに残る。サービスが下書きを失っていれば、新しい ID で作り直す。
+#[test]
+fn creation_starts_over_when_the_draft_and_the_vault_are_both_gone() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let lost = device.pending_vault();
+    world.f.server.exec("DELETE FROM vaults", &[]);
+    world.agent.refuse(None);
+    world.agent.lock();
+    let id = device.create_vault("made").unwrap();
+    assert_ne!(id, lost);
+    assert!(device.home.pending_vault_creation().unwrap().is_none());
+    device.write(&id, "api").unwrap();
+}
+
+/// サーバには Vault があるのにサービスが鍵を失ったら、作り直さず、預け直しを案内する。
+#[test]
+fn creation_does_not_duplicate_a_vault_whose_key_was_lost() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    world.agent.refuse(None);
+    world.agent.lock();
+    for _ in 0..2 {
+        let error = device.create("made").unwrap_err().to_string();
+        assert!(
+            error.contains(&id) && error.contains("サーバに作成済みです"),
+            "{error}"
+        );
+        assert_eq!(device.pending_vault(), id);
+        assert_eq!(world.f.server_state().vaults.len(), 1);
+    }
+}
+
+/// 前の版の CLI が残した控え（`id` だけを持ち、Vault の ID と同じ）を読める。
+#[test]
+fn pending_creation_from_the_previous_version_is_read() {
+    let draft = serde_json::json!({"id": "v", "account_key_id": "k", "key_id": "r",
+        "recipient_generation": 1, "encrypted_metadata": "m", "wrapped_key": "w"});
+    let old = serde_json::json!({
+        "account": {"origin": "https://example.com", "account_id": "a", "account_tag": "t"},
+        "id": "v", "request_digest": "d", "server_generation": null, "draft": draft,
+    });
+    let pending: crate::state::PendingVaultCreation = serde_json::from_value(old).unwrap();
+    assert_eq!((&*pending.request_id, pending.vault_id()), ("v", Some("v")));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Windows Hello で作った Vault を WebUI から預け直す（`:c:` の預託）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn forget_vault(&self, id: &str) {
+        self.without_password(|ctx| crate::local_transfer::forget_vault(ctx, id))
+            .unwrap();
+    }
+
+    fn keys_of(&self, id: &str) -> Vec<String> {
+        self.link().vault_key_ids(id).unwrap()
+    }
+
+    /// 前の版のとおり、`:c:` の控えとして残っている。
+    fn assert_created_record(&self, id: &str) {
+        let stored = self.agent_config().stored[id].clone();
+        assert!(!stored.web_deposited && stored.public_wrap.is_some());
+    }
+}
+
+/// 鍵を失った Vault を預け直すと、CLI で読み書きできる。
+#[test]
+fn created_vault_can_be_deposited_again_from_the_webui() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "before").unwrap();
+    // 鍵を持ったまま預け直しても、控えは変わらない
+    device.deposit(&id).unwrap();
+    device.assert_created_record(&id);
+    device.assert_readable(&id, "before");
+
+    device.forget_vault(&id);
+    assert!(device.keys_of(&id).is_empty());
+    device.read(&id, "before").unwrap_err();
+    device.deposit(&id).unwrap();
+    device.assert_created_record(&id);
+    device.assert_readable(&id, "before");
+    device.write(&id, "after").unwrap();
+    device.assert_remembered(&id, "made", false);
+}
+
+/// 作成の途中で鍵を失った Vault も、預け直すと、作成の控えが片付く。
+#[test]
+fn deposit_finishes_a_creation_whose_key_was_lost() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    world.agent.refuse(Some("svc commit_vault_creation".into()));
+    device.create("made").unwrap_err();
+    let id = device.pending_vault();
+    world.agent.refuse(None);
+    world.agent.lock();
+    device.create("made").unwrap_err();
+    device.deposit(&id).unwrap();
+    device.create("made").unwrap();
+    assert!(device.home.pending_vault_creation().unwrap().is_none());
+    assert_eq!(world.f.server_state().vaults.len(), 1);
+    device.write(&id, "api").unwrap();
+}
+
+/// 違う鍵が残っていれば預け直しを断り、消すと預けられる。消すのは、ほかの識別子で預けた鍵も含む。
+#[test]
+fn leftover_keys_are_removed_before_depositing_again() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = world.create_vault("web");
+    let other = world.create_vault("other");
+    device.deposit(&other).unwrap();
+    let wrong = serk_core::generate_vault_key().unwrap();
+    device.deposit_key(&id, &wrong).unwrap();
+    let error = format!("{:#}", device.deposit(&id).unwrap_err());
+    assert!(
+        error.contains(&format!("`serk agent forget --vault {id}`")),
+        "{error}"
+    );
+
+    let vault = world.vault(&id);
+    let foreign = serk_core::local_transfer::vault_key_id(
+        "aabbccddeeff",
+        &id,
+        vault.generation,
+        vault.key_epoch,
+    );
+    let stored = world.agent.service.cli(&serde_json::json!({
+        "v": 2, "cmd": "store_key", "key_id": foreign, "vault_id": id,
+        "material": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "persist": true,
+    }));
+    assert_eq!(stored["ok"], true, "{stored}");
+    assert_eq!(device.keys_of(&id).len(), 2);
+    device.forget_vault(&id);
+    assert!(device.keys_of(&id).is_empty());
+    assert!(!device.agent_config().stored.contains_key(&id));
+    device.deposit(&id).unwrap();
+    device.write(&id, "api").unwrap();
+    // ほかの Vault の鍵は残る
+    device.write(&other, "api").unwrap();
+}
+
+/// 別の端末のサービスが署名した Vault も預けられ、CLI で使える。
+#[test]
+fn vault_created_on_another_device_can_be_deposited_for_the_cli() {
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding, PublicVaultKeyBinding, wrap_vault_key,
+    };
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let signer = serk_core::creator::CreatorSigningKey::generate().unwrap();
+    advance_registry(&device, &[], |signers| {
+        signers.push(CreatorSigner {
+            signer_id: signer.signer_id(),
+            service_id: "1".repeat(32),
+            public_key: signer.public_key(),
+            revoked: false,
+        });
+    });
+    // 新しい一覧の確認値を、サービスにも登録し直す
+    let pin = world.f.home.creator_pin().unwrap().unwrap();
+    device.install_setup(&pin);
+
+    let recipient = session::with_api(&world.f.home, &world.f.account, |api| {
+        api.account_encryption()
+    })
+    .unwrap()
+    .key
+    .unwrap();
+    let id = items::new_id().unwrap();
+    let binding = PublicVaultKeyBinding {
+        recipient: AccountEncryptionBinding {
+            account_id: &world.account_id,
+            key_id: &recipient.key_id,
+            generation: recipient.generation,
+        },
+        vault_id: &id,
+        key_epoch: 1,
+    };
+    let key = serk_core::generate_vault_key().unwrap();
+    let public = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        &recipient.public_key,
+    )
+    .unwrap();
+    let wrapped = wrap_vault_key(&public.try_into().unwrap(), &key, &binding).unwrap();
+    let metadata = VaultMetadata {
+        name: "elsewhere".into(),
+        description: String::new(),
+        sensitive: false,
+        extra: Default::default(),
+    };
+    let draft = serk_core::vault_creation::CreatedVault {
+        id: id.clone(),
+        account_key_id: world.keys.account_key_id.clone(),
+        key_id: recipient.key_id.clone(),
+        recipient_generation: recipient.generation,
+        encrypted_metadata: serk_core::encrypt_vault_metadata(&key, &id, &metadata)
+            .unwrap()
+            .to_string(),
+        wrapped_key: signer
+            .sign_vault_wrap(
+                &signer.signer_id(),
+                &world.keys.account_key_id,
+                &binding,
+                &wrapped,
+            )
+            .unwrap(),
+    };
+    session::with_api(&world.f.home, &world.f.account, |api| {
+        api.create_signed_vault(&draft)
+    })
+    .unwrap();
+
+    device.deposit(&id).unwrap();
+    device.assert_created_record(&id);
+    device.write(&id, "api").unwrap();
+    device.assert_readable(&id, "api");
+    device.write(&web, "api").unwrap();
+}
+
+/// 偽のペアリングで別の識別子に鍵を置かれても、やり直したあとの預託は通り、CLI で使える。残った鍵は、
+/// 案内する識別子で消せる。
+#[test]
+fn keys_left_by_a_fake_pairing_do_not_block_a_genuine_deposit() {
+    const FAKE: &str = "aabbccddeeff";
+    let world = World::new();
+    let mut device = world.approval_device("new");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "before").unwrap();
+    device.forget_vault(&id);
+    world.agent.service.remove_key_records();
+
+    // 別の識別子でペアリングして登録し、違う鍵を預ける
+    let account = device.home.account().unwrap();
+    let fake = PairingKey::generate().unwrap();
+    let mut link = device.link().pin_service_mode();
+    link.local_pair(&world.origin(), &world.account_id, FAKE, &fake, false)
+        .unwrap();
+    device.install_setup_for(FAKE, &world.pin);
+    let vault = world.vault(&id);
+    let scope = Scope {
+        origin: world.origin(),
+        account_id: world.account_id.clone(),
+        account_key_id: world.keys.account_key_id.clone(),
+        subject: Subject::CreatedVaultKey {
+            vault_id: id.clone(),
+            generation: vault.generation as u64,
+            key_epoch: vault.key_epoch as u64,
+            recipient_key_id: vault.wrapping.recipient_key_id.clone().unwrap(),
+            recipient_generation: vault.wrapping.recipient_key_generation.unwrap(),
+            signer_id: world.agent_signer(),
+            wrapped_key_sha256: wrapped_key_digest(&vault.wrapped_key),
+            extension: true,
+        },
+    };
+    let offer = link.begin_local_vault_deposit(&scope, FAKE).unwrap();
+    let wrong = serk_core::generate_vault_key().unwrap();
+    let payload = CreatedVaultDeposit::new(&wrong, vault.wrapped_key.clone(), world.pin.clone());
+    let now = crate::api::now_ms() as u64;
+    let reply = offer
+        .respond(&fake, &scope, now, &payload.to_vec().unwrap())
+        .unwrap();
+    link.local_transfer_finish(&reply).unwrap();
+    let planted = link
+        .local_transfer_commit(&offer.request.request_id)
+        .unwrap();
+    assert_eq!(planted.recorded, Some(true));
+
+    device.replace_pairing();
+    device.deposit(&id).unwrap();
+    device.assert_readable(&id, "before");
+    device.write(&id, "after").unwrap();
+    assert_eq!(device.keys_of(&id).len(), 2);
+
+    device
+        .without_password(|ctx| session::agent_forget(ctx, Some(FAKE), false))
+        .unwrap();
+    let left = device.keys_of(&id);
+    assert!(
+        left.len() == 1 && left[0].starts_with(&account.tag),
+        "{left:?}"
+    );
+    device.deposit(&id).unwrap();
+    device.assert_readable(&id, "after");
+}
+
+/// 自分の識別子に偽の鍵が残ったら、案内どおりにその Vault の鍵を消すと戻る。`serk logout` からやり直しても戻る。
+#[test]
+fn a_fake_key_under_the_own_tag_can_be_removed() {
+    let world = World::new();
+    let mut device = world.approval_device("new");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "before").unwrap();
+    device.forget_vault(&id);
+    world.agent.service.remove_key_records();
+    let wrong = serk_core::generate_vault_key().unwrap();
+    device.deposit_key(&id, &wrong).unwrap();
+    device.replace_pairing();
+    let error = format!("{:#}", device.deposit(&id).unwrap_err());
+    assert!(
+        error.contains(&format!("`serk agent forget --vault {id}`")),
+        "{error}"
+    );
+
+    device.forget_vault(&id);
+    device.deposit(&id).unwrap();
+    device.assert_readable(&id, "before");
+    device.write(&id, "after").unwrap();
+
+    device.forget_vault(&id);
+    world.agent.service.remove_key_records();
+    device.deposit_key(&id, &wrong).unwrap();
+    device.replace_pairing();
+    device.deposit(&id).unwrap_err();
+    device.without_password(session::logout).unwrap();
+    let tag = device.home.account().unwrap().tag;
+    device.log_in("new");
+    assert_eq!(device.home.account().unwrap().tag, tag);
+    device.link().unlock().unwrap();
+    assert!(device.keys_of(&id).is_empty());
+    device.deposit(&id).unwrap();
+    device.assert_readable(&id, "after");
+    device.write(&id, "again").unwrap();
 }

@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serk_core::local_transfer::{Offer, Reply, Subject};
+use serk_core::local_transfer::{Offer, Reply};
 
 use super::auth::AuthUser;
 use super::{ApiError, ApiResult, SecretJson};
@@ -44,7 +44,7 @@ pub async fn start(
 ) -> ApiResult<StatusCode> {
     super::passkeys::require_full_session(&user)?;
     let request = &offer.request;
-    if !matches!(request.scope.subject, Subject::VaultKey { .. }) {
+    if !request.scope.subject.is_vault_deposit() {
         return Err(ApiError::Forbidden("out_of_scope"));
     }
     let now = now_ms().max(0) as u64;

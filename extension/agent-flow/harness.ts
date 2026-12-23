@@ -24,6 +24,8 @@ export class AgentHarness {
   readonly approvals: Approval[] = [];
   /** 拡張からホストに届いたメッセージ。 */
   readonly received: Record<string, unknown>[] = [];
+  /** ホストから拡張へ送るメッセージを、途中で見るか書き換える（ホストになりすました中継の代わり）。 */
+  relay: (m: Record<string, unknown>) => Record<string, unknown> = (m) => m;
   private readonly child;
   private readonly waiting: { resolve: (r: Reply) => void; reject: (e: Error) => void }[] = [];
   private listeners: ((m: unknown) => void)[] = [];
@@ -73,7 +75,10 @@ export class AgentHarness {
   }
 
   private deliver(reply: Reply): void {
-    for (const m of reply.replies) this.listeners.forEach((l) => l(m));
+    for (const m of reply.replies) {
+      const relayed = this.relay(m);
+      this.listeners.forEach((l) => l(relayed));
+    }
   }
 
   /** ホストに 1 つのメッセージを送り、応答を返す（WebUI の専用ページからの要求の中継）。 */
