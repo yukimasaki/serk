@@ -232,6 +232,19 @@ describe("ApprovalApp", () => {
     expect(document.getElementById("approval-sentence")).toHaveAttribute("tabindex", "0");
   });
 
+  it("拡張の解錠の相手が長くても、省略せずに全部出し、組み方だけを詰める", () => {
+    const { bridge, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    const long = `https://${"a".repeat(60)}.${"b".repeat(60)}.example.com`;
+    for (const origin of ["https://serk.example.com", long]) {
+      const lines = fixture.extension.lines.map((l) => (l.startsWith("要求されたサーバ") ? `要求されたサーバ: ${origin}` : l));
+      send({ type: "show", ...fixture.extension, lines });
+      expect(screen.getByText(origin)).toBeInTheDocument();
+      expect(screen.getByRole("alertdialog").hasAttribute("data-long-peer")).toBe(origin === long);
+      expect(document.getElementById("approval-peer")!.classList.contains("approval-dense")).toBe(origin === long);
+    }
+  });
+
   it("［詳細］はクリックで開き、申告と Windows で確認した値に印を付ける", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);

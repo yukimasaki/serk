@@ -3378,6 +3378,25 @@ impl World {
         };
         relay_if(&self.f.server.url, forward, None)
     }
+
+    /// 返す値が真のあいだだけ、`GET /account` を `how` で扱うサーバの URL。鍵はサーバの URL ごとに分かれるので、
+    /// 預けたときと同じ URL のまま、つながらなくする。
+    fn with_account_request_while(
+        &self,
+        how: Relayed,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = broken.clone();
+        let forward = move |sent: &[u8]| {
+            let broken = flag.load(std::sync::atomic::Ordering::Relaxed);
+            if broken && sent.starts_with(b"GET /api/v1/account ") {
+                how
+            } else {
+                Relayed::Forward
+            }
+        };
+        (relay_if(&self.f.server.url, forward, None), broken)
+    }
 }
 
 /// アカウントを確かめられなければ、どの道でも鍵を 1 つも預けずに止まる。確かめられれば、やり直しで預ける。
@@ -3517,11 +3536,14 @@ fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let world = World::new();
     let old = world.create_vault("old");
     let device = world.password_device("device");
+    let (url, hang) = world.with_account_request_while(Relayed::Hang);
+    device.set_server(&url);
+    device.unlock_with_password().unwrap();
     device.write(&old, "api").unwrap();
     let fresh = world.create_vault("fresh");
     session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
     device.link().lock().unwrap();
-    device.set_server(&world.with_account_request(Relayed::Hang));
+    hang.store(true, std::sync::atomic::Ordering::Relaxed);
     let unlock = || {
         let (mut ctx, _) = device.ctx(&[PASSWORD]);
         ctx.no_sync = true;
@@ -3536,7 +3558,7 @@ fn an_unlock_that_cannot_deposit_says_what_still_works() {
         error.contains("解錠はしました") && error.contains("前に預けた鍵は使えます"),
         "{error}"
     );
-    device.set_server(&world.origin());
+    hang.store(false, std::sync::atomic::Ordering::Relaxed);
     device.read(&old, "api").unwrap();
     unlock().unwrap();
     device.write(&fresh, "api").unwrap();

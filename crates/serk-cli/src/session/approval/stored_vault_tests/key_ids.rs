@@ -76,6 +76,31 @@ fn a_device_with_former_key_ids_deposits_its_keys_again() {
     device.expose(&made).unwrap();
 }
 
+/// 前の形の鍵しか無ければ、預け直しが止まったときに、前の鍵を使えるとは言わない。
+#[test]
+fn an_unlock_that_cannot_deposit_does_not_promise_former_keys() {
+    let world = World::new();
+    let id = world.create_vault("plain");
+    let device = world.password_device("device");
+    let (url, broken) = world.with_account_request_while(Relayed::Close);
+    device.set_server(&url);
+    device.unlock_with_password().unwrap();
+    device.make_former();
+    let unlock = || {
+        let sk = world.f.sk_text();
+        session::unlock(&device.ctx(&[PASSWORD, &sk]).0, 60, false)
+    };
+    broken.store(true, std::sync::atomic::Ordering::Relaxed);
+    let error = format!("{:#}", unlock().unwrap_err());
+    assert!(error.contains("解錠はしました"), "{error}");
+    assert!(!error.contains("使えます"), "{error}");
+    device.write(&id, "during").unwrap_err();
+
+    broken.store(false, std::sync::atomic::Ordering::Relaxed);
+    unlock().unwrap();
+    device.write(&id, "after").unwrap();
+}
+
 /// WebUI から預けた鍵だけの端末も、預け直せば使える。
 #[test]
 fn a_webui_deposit_with_a_former_key_id_is_deposited_again() {
