@@ -4,6 +4,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import tomllib
 
 FEATURE = "test-support"
 CRATE = "serk-win-agent"
@@ -12,6 +13,8 @@ GUARD = '#[cfg(all(feature = "test-support", any(windows, not(debug_assertions))
 RELEASE_FILES = [".github/workflows/release.yml", "Dockerfile", "third-party/generate.mjs", "installer", "scripts"]
 # テストの部品を使う実行ファイルに残る文字列。`service/test_support.rs` の MARKER と同じ。
 MARKER = b"serk-test-support: approvals are automatic"
+# この検査を呼ぶ行だけは、feature の名前を含んでよい。
+SELF = b"check-test-support.py"
 
 
 def fail(message):
@@ -43,9 +46,16 @@ def check_source():
     for name in RELEASE_FILES:
         path = root / name
         for file in [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file()):
-            text = file.read_bytes()
-            if b"--all-features" in text or f"features {FEATURE}".encode() in text:
+            text = file.read_bytes().replace(SELF, b"")
+            if b"--all-features" in text or FEATURE.encode() in text:
                 fail(f"{file} が {FEATURE} を有効にしています")
+    # `debug-assertions` を有効にした release では、上の compile_error! が働かない
+    for name in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"]:
+        path = root / name
+        profiles = tomllib.loads(path.read_text(encoding="utf-8")).get("profile", {}) if path.is_file() else {}
+        for profile, values in profiles.items():
+            if profile not in {"dev", "test"} and values.get("debug-assertions"):
+                fail(f"{name} の profile {profile} が debug-assertions を有効にしています")
 
 
 def check_binaries(paths, expected):

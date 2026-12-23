@@ -4,6 +4,8 @@
 //! 署名の検証・鍵と記録の扱いは、製品と同じコードを通る。拡張からの要求はホスト（[`crate::native_host`]）の
 //! 解釈と写しを、サービスモードの承認は承認ヘルパーの検査（[`crate::approver`]）を通す。
 //!
+//! パイプとネイティブメッセージングの、1 行・1 通の大きさの上限と、照会の失敗による切断は再現しない。
+//!
 //! 承認を自動で通すので、配布物に入れてはならない。`lib.rs` が、Windows 向けと release のビルドを止める。
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -154,7 +156,7 @@ impl Harness {
         out
     }
 
-    /// ロックする（解錠の期限が切れた、の代わり）。
+    /// ロックする（サービスの終了・ログオフと同じ。保留中の承認も捨てる）。解錠の期限切れの代わりには使えない。
     pub fn lock(&self) {
         self.svc.wipe();
     }
@@ -201,15 +203,12 @@ impl Harness {
     pub fn install_policy(&self, version: u64, body: &[u8]) -> Result<(), String> {
         let signed = self.svc.signed().ok_or("サービスモードではありません")?;
         let config = PolicyConfig::from_json(body).map_err(|e| e.to_string())?;
-        self.mock
-            .save_policy(version, body)
-            .map_err(|e| e.message)?;
-        *lock_ignoring_poison(&signed.policy_version) = version;
-        signed
-            .policy_present
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.svc.core().replace_config(self.svc.now(), config);
-        Ok(())
+        // 製品と同じ処理を通す（前のポリシーで作った承認の要求も捨てる）
+        let mut current = lock_ignoring_poison(&signed.policy_version);
+        let mut core = self.svc.core();
+        self.svc
+            .commit_policy(signed, &mut current, &mut core, version, body, config)
+            .map_err(|e| e.message)
     }
 
     /// 鍵を 1 つ失った状態にする。保存した鍵から消してロックするので、次の解錠から無くなる。あったら真。
