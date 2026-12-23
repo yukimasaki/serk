@@ -4,10 +4,10 @@
 //! オプションとみなして断る。CLI は次の操作を `serk agent deposit-vault <ID>` のような形で案内するので、
 //! どの ID でもそのまま流せるようにする。
 //!
-//! 引数の中に「-」で始まる ID の形の語があるときだけ、ID を受け取る引数（[`ID_ARGS`]）の定義を変える。無ければ
-//! 定義は元のままなので、書き間違えたオプションの断り方も `--help` も変わらない。
+//! 引数の中に「-」で始まる ID の形の語があるときだけ、それをふつうの語に置き換えて元の定義で一度解釈し、通れば、
+//! ID を受け取る引数（[`ID_ARGS`]）に「-」で始まる値を許して解釈し直す。書き間違えたオプションの断り方と
+//! `--help` は変わらない。
 
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 use clap::{Command, CommandFactory as _, FromArgMatches as _};
@@ -53,51 +53,48 @@ where
     T: Into<OsString>,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let mut command = command_for(&args);
+    let mut command = Cli::command();
+    if let Some(ordinary) = with_ordinary_ids(&args) {
+        // 書き間違いは、元の定義に断らせる。「-」で始まる値を許した定義では、値を書き忘れたオプションが、
+        // 次の書き間違えたオプションを値として受け取ることがある。
+        command.try_get_matches_from_mut(ordinary)?;
+        command = ID_ARGS.iter().fold(Cli::command(), |command, (path, arg)| {
+            allow_hyphen(command, path, arg)
+        });
+    }
     let mut matches = command.try_get_matches_from_mut(args)?;
     Cli::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut command))
 }
 
-/// `args` に合わせた引数の定義。
-fn command_for(args: &[OsString]) -> Command {
-    let command = Cli::command();
-    // `--` のあとと、`--vault=<値>` の値は、元から「-」で始まってもよい。
-    let bare: BTreeSet<String> = args
+/// 「-」で始まる ID を、ふつうの語に置き換えた引数。そのような ID が無ければ `None`。
+///
+/// `--` のあとと、`--vault=<値>` の値は、元から「-」で始まってもよいので触らない。
+fn with_ordinary_ids(args: &[OsString]) -> Option<Vec<OsString>> {
+    let end = args
         .iter()
-        .take_while(|arg| *arg != "--")
-        .filter_map(|arg| arg.to_str())
-        .filter(|arg| arg.starts_with('-'))
-        .map(str::to_owned)
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let mut found = false;
+    let replaced = args
+        .iter()
+        .enumerate()
+        .map(|(at, arg)| {
+            if at < end && arg.to_str().is_some_and(|a| a.starts_with('-') && is_id(a)) {
+                found = true;
+                "<ID>".into()
+            } else {
+                arg.clone()
+            }
+        })
         .collect();
-    if !bare.iter().any(|arg| is_id(arg)) {
-        return command;
-    }
-    ID_ARGS.iter().fold(command, |command, (path, arg)| {
-        allow_ids(command, path, arg, &bare)
-    })
+    found.then_some(replaced)
 }
 
-/// `path` のサブコマンドの引数 `arg` に、「-」で始まる ID を許す。`bare` にあるほかの語（書き間違えた
-/// オプションなど）は、値として受け取らない。
-fn allow_ids(
-    command: Command,
-    path: &[&'static str],
-    arg: &'static str,
-    bare: &BTreeSet<String>,
-) -> Command {
-    let bare = bare.clone();
+/// `path` のサブコマンドの引数 `arg` に、「-」で始まる値を許す。
+fn allow_hyphen(command: Command, path: &[&'static str], arg: &'static str) -> Command {
     match path.split_first() {
-        Some((name, rest)) => command.mut_subcommand(name, |sub| allow_ids(sub, rest, arg, &bare)),
-        None => command.mut_arg(arg, |a| {
-            a.allow_hyphen_values(true)
-                .value_parser(move |value: &str| {
-                    if bare.contains(value) && !is_id(value) {
-                        Err("オプションの名前を確かめてください（「-」で始まる名前は `--vault=<名前>` か `-- <名前>` で渡せます）")
-                    } else {
-                        Ok(value.to_owned())
-                    }
-                })
-        }),
+        Some((name, rest)) => command.mut_subcommand(name, |sub| allow_hyphen(sub, rest, arg)),
+        None => command.mut_arg(arg, |a| a.allow_hyphen_values(true)),
     }
 }
 
@@ -111,6 +108,8 @@ fn is_id(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// 「-」と「--」で始まる ID。
@@ -257,6 +256,11 @@ mod tests {
             // 値を取るオプションに、値を書き忘れた。
             "item get @ --vault --reveal",
             "agent extension-vaults --add @ --remove --json",
+            // 値を書き忘れたオプションの次に、書き間違えたオプションと ID が続く。
+            "vault edit --name --sensitve @",
+            "item edit --title --vualt @",
+            "item edit --tags --jsno @",
+            "item delete --intent --prge @",
             // ID を受け取らない引数と、余った引数。
             "vault create @",
             "item create @ --field token",
@@ -285,6 +289,53 @@ mod tests {
                 assert!(parse(words(line, word)).is_err(), "{line}（{word}）");
             }
         }
+    }
+
+    /// どこに余計な語が入っても、受け取るのは、ふつうの ID のときと同じ解釈になるときだけ。
+    #[test]
+    fn an_accepted_line_means_the_same_as_with_an_ordinary_id() {
+        // 2 語のものは、値を書き忘れたオプションと、書き間違えたオプション。
+        let extras = [
+            "--jsno",
+            "--json",
+            "--vault",
+            "--name",
+            "--title",
+            "--tags",
+            "--intent",
+            "--field",
+            "--add",
+            "--dry-run",
+            "-x",
+            "-old",
+            "@",
+            "--name --jsno",
+            "--title --jsno",
+            "--tags --jsno",
+            "--intent --jsno",
+            "--field --jsno",
+        ];
+        let mut accepted = 0;
+        for (_, line) in COMMANDS {
+            let tokens: Vec<_> = line.split(' ').collect();
+            for (at, extra) in (2..=tokens.len()).flat_map(|at| extras.map(|extra| (at, extra))) {
+                let mut tokens = tokens.clone();
+                tokens.insert(at, extra);
+                let line = tokens.join(" ");
+                for id in IDS {
+                    let Ok(cli) = parse(words(&line, id)) else {
+                        continue;
+                    };
+                    let ordinary = parse(words(&line, PLAIN))
+                        .unwrap_or_else(|e| panic!("{line}（{id}）だけを受け取った: {e}"));
+                    let shown = format!("{cli:?}").replace(id, PLAIN);
+                    assert_eq!(shown, format!("{ordinary:?}"), "{line}（{id}）");
+                    accepted += 1;
+                }
+            }
+        }
+        // 比べる行が無くなっていないこと。
+        assert!(accepted > 50, "{accepted}");
     }
 
     /// 「-」で始まる名前は、今までどおり `=` か `--` で渡せる。「-」で始まる ID と一緒でもよい。
