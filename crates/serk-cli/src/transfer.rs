@@ -187,6 +187,11 @@ fn is_fatal(e: &anyhow::Error) -> bool {
         )
         || e.chain()
             .any(|c| matches!(c.downcast_ref::<crate::api::ApiError>(), Some(crate::api::ApiError::SessionRevoked { .. })))
+        // 移行先の鍵が入れ替わっている。
+        || matches!(
+            e.downcast_ref::<crate::agent::AgentError>(),
+            Some(crate::agent::AgentError::VaultKeyMismatch)
+        )
         // 鍵の世代・Vault の世代が合わない（同期し直せば直る）も、全件同じになる。
         || matches!(api_code(e), Some("vault_generation_mismatch" | "vault_key_changed"))
 }

@@ -478,6 +478,12 @@ pub enum EngineError {
         "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
     )]
     Crypto,
+    #[error("預かっている鍵で、Vault の今のメタデータを開けないので、暗号化しませんでした")]
+    VaultKeyMismatch,
+    #[error(
+        "Vault の鍵での暗号化には、今のメタデータ（current_metadata）が要ります。serk の CLI を更新してください"
+    )]
+    MetadataRequired,
     #[error("鍵を封印できません: {0}")]
     Seal(#[from] SealError),
     #[error("鍵をディスクに保存できないため、預かりませんでした: {0}")]
@@ -1584,6 +1590,10 @@ impl AgentCore {
     }
 
     /// 預かった Vault 鍵で 1 つの平文を暗号化する（承認は済んでいること）。
+    ///
+    /// 同じユーザーのコードは、預けた鍵を消して、同じ ID で違う鍵を置ける。暗号化に使う鍵そのもので
+    /// `current`（呼び出し側が見ている、Vault の今のメタデータ）を開けるときだけ暗号化する（ADR 0011）。
+    /// 省けるのは端末鍵だけで、渡されたら、どの鍵でも確かめる。
     #[allow(clippy::too_many_arguments)]
     pub fn encrypt(
         &mut self,
@@ -1595,8 +1605,18 @@ impl AgentCore {
         kind: RecordKind,
         revision: u64,
         plaintext: &[u8],
+        current: Option<&Envelope>,
     ) -> Result<Envelope, EngineError> {
         let k = self.key_in(now, generation, key_id, vault_id)?;
+        match current {
+            Some(metadata) => {
+                serk_core::decrypt(&k.key, metadata, &serk_core::Aad::vault_metadata(vault_id))
+                    .map(drop)
+                    .map_err(|_| EngineError::VaultKeyMismatch)?;
+            }
+            None if is_device_vault(vault_id) => {}
+            None => return Err(EngineError::MetadataRequired),
+        }
         let aad = kind.aad(vault_id, item_id, revision);
         serk_core::encrypt(&k.key, plaintext, &aad).map_err(|_| EngineError::Crypto)
     }
@@ -2903,7 +2923,7 @@ mod tests {
             Some(EngineError::SessionChanged)
         );
         assert_eq!(
-            core.encrypt(now, g1, "k", "dev", "i", RecordKind::Item, 1, b"x")
+            core.encrypt(now, g1, "k", "dev", "i", RecordKind::Item, 1, b"x", None)
                 .err(),
             Some(EngineError::SessionChanged)
         );
@@ -2958,7 +2978,7 @@ mod tests {
         // 同じ世代でも、鍵の所属が承認した Vault と違えば使わない
         let g2 = core.generation(now).unwrap();
         assert_eq!(
-            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, 1, b"x")
+            core.encrypt(now, g2, "k", "dev", "i", RecordKind::Item, 1, b"x", None)
                 .err(),
             Some(EngineError::SessionChanged)
         );
@@ -2968,14 +2988,63 @@ mod tests {
         );
     }
 
+    fn metadata_envelope(vault: &str, key: u8) -> Envelope {
+        serk_core::encrypt(&vkey(key), b"{}", &serk_core::Aad::vault_metadata(vault)).unwrap()
+    }
+
+    /// 鍵が今のメタデータを開けるときだけ暗号化する。値を省けるのは端末鍵だけ。
+    #[test]
+    fn encrypts_only_with_the_key_that_opens_the_current_metadata() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 9);
+        store(&mut core, now, "a:local", "serk:a", 5);
+        let g = core.generation(now).unwrap();
+        let mut run = |key: &str, vault: &str, current: Option<&Envelope>| {
+            core.encrypt(now, g, key, vault, "i", RecordKind::Item, 1, b"x", current)
+                .map(drop)
+        };
+        assert_eq!(run("k", "dev", Some(&metadata_envelope("dev", 9))), Ok(()));
+        for wrong in [
+            // 違う鍵・別の Vault・メタデータではない暗号文
+            metadata_envelope("dev", 8),
+            metadata_envelope("prod", 9),
+            serk_core::encrypt(&vkey(9), b"{}", &serk_core::Aad::item("dev", "i", 1)).unwrap(),
+        ] {
+            assert_eq!(
+                run("k", "dev", Some(&wrong)),
+                Err(EngineError::VaultKeyMismatch)
+            );
+        }
+        assert_eq!(run("k", "dev", None), Err(EngineError::MetadataRequired));
+        assert_eq!(run("a:local", "serk:a", None), Ok(()));
+        // Vault の鍵を使うつもりの要求は、端末鍵として預かった鍵でも確かめる
+        assert_eq!(
+            run("a:local", "serk:a", Some(&metadata_envelope("dev", 9))),
+            Err(EngineError::VaultKeyMismatch)
+        );
+    }
+
     #[test]
     fn encrypt_and_decrypt_inside_engine() {
         let now = Instant::now();
         let mut core = unlocked(now);
         store(&mut core, now, "k", "dev", 9);
         let g = core.generation(now).unwrap();
+        let metadata = metadata_envelope("dev", 9);
+        let current = Some(&metadata);
         let env = core
-            .encrypt(now, g, "k", "dev", "db", RecordKind::Item, 3, b"hello")
+            .encrypt(
+                now,
+                g,
+                "k",
+                "dev",
+                "db",
+                RecordKind::Item,
+                3,
+                b"hello",
+                current,
+            )
             .unwrap();
         let pt = core
             .decrypt(now, g, "k", "dev", "db", RecordKind::Item, 3, &env)
@@ -2996,7 +3065,17 @@ mod tests {
         );
         // 履歴は版番号つきの AAD で、serk-core の `Aad::revision` と互換がある
         let hist = core
-            .encrypt(now, g, "k", "dev", "db", RecordKind::History, 4, b"old")
+            .encrypt(
+                now,
+                g,
+                "k",
+                "dev",
+                "db",
+                RecordKind::History,
+                4,
+                b"old",
+                current,
+            )
             .unwrap();
         let aad = serk_core::Aad::revision("dev", "db", 4);
         assert_eq!(

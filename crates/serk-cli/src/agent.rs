@@ -105,6 +105,11 @@ pub enum AgentError {
         "エージェントで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
     )]
     CryptoFailed,
+    #[error(
+        "エージェントに預けた鍵で、Vault の今の名前を開けません\
+         （鍵が入れ替わったか、サーバが別の暗号文を返した疑いがあります）"
+    )]
+    VaultKeyMismatch,
     #[error("エージェントがエラーを返しました（{code}）: {message}")]
     Other { code: String, message: String },
     /// エージェントが、利用者に伝える理由を付けて断った。
@@ -116,6 +121,11 @@ pub enum AgentError {
     TooLarge,
     #[error("Vault のメタデータがエージェントのサイズ上限を超えています")]
     VaultMetadataTooLarge,
+    #[error(
+        "暗号化する中身と、Vault の今の名前と説明を合わせた大きさが、エージェントの上限を超えています。\
+         Vault の説明を短くしてから、もう一度実行してください"
+    )]
+    TooLargeWithMetadata,
     #[error(
         "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
          ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
@@ -388,6 +398,8 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     plaintext: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    current_metadata: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transfer_origin: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replace_web_pairing: Option<bool>,
@@ -516,6 +528,7 @@ impl<'a> Req<'a> {
             persist: None,
             envelope: None,
             plaintext: None,
+            current_metadata: None,
             transfer_origin: None,
             replace_web_pairing: None,
             transfer_account_id: None,
@@ -564,6 +577,8 @@ pub struct Link {
     /// サービスが `not_enrolled` を返したときに、user モードに切り替えてよいか（[`Link::pin_service_mode`]）。
     user_fallback: bool,
     vault_metadata: bool,
+    /// `encrypt` の `current_metadata` を確かめるエージェントか（`ping` の応答）。
+    checks_current_metadata: bool,
 }
 
 struct Proc {
@@ -594,6 +609,7 @@ impl Link {
             service: false,
             user_fallback: true,
             vault_metadata: false,
+            checks_current_metadata: false,
         }
     }
 
@@ -637,6 +653,7 @@ impl Link {
         self.service = false;
         self.version = 1;
         self.vault_metadata = false;
+        self.checks_current_metadata = false;
         eprintln!(
             "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
@@ -721,6 +738,10 @@ impl Link {
         match self.roundtrip_once(&mut req) {
             Err(AgentError::NotEnrolled) if self.service && self.user_fallback => {
                 self.leave_service_mode();
+                if req.current_metadata.is_some() {
+                    // 切り替えた先が古ければ、平文を送る前に止める
+                    self.require_key_check()?;
+                }
                 req.approval = None;
                 self.roundtrip_once(&mut req)
             }
@@ -851,9 +872,24 @@ impl Link {
         struct Capabilities {
             #[serde(default)]
             vault_metadata: bool,
+            #[serde(default)]
+            encrypt_checks_current_metadata: bool,
         }
-        self.vault_metadata =
-            serde_json::from_slice::<Capabilities>(&pong).is_ok_and(|r| r.vault_metadata);
+        let capabilities = serde_json::from_slice::<Capabilities>(&pong).ok();
+        self.vault_metadata = capabilities.as_ref().is_some_and(|c| c.vault_metadata);
+        self.checks_current_metadata =
+            capabilities.is_some_and(|c| c.encrypt_checks_current_metadata);
+        Ok(())
+    }
+
+    /// 古いエージェントは `current_metadata` を読み飛ばし、鍵を確かめずに暗号化するので、頼む前に止める。
+    fn require_key_check(&mut self) -> Result<(), AgentError> {
+        if !self.checks_current_metadata {
+            self.ping()?;
+        }
+        if !self.checks_current_metadata {
+            return Err(AgentError::Unsupported("書き込む前の鍵の確認"));
+        }
         Ok(())
     }
 
@@ -1279,6 +1315,7 @@ impl Link {
         item_id: &str,
         kind: Kind,
         plaintext: &[u8],
+        current_metadata: Option<&str>,
     ) -> Result<String, AgentError> {
         #[derive(Deserialize)]
         struct R {
@@ -1295,12 +1332,20 @@ impl Link {
         } else if plaintext.len() > MAX_PLAINTEXT {
             return Err(AgentError::TooLarge);
         }
+        if let Some(metadata) = current_metadata {
+            // 行の残り（ID・申告・理由）に見込む余裕は、エージェントと同じ 16 KiB
+            if plaintext.len().div_ceil(3) * 4 + metadata.len() > MAX_LINE - 16 * 1024 {
+                return Err(AgentError::TooLargeWithMetadata);
+            }
+            self.require_key_check()?;
+        }
         let mut b64 = Zeroizing::new(String::with_capacity(plaintext.len().div_ceil(3) * 4));
         B64.encode_string(plaintext, &mut b64);
         let mut req = Req::new("encrypt").kind(kind);
         req.key_id = Some(key_id);
         req.item_id = Some(item_id);
         req.plaintext = Some(&b64);
+        req.current_metadata = current_metadata;
         let r: R = self.typed(req).map_err(|e| match e {
             // 古いエージェントは 32 KiB を超える平文を bad_request で断る（行の上限か、平文の上限で）
             AgentError::Other { ref code, .. }
@@ -1469,6 +1514,7 @@ fn map_error(e: ErrorBody) -> AgentError {
         },
         "not_found" => AgentError::KeyNotFound,
         "crypto_failed" => AgentError::CryptoFailed,
+        "vault_key_mismatch" => AgentError::VaultKeyMismatch,
         "hello_unavailable" => AgentError::HelloUnavailable(message),
         "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable,
         "bad_request" if message.contains("line too long") => AgentError::LineTooLong,
@@ -2190,6 +2236,48 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// 鍵を確かめない古いエージェントには、平文を送る前に止める。user モードへ切り替えたあとも確かめる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plaintext_is_not_sent_to_an_agent_that_does_not_check_the_key() {
+        let old = r#"{"v":2,"id":%s,"ok":true,"result":{"pong":true,"vault_metadata":true}}"#;
+        let old_user = r#"{"v":1,"id":%s,"ok":true,"result":{"pong":true}}"#;
+        let not_enrolled =
+            r#"{"v":2,"id":%s,"ok":false,"error":{"code":"not_enrolled","message":"x"}}"#;
+        for (service, prepared) in [(old, false), (not_enrolled, true)] {
+            for kind in [Kind::Item(1), Kind::History(1), Kind::VaultMetadata] {
+                let dir = crate::testing::TempDir::new();
+                let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+                let bridge = mode_bridge(dir.path(), &log, &args, service, old_user);
+                let mut link = Link::service(bridge, None, Caller::default());
+                // 前の `ping` では、新しいサービスだった
+                (link.checks_current_metadata, link.vault_metadata) = (prepared, prepared);
+                let error = link
+                    .encrypt("t:v:x", "i", kind, b"plain-text", Some("current"))
+                    .unwrap_err();
+                assert!(matches!(error, AgentError::Unsupported(_)), "{error}");
+                let user: Vec<_> = sent(&log)
+                    .into_iter()
+                    .filter(|line| !prepared || line["v"] == 1)
+                    .collect();
+                assert!(!user.is_empty());
+                assert!(user.iter().all(|line| line.get("plaintext").is_none()));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_metadata_is_refused_before_sending() {
+        let mut link = Link::new("/nonexistent/bridge".into(), None, Caller::default());
+        let metadata = "x".repeat(1024 * 1024);
+        let plain = vec![0; 900 * 1024];
+        let error = link
+            .encrypt("t:v:x", "i", Kind::Item(1), &plain, Some(&metadata))
+            .unwrap_err();
+        assert!(matches!(error, AgentError::TooLargeWithMetadata));
+        assert!(error.to_string().contains("説明を短く"));
     }
 
     #[cfg(target_os = "linux")]
