@@ -3798,6 +3798,40 @@ fn onepassword_import_maps_vaults() {
     assert!(!json.contains("dummy"), "{json}");
 }
 
+/// #394：`status` は、承認の画面と見比べるサーバの origin とアカウント ID を出す。控えていなければ省く。
+#[test]
+fn status_shows_the_origin_and_account_id_of_approvals() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    const ID: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+    let f = Fixture::new(Mode::Keyring);
+    let ctx = f.ctx(Scripted::new(&[]));
+    let show = |id: Option<&str>| {
+        ctx.home
+            .update_account(|a| {
+                a.server = "https://Serk.Example.com:443/base".into();
+                a.account_id = id.map(str::to_owned);
+                Ok(())
+            })
+            .unwrap();
+        let view = session::status_view(&ctx, true).unwrap().unwrap();
+        (session::status_json(Some(&view)), view.account_lines())
+    };
+    let (json, lines) = show(Some(ID));
+    assert_eq!(json["server"], "https://Serk.Example.com:443/base");
+    assert_eq!(json["origin"], "https://serk.example.com");
+    assert_eq!(json["account_id"], ID);
+    assert!(lines.contains(&"origin:       https://serk.example.com".to_owned()));
+    assert!(lines.contains(&format!("アカウント ID: {ID}")));
+
+    let (json, lines) = show(None);
+    for key in ["origin", "account_id"] {
+        assert!(json.get(key).is_none(), "{json}");
+    }
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
 /// #179：`status`・`vault list`・`item list` の `--json` は、一覧に出ている項目だけを決まった形で出し、
 /// フィールドの値・メモ・鍵を出さない。
 #[test]

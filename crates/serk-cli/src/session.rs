@@ -3861,6 +3861,24 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
     }))
 }
 
+impl StatusView {
+    /// サーバとアカウントの行。Windows の承認の画面と見比べられるように、アカウント ID と、`server` と書き方の
+    /// 違う origin も出す（#394）。ID を控えていなければ省く。
+    pub(crate) fn account_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("サーバ:       {}", self.account.server),
+            format!("アカウント:   {}", self.account.email),
+        ];
+        if let Some(peer) = self.account.server_account() {
+            if peer.origin() != self.account.server {
+                lines.insert(1, format!("origin:       {}", peer.origin()));
+            }
+            lines.push(format!("アカウント ID: {}", peer.account_id()));
+        }
+        lines
+    }
+}
+
 /// `serk status --json` の形。ログインしていなければ `{"logged_in": false}` だけ。
 pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
     let Some(v) = view else {
@@ -3880,7 +3898,7 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
         ),
         UnlockState::Agent(Err(e)) => ("agent", None, None, Some(e.clone())),
     };
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "logged_in": true,
         "server": v.account.server,
         "email": v.account.email,
@@ -3895,7 +3913,12 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
             "cursor": v.cursor,
         },
         "undeposited_vaults": v.undeposited,
-    })
+    });
+    if let Some(peer) = v.account.server_account() {
+        json["origin"] = peer.origin().into();
+        json["account_id"] = peer.account_id().into();
+    }
+    json
 }
 
 pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
@@ -3908,8 +3931,9 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         println!("ログインしていません。");
         return Ok(());
     };
-    println!("サーバ:       {}", view.account.server);
-    println!("アカウント:   {}", view.account.email);
+    for line in view.account_lines() {
+        println!("{line}");
+    }
     println!(
         "セッション:   {}",
         if view.session {
