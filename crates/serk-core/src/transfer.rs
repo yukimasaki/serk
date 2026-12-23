@@ -2,16 +2,20 @@
 //!
 //! 拡張は解錠を求めるたびに使い捨ての X25519 の鍵の組（[`TransferSecret`]）を作り、公開鍵だけを要求に
 //! 入れる。常駐エージェントは、承認の署名に含まれた公開鍵（受取先）で Vault Key を包む
-//! （[`wrap_for_recipient`]）。中継するネイティブメッセージングのホストの標準出力には、包んだものしか
+//! （[`wrap_for_recipient_v3`]。公開鍵でラップした Vault の鍵は [`wrap_for_recipient_v2`]）。中継するネイティブメッセージングのホストの標準出力には、包んだものしか
 //! 流れない。
 //!
 //! - 包む側も使い捨ての X25519 の鍵を作り、鍵共有の値から HKDF-SHA256 で 32 バイトの鍵を導く。
 //!   salt は包む側と受取先の公開鍵を続けたもの
 //! - その鍵で Vault Key（32 バイト）を XChaCha20-Poly1305 で暗号化する。AAD は
-//!   [`TransferBinding`]（Vault の ID・作成世代・鍵の世代・要求のノンス）と両方の公開鍵
-//! - 表記は `v1:x25519-xchacha20poly1305:<包む側の公開鍵>:<nonce>:<暗号文>`（URL セーフ・パディング
+//!   [`TransferBindingV3`]（Vault の ID・作成世代・鍵の世代・要求のノンス・サーバの origin・
+//!   アカウント ID）と両方の公開鍵
+//! - origin とアカウント ID は、包む側が要求の値を、開く側がログイン中のアカウントの値を入れる。中継する
+//!   ホストが要求と応答の両方を書き換えても、別のサーバやアカウントのものとして包んだ鍵は開けない（#368）
+//! - 表記は `v3:x25519-xchacha20poly1305:<包む側の公開鍵>:<nonce>:<暗号文>`（URL セーフ・パディング
 //!   なしの base64）。アイテムやラップ済み鍵のエンベロープ（[`crate::envelope`]）とは別の形で、
 //!   取り違えても開けない
+//! - 形 1（origin とアカウント ID が AAD に無い `v1:`）は、作ることも開くこともできない
 //! - 鍵共有の値がすべて 0 になる公開鍵（小さい位数の点）は、包む側も開く側も断る
 
 use base64::Engine;
@@ -30,17 +34,17 @@ use crate::random::x25519_secret;
 
 /// 公開鍵の長さ（バイト）。
 pub const PUBLIC_KEY_LEN: usize = 32;
-/// 表記の先頭（版とアルゴリズム）。
-pub const PREFIX: &str = "v1:x25519-xchacha20poly1305:";
-/// AAD と HKDF の区切り。ほかの用途の暗号文・鍵と取り違えないため。
-const AAD_DOMAIN: &[u8] = b"serk/v1/extension-key-transfer\0";
-const HKDF_INFO: &[u8] = b"serk/v1/extension-key-transfer/key";
+/// 形 3 の表記の先頭（版とアルゴリズム）。
+pub const PREFIX_V3: &str = "v3:x25519-xchacha20poly1305:";
+/// 形 3 の AAD と HKDF の区切り。ほかの用途の暗号文・鍵と取り違えないため。
+const AAD_DOMAIN_V3: &[u8] = b"serk/v3/extension-key-transfer\0";
+const HKDF_INFO_V3: &[u8] = b"serk/v3/extension-key-transfer/key";
 /// 要求のノンスの上限（バイト）。
 pub const MAX_REQUEST_NONCE_LEN: usize = 64;
 
-/// 包んだ鍵を、どの要求のどの Vault のものとして渡すか。AAD に入れる。
+/// 形 3 で、包んだ鍵をどのサーバ・アカウントの、どの要求の、どの Vault のものとして渡すか。AAD に入れる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransferBinding<'a> {
+pub struct TransferBindingV3<'a> {
     pub vault_id: &'a str,
     /// Vault の作成世代（`generation`）。消して同じ ID で作り直した Vault の鍵と取り違えない。
     pub generation: u64,
@@ -48,20 +52,30 @@ pub struct TransferBinding<'a> {
     pub key_epoch: u64,
     /// 拡張が要求ごとに作るノンス。応答を、その要求のものとして確かめる。
     pub request_nonce: &'a str,
+    /// サーバの origin。常駐サービスは要求から、拡張はログイン中のアカウントから入れる。
+    pub origin: &'a str,
+    /// アカウントの ID。入れる値の出どころは `origin` と同じ。
+    pub account_id: &'a str,
 }
 
-impl TransferBinding<'_> {
+impl TransferBindingV3<'_> {
     fn aad(&self, sender: &[u8; PUBLIC_KEY_LEN], recipient: &[u8; PUBLIC_KEY_LEN]) -> Vec<u8> {
         let mut a = Vec::with_capacity(
-            AAD_DOMAIN.len() + 40 + self.vault_id.len() + self.request_nonce.len() + 64,
+            AAD_DOMAIN_V3.len()
+                + 8 * 6
+                + self.vault_id.len()
+                + self.request_nonce.len()
+                + self.origin.len()
+                + self.account_id.len()
+                + PUBLIC_KEY_LEN * 2,
         );
-        a.extend_from_slice(AAD_DOMAIN);
-        a.extend_from_slice(&(self.vault_id.len() as u64).to_be_bytes());
-        a.extend_from_slice(self.vault_id.as_bytes());
+        a.extend_from_slice(AAD_DOMAIN_V3);
+        append_str(&mut a, self.vault_id);
         a.extend_from_slice(&self.generation.to_be_bytes());
         a.extend_from_slice(&self.key_epoch.to_be_bytes());
-        a.extend_from_slice(&(self.request_nonce.len() as u64).to_be_bytes());
-        a.extend_from_slice(self.request_nonce.as_bytes());
+        append_str(&mut a, self.request_nonce);
+        append_str(&mut a, self.origin);
+        append_str(&mut a, self.account_id);
         a.extend_from_slice(recipient);
         a.extend_from_slice(sender);
         a
@@ -74,6 +88,19 @@ impl TransferBinding<'_> {
                 min: 1,
                 max: MAX_REQUEST_NONCE_LEN,
             });
+        }
+        for (what, value) in [
+            ("vault_id", self.vault_id),
+            ("origin", self.origin),
+            ("account_id", self.account_id),
+        ] {
+            if value.is_empty() {
+                return Err(Error::LengthOutOfRange {
+                    what,
+                    min: 1,
+                    max: usize::MAX,
+                });
+            }
         }
         Ok(())
     }
@@ -113,7 +140,7 @@ impl TransferSecret {
     }
 }
 
-fn derive_key(
+fn derive_key_v3(
     shared: &[u8; 32],
     sender: &[u8; PUBLIC_KEY_LEN],
     recipient: &[u8; PUBLIC_KEY_LEN],
@@ -123,7 +150,7 @@ fn derive_key(
     salt[PUBLIC_KEY_LEN..].copy_from_slice(recipient);
     let mut okm = Zeroizing::new([0u8; KEY_LEN]);
     Hkdf::<Sha256>::new(Some(&salt), shared)
-        .expand(HKDF_INFO, okm.as_mut())
+        .expand(HKDF_INFO_V3, okm.as_mut())
         .map_err(|_| Error::KeyDerivation)?;
     Ok(okm)
 }
@@ -152,40 +179,34 @@ pub fn is_usable_recipient(recipient: &[u8; PUBLIC_KEY_LEN]) -> bool {
         .unwrap_or(false)
 }
 
-/// `recipient` の公開鍵で `key` を包む。
-pub fn wrap_for_recipient(
+/// `recipient` の公開鍵で `key` を形 3 で包む。
+pub fn wrap_for_recipient_v3(
     recipient: &[u8; PUBLIC_KEY_LEN],
     key: &SymmetricKey,
-    binding: &TransferBinding<'_>,
+    binding: &TransferBindingV3<'_>,
 ) -> Result<String> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|_| Error::Random)?;
-    wrap_inner(&x25519_secret()?, &nonce, recipient, key, binding)
+    wrap_inner_v3(&x25519_secret()?, &nonce, recipient, key, binding)
 }
 
-/// 包む側の秘密鍵と nonce を与えて包む（テストベクタ用）。
-pub fn wrap_with(
-    sender_secret: &[u8; 32],
-    nonce: &[u8; NONCE_LEN],
+/// 包む側の鍵と nonce を与えて形 3 で包む（テストベクタ用）。
+pub fn wrap_for_recipient_v3_with_ephemeral(
+    sender: &TransferSecret,
     recipient: &[u8; PUBLIC_KEY_LEN],
     key: &SymmetricKey,
-    binding: &TransferBinding<'_>,
+    nonce: &[u8; NONCE_LEN],
+    binding: &TransferBindingV3<'_>,
 ) -> Result<String> {
-    wrap_inner(
-        &StaticSecret::from(*sender_secret),
-        nonce,
-        recipient,
-        key,
-        binding,
-    )
+    wrap_inner_v3(&sender.0, nonce, recipient, key, binding)
 }
 
-fn wrap_inner(
+fn wrap_inner_v3(
     sender: &StaticSecret,
     nonce: &[u8; NONCE_LEN],
     recipient: &[u8; PUBLIC_KEY_LEN],
     key: &SymmetricKey,
-    binding: &TransferBinding<'_>,
+    binding: &TransferBindingV3<'_>,
 ) -> Result<String> {
     binding.check()?;
     let sender_pub = PublicKey::from(sender).to_bytes();
@@ -193,7 +214,7 @@ fn wrap_inner(
     if !shared.was_contributory() {
         return Err(Error::Encryption);
     }
-    let k = derive_key(shared.as_bytes(), &sender_pub, recipient)?;
+    let k = derive_key_v3(shared.as_bytes(), &sender_pub, recipient)?;
     let cipher = XChaCha20Poly1305::new(k.as_ref().into());
     let ct = cipher
         .encrypt(
@@ -205,7 +226,7 @@ fn wrap_inner(
         )
         .map_err(|_| Error::Encryption)?;
     Ok(format!(
-        "{PREFIX}{}:{}:{}",
+        "{PREFIX_V3}{}:{}:{}",
         URL_SAFE_NO_PAD.encode(sender_pub),
         URL_SAFE_NO_PAD.encode(nonce),
         URL_SAFE_NO_PAD.encode(ct)
@@ -219,65 +240,24 @@ fn decode_fixed<const N: usize>(s: &str, what: &'static str) -> Result<[u8; N]> 
     v.try_into().map_err(|_| Error::MalformedEnvelope(what))
 }
 
-/// 包んだ鍵を開く。`binding` が包んだときと 1 つでも違えば [`Error::Decryption`]。
-pub fn unwrap(
-    secret: &TransferSecret,
-    wrapped: &str,
-    binding: &TransferBinding<'_>,
-) -> Result<SymmetricKey> {
-    binding.check()?;
-    let rest = wrapped
-        .strip_prefix(PREFIX)
-        .ok_or(Error::UnsupportedEnvelope("algorithm"))?;
-    let mut parts = rest.split(':');
-    let (Some(sender), Some(nonce), Some(ct), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(Error::MalformedEnvelope("parts"));
-    };
-    let sender_pub: [u8; PUBLIC_KEY_LEN] = decode_fixed(sender, "sender")?;
-    let nonce: [u8; NONCE_LEN] = decode_fixed(nonce, "nonce")?;
-    let ct: [u8; KEY_LEN + 16] = decode_fixed(ct, "ciphertext")?;
-    let recipient = secret.public_key();
-    let shared = secret.0.diffie_hellman(&PublicKey::from(sender_pub));
-    if !shared.was_contributory() {
-        return Err(Error::Decryption);
-    }
-    let k = derive_key(shared.as_bytes(), &sender_pub, &recipient)?;
-    let cipher = XChaCha20Poly1305::new(k.as_ref().into());
-    let pt = Zeroizing::new(
-        cipher
-            .decrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: &ct,
-                    aad: &binding.aad(&sender_pub, &recipient),
-                },
-            )
-            .map_err(|_| Error::Decryption)?,
-    );
-    SymmetricKey::from_slice(&pt)
-}
-
 // ---- 形 2（ADR 0014 の 9-2）：`:c:` の Vault Key を渡すときの包み方 ----
 //
-// 形 1 の項目に加えて、常駐サービスと拡張が別々に用意する値（サーバの origin とアカウント ID、
-// Account Key・受取先の鍵・署名の鍵の ID、ラップのダイジェスト、署名の鍵の一覧の版とダイジェスト）を
+// 形 3 の項目に加えて、常駐サービスと拡張が別々に用意する値（Account Key・受取先の鍵・署名の鍵の ID、ラップのダイジェスト、署名の鍵の一覧の版とダイジェスト）を
 // AAD に入れる。1 つでも違えば開けない。
 
 /// 形 2 の表記の先頭（版とアルゴリズム）。
 pub const PREFIX_V2: &str = "v2:x25519-xchacha20poly1305:";
-/// 形 2 の AAD と HKDF の区切り。形 1 の暗号文・鍵と取り違えないため。
+/// 形 2 の AAD と HKDF の区切り。形 3 の暗号文・鍵と取り違えないため。
 const AAD_DOMAIN_V2: &[u8] = b"serk/v2/extension-key-transfer\0";
 const HKDF_INFO_V2: &[u8] = b"serk/v2/extension-key-transfer/key";
 
 /// 形 2 で、包んだ鍵をどの要求・どのアカウントのものとして渡すか。AAD に入れる。
 ///
-/// 形 1 の項目に加えて、両側が別々に値を用意できる項目を持つ。照合を書き忘れた実装でも、
+/// 形 3 の項目に加えて、両側が別々に値を用意できる項目を持つ。照合を書き忘れた実装でも、
 /// 違う鍵は使えない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferBindingV2<'a> {
-    // 形 1 と同じ項目
+    // 形 3 と同じ項目
     pub vault_id: &'a str,
     /// Vault の作成世代（`generation`）。
     pub generation: u64,
@@ -285,11 +265,11 @@ pub struct TransferBindingV2<'a> {
     pub key_epoch: u64,
     /// 拡張が要求ごとに作るノンス。
     pub request_nonce: &'a str,
-    // 形 2 で足した項目
     /// サーバの origin。常駐サービスは記録から、拡張はログイン中のアカウントから入れる。
     pub origin: &'a str,
     /// アカウントの ID。
     pub account_id: &'a str,
+    // 形 2 だけの項目
     /// Account Key の ID（ADR 0017）。
     pub account_key_id: &'a str,
     /// 受取先（拡張）の鍵の ID。
@@ -445,6 +425,46 @@ fn wrap_inner_v2(
 }
 
 impl TransferSecret {
+    /// 形 3 で包んだ鍵を開く。`binding` が包んだときと 1 つでも違えば [`Error::Decryption`]。
+    pub fn unwrap_v3(
+        &self,
+        wrapped: &str,
+        binding: &TransferBindingV3<'_>,
+    ) -> Result<SymmetricKey> {
+        binding.check()?;
+        let rest = wrapped
+            .strip_prefix(PREFIX_V3)
+            .ok_or(Error::UnsupportedEnvelope("algorithm"))?;
+        let mut parts = rest.split(':');
+        let (Some(sender), Some(nonce), Some(ct), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Error::MalformedEnvelope("parts"));
+        };
+        let sender_pub: [u8; PUBLIC_KEY_LEN] = decode_fixed(sender, "sender")?;
+        let nonce: [u8; NONCE_LEN] = decode_fixed(nonce, "nonce")?;
+        let ct: [u8; KEY_LEN + 16] = decode_fixed(ct, "ciphertext")?;
+        let recipient = self.public_key();
+        let shared = self.0.diffie_hellman(&PublicKey::from(sender_pub));
+        if !shared.was_contributory() {
+            return Err(Error::Decryption);
+        }
+        let k = derive_key_v3(shared.as_bytes(), &sender_pub, &recipient)?;
+        let cipher = XChaCha20Poly1305::new(k.as_ref().into());
+        let pt = Zeroizing::new(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: &ct,
+                        aad: &binding.aad(&sender_pub, &recipient),
+                    },
+                )
+                .map_err(|_| Error::Decryption)?,
+        );
+        SymmetricKey::from_slice(&pt)
+    }
+
     /// 形 2 で包んだ鍵を開く。`binding` が包んだときと 1 つでも違えば [`Error::Decryption`]。
     pub fn unwrap_v2(
         &self,
@@ -492,12 +512,14 @@ mod tests {
     use crate::random::X25519KeySource;
     use crate::test_vectors::key_transfer as tv;
 
-    fn binding() -> TransferBinding<'static> {
-        TransferBinding {
+    fn binding() -> TransferBindingV3<'static> {
+        TransferBindingV3 {
             vault_id: tv::VAULT_ID,
             generation: tv::GENERATION,
             key_epoch: tv::KEY_EPOCH,
             request_nonce: tv::REQUEST_NONCE,
+            origin: tv::ORIGIN,
+            account_id: tv::ACCOUNT_ID,
         }
     }
 
@@ -508,16 +530,16 @@ mod tests {
             hex::encode(recipient.public_key()),
             tv::RECIPIENT_PUBLIC_HEX
         );
-        let wrapped = wrap_with(
-            &tv::SENDER_SECRET,
-            &tv::NONCE,
+        let wrapped = wrap_for_recipient_v3_with_ephemeral(
+            &TransferSecret::from_bytes(tv::SENDER_SECRET),
             &recipient.public_key(),
             &SymmetricKey::from_bytes(tv::VAULT_KEY),
+            &tv::NONCE,
             &binding(),
         )
         .unwrap();
-        assert_eq!(wrapped, tv::WRAPPED);
-        let key = unwrap(&recipient, tv::WRAPPED, &binding()).unwrap();
+        assert_eq!(wrapped, tv::WRAPPED_V3);
+        let key = recipient.unwrap_v3(tv::WRAPPED_V3, &binding()).unwrap();
         assert_eq!(key.as_bytes(), &tv::VAULT_KEY);
     }
 
@@ -550,12 +572,15 @@ mod tests {
     fn round_trip_with_fresh_keys() {
         let r = TransferSecret::generate().unwrap();
         let k = SymmetricKey::generate().unwrap();
-        let w = wrap_for_recipient(&r.public_key(), &k, &binding()).unwrap();
-        assert_eq!(unwrap(&r, &w, &binding()).unwrap().as_bytes(), k.as_bytes());
+        let w = wrap_for_recipient_v3(&r.public_key(), &k, &binding()).unwrap();
+        assert_eq!(
+            r.unwrap_v3(&w, &binding()).unwrap().as_bytes(),
+            k.as_bytes()
+        );
         // 包むたびに別の値になる
         assert_ne!(
             w,
-            wrap_for_recipient(&r.public_key(), &k, &binding()).unwrap()
+            wrap_for_recipient_v3(&r.public_key(), &k, &binding()).unwrap()
         );
     }
 
@@ -564,35 +589,97 @@ mod tests {
         let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
         let b = binding();
         for changed in [
-            TransferBinding {
+            TransferBindingV3 {
                 vault_id: "other",
                 ..b
             },
-            TransferBinding {
+            TransferBindingV3 {
                 generation: b.generation + 1,
                 ..b
             },
-            TransferBinding {
+            TransferBindingV3 {
                 key_epoch: b.key_epoch + 1,
                 ..b
             },
-            TransferBinding {
+            TransferBindingV3 {
                 request_nonce: "00",
+                ..b
+            },
+            TransferBindingV3 {
+                origin: "https://evil.example.com",
+                ..b
+            },
+            TransferBindingV3 {
+                account_id: "other",
                 ..b
             },
         ] {
             assert_eq!(
-                unwrap(&r, tv::WRAPPED, &changed).unwrap_err(),
+                r.unwrap_v3(tv::WRAPPED_V3, &changed).unwrap_err(),
                 Error::Decryption
             );
         }
+    }
+
+    /// つなげると同じになる 2 組の origin とアカウント ID を取り違えない。
+    #[test]
+    fn boundary_between_origin_and_account_id_is_bound() {
+        let r = TransferSecret::generate().unwrap();
+        let k = SymmetricKey::generate().unwrap();
+        let b = TransferBindingV3 {
+            origin: "https://a.example.com",
+            account_id: "1xyz",
+            ..binding()
+        };
+        let shifted = TransferBindingV3 {
+            origin: "https://a.example.com1",
+            account_id: "xyz",
+            ..b
+        };
+        let w = wrap_for_recipient_v3(&r.public_key(), &k, &b).unwrap();
+        assert!(r.unwrap_v3(&w, &b).is_ok());
+        assert_eq!(r.unwrap_v3(&w, &shifted).unwrap_err(), Error::Decryption);
+    }
+
+    #[test]
+    fn empty_fields_are_refused_on_both_sides() {
+        let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
+        let k = SymmetricKey::from_bytes(tv::VAULT_KEY);
+        let b = binding();
+        for changed in [
+            TransferBindingV3 { vault_id: "", ..b },
+            TransferBindingV3 { origin: "", ..b },
+            TransferBindingV3 {
+                account_id: "",
+                ..b
+            },
+        ] {
+            assert!(matches!(
+                wrap_for_recipient_v3(&r.public_key(), &k, &changed).unwrap_err(),
+                Error::LengthOutOfRange { .. }
+            ));
+            assert!(matches!(
+                r.unwrap_v3(tv::WRAPPED_V3, &changed).unwrap_err(),
+                Error::LengthOutOfRange { .. }
+            ));
+        }
+    }
+
+    /// 形 1 の表記（先頭が `v1:`）は、形 2・形 3 のどちらとしても開かない。
+    #[test]
+    fn the_first_format_is_refused() {
+        let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
+        let v1 = tv::WRAPPED_V3.replacen("v3:", "v1:", 1);
+        let unsupported = Error::UnsupportedEnvelope("algorithm");
+        assert_eq!(r.unwrap_v3(&v1, &binding()).unwrap_err(), unsupported);
+        assert_eq!(r.unwrap_v2(&v1, &binding_v2()).unwrap_err(), unsupported);
     }
 
     #[test]
     fn other_recipient_cannot_open() {
         let other = TransferSecret::generate().unwrap();
         assert_eq!(
-            unwrap(&other, tv::WRAPPED, &binding()).unwrap_err(),
+            other.unwrap_v3(tv::WRAPPED_V3, &binding()).unwrap_err(),
             Error::Decryption
         );
     }
@@ -601,18 +688,21 @@ mod tests {
     fn tampered_or_malformed_input_is_refused() {
         let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
         // 暗号文の最後の文字を変える
-        let mut t = tv::WRAPPED.to_string();
+        let mut t = tv::WRAPPED_V3.to_string();
         let last = t.pop().unwrap();
         t.push(if last == 'A' { 'B' } else { 'A' });
-        assert!(unwrap(&r, &t, &binding()).is_err());
+        assert!(r.unwrap_v3(&t, &binding()).is_err());
         // アイテムのエンベロープの形は受け付けない
-        let env = tv::WRAPPED.replace(PREFIX, "v1:xchacha20poly1305:");
+        let env = tv::WRAPPED_V3.replace(PREFIX_V3, "v1:xchacha20poly1305:");
         assert!(matches!(
-            unwrap(&r, &env, &binding()),
+            r.unwrap_v3(&env, &binding()),
             Err(Error::UnsupportedEnvelope(_))
         ));
-        assert!(unwrap(&r, &format!("{}:x", tv::WRAPPED), &binding()).is_err());
-        assert!(unwrap(&r, PREFIX, &binding()).is_err());
+        assert!(
+            r.unwrap_v3(&format!("{}:x", tv::WRAPPED_V3), &binding())
+                .is_err()
+        );
+        assert!(r.unwrap_v3(PREFIX_V3, &binding()).is_err());
     }
 
     #[test]
@@ -624,14 +714,14 @@ mod tests {
             &TransferSecret::generate().unwrap().public_key()
         ));
         assert_eq!(
-            wrap_for_recipient(&[0u8; 32], &k, &binding()).unwrap_err(),
+            wrap_for_recipient_v3(&[0u8; 32], &k, &binding()).unwrap_err(),
             Error::Encryption
         );
         // 包む側の公開鍵を 0 にすると鍵共有の値が 0 になり、受取先の秘密鍵を知らなくても包める。
         // そうして作った表記は開かない
         let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
         let zero = [0u8; 32];
-        let k0 = derive_key(&zero, &zero, &r.public_key()).unwrap();
+        let k0 = derive_key_v3(&zero, &zero, &r.public_key()).unwrap();
         let ct = XChaCha20Poly1305::new(k0.as_ref().into())
             .encrypt(
                 XNonce::from_slice(&tv::NONCE),
@@ -642,13 +732,13 @@ mod tests {
             )
             .unwrap();
         let forged = format!(
-            "{PREFIX}{}:{}:{}",
+            "{PREFIX_V3}{}:{}:{}",
             URL_SAFE_NO_PAD.encode(zero),
             URL_SAFE_NO_PAD.encode(tv::NONCE),
             URL_SAFE_NO_PAD.encode(ct)
         );
         assert_eq!(
-            unwrap(&r, &forged, &binding()).unwrap_err(),
+            r.unwrap_v3(&forged, &binding()).unwrap_err(),
             Error::Decryption
         );
     }
@@ -659,7 +749,7 @@ mod tests {
         let k = SymmetricKey::from_bytes(tv::VAULT_KEY);
         let long = "a".repeat(MAX_REQUEST_NONCE_LEN + 1);
         for n in ["", long.as_str()] {
-            let b = TransferBinding {
+            let b = TransferBindingV3 {
                 request_nonce: n,
                 ..binding()
             };
@@ -669,10 +759,10 @@ mod tests {
                 max: MAX_REQUEST_NONCE_LEN,
             };
             assert_eq!(
-                wrap_for_recipient(&r.public_key(), &k, &b).unwrap_err(),
+                wrap_for_recipient_v3(&r.public_key(), &k, &b).unwrap_err(),
                 want
             );
-            assert_eq!(unwrap(&r, tv::WRAPPED, &b).unwrap_err(), want);
+            assert_eq!(r.unwrap_v3(tv::WRAPPED_V3, &b).unwrap_err(), want);
             assert_eq!(
                 want.to_string(),
                 "request_nonce の長さが不正です（1〜64 バイト）"
@@ -793,14 +883,14 @@ mod tests {
     }
 
     #[test]
-    fn transfer_v1_and_v2_do_not_cross_open() {
+    fn transfer_v2_and_v3_do_not_cross_open() {
         let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
-        // 形 1 の暗号文は形 2 では開けない
+        // 形 3 の暗号文は形 2 では開けない
         assert_eq!(
-            r.unwrap_v2(tv::WRAPPED, &binding_v2()).unwrap_err(),
+            r.unwrap_v2(tv::WRAPPED_V3, &binding_v2()).unwrap_err(),
             Error::UnsupportedEnvelope("algorithm")
         );
-        // 形 2 の暗号文は形 1 では開けない
+        // 形 2 の暗号文は形 3 では開けない
         let wrapped = wrap_for_recipient_v2_with_ephemeral(
             &TransferSecret::from_bytes(tv::SENDER_SECRET),
             &r.public_key(),
@@ -810,8 +900,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            unwrap(&r, &wrapped, &binding()).unwrap_err(),
+            r.unwrap_v3(&wrapped, &binding()).unwrap_err(),
             Error::UnsupportedEnvelope("algorithm")
+        );
+        // 表記の先頭だけを付け替えても開けない
+        assert_eq!(
+            r.unwrap_v2(&tv::WRAPPED_V3.replacen("v3:", "v2:", 1), &binding_v2())
+                .unwrap_err(),
+            Error::Decryption
+        );
+        assert_eq!(
+            r.unwrap_v3(&wrapped.replacen("v2:", "v3:", 1), &binding())
+                .unwrap_err(),
+            Error::Decryption
         );
     }
 

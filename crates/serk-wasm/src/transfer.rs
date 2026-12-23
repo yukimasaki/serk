@@ -1,7 +1,8 @@
 //! 常駐エージェントから Vault Key を受け取る使い捨ての鍵の組（ブラウザ拡張。ADR 0014 の 6）。
 //!
 //! 拡張は解錠を求めるたびに [`TransferKeypair`] を作り、公開鍵だけを要求に入れる。常駐エージェントが
-//! この公開鍵で包んだ Vault Key は、[`crate::Keyring::import_transferred`] で鍵束の中で開き、
+//! この公開鍵で包んだ Vault Key は、[`crate::Keyring::import_transferred_v3`]（公開鍵でラップした
+//! Vault は [`crate::Keyring::import_transferred_v2`]）で鍵束の中で開き、
 //! JavaScript には渡さない。秘密鍵は WASM メモリの中だけにあり、`clear` かドロップでゼロ化される。
 
 use js_sys::Uint8Array;
