@@ -5,16 +5,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use super::{
-    Account, AgentConfig, Authed, Client, Ctx, Link, LoginArgs, Mode, api_error, approval_page,
-    cache_for_unlock, check_other_account, choose_mode, device_name, link_for, normalize_server,
-    policy_notice, prepare_agent, read_email, valid_user_code, wait_for_approval,
+    Account, AgentConfig, Authed, Cache, Client, Ctx, Link, LoginArgs, Mode, api_error,
+    approval_page, cache_for_unlock, check_other_account, choose_mode, device_name, link_for,
+    normalize_server, policy_notice, prepare_agent, read_email, valid_user_code, wait_for_approval,
 };
+use crate::agent;
 use crate::api::ApprovedCliLogin;
+use crate::state::KeyMatch;
 
 pub(super) const LOGIN_AGAIN: &str =
     "サーバのセッションが切れました。`serk login --approval` でログインし直してください";
 pub(crate) const USE_WEBUI: &str = "WebUI でパスキーによる本人確認を行い、操作を完了してください";
-const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください。パスワードで預ける場合は `serk unlock --rekey` を使ってください";
+const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください。パスワードで預ける場合は `serk unlock --rekey` を使ってください（Windows Hello で作った Vault の鍵は、パスワードでは預けられません）";
 
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -210,7 +212,7 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
             config
                 .stored
                 .get(&v.id)
-                .is_some_and(|stored| stored.same_key(v))
+                .is_some_and(|stored| stored.key_match(v) != KeyMatch::Changed)
         })
         .map(|vault| {
             crate::keys::deposited_vault_key_id(&account.tag, vault, config.stored.get(&vault.id))
@@ -222,19 +224,125 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     );
     if key_ids.len() < cache.vaults.len() {
         eprintln!("{DEPOSIT_KEYS}");
+        super::print_undeposited(config, &cache);
     }
 
-    let mut link = open_deposited_keys(ctx, &account, config)?;
+    // サービスに固定してから解錠し、鍵があるかはそのあとで確かめる（ロック中は照合を断られる）。
+    let (mut link, adopt) = connect_deposited_keys(ctx, &account, config)?;
     let unlocked = link.unlock()?;
     policy_notice(unlocked.policy_trusted);
+    if adopt {
+        adopt_service_keys(ctx, &account, &mut link)?;
+    }
+    let mut names_lost = false;
     if config.sealed_vault_names.is_some() {
-        key_ids.push(crate::keys::device_key_id(&account.tag));
+        let device = crate::keys::device_key_id(&account.tag);
+        if unlocked.unrestored_keys == 0 && !link.check_keys(std::slice::from_ref(&device))? {
+            names_lost = true;
+        } else {
+            key_ids.push(device);
+        }
     }
     for batch in key_ids.chunks(128) {
         anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
     }
+    let unchecked = refresh_names(ctx, link, &cache, names_lost)?;
+    if unchecked > 0 {
+        eprintln!(
+            "名前と高機密の印を確かめていない Vault が {unchecked} 個あります。次に書き込むときに確かめます"
+        );
+    }
     println!("エージェントを解錠しました。");
     Ok(())
+}
+
+/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。確かめなかった Vault の数を返す。
+///
+/// 毎回の承認にしていないと分かる Vault だけを確かめる。解錠のあとに、予告の無い承認の画面を
+/// 続けて出さないため。ほかの Vault は、書き込みか編集のときに確かめる。
+pub(super) fn refresh_names(
+    ctx: &Ctx,
+    link: Link,
+    cache: &Cache,
+    names_lost: bool,
+) -> anyhow::Result<usize> {
+    let account = ctx.home.account()?;
+    let config = account.agent.clone().unwrap_or_default();
+    let mut keys =
+        crate::keys::AgentKeys::new(link, account.tag.clone(), &config).with_home(ctx.home.clone());
+    if names_lost {
+        keys.discard_lost_names()?;
+    }
+    let pending: Vec<_> = keys
+        .unconfirmed(cache.vaults.values())
+        .into_iter()
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let status = keys.link.status()?;
+    let mut unchecked = 0;
+    for vault in pending {
+        if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
+            unchecked += 1;
+            continue;
+        }
+        if let Err(e) = keys.confirm_metadata(&vault).and_then(|(_, saved)| saved) {
+            eprintln!(
+                "警告: Vault {} の名前と高機密の印を確かめられませんでした（{e:#}）",
+                vault.id
+            );
+            unchecked += 1;
+        }
+    }
+    Ok(unchecked)
+}
+
+/// この Vault の読み取りで承認の画面が出ないと分かるか。サービスは Vault ごとのポリシーを返さない
+/// ので、ポリシーがまだ無いときと、この端末が全体を作った版のままのときだけ真にする。
+fn never_prompts(
+    status: &agent::Status,
+    marks: Option<&crate::state::PolicyMarks>,
+    vault_id: &str,
+) -> bool {
+    if status.policy_trusted == Some(false) {
+        return false;
+    }
+    match status.policy_version {
+        Some(0) => status.policy_present == Some(false),
+        Some(version) => marks.is_some_and(|marks| {
+            marks.version == version
+                && !marks.partial
+                && !marks.default_prompt
+                && !marks.prompt.contains(vault_id)
+                && !marks.inherited_prompt.contains(vault_id)
+        }),
+        None => false,
+    }
+}
+
+/// 預けた鍵を使う接続。2 つ目は、サービスに預けた印（`sealed_by_service`）を立て忘れた端末か。
+/// 真なら、解錠したあとに [`adopt_service_keys`] を呼ぶまで鍵を使わない。
+pub(super) fn connect_deposited_keys(
+    ctx: &Ctx,
+    account: &Account,
+    config: &AgentConfig,
+) -> anyhow::Result<(Link, bool)> {
+    let mut link = link_for(ctx, account)?;
+    if config.sealed_by_service {
+        anyhow::ensure!(link.is_service(), "{DEPOSIT_KEYS}");
+        link = link.pin_service_mode();
+    }
+    link.ping()?;
+    if config.stored.is_empty() || config.sealed_by_service == link.is_service() {
+        return Ok((link, false));
+    }
+    anyhow::ensure!(
+        link.is_service() && config.only_created_vaults(),
+        "{DEPOSIT_KEYS}"
+    );
+    Ok((link.pin_service_mode(), true))
 }
 
 pub(super) fn open_deposited_keys(
@@ -242,18 +350,63 @@ pub(super) fn open_deposited_keys(
     account: &Account,
     config: &AgentConfig,
 ) -> anyhow::Result<Link> {
-    let mut link = link_for(ctx, account)?;
-    if config.sealed_by_service {
-        anyhow::ensure!(link.is_service(), "{DEPOSIT_KEYS}");
-        link = link.pin_service_mode();
+    let (mut link, adopt) = connect_deposited_keys(ctx, account, config)?;
+    if adopt {
+        adopt_service_keys(ctx, account, &mut link)?;
     }
-    link.ping()?;
-    anyhow::ensure!(
-        config.stored.is_empty() || config.sealed_by_service == link.is_service(),
-        "{DEPOSIT_KEYS}"
-    );
     Ok(link)
 }
+
+/// 控えの鍵がすべてサービスにあると確かめて、サービスに預けた印を立てる（#359）。
+///
+/// 前の版の CLI は、最初の Vault を Windows Hello で作ったときに印を立てなかった。user モードの
+/// エージェントに預けた鍵の控えを、サービスのものとみなさないように、次をすべて満たすときだけ
+/// 立てる（#316）：封印した控えが無い、控えがすべて Windows Hello で作った Vault のもの、その鍵が
+/// すべてサービスにある、確かめるあいだに設定が変わっていない。
+///
+/// `link` は、サービスに固定して解錠したもの。ロック中なら、解錠を促すエラーになる。
+pub(crate) fn adopt_service_keys(
+    ctx: &Ctx,
+    account: &Account,
+    link: &mut Link,
+) -> anyhow::Result<()> {
+    let config = account.agent.as_ref().context(DEPOSIT_KEYS)?;
+    anyhow::ensure!(
+        link.is_service() && config.only_created_vaults(),
+        "{DEPOSIT_KEYS}"
+    );
+    let ids: Vec<_> = config
+        .stored
+        .iter()
+        .map(|(id, stored)| {
+            serk_core::local_transfer::created_vault_key_id(
+                &account.tag,
+                id,
+                stored.generation,
+                stored.key_epoch,
+            )
+        })
+        .collect();
+    for batch in ids.chunks(128) {
+        anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
+    }
+    ctx.home
+        .update_account(|disk| {
+            disk.ensure_logged_in()?;
+            let same = disk.tag == account.tag;
+            let current = disk
+                .agent
+                .as_mut()
+                .filter(|current| same && *current == config)
+                .context("エージェントの設定が変わりました。もう一度実行してください")?;
+            current.sealed_by_service = true;
+            Ok(())
+        })?
+        .context("端末の設定が消えました")
+}
+
+#[cfg(test)]
+mod stored_vault_tests;
 
 #[cfg(test)]
 mod tests {

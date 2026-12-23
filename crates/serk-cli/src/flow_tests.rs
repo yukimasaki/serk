@@ -2378,7 +2378,9 @@ fn migrate_retry_resumes_from_forgetting_without_redepositing() {
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     assert!(session::agent_migrate_from(&ctx, session::PolicySource::None).is_err());
     let log = fake.mode_log();
-    assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
+    // 前の控えを開ける端末鍵は作り直さず、Vault の鍵だけを預け直す
+    assert_eq!(count(&log, "svc store_key"), 2, "{log:?}");
+    assert_eq!(count(&log, "svc forget_keys"), 0, "{log:?}");
     fake.fail("user", "forget_keys", None);
 
     // 控えを戻せれば、パスワードを聞かず、鍵を預けずに削除から続ける。ポリシーは送る
@@ -2620,8 +2622,14 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
     fake.fail("user", "encrypt", None);
 
     fake.flag("deny-vault-names", true);
+    // 控えを封印できなければ、サーバを更新する前に止まる。
     let err = items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).unwrap_err();
-    assert!(format!("{err:#}").contains("名前と高機密の印を保存できませんでした"));
+    assert!(format!("{err:#}").contains("保存できないので、変更していません"));
+    assert_eq!(f.server_state().vaults[&target], before);
+    fake.flag("deny-vault-names", false);
+
+    let stopped = f.home.account().unwrap().agent.unwrap();
+    items::vault_edit(&ctx, "dev", Some("renamed"), Some(true)).unwrap();
     let sent: serk_core::VaultMetadata = serde_json::from_slice(
         &STANDARD
             .decode(std::fs::read(fake.dir.join("vault-edit-plaintext")).unwrap())
@@ -2629,6 +2637,7 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
     )
     .unwrap();
     assert_eq!(sent, expected);
+
     let after = f.server_state().vaults[&target].clone();
     assert_eq!(after.wrapped_key, before.wrapped_key);
     assert_eq!(after.key_epoch, before.key_epoch);
@@ -2637,10 +2646,11 @@ fn vault_edit_uses_only_the_target_agent_key_and_refreshes_sealed_names_and_mark
         expected
     );
 
-    // サーバでの変更を繰り返さず、保存できなかった端末の控えだけを復旧する。
-    let account = f.home.account().unwrap();
-    assert!(account.agent.as_ref().unwrap().stored[&target].matches(&before));
-    fake.flag("deny-vault-names", false);
+    // サーバを更新したあと、控えを保存する前に止まった状態から、サーバでの変更を繰り返さずに復旧する。
+    let mut account = f.home.account().unwrap();
+    assert!(stopped.stored[&target].matches(&before));
+    account.agent = Some(stopped);
+    f.home.save_account(&account).unwrap();
     fake.set_plaintext("", &serde_json::to_vec(&expected).unwrap());
     items::vault_edit(&ctx, &target, Some("renamed"), Some(true)).unwrap();
     assert_eq!(f.server_state().vaults[&target].version, after.version);
@@ -2829,12 +2839,15 @@ fn service_batches_marks_and_remembers_inherited_approval() {
     let mut account = f.home.account().unwrap();
     account.agent.as_mut().unwrap().sealed_vault_names = Some("sealed".into());
     f.home.save_account(&account).unwrap();
+    // 一覧に名前が無い Vault の印は、分からないものとして扱われる。
+    let mut names: std::collections::BTreeMap<_, _> = vaults
+        .iter()
+        .map(|id| (id.clone(), format!("name-{id}")))
+        .collect();
+    crate::keys::add_marks_to_names(&mut names, &vaults.iter().cloned().collect());
     fake.set_plaintext(
         crate::keys::SEALED_VAULT_NAMES,
-        &serde_json::to_vec(&serde_json::json!({
-            (crate::keys::SEALED_MARKS_KEY): vaults.join(","),
-        }))
-        .unwrap(),
+        &serde_json::to_vec(&names).unwrap(),
     );
     // 各バッチの応答に含める既定の都度承認は、要求した ID だけになるようにする。
     // 既定の控えの確認は最後の 1 件で実行する。
@@ -3696,6 +3709,7 @@ fn list_json_has_fixed_keys_and_no_secret_values() {
     assert_eq!(status["policy"], serde_json::Value::Null);
     assert_eq!(status["cache"]["vaults"], 2);
     assert_eq!(status["cache"]["items"], 2);
+    assert_eq!(status["undeposited_vaults"], serde_json::json!([]));
 
     let vaults = items::vault_list_json(&items::vault_rows(&ctx).unwrap());
     let mut list = vaults["vaults"].as_array().unwrap().clone();

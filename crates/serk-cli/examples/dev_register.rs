@@ -6,7 +6,7 @@
 //! 開発用のダミーのアカウントを作るための道具で、配布する CLI には入らない（cargo の example）。
 //!
 //! ```sh
-//! SERK_HOME=<開発用の CLI の状態> cargo run --release -p serk-cli --example dev_register -- \
+//! SERK_HOME=<開発用の CLI の状態> cargo run -p serk-cli --example dev_register -- \
 //!   --server http://127.0.0.1:8185 --email dev@example.com --secret-key-out <path> < <パスワードのファイル>
 //! ```
 

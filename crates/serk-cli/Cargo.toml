@@ -36,6 +36,9 @@ linux-keyutils = { version = "0.2.6", features = ["std"] }
 keyutils-raw = "0.4.0"
 
 [dev-dependencies]
+# テストのブリッジの先で、本物の常駐サービスを動かす。承認を自動で通す feature なので、開発用の依存でだけ
+# 有効にする（配布物に入らないことは CI の check-test-support.py が見る）。
+serk-win-agent = { path = "../serk-win-agent", features = ["test-support"] }
 # テストの中で実際のサーバ（インメモリ DB）を起動する。
 serk-server = { path = "../serk-server" }
 tokio.workspace = true
