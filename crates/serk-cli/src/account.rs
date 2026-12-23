@@ -808,6 +808,21 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
             return Ok(());
         }
     };
+    note_account(home, info, fresh).map(drop)
+}
+
+/// エージェントに鍵を預ける前の確かめ。[`track_account_id`] と違い、取れなければ（古いサーバの 404 も）
+/// 止める。確かめた ID を返す。
+pub(crate) fn confirm_account_id(home: &Home) -> anyhow::Result<String> {
+    let account = home.account()?;
+    let info = session::with_api(home, &account, |api| api.account()).context(
+        "アカウントを確かめられないので、鍵を預けませんでした。接続を確かめて、もう一度実行してください",
+    )?;
+    note_account(home, info, false)
+}
+
+/// サーバの返したアカウントの情報を控える。違う ID なら（`fresh` でなければ）止める。ID を返す。
+fn note_account(home: &Home, info: crate::api::AccountInfo, fresh: bool) -> anyhow::Result<String> {
     let (_, notify) = home.update_master_kdf(|a| {
         match &a.account_id {
             Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
@@ -834,7 +849,7 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
     if let Some(at) = notify {
         session::notify(&recovery_notice(at, info.recovery_used_device.as_deref()));
     }
-    Ok(())
+    Ok(info.account_id)
 }
 
 /// 復旧キーで再設定されたことの知らせ（WebUI と同じ文言）。端末の名前はサーバが返す値なので、制御文字を
