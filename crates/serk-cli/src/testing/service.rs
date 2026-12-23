@@ -1,258 +1,17 @@
-//! 本物の常駐エージェントの要求の処理（`serk_win_agent::service::Service`）につなぐ、テスト用のブリッジ。
+//! 本物の常駐エージェント（[`Harness`]）につなぐ、テスト用のブリッジ。
 //!
-//! 鍵の ID・種別・モード・承認の条件は、本物のコードが判定する。代わりを置くのは、OS に依存する層
-//! （封印のファイルなど）と、承認ヘルパーの署名だけ。Named Pipe の代わりに FIFO を使う。
+//! 鍵の ID・種別・モード・承認の条件は、本物のコードが判定する。ここで置き換えるのは Named Pipe だけで、
+//! 代わりに FIFO を使う。サービスと user モードのエージェントを 1 つずつ動かす。
 
-use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use serk_core::creator::{CreatorRegistryPin, CreatorSigningKey};
-use serk_core::local_transfer::{Offer, PairingKey, Scope};
-use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
-use serk_win_agent::approval::{ApprovalKey, CHOICE_ONCE, request_format, signed_message_for};
-use serk_win_agent::approver::{HelperOutcome, challenge_in_reply, reply_with_outcome};
-use serk_win_agent::engine::PromptText;
-use serk_win_agent::key_records::SealedRecords;
-use serk_win_agent::pairing_numbers::PairingNumbers;
-use serk_win_agent::policy::PolicyConfig;
-use serk_win_agent::protocol::ErrorCode;
-use serk_win_agent::sealed::{SealedFile, UnlockKey, generate_unlock_key};
-use serk_win_agent::service::{Approval, ConnectionInfo, Platform, PlatformError, Service};
+use serk_core::local_transfer::Offer;
+use serk_win_agent::service::test_support::Harness;
+pub use serk_win_agent::service::test_support::SERVICE_ID;
 
 use crate::agent::{AgentMode, test_mode};
-
-/// テストの署名の鍵を登録したサービスの ID。
-pub const SERVICE_ID: &str = "0123456789abcdef0123456789abcdef";
-
-/// 承認ヘルパーの代わりに署名する鍵（テストのあいだ使い回す）。
-struct HelloKey(rsa::PrivateKey);
-
-struct OsRng;
-
-impl rsa::rand_core::TryRng for OsRng {
-    type Error = core::convert::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut b = [0u8; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut b = [0u8; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::getrandom(dst).unwrap();
-        Ok(())
-    }
-}
-
-impl rsa::rand_core::TryCryptoRng for OsRng {}
-
-impl HelloKey {
-    fn get() -> &'static Self {
-        static KEY: OnceLock<HelloKey> = OnceLock::new();
-        KEY.get_or_init(|| Self(rsa::PrivateKey::new(&mut OsRng, 2048).unwrap()))
-    }
-
-    fn public(&self) -> ApprovalKey {
-        use rsa::pkcs8::EncodePublicKey as _;
-        let der = self.0.to_public_key().to_public_key_der().unwrap();
-        ApprovalKey::from_spki_der(der.as_bytes()).unwrap()
-    }
-
-    fn sign(&self, request: &str) -> String {
-        use rsa::signature::{SignatureEncoding as _, Signer as _};
-        let format = request_format(request.as_bytes()).unwrap();
-        let message = signed_message_for(format, request.as_bytes(), CHOICE_ONCE).unwrap();
-        let key = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(self.0.clone());
-        STANDARD.encode(key.sign(&message).to_vec())
-    }
-}
-
-#[derive(Default)]
-pub struct DiskState {
-    creators: BTreeMap<String, CreatorSigningKey>,
-    pub creator_setups: Vec<CreatorSetup>,
-    checkpoints: BTreeMap<(String, String, String), CreatorRegistryPin>,
-    sealed: Option<SealedFile>,
-    records: Option<SealedRecords>,
-    numbers: PairingNumbers,
-    pairings: BTreeMap<String, PairingKey>,
-    policy_mac: Option<Vec<u8>>,
-}
-
-/// OS に依存する層の代わり（メモリに置く）。
-#[derive(Clone)]
-pub struct Disk {
-    unlock_key: UnlockKey,
-    state: Arc<Mutex<DiskState>>,
-}
-
-impl Disk {
-    fn new() -> Self {
-        Self {
-            unlock_key: generate_unlock_key().unwrap(),
-            state: Arc::default(),
-        }
-    }
-
-    pub fn state(&self) -> MutexGuard<'_, DiskState> {
-        self.state.lock().unwrap()
-    }
-
-    /// このサービスの署名の鍵を作り、署名鍵の一覧に載せる値を返す。
-    pub fn new_creator(&self, account_id: &str) -> (String, String) {
-        let key = CreatorSigningKey::generate().unwrap();
-        let public = (key.signer_id(), key.public_key());
-        self.state().creators.insert(account_id.to_owned(), key);
-        public
-    }
-
-    /// 封印して保存してある鍵の ID。
-    pub fn key_ids(&self) -> Vec<String> {
-        self.state()
-            .sealed
-            .as_ref()
-            .map(|file| file.keys.keys().cloned().collect())
-            .unwrap_or_default()
-    }
-}
-
-fn checkpoint_id(scope: &Scope) -> (String, String, String) {
-    (
-        scope.origin.clone(),
-        scope.account_id.clone(),
-        scope.account_key_id.clone(),
-    )
-}
-
-impl Platform for Disk {
-    fn save_policy(&self, _version: u64, _body: &[u8]) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
-    fn obtain_unlock_key(&self) -> Result<UnlockKey, PlatformError> {
-        Ok(self.unlock_key.clone())
-    }
-
-    fn creator_signing_key(
-        &self,
-        account_id: &str,
-    ) -> Result<(CreatorSigningKey, String), PlatformError> {
-        let state = self.state();
-        let key = state
-            .creators
-            .get(account_id)
-            .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
-        Ok((
-            CreatorSigningKey::from_slice(key.seed()).unwrap(),
-            SERVICE_ID.into(),
-        ))
-    }
-
-    fn load_creator_setup(
-        &self,
-        account: &CreatorServiceAccount,
-    ) -> Result<Option<CreatorSetup>, PlatformError> {
-        Ok(self
-            .state()
-            .creator_setups
-            .iter()
-            .find(|setup| setup.service_account() == *account)
-            .cloned())
-    }
-
-    fn load_creator_checkpoint(
-        &self,
-        scope: &Scope,
-    ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
-        Ok(self.state().checkpoints.get(&checkpoint_id(scope)).cloned())
-    }
-
-    fn save_creator_checkpoint(
-        &self,
-        scope: &Scope,
-        pin: &CreatorRegistryPin,
-    ) -> Result<(), PlatformError> {
-        self.state()
-            .checkpoints
-            .insert(checkpoint_id(scope), pin.clone());
-        Ok(())
-    }
-
-    fn approve(&self, _: &PromptText) -> Result<Approval, PlatformError> {
-        Ok(Approval::Approved { timed: false })
-    }
-
-    fn load_sealed(&self) -> Result<Option<SealedFile>, PlatformError> {
-        Ok(self.state().sealed.clone())
-    }
-
-    fn save_sealed(&self, file: &SealedFile) -> Result<(), PlatformError> {
-        self.state().sealed = Some(file.clone());
-        Ok(())
-    }
-
-    fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
-        Ok(self.state().records.clone())
-    }
-
-    fn save_key_records(&self, records: &SealedRecords) -> Result<(), PlatformError> {
-        self.state().records = Some(records.clone());
-        Ok(())
-    }
-
-    fn load_policy_mac(&self) -> Result<Option<Vec<u8>>, PlatformError> {
-        Ok(self.state().policy_mac.clone())
-    }
-
-    fn save_policy_mac(&self, file: &[u8]) -> Result<(), PlatformError> {
-        self.state().policy_mac = Some(file.to_vec());
-        Ok(())
-    }
-
-    fn load_web_pairing(&self, slot: &str) -> Result<Option<PairingKey>, PlatformError> {
-        Ok(self
-            .state()
-            .pairings
-            .get(slot)
-            .map(|key| PairingKey::from_slice(key.as_bytes()).unwrap()))
-    }
-
-    fn save_web_pairing(&self, slot: &str, key: &PairingKey) -> Result<(), PlatformError> {
-        let key = PairingKey::from_slice(key.as_bytes()).unwrap();
-        self.state().pairings.insert(slot.to_owned(), key);
-        Ok(())
-    }
-
-    fn load_pairing_numbers(&self) -> Result<PairingNumbers, PlatformError> {
-        Ok(self.state().numbers.clone())
-    }
-
-    fn save_pairing_numbers(&self, numbers: &PairingNumbers) -> Result<(), PlatformError> {
-        self.state().numbers = numbers.clone();
-        Ok(())
-    }
-
-    fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {
-        let prefix = format!("{scope}-");
-        Ok(self
-            .state()
-            .pairings
-            .keys()
-            .filter(|slot| slot.starts_with(&prefix))
-            .cloned()
-            .collect())
-    }
-}
 
 /// 要求のうち、`<svc|user> <cmd> <key_id>` が 1 つ目の文字列で始まるものを、2 つ目のコードで断る。
 type Refusals = Arc<Mutex<Option<(String, &'static str)>>>;
@@ -262,8 +21,8 @@ type Hook = (String, Box<dyn FnOnce() + Send>);
 
 #[derive(Clone)]
 struct Endpoint {
-    service: Arc<Service<Disk>>,
-    user: Arc<Service<Disk>>,
+    service: Arc<Harness>,
+    user: Arc<Harness>,
     log: Arc<Mutex<Vec<String>>>,
     approvals: Arc<Mutex<Vec<String>>>,
     refusals: Refusals,
@@ -274,10 +33,8 @@ struct Endpoint {
 /// サービス（`--service`）と user モードのエージェントの両方が動いている Windows の代わり。
 pub struct ServiceAgent {
     pub script: PathBuf,
-    /// サービスのデータ。
-    pub disk: Disk,
-    /// user モードのエージェントのデータ。
-    pub user_disk: Disk,
+    pub service: Arc<Harness>,
+    pub user: Arc<Harness>,
     control: PathBuf,
     endpoint: Endpoint,
 }
@@ -316,27 +73,11 @@ rm -f "{d}/$$.in" "{d}/$$.out"
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         super::wait_executable(&script);
 
-        let disk = Disk::new();
-        let user_disk = Disk::new();
-        let user_policy = br#"{"vaults":{}}"#.to_vec();
-        user_disk.state().policy_mac = Some(serk_win_agent::sealed::encode_policy_mac(
-            &serk_win_agent::sealed::policy_mac(&user_disk.unlock_key, Some(&user_policy)),
-        ));
-        let service = Service::new(PolicyConfig::default(), None, disk.clone())
-            .into_signed(
-                HelloKey::get().public(),
-                "S-1-5-21-1111111111-2222222222-3333333333-1001".into(),
-                0,
-                false,
-            )
-            .unwrap();
+        let service = Arc::new(Harness::service().unwrap());
+        let user = Arc::new(Harness::user());
         let endpoint = Endpoint {
-            service: Arc::new(service),
-            user: Arc::new(Service::new(
-                PolicyConfig::default(),
-                Some(user_policy),
-                user_disk.clone(),
-            )),
+            service: service.clone(),
+            user: user.clone(),
             log: Arc::default(),
             approvals: Arc::default(),
             refusals: Arc::default(),
@@ -363,8 +104,8 @@ rm -f "{d}/$$.in" "{d}/$$.out"
         });
         Self {
             script,
-            disk,
-            user_disk,
+            service,
+            user,
             control,
             endpoint,
         }
@@ -419,7 +160,7 @@ rm -f "{d}/$$.in" "{d}/$$.out"
 
     /// サービスをロックする（解錠の期限が切れた、の代わり）。
     pub fn lock(&self) {
-        self.endpoint.service.wipe();
+        self.service.lock();
     }
 }
 
@@ -444,18 +185,16 @@ impl Endpoint {
             .open(dir.join(format!("{pid}.out")))
             .unwrap();
         let input = std::fs::File::open(dir.join(format!("{pid}.in"))).unwrap();
-        let conn = ConnectionInfo {
-            pipe_client_pid: pid.parse().unwrap(),
-        };
+        let peer = pid.parse().unwrap();
         for line in BufReader::new(input).split(b'\n') {
-            let reply = self.reply(&line.unwrap(), service, &conn);
+            let reply = self.reply(&line.unwrap(), service, peer);
             if out.write_all(&reply).is_err() {
                 return;
             }
         }
     }
 
-    fn reply(&self, line: &[u8], service: bool, conn: &ConnectionInfo) -> Vec<u8> {
+    fn reply(&self, line: &[u8], service: bool, peer: u32) -> Vec<u8> {
         let request: serde_json::Value = serde_json::from_slice(line).unwrap();
         let text = |name: &str| request[name].as_str().unwrap_or_default();
         let key = match text("key_id") {
@@ -499,26 +238,13 @@ impl Endpoint {
             line.push(b'\n');
             return line;
         }
-        let (response, _) = agent.handle_line(line, conn);
-        let line = response.to_line_version(agent.protocol_version()).to_vec();
+        let reply = agent.bridge(line, peer);
         if text("cmd") == "local_vault_deposit_begin" {
-            let reply: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
             if let Ok(offer) = serde_json::from_value(reply["result"]["offer"].clone()) {
                 *self.offer.lock().unwrap() = Some(offer);
             }
         }
-        // ブリッジと承認ヘルパーと同じく、承認の要求に署名を添えて返す。
-        match challenge_in_reply(&line) {
-            Some(challenge) => {
-                let signature = HelloKey::get().sign(&challenge.request.request);
-                let choice = CHOICE_ONCE.to_owned();
-                reply_with_outcome(
-                    &challenge,
-                    Ok(HelperOutcome::Approved { choice, signature }),
-                )
-                .to_vec()
-            }
-            None => line,
-        }
+        reply
     }
 }

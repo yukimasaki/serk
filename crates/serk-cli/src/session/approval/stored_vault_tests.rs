@@ -70,7 +70,7 @@ impl World {
         let agent = ServiceAgent::new(f.dir.path());
         agent.use_service();
         let account_id = f.account.account_id.clone().unwrap();
-        let (signer_id, public_key) = agent.disk.new_creator(&account_id);
+        let (signer_id, public_key) = agent.service.creator_signer(&account_id).unwrap();
         let mut registry = CreatorRegistry {
             account_id: account_id.clone(),
             account_key_id: keys.account_key_id.clone(),
@@ -280,7 +280,7 @@ impl Device<'_> {
             false,
         )
         .unwrap();
-        world.agent.disk.state().creator_setups.push(CreatorSetup {
+        let setup = CreatorSetup {
             scope: Scope {
                 origin: world.origin(),
                 account_id: world.account_id.clone(),
@@ -296,7 +296,8 @@ impl Device<'_> {
             checkpoint: world.pin.clone(),
             signer_id: world.agent_signer(),
             receipt_public_key: capabilities.receipt_public_key,
-        });
+        };
+        world.agent.service.install_creator_setup(&setup).unwrap();
     }
 
     fn ctx(&self, answers: &[&str]) -> (Ctx, Rc<Scripted>) {
@@ -529,7 +530,7 @@ fn user_mode_keys_are_not_taken_for_service_keys() {
     let id = world.create_vault("dev");
     world.agent.use_user_mode();
     let device = world.password_device("user");
-    assert!(!world.agent.user_disk.key_ids().is_empty());
+    assert!(!world.agent.user.key_ids().is_empty());
     device
         .home
         .update_account(|account| {
@@ -543,7 +544,7 @@ fn user_mode_keys_are_not_taken_for_service_keys() {
     device.write(&id, "api").unwrap_err();
     let config = device.agent_config();
     assert!(!config.sealed_by_service && config.user_mode_keys);
-    assert!(world.agent.disk.key_ids().is_empty());
+    assert!(world.agent.service.key_ids().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +806,7 @@ fn migration_works_with_a_vault_created_on_another_device() {
     let config = device.agent_config();
     assert!(config.sealed_by_service && !config.user_mode_keys);
     // ロックしてから消すので、端末鍵だけは user モードのエージェントに残る（#366）。Vault の鍵は残さない。
-    let left = world.agent.user_disk.key_ids();
+    let left = world.agent.user.key_ids();
     assert!(left.iter().all(|id| id.ends_with(":local")), "{left:?}");
     device.write(&dev, "api").unwrap();
 }
@@ -1663,13 +1664,28 @@ fn confirming_a_name_keeps_a_record_added_meanwhile() {
     let made = device.create_vault("made").unwrap();
     device.edit(&web, None, Some(false)).unwrap();
     world.edit_in_webui(&web, Some("renamed"), None);
+    let other = device.deposit_new_vault("other");
+    let vault = world.vault(&other);
     let add = device.add_record_later(&made);
     let key = device.device_key_id();
-    world.agent.before(format!("svc encrypt {key}"), add);
+    let (home, script) = (device.home.clone(), world.agent.script.clone());
+    world.agent.before(format!("svc encrypt {key}"), move || {
+        add();
+        // ほかのプロセスが、別の Vault の名前を同じ一覧に足す。
+        let account = home.account().unwrap();
+        let link = crate::agent::Link::service(script, None, Default::default());
+        crate::keys::AgentKeys::new(link, account.tag, &account.agent.unwrap())
+            .with_home(home)
+            .confirm_metadata(&vault)
+            .unwrap()
+            .1
+            .unwrap();
+    });
     device.write(&web, "api").unwrap();
     assert!(world.agent.interrupted());
     assert!(device.agent_config().stored.contains_key(&made));
     device.assert_remembered(&web, "renamed", false);
+    device.assert_remembered(&other, "other", false);
 }
 
 // ---------------------------------------------------------------------------

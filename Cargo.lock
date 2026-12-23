@@ -2646,7 +2646,6 @@ dependencies = [
  "keyutils-raw",
  "linux-keyutils",
  "miniz_oxide",
- "rsa",
  "rustix",
  "rustls",
  "serde",

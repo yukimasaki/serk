@@ -217,7 +217,8 @@ build() {
   step "ビルドします（scripts/dev-up.sh --build-only）"
   "$root_dir/scripts/dev-up.sh" --build-only
   step "試す用のアカウントを登録する道具をビルドします"
-  (cd "$root_dir" && cargo build --release -p serk-cli --example dev_register)
+  # example は開発用の依存ごとビルドする。その中の常駐サービスのテストの部品は、release では使えない
+  (cd "$root_dir" && cargo build -p serk-cli --example dev_register)
 }
 
 start_server() {
@@ -333,7 +334,7 @@ seed() {
   step "試す用のアカウントを登録します（$dev_email）"
   printf '%s\n' "$local_url" >"$cli_server_file"
   printf '%s\n' "$dev_password" |
-    SERK_HOME="$cli_home" "$target/release/examples/dev_register" \
+    SERK_HOME="$cli_home" "$target/debug/examples/dev_register" \
       --server "$local_url" --email "$dev_email" --secret-key-out "$sk_file"
 
   step "Vault とアイテムを作ります"
