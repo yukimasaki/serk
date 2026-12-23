@@ -2605,3 +2605,273 @@ fn a_fake_key_under_the_own_tag_can_be_removed() {
     device.assert_readable(&id, "after");
     device.write(&id, "again").unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// 預けた鍵の入れ替わり（#374）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    /// 同じユーザーのコードが、預けた鍵を消して、同じ ID で違う鍵を置く。`:w:` と `:c:` には、偽の
+    /// ペアリングの承認が要る。
+    fn swap_key(&self, id: &str) {
+        let world = self.world;
+        let wrong = serk_core::generate_vault_key().unwrap();
+        let ids = self.keys_of(id);
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let mut link = self.link().pin_service_mode();
+        assert_eq!(link.forget_key_ids(&ids).unwrap().forgotten, 1);
+        if ids[0].contains(":v:") {
+            link.store_key(&ids[0], id, &wrong, true).unwrap();
+        } else {
+            let config = self.agent_config();
+            world.agent.service.remove_key_records();
+            self.deposit_key(id, &wrong).unwrap();
+            // CLI で預けたときに変わった控えを戻す（同じユーザーのコードは、CLI を使わない）。
+            self.change_config(|current| *current = config);
+        }
+        assert_eq!(self.keys_of(id), ids);
+    }
+
+    /// 案内のとおりに鍵を消して預け直す。
+    fn repair_key(&mut self, id: &str, error: &anyhow::Error) {
+        let error = format!("{error:#}");
+        let forget = format!("`serk agent forget --vault {id}`");
+        assert!(error.contains(&forget), "{error}");
+        let rekey = self.keys_of(id)[0].contains(":v:");
+        self.forget_vault(id);
+        if rekey {
+            assert!(error.contains("`serk unlock --rekey`"), "{error}");
+            self.unlock_with_password().unwrap();
+        } else {
+            let deposit = format!("`serk agent deposit-vault {id}`");
+            assert!(error.contains(&deposit), "{error}");
+            assert!(error.contains("`serk agent pair-web --replace`"), "{error}");
+            // 偽の登録で預けた記録が残っていると断られるので、登録し直す
+            self.replace_pairing();
+            self.deposit(id).unwrap();
+        }
+    }
+}
+
+fn count_items(vault: &str) -> String {
+    format!(
+        "SELECT count(*) FROM items JOIN vaults ON vaults.pk = items.vault_pk WHERE vaults.id = '{vault}'"
+    )
+}
+
+impl World {
+    fn items(&self, vault: &str) -> i64 {
+        self.f.server.scalar(&count_items(vault))
+    }
+}
+
+/// `:v:`・`:w:`・`:c:` の Vault を 1 つずつ持つ端末で、順に試す。
+fn for_each_key_kind(run: impl Fn(&World, &mut Device<'_>, &str)) {
+    for kind in ["v", "w", "c"] {
+        let world = World::new();
+        let old = world.create_vault("kept");
+        let mut device = if kind == "v" {
+            world.password_device("device")
+        } else {
+            world.approval_device("device")
+        };
+        let id = match kind {
+            "v" => old,
+            "w" => device.deposit_new_vault("web"),
+            _ => device.create_vault("made").unwrap(),
+        };
+        assert!(device.keys_of(&id)[0].contains(&format!(":{kind}:")));
+        run(&world, &mut device, &id);
+    }
+}
+
+/// 空の Vault の鍵が入れ替わっていたら、追加を止める。案内のとおりに預け直せば書ける。
+#[test]
+fn a_swapped_key_does_not_encrypt_a_new_item() {
+    for_each_key_kind(|world, device, id| {
+        device.swap_key(id);
+        let error = device.write(id, "during").unwrap_err();
+        assert_eq!(world.items(id), 0);
+        device.repair_key(id, &error);
+        device.write(id, "after").unwrap();
+        device.assert_readable(id, "after");
+    });
+}
+
+/// Vault の名前の変更でも、入れ替わった鍵を使わない。
+#[test]
+fn a_swapped_key_does_not_encrypt_vault_metadata() {
+    for_each_key_kind(|world, device, id| {
+        let before = world.vault(id).encrypted_metadata;
+        device.swap_key(id);
+        let error = device.edit(id, Some("renamed"), None).unwrap_err();
+        assert_eq!(world.vault(id).encrypted_metadata, before);
+        device.repair_key(id, &error);
+        device.edit(id, Some("renamed"), None).unwrap();
+    });
+}
+
+/// 移動・コピーの移行先の鍵が入れ替わっていたら、1 件も作らず、移行元も消さない。
+#[test]
+fn a_swapped_key_stops_transfers_into_the_vault() {
+    for_each_key_kind(|world, device, id| {
+        let from = device.create_vault("from").unwrap();
+        device.write(&from, "one").unwrap();
+        device.write(&from, "two").unwrap();
+        device.swap_key(id);
+        for moving in [false, true] {
+            let options = crate::transfer::TransferOptions {
+                dry_run: false,
+                include_trash: false,
+            };
+            let (ctx, _) = device.ctx(&[]);
+            let error = match crate::transfer::vault_transfer(&ctx, &from, id, options, moving) {
+                // `:c:` は、移行先の名前を読む所で止まる
+                Err(error) => error,
+                Ok(summary) => {
+                    assert_eq!((summary.copied, summary.trashed), (0, 0));
+                    assert_eq!(summary.failed.len(), 1, "{:?}", summary.failed);
+                    summary.failure.unwrap()
+                }
+            };
+            let error = format!("{error:#}");
+            assert!(error.contains("`serk agent forget --vault "), "{error}");
+        }
+        assert_eq!(world.items(id), 0);
+        device.assert_readable(&from, "one");
+    });
+}
+
+fn import_plan(titles: &[&str]) -> crate::import::Plan {
+    let items: Vec<_> = titles
+        .iter()
+        .map(|title| serde_json::json!({"type": 2, "name": title, "notes": "x"}))
+        .collect();
+    let json = serde_json::json!({"encrypted": false, "folders": [], "items": items});
+    crate::import::plan(
+        json.to_string().as_bytes(),
+        crate::import::DefaultMatch::Other,
+    )
+    .unwrap()
+}
+
+/// 取り込みの途中で鍵が入れ替わったら、次の 1 件から止まる。
+#[test]
+fn a_key_swapped_during_an_import_stops_the_next_item() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let device = world.password_device("device");
+    let key = device.keys_of(&id).remove(0);
+    let service = world.agent.service.clone();
+    let db = world.f.server.db();
+    let query = count_items(&id);
+    let count = move || db.scalar(&query);
+    let (vault, swapped) = (id.clone(), key.clone());
+    // 1 件目が保存されたあとの暗号化の直前に、鍵を消して違う鍵を置く。
+    world.agent.before_when(
+        format!("svc encrypt {key}"),
+        move || count() == 1,
+        move || {
+            for request in [
+                serde_json::json!({"v": 2, "cmd": "forget_keys", "key_ids": [swapped]}),
+                serde_json::json!({
+                    "v": 2, "cmd": "store_key", "key_id": swapped, "vault_id": vault,
+                    "material": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "persist": true,
+                }),
+            ] {
+                let reply = service.cli(&request);
+                assert_eq!(reply["ok"], true, "{reply}");
+            }
+        },
+    );
+    let (ctx, _) = device.ctx(&[]);
+    let plan = import_plan(&["one", "two", "three"]);
+    let outcome = crate::import::run(&ctx, plan, Some(&id), None).unwrap();
+    assert!(world.agent.interrupted());
+    assert_eq!(outcome.created, 1);
+    assert!(outcome.failure.is_some());
+    assert_eq!(world.items(&id), 1);
+}
+
+/// 毎回の承認が要る Vault で、書き込みの承認の回数を増やさない。
+#[test]
+fn checking_the_key_does_not_add_approvals() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let from = world.create_vault("from");
+    let device = world.password_device("device");
+    device.write(&from, "moved").unwrap();
+    device.prompt_every_time(&id);
+    let count = |run: &dyn Fn(&Ctx) -> anyhow::Result<()>| {
+        world.agent.take_approvals();
+        device.without_password(run).unwrap();
+        world.agent.take_approvals()
+    };
+    let options = |tag: &str| EditOptions {
+        fields: vec![],
+        generate: vec![],
+        remove: vec![],
+        title: None,
+        kind: None,
+        tags: Some(vec![tag.to_owned()]),
+    };
+    let created = count(&|ctx| items::item_create(ctx, Some(&id), "api", &options("a")));
+    assert_eq!(created, ["encrypt"]);
+    let edited = count(&|ctx| items::item_edit(ctx, Some(&id), "api", &options("b")));
+    assert_eq!(edited, ["decrypt", "encrypt", "encrypt"]);
+    let copied = count(&|ctx| {
+        let options = crate::transfer::TransferOptions {
+            dry_run: false,
+            include_trash: false,
+        };
+        let summary = crate::transfer::vault_transfer(ctx, &from, &id, options, false)?;
+        assert_eq!(summary.copied, 1);
+        Ok(())
+    });
+    assert_eq!(copied, ["decrypt", "encrypt"]);
+    let imported = count(&|ctx| {
+        let outcome = crate::import::run(ctx, import_plan(&["x", "y"]), Some(&id), None)?;
+        assert_eq!(outcome.created, 2);
+        Ok(())
+    });
+    assert_eq!(imported, ["decrypt", "decrypt", "encrypt", "encrypt"]);
+}
+
+/// Vault の鍵の ID に、端末鍵として違う鍵を置いても、確かめを省かせない。
+#[test]
+fn a_device_key_in_place_of_the_vault_key_is_not_used() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let device = world.password_device("device");
+    let ids = device.keys_of(&id);
+    let mut link = device.link().pin_service_mode();
+    link.forget_key_ids(&ids).unwrap();
+    let wrong = serk_core::generate_vault_key().unwrap();
+    // 置けないなら、それでもよい
+    let _ = link.store_key(&ids[0], "serk:anything", &wrong, true);
+    device.write(&id, "during").unwrap_err();
+    device.edit(&id, Some("renamed"), None).unwrap_err();
+    assert_eq!(world.items(&id), 0);
+}
+
+/// 既知の限界：端末のキャッシュも書き換えられると、確かめに使う値が攻撃者のものになり、止められない
+/// （ADR 0011 の残る制約。CLI のファイルとメモリに触れる、同じユーザーのコードは守る範囲の外）。
+#[test]
+fn a_rewritten_local_cache_is_a_known_limit() {
+    let world = World::new();
+    let id = world.create_vault("dev");
+    let device = world.password_device("device");
+    let ids = device.keys_of(&id);
+    let mut link = device.link().pin_service_mode();
+    link.forget_key_ids(&ids).unwrap();
+    let wrong = serk_core::generate_vault_key().unwrap();
+    link.store_key(&ids[0], &id, &wrong, true).unwrap();
+    let mut cache = device.home.load_cache().unwrap();
+    let vault = cache.vaults.get_mut(&id).unwrap();
+    vault.encrypted_metadata = serk_core::encrypt_vault_metadata(&wrong, &id, &world.metadata(&id))
+        .unwrap()
+        .to_string();
+    device.home.save_cache(&cache).unwrap();
+    device.write(&id, "during").unwrap();
+    assert_eq!(world.items(&id), 1);
+}

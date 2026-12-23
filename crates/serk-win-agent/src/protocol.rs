@@ -72,7 +72,8 @@ pub const LINE_OVERHEAD: usize = 16 * 1024;
 /// 1 行（リクエスト・レスポンスとも）の上限。改行を含まない。
 ///
 /// 最大のエンベロープ（`decrypt` の要求と `encrypt` の応答）と、最大の平文の base64
-/// （`encrypt` の要求と `decrypt` の応答。エンベロープより短い）が 1 行に収まる大きさ。
+/// （`encrypt` の要求と `decrypt` の応答。エンベロープより短い）が 1 行に収まる大きさ。`encrypt` の要求には
+/// Vault のメタデータも入るので、両方が上限に近いと収まらない（CLI が、送る前に説明を短くするよう案内する）。
 pub const MAX_LINE_BYTES: usize = MAX_VAULT_METADATA_ENVELOPE_LEN + LINE_OVERHEAD;
 const MAX_ITEM_LINE_BYTES: usize = MAX_ENVELOPE_LEN + LINE_OVERHEAD;
 /// `vault_id`・`key_id` の上限（バイト）。
@@ -372,6 +373,8 @@ pub enum Command {
         ctx: CallerContext,
     },
     /// 預けた Vault 鍵で 1 つの平文を暗号化し、エンベロープを返す。書き込みとして承認を求める。
+    ///
+    /// Vault の鍵では、その鍵で `current_metadata` を開けるときだけ暗号化する（ADR 0011）。
     Encrypt {
         key_id: String,
         item_id: String,
@@ -380,6 +383,8 @@ pub enum Command {
         revision: u64,
         /// 平文（base64）。
         plaintext: SecretString,
+        /// 呼び出し側が見ている、Vault の今のメタデータのエンベロープ。端末鍵のときだけ省ける。
+        current_metadata: Option<String>,
         ctx: CallerContext,
     },
     /// 預けた鍵を、メモリと封印した鍵のファイル（`keys.json`）の両方から消す。
@@ -611,6 +616,8 @@ struct RawRequest<'a> {
     #[serde(default, borrow)]
     plaintext: Option<&'a RawValue>,
     #[serde(default)]
+    current_metadata: Option<String>,
+    #[serde(default)]
     persist: Option<bool>,
     #[serde(default)]
     key_ids: Option<Vec<String>>,
@@ -753,6 +760,8 @@ pub enum ErrorCode {
     NotFound,
     /// エンベロープを復号できない（鍵・`item_id`・`record_kind`・暗号文のいずれかが合わない）。
     CryptoFailed,
+    /// 預かっている鍵で、Vault の今のメタデータを開けないので、暗号化しなかった。
+    VaultKeyMismatch,
     /// Windows Hello が使えない・呼び出しに失敗した。
     HelloUnavailable,
     /// アンロック鍵を取り出せない（Windows Hello の鍵が作り直された、など）。
@@ -776,6 +785,7 @@ impl ErrorCode {
             ErrorCode::Denied => "denied",
             ErrorCode::NotFound => "not_found",
             ErrorCode::CryptoFailed => "crypto_failed",
+            ErrorCode::VaultKeyMismatch => "vault_key_mismatch",
             ErrorCode::HelloUnavailable => "hello_unavailable",
             ErrorCode::UnlockKeyUnavailable => "unlock_key_unavailable",
             ErrorCode::Internal => "internal",
@@ -1137,13 +1147,11 @@ pub fn parse_request_version(line: &[u8], version: u32) -> Result<Request, Respo
     if text.len() > MAX_ITEM_LINE_BYTES
         && !matches!(
             command,
-            Command::Encrypt {
-                record_kind: RecordKind::VaultMetadata,
-                ..
-            } | Command::Decrypt {
-                record_kind: RecordKind::VaultMetadata,
-                ..
-            }
+            Command::Encrypt { .. }
+                | Command::Decrypt {
+                    record_kind: RecordKind::VaultMetadata,
+                    ..
+                }
         )
     {
         return Err(bad(id, "line too long"));
@@ -1348,6 +1356,7 @@ impl Command {
                 record_kind: r.record_kind.unwrap_or_default(),
                 revision: required(r.revision, "revision")?,
                 plaintext: secret_from_raw(required(r.plaintext, "plaintext")?, "plaintext")?,
+                current_metadata: r.current_metadata,
                 ctx,
             },
             "forget_keys" => Command::ForgetKeys {
@@ -1731,6 +1740,7 @@ impl Command {
                 record_kind,
                 revision,
                 plaintext,
+                current_metadata,
                 ctx,
             } => {
                 check_id("key_id", key_id)?;
@@ -1738,6 +1748,12 @@ impl Command {
                 let max = record_kind.max_plaintext_len();
                 if plaintext.expose().len() > base64_len(max) {
                     return Err(format!("plaintext must be base64 of at most {max} bytes"));
+                }
+                if current_metadata
+                    .as_ref()
+                    .is_some_and(|m| m.len() > MAX_VAULT_METADATA_ENVELOPE_LEN)
+                {
+                    return Err("current_metadata is too long".into());
                 }
                 check_ctx(ctx)
             }

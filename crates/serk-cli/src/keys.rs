@@ -35,6 +35,11 @@ pub fn deposited_vault_key_id(
     vault_key_id(tag, vault)
 }
 
+/// パスワードで預けた鍵（`<識別子>:v:…`）の ID か。
+fn is_password_deposited(key_id: &str) -> bool {
+    key_id.split(':').nth(1) == Some("v")
+}
+
 /// エージェントの端末鍵の `key_id`。
 pub fn device_key_id(tag: &str) -> String {
     format!("{tag}:local")
@@ -703,21 +708,27 @@ impl AgentKeys {
         Ok((metadata, saved))
     }
 
+    /// 預けた鍵で Vault の名前を開けなかったときのエラー。鍵が違うときの戻し方を添える。
+    fn name_unreadable(&self, error: AgentError, key: &str, vault: &CachedVault) -> anyhow::Error {
+        if !matches!(error, AgentError::CryptoFailed) {
+            return error.into();
+        }
+        anyhow::Error::from(AgentError::VaultKeyMismatch).context(format!(
+            "Vault {} の名前を確かめられません。鍵が違うときは、{}",
+            vault.id,
+            self.replaced_key_guide(key, vault)
+        ))
+    }
+
     fn decrypt_metadata_with(
         &mut self,
         key: &str,
         vault: &CachedVault,
     ) -> anyhow::Result<serk_core::VaultMetadata> {
-        let plaintext =
-            self.link
-                .decrypt(key, "", Kind::VaultMetadata, &vault.encrypted_metadata)
-                .map_err(|e| match e {
-                    AgentError::CryptoFailed => anyhow::anyhow!(
-                        "Vault {} の名前を、預けた鍵で復号できません。サーバが別の暗号文を返したか、鍵が違う疑いがあります",
-                        vault.id
-                    ),
-                    e => e.into(),
-                })?;
+        let plaintext = self
+            .link
+            .decrypt(key, "", Kind::VaultMetadata, &vault.encrypted_metadata)
+            .map_err(|e| self.name_unreadable(e, key, vault))?;
         serde_json::from_slice(plaintext.as_bytes())
             .map_err(|_| anyhow::anyhow!("Vault のメタデータの形式が不正です"))
     }
@@ -738,7 +749,60 @@ impl AgentKeys {
         let key = deposited_vault_key_id(&self.tag, vault, Some(stored));
         let json = serk_core::json::to_vec_zeroizing(metadata)
             .map_err(|_| anyhow::anyhow!("Vault のメタデータを書き出せません"))?;
-        Ok(self.link.encrypt(&key, "", Kind::VaultMetadata, &json)?)
+        self.encrypt_with(&key, vault, "", Kind::VaultMetadata, &json)
+    }
+
+    /// 預けた Vault の鍵で暗号化する。エージェントは、その鍵で Vault の今の名前を開けなければ断る。
+    fn encrypt_with(
+        &mut self,
+        key: &str,
+        vault: &CachedVault,
+        item_id: &str,
+        kind: Kind,
+        plaintext: &[u8],
+    ) -> anyhow::Result<String> {
+        let current = Some(vault.encrypted_metadata.as_str());
+        match self.link.encrypt(key, item_id, kind, plaintext, current) {
+            Err(e @ AgentError::VaultKeyMismatch) => {
+                let guide = self.replaced_key_guide(key, vault);
+                Err(anyhow::Error::from(e).context(format!(
+                    "Vault {} に書き込みませんでした。{guide}",
+                    vault.id
+                )))
+            }
+            r => Ok(r?),
+        }
+    }
+
+    /// 預けた鍵が違うものに入れ替わっていたときの、戻し方。
+    fn replaced_key_guide(&self, key: &str, vault: &CachedVault) -> String {
+        if !self.link.is_service() {
+            return "`serk agent forget` で鍵を消してから、`serk unlock --rekey` で預け直してください"
+                .to_owned();
+        }
+        let id = &vault.id;
+        let forget = format!("`serk agent forget --vault {id}` で鍵を消してから、");
+        if is_password_deposited(key) {
+            format!("{forget}`serk unlock --rekey` で預け直してください")
+        } else {
+            // WebUI から預ける鍵を入れ替えるには、偽の WebUI の登録が要る。登録が残っていれば、また入れ替えられる。
+            format!(
+                "{forget}`serk agent deposit-vault {id}` で預け直してください。預け直しを断られるか、\
+                 WebUI の登録に心当たりが無ければ、先に `serk agent pair-web --replace` で登録し直してください"
+            )
+        }
+    }
+
+    fn encrypt_payload(
+        &mut self,
+        vault: &CachedVault,
+        item_id: &str,
+        kind: Kind,
+        payload: &ItemPayload,
+    ) -> anyhow::Result<String> {
+        self.ensure_current_key(vault)?;
+        let key = deposited_vault_key_id(&self.tag, vault, self.stored.get(&vault.id));
+        self.encrypt_with(&key, vault, item_id, kind, &payload_json(payload)?)
     }
 
     /// 端末鍵が無ければ、作ってエージェントに預ける（承認ログインだけで使う端末には無い）。
@@ -948,9 +1012,11 @@ impl AgentKeys {
             return Ok(None);
         }
         self.ensure_same_key(vault)?;
+        let key = vault_key_id(&self.tag, vault);
         let metadata = self
             .link
-            .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)?;
+            .created_vault_metadata(&key, &vault.encrypted_metadata)
+            .map_err(|e| self.name_unreadable(e, &key, vault))?;
         Ok(Some((metadata.name, Some(metadata.sensitive))))
     }
 
@@ -1073,6 +1139,7 @@ pub fn seal(link: &mut Link, tag: &str, item_id: &str, plaintext: &[u8]) -> anyh
         item_id,
         Kind::Item(DEVICE_SEALED_REVISION),
         plaintext,
+        None,
     )?)
 }
 
@@ -1240,15 +1307,7 @@ impl Keys {
                         .to_string(),
                 )
             }
-            Keys::Agent(a) => {
-                a.ensure_current_key(vault)?;
-                Ok(a.link.encrypt(
-                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
-                    item_id,
-                    Kind::Item(revision),
-                    &payload_json(payload)?,
-                )?)
-            }
+            Keys::Agent(a) => a.encrypt_payload(vault, item_id, Kind::Item(revision), payload),
         }
     }
 
@@ -1268,15 +1327,7 @@ impl Keys {
                         .to_string(),
                 )
             }
-            Keys::Agent(a) => {
-                a.ensure_current_key(vault)?;
-                Ok(a.link.encrypt(
-                    &deposited_vault_key_id(&a.tag, vault, a.stored.get(&vault.id)),
-                    item_id,
-                    Kind::History(revision),
-                    &payload_json(payload)?,
-                )?)
-            }
+            Keys::Agent(a) => a.encrypt_payload(vault, item_id, Kind::History(revision), payload),
         }
     }
 
