@@ -47,7 +47,14 @@ export type Screen =
       /** 畳まずに出す、取り違えると困る結果（拡張の解錠で常駐エージェントも解錠すること）。 */
       notice: string | null;
     }
-  | { kind: "table"; heading: string; sensitive: boolean; groups: BodyRow[][] };
+  | {
+      kind: "table";
+      heading: string;
+      sensitive: boolean;
+      groups: BodyRow[][];
+      /** 拡張に出す相手（サーバとアカウント）の行があるので、開いた直後に見えるよう行を詰める（#368）。 */
+      dense: boolean;
+    };
 
 export type ShowView = { heading: string; lines: readonly string[] };
 
@@ -57,6 +64,11 @@ const INTENT = "理由（申告）";
 const PEER = "接続元（Windows 側で確認）";
 const FINGERPRINT = "受取先の指紋";
 const PEER_LABELS = ["要求されたサーバ", "要求されたアカウント ID"];
+/** ポリシーの画面の、拡張に出す相手の行（engine.rs の `account_lines`）。 */
+export const isPeerLabel = (label: string) => label === "サーバ" || label === "アカウント ID";
+/** この長さを超える相手の値は、いつもの組み方では、開いた直後に末尾まで見えない。 */
+const LONG_PEER_CHARS = 80;
+export const isLongPeer = (peer: DetailRow[] | null) => peer?.some((r) => r.value.length > LONG_PEER_CHARS) ?? false;
 const UNLOCK_AGENT_TOO = "常駐エージェントも解錠します";
 
 type Field = { label: string; value: string };
@@ -121,7 +133,13 @@ const value = (fields: Field[], label: string) => fields.find((f) => f.label ===
 export function screenOf(view: ShowView): Screen {
   const sensitive = isSensitive(view.heading);
   const { fields, texts, scope } = split(view.lines);
-  const table = (): Screen => ({ kind: "table", heading: view.heading, sensitive, groups: groupRows(view.lines) });
+  const table = (): Screen => ({
+    kind: "table",
+    heading: view.heading,
+    sensitive,
+    groups: groupRows(view.lines),
+    dense: fields.some((f) => isPeerLabel(f.label)),
+  });
 
   // Vault の操作（engine.rs の vault_lines）：「(高機密 )Vault の(種別の)操作を承認しますか」
   const vault = /^(?:高機密 )?Vault の(.+)を承認しますか$/.exec(view.heading);

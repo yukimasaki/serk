@@ -389,6 +389,42 @@
     overflow-wrap: anywhere;
   }
 
+  /* 長い相手も、開いた直後に末尾まで見せる。省略はせず、飾りを外して、名前と値を続けて折り返す */
+  .approval[data-long-peer] .approval-flow {
+    display: none;
+  }
+
+  .approval[data-long-peer] .approval-say-list {
+    max-height: 44px;
+  }
+
+  .approval-peer.approval-dense {
+    display: block;
+    align-self: stretch;
+    margin-top: 8px;
+  }
+
+  .approval-dense {
+    font-size: 12px;
+    line-height: 16px;
+  }
+
+  .approval-dense > div + div {
+    margin-top: 2px;
+  }
+
+  .approval-dense :is(dt, dd) {
+    display: inline;
+  }
+
+  .approval-dense dd {
+    margin-left: 8px;
+  }
+
+  .approval-dense .approval-mono {
+    font-size: 11px;
+  }
+
   .approval-tag {
     margin-left: 6px;
     color: var(--md-sys-color-on-surface-variant);

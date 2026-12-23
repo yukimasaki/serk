@@ -85,6 +85,12 @@ describe("screenOf", () => {
     expect(s.details).toEqual([{ label: "Vault", value: "dev、personal（2 件）" }]);
   });
 
+  it("拡張に出す相手の行がある表だけ、行を詰める", () => {
+    const { lines, ...rest } = view("policy");
+    expect(screenOf({ ...rest, lines })).toMatchObject({ kind: "table", dense: false });
+    expect(screenOf({ ...rest, lines: [...lines, "サーバ: https://serk.example.com"] })).toMatchObject({ kind: "table", dense: true });
+  });
+
   it("拡張の解錠：相手の行が欠けていれば、全部の行を表のまま出す", () => {
     const { lines, ...rest } = view("extension");
     for (const label of ["要求されたサーバ", "要求されたアカウント ID"]) {
