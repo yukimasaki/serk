@@ -31,6 +31,7 @@ import {
   AGENT_POLICY_CHANGED,
   Controller,
   CREATOR_PIN_REREGISTER,
+  CREATOR_REGISTRY_OLDER,
   FORGET_CHANGED_FAILED,
   LOCKED_AGENT,
   KEY_ROTATED,
@@ -1353,8 +1354,9 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       recipientKeyEpoch: VAULT_KEY_REWRAP,
       signingKeyId: VAULT_KEY_REWRAP,
       wrappedKeySha256: VAULT_KEY_REWRAP,
-      registryVersion: CREATOR_PIN_REREGISTER,
-      registryDigest: CREATOR_PIN_REREGISTER,
+      // 応答の版を上げるので、サーバの一覧のほうが古い。同じ版で中身が違うときも、登録し直しは通らない
+      registryVersion: CREATOR_REGISTRY_OLDER,
+      registryDigest: CREATOR_REGISTRY_OLDER,
     };
     for (const [key] of V2_REPLY_FIELDS) {
       agent.tamper = key;
@@ -1402,6 +1404,31 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(Buffer.from(a[11]).toString("hex")).toBe(createHash("sha256").update(vault.wrapped_key).digest("hex"));
     expect(a[12]).toBe(BigInt(pin.version));
     expect(a[13]).toEqual(fromBase64Url(pin.digest));
+  });
+
+  it("サーバの署名鍵の一覧が常駐サービスの控えより新しければ登録し直しを、古ければ管理者への連絡を案内する（#361）", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(server, EMAIL, loginVault().id);
+    server.creatorCheckpoints.set(EMAIL, { ...server.creatorCheckpoints.get(EMAIL)!, version: 5 });
+    // 常駐サービスの控えは版 5 のまま、拡張が読むサーバの確認値だけを変える
+    const handle = globalThis.fetch;
+    let served = 5;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (!url.endsWith("/account/creator-keys/checkpoint")) return handle(url, init);
+      const pin = { ...server.creatorCheckpoints.get(EMAIL)!, version: served, digest: toBase64Url(randomBytes(32)) };
+      return new Response(JSON.stringify(pin), { headers: { "content-type": "application/json" } });
+    });
+    for (const [version, shown, hidden] of [[6, CREATOR_PIN_REREGISTER, CREATOR_REGISTRY_OLDER], [4, CREATOR_REGISTRY_OLDER, CREATOR_PIN_REREGISTER]] as const) {
+      served = version;
+      const res = await call(c, { type: "unlockAgent" });
+      expect(res, String(version)).toMatchObject({ ok: false, error: NO_VAULT });
+      expect(res.view.notices, String(version)).toContain(shown);
+      expect(res.view.notices, String(version)).not.toContain(hidden);
+      expect(c.holdsVaultKey(loginVault().id), String(version)).toBe(false);
+    }
   });
 
   it("署名の鍵の一覧の確認値が取れなければ、形 2 の鍵を求めず、確認値の登録し直しを案内する", async () => {
@@ -1494,6 +1521,15 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     // 形 2 でない Vault の鍵は残す。
     expect(changed.view.vaults.find((v) => v.id === secretVault().id)?.state).toBe("ok");
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+
+    // 版 3 で開き直したあと、サーバの一覧が古い版に戻った（#361）。
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: 3 });
+    expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: 2, digest: toBase64Url(randomBytes(32)) });
+    const older = await call(c, { type: "sync" });
+    expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+    expect(older.view.notices).toContain(CREATOR_REGISTRY_OLDER);
+    expect(older.view.notices).not.toContain(CREATOR_PIN_REREGISTER);
 
     // 確認値を戻して開き直したあと、確認値が取れなくなった（同期で行を消した）。
     server.creatorCheckpoints.set(EMAIL, pin);
@@ -4034,7 +4070,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           const agent = agentForV2([loginVault().id]);
           await open(c);
           const kept = snapshot();
-          for (const [tamper, notice] of [["wrappedKeySha256", VAULT_KEY_REWRAP], ["accountId", ACCOUNT_MISMATCH], ["registryDigest", CREATOR_PIN_REREGISTER]] as const) {
+          for (const [tamper, notice] of [["wrappedKeySha256", VAULT_KEY_REWRAP], ["accountId", ACCOUNT_MISMATCH], ["registryDigest", CREATOR_REGISTRY_OLDER]] as const) {
             agent.tamper = tamper;
             const res = await start(c);
             expect(res, tamper).toMatchObject({ ok: false, error: NO_VAULT });

@@ -267,9 +267,9 @@ export const RESTORE_DISCARDED = "サーバの復元の確認が無効になり�
 /** パスキーの承認で発行したセッションでは、鍵の設定を読めない（ADR 0014 の 9-4）ので、復元を確認できない。 */
 export const RESTORE_NEEDS_PASSWORD_LOGIN =
   "パスキーの承認でログインしているため、復元を確認できません。ログアウトして、マスターパスワードでログインし直してください。";
-/** 鍵の階層の版 1 のころに戻った。Account Key のラップが無いので、つなぐ形では確かめられない。 */
+/** 鍵の階層の版 1 のころに戻った。Account Key のラップが無いので、つなぐ形では確かめられない。WebUI で確認すると版 2 に切り替わる。 */
 export const RESTORE_AGENT_V1 =
-  "復元したデータの鍵の形式が古いため、Windows Hello でロックを解除する設定では確認できません。サーバの管理者に連絡してください。";
+  "鍵の形式が古いデータに戻っています。先に WebUI にログインして、サーバの復元を確認してください。";
 /** 作り直した控えを保存できなかった（WebUI と同じ文）。 */
 export const RESTORE_NOT_SAVED = "このブラウザに保存できませんでした。もう一度お試しください。";
 export const VAULT_MISSING = "選んだ Vault が見つかりません。";
@@ -308,6 +308,8 @@ export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張�
 export const AGENT_UPDATE_REQUIRED = "常駐エージェントを更新してください。";
 /** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
 export const CREATOR_PIN_REREGISTER = "署名鍵の確認値を登録し直してください。";
+/** サーバの一覧が、常駐サービスの控えより古い。登録し直しても常駐サービスが断るので、案内しない（#361）。 */
+export const CREATOR_REGISTRY_OLDER = "サーバの署名鍵の一覧が古くなっています。サーバの管理者に連絡してください。";
 /** Vault の鍵情報（Account Key・受取先の鍵・署名の鍵・ラップのダイジェスト）が合わない（ADR 0014 の 9-2）。 */
 export const VAULT_KEY_REWRAP = "Vault の鍵を預け直してください。";
 /** アカウントかサーバの origin が合わない（ADR 0014 の 9-2）。 */
@@ -3987,7 +3989,7 @@ export class Controller {
       for (const [id, entry] of [...this.agentV2Vaults]) {
         if (pin !== null && entry.meta.registryVersion === pin.version && entry.meta.registryDigest === pin.digest) continue;
         this.dropVault(id, "needsUnlock", this.items);
-        this.addNotice(CREATOR_PIN_REREGISTER);
+        this.addNotice(pin !== null && registryIsOlder(pin, entry.meta) ? CREATOR_REGISTRY_OLDER : CREATOR_PIN_REREGISTER);
       }
     }
     // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
@@ -4825,9 +4827,9 @@ async function wrappedKeySha256(wrappedKey: string): Promise<string> {
 /**
  * 形 2 の照合の結果（ADR 0014 の 9-2）。`ok` 以外は、どの項目が違ったかの分類で、利用者への案内を分けるのに使う。
  * `accountMismatch` は origin かアカウント ID、`vaultMismatch` は Vault の鍵情報、`checkpointMismatch` は
- * 署名の鍵の一覧の確認値。
+ * 署名の鍵の一覧の確認値、`checkpointOlder` はそのうちサーバの一覧のほうが古いとき。
  */
-type V2Match = "ok" | "accountMismatch" | "vaultMismatch" | "checkpointMismatch";
+type V2Match = "ok" | "accountMismatch" | "vaultMismatch" | "checkpointMismatch" | "checkpointOlder";
 
 /**
  * 形 2 の応答のメタデータが、サーバの行・ログイン中のアカウント・署名の鍵の一覧の確認値とすべて合うか
@@ -4845,14 +4847,22 @@ async function v2Matches(
   if (meta.recipientKeyId !== v.recipient_key_id || meta.recipientKeyEpoch !== v.recipient_key_generation) return "vaultMismatch";
   if (meta.signingKeyId !== signingKeyIdOf(v.wrapped_key)) return "vaultMismatch";
   if (meta.wrappedKeySha256 !== (await wrappedKeySha256(v.wrapped_key))) return "vaultMismatch";
-  if (meta.registryVersion !== checkpoint.version || meta.registryDigest !== checkpoint.digest) return "checkpointMismatch";
+  if (meta.registryVersion !== checkpoint.version || meta.registryDigest !== checkpoint.digest) {
+    return registryIsOlder(checkpoint, meta) ? "checkpointOlder" : "checkpointMismatch";
+  }
   return "ok";
+}
+
+/** サーバの一覧が、常駐サービスの控えより古いか（同じ版で中身が違うときも）。案内を選ぶのにだけ使う。 */
+function registryIsOlder(checkpoint: CreatorRegistryPin, meta: AgentV2Meta): boolean {
+  return isOlderCreatorPin(checkpoint, { ...checkpoint, version: meta.registryVersion, digest: meta.registryDigest });
 }
 
 /** 照合に外れた分類を、利用者への案内にする（ADR 0014 の 9-2）。 */
 function v2MatchNotice(match: Exclude<V2Match, "ok">): string {
   if (match === "accountMismatch") return ACCOUNT_MISMATCH;
   if (match === "vaultMismatch") return VAULT_KEY_REWRAP;
+  if (match === "checkpointOlder") return CREATOR_REGISTRY_OLDER;
   return CREATOR_PIN_REREGISTER;
 }
 
