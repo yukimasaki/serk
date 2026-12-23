@@ -4,6 +4,9 @@ use std::sync::Arc;
 use super::*;
 use crate::sealed::generate_unlock_key;
 
+/// 署名の鍵を持つサービスの ID。
+pub(super) const SERVICE_ID: &str = "0123456789abcdef0123456789abcdef";
+
 pub(super) type Hook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
@@ -13,6 +16,8 @@ pub(super) struct MockState {
     pub(super) checkpoints:
         std::collections::BTreeMap<(String, String, String), CreatorRegistryPin>,
     pub(super) approvals: Vec<Approval>,
+    /// `approvals` に無くても、すべて承認する。
+    pub(super) approve_all: bool,
     pub(super) prompts: Vec<PromptText>,
     pub(super) unlock_calls: usize,
     pub(super) sealed: Option<SealedFile>,
@@ -80,7 +85,7 @@ impl Platform for Mock {
             .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
         Ok((
             CreatorSigningKey::from_slice(key.seed()).unwrap(),
-            "0123456789abcdef0123456789abcdef".into(),
+            SERVICE_ID.into(),
         ))
     }
 
@@ -123,7 +128,7 @@ impl Platform for Mock {
             .ok_or_else(|| PlatformError::new(ErrorCode::NotFound, "署名鍵がありません"))?;
         Ok(CreatorEnrollment {
             signer_id: key.signer_id(),
-            service_id: "0123456789abcdef0123456789abcdef".into(),
+            service_id: SERVICE_ID.into(),
             public_key: key.public_key(),
             proof: key.prove_possession(account_id, nonce).unwrap(),
         })
@@ -159,7 +164,9 @@ impl Platform for Mock {
         }
         let mut st = self.st();
         st.prompts.push(prompt.clone());
-        if st.approvals.is_empty() {
+        if st.approve_all {
+            Ok(Approval::Approved { timed: false })
+        } else if st.approvals.is_empty() {
             Ok(Approval::Denied(DenyReason::Rejected))
         } else {
             Ok(st.approvals.remove(0))

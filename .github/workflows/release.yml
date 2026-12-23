@@ -108,6 +108,8 @@ jobs:
           loader="${out_dirs[0]}/x64/WebView2Loader.dll"
           echo "$WEBVIEW2_LOADER_SHA256  $loader" | sha256sum -c -
           cp "$loader" dist-win/WebView2Loader.dll
+      - name: 承認を自動で通すテストの部品が入っていないか
+        run: python3 .github/check-test-support.py && python3 .github/check-test-support.py --exe dist-win/*.exe
       - name: 実行ファイルが WebView2Loader.dll を import していないか
         # ローダーは画面を出すときだけ動的に読み込む。サービスのプロセスに読み込ませない（#67）
         run: |

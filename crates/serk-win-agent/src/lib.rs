@@ -25,6 +25,11 @@
 //! （WSL2 interop から起動し、stdin / stdout を Named Pipe に中継する）、`serk-approver.exe`
 //! （サービスモードの承認ヘルパー。確認のウィンドウを出し、Windows Hello で承認の要求に署名する）。
 
+// 承認を自動で通す部品（feature `test-support`）を、配布物に入れない。配布物は Windows 向けの release ビルドで、
+// どちらか一方でも当たれば止める。
+#[cfg(all(feature = "test-support", any(windows, not(debug_assertions))))]
+compile_error!("feature `test-support` は、Linux でのテスト用の debug ビルドでだけ使えます");
+
 pub mod approval;
 pub mod approval_chrome;
 pub mod approver;

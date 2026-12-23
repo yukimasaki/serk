@@ -25,9 +25,13 @@
 //!   提示し、ほかは今回のみの許可だけを提示する（ADR 0011 の 3）
 
 mod local_transfer;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
+#[cfg_attr(not(test), allow(dead_code))]
 mod mock;
+#[cfg(feature = "test-support")]
+#[allow(clippy::unwrap_used)]
+pub mod test_support;
 mod vault_creation;
 
 use std::collections::{BTreeMap, BTreeSet};
