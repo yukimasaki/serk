@@ -373,6 +373,10 @@ pub enum AgentCommand {
         /// サービスではなく、サービスモードに移る前の user モードのエージェントから消す。
         #[arg(long)]
         user_mode: bool,
+        /// この ID の Vault の鍵だけを、サービスから消す。どの WebUI や CLI の設定で預けた鍵かは問わない。
+        /// 消したあとは `serk agent deposit-vault` で預け直す。
+        #[arg(long, value_name = "VAULT_ID", conflicts_with_all = ["tag", "user_mode"])]
+        vault: Option<String>,
     },
     /// user モードのエージェントに預けた鍵とポリシーを、Windows のサービス（サービスモード）へ移す。
     ///
@@ -1005,7 +1009,10 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Agent(AgentCommand::DepositVault { vault_id }) => {
             local_transfer::deposit_vault(&ctx, &vault_id)?
         }
-        Command::Agent(AgentCommand::Forget { tag, user_mode }) => {
+        Command::Agent(AgentCommand::Forget {
+            vault: Some(vault), ..
+        }) => local_transfer::forget_vault(&ctx, &vault)?,
+        Command::Agent(AgentCommand::Forget { tag, user_mode, .. }) => {
             session::agent_forget(&ctx, tag.as_deref(), user_mode)?
         }
         Command::Agent(AgentCommand::Migrate { policy, no_policy }) => {

@@ -1160,6 +1160,114 @@ impl Keyring {
         creator_registry: &str,
         creator_pin: &str,
     ) -> Result<String, JsError> {
+        let (vault_key, pin) = self.open_signed_vault_key(
+            binding,
+            vault_id,
+            key_epoch,
+            public_key,
+            public_key_mac,
+            wrapped_private_key,
+            wrapped_vault_key,
+            creator_registry,
+            creator_pin,
+        )?;
+        let new_pin = serde_json::to_string(&pin)
+            .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
+        self.vaults.insert(vault_id.to_owned(), Box::new(vault_key));
+        self.public_vaults.insert(vault_id.to_owned());
+        Ok(new_pin)
+    }
+
+    /// 公開鍵ラップの Vault Key を、常駐サービスの預託の要求に応じて封じる（ADR 0020）。
+    ///
+    /// 一覧の MAC と作成者の署名を確かめ、ラップから開いた鍵だけを入れる。要求の受取先・署名の鍵・ラップの
+    /// ダイジェストは、開いたラップと一致しなければ断る。
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_local_created_vault(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        wrapped_vault_key: &str,
+        public_key: &Uint8Array,
+        public_key_mac: &str,
+        wrapped_private_key: &str,
+        creator_registry: &str,
+        creator_pin: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        use serk_core::local_transfer::CreatedVaultDeposit;
+
+        let malformed = || to_js_error(serk_core::Error::MalformedPayload);
+        let offer: Offer = serde_json::from_str(offer_json).map_err(|_| malformed())?;
+        let scope: Scope = serde_json::from_str(expected_json).map_err(|_| malformed())?;
+        let Subject::CreatedVaultKey {
+            vault_id,
+            key_epoch,
+            recipient_key_id,
+            recipient_generation,
+            signer_id,
+            wrapped_key_sha256,
+            ..
+        } = &scope.subject
+        else {
+            return Err(JsError::new("Vault の預託要求が必要です"));
+        };
+        let signed =
+            serk_core::creator::SignedVaultWrap::parse(wrapped_vault_key).map_err(to_js_error)?;
+        let digest = serk_core::local_transfer::wrapped_key_digest(wrapped_vault_key);
+        let (account_key_id, _) = self.account_key()?;
+        if signed.signer_id != signer_id
+            || digest != *wrapped_key_sha256
+            || *account_key_id != scope.account_key_id
+        {
+            return Err(JsError::new("現在の Vault Key と一致しません"));
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        let binding = AccountEncryptionBinding::new(
+            scope.account_id.clone(),
+            recipient_key_id.clone(),
+            *recipient_generation,
+        );
+        let (key, pin) = self.open_signed_vault_key(
+            &binding,
+            vault_id,
+            *key_epoch,
+            public_key,
+            public_key_mac,
+            wrapped_private_key,
+            wrapped_vault_key,
+            creator_registry,
+            creator_pin,
+        )?;
+        if self.vault_key(vault_id)? != &key {
+            return Err(JsError::new("現在の Vault Key と一致しません"));
+        }
+        let payload = CreatedVaultDeposit::new(&key, wrapped_vault_key.to_owned(), pin)
+            .to_vec()
+            .map_err(to_js_error)?;
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, &payload)
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| malformed())
+    }
+}
+
+impl Keyring {
+    /// 一覧の MAC と作成者の署名を確かめてから、公開鍵ラップの Vault Key を開く。確かめた一覧の版も返す。
+    #[allow(clippy::too_many_arguments)]
+    fn open_signed_vault_key(
+        &self,
+        binding: &AccountEncryptionBinding,
+        vault_id: &str,
+        key_epoch: u64,
+        public_key: &Uint8Array,
+        public_key_mac: &str,
+        wrapped_private_key: &str,
+        wrapped_vault_key: &str,
+        creator_registry: &str,
+        creator_pin: &str,
+    ) -> Result<(SymmetricKey, serk_core::creator::CreatorRegistryPin), JsError> {
         use serk_core::creator::{CreatorRegistry, CreatorRegistryPin, SignedVaultWrap};
 
         let registry: CreatorRegistry = serde_json::from_str(creator_registry)
@@ -1187,13 +1295,12 @@ impl Keyring {
         let vault_key = secret
             .open_vault_key(signed.wrapped, &vault_binding)
             .map_err(to_js_error)?;
-        let new_pin = serde_json::to_string(&verified.pin)
-            .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))?;
-        self.vaults.insert(vault_id.to_owned(), Box::new(vault_key));
-        self.public_vaults.insert(vault_id.to_owned());
-        Ok(new_pin)
+        Ok((vault_key, verified.pin))
     }
+}
 
+#[wasm_bindgen]
+impl Keyring {
     /// 一覧の版だけを検証する。個別の署名鍵の失効で Vault が開けなくても、確認済みの版を保持できる。
     pub fn verify_creator_registry(
         &self,

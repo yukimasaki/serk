@@ -3,10 +3,14 @@
  * CLI の代わりに、CLI と同じ要求を同じ順で送る。
  */
 import { createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ApiClient, type ServerVault } from "@web/api/client";
 import { jsonBytes, randomId } from "@web/lib/encoding";
 import { localCheckpointTransport } from "@web/lib/creatorCheckpointTransfer";
+import type { LocalTransferOffer } from "@web/vault/localTransfer";
 import { VaultSession } from "@web/vault/session";
+import { createdVaultSubject } from "@web/wasm/publicVaultWrap";
 import { startSerkServer, tempDir, type ServerHandle } from "../e2e/harness";
 import { externalRequest } from "../src/core/checkpointTransfer";
 import { Controller } from "../src/core/controller";
@@ -20,7 +24,10 @@ const TAG = "001122334455";
 /** 受け付ける範囲でいちばん軽いコスト（テストを速くする）。 */
 const KDF_TARGET = "65536,3,1";
 
-type Draft = Record<string, unknown> & {
+/** サーバの Vault の行のうち、どの Vault のどの鍵かを決める値。 */
+export type VaultKeyRow = Pick<ServerVault, "id" | "encrypted_metadata" | "wrapped_key">;
+
+export type Draft = Record<string, unknown> & {
   id: string;
   account_key_id: string;
   key_id: string;
@@ -38,7 +45,8 @@ export class World {
     readonly web: VaultSession,
     readonly controller: Controller,
     private readonly email: string,
-    private readonly cleanup: () => void,
+    private readonly dir: { path: string; remove(): void },
+    private readonly page: { origin: string },
   ) {}
 
   static async start(): Promise<World> {
@@ -52,30 +60,36 @@ export class World {
     });
     const agent = new AgentHarness();
     await agent.cli("unlock");
-    stubPage(server.url, agent);
+    const page = { origin: server.url };
+    stubPage(page, agent);
     const seeded = await seedAccount(server.url, email, PASSWORD, [], { keyHierarchy: 2 });
     const api = new ApiClient({ baseUrl: server.url, credentials: "omit" });
     const web = await VaultSession.login(api, email, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
     const platform = fakePlatform();
     platform.connectNative = agent.connect;
-    return new World(server, agent, seeded, api, web, new Controller(platform), email, () => dir.remove());
+    return new World(server, agent, seeded, api, web, new Controller(platform), email, dir, page);
   }
 
   async stop(): Promise<void> {
     this.agent.stop();
     await this.server.stop();
-    this.cleanup();
+    this.dir.remove();
   }
 
   get account(): { origin: string; account_id: string; account_tag: string } {
-    return { origin: this.server.url, account_id: this.web.accountId!, account_tag: TAG };
+    return { origin: this.page.origin, account_id: this.web.accountId!, account_tag: TAG };
   }
 
-  /** `serk agent pair-web --manual` と、WebUI でのペアリング。 */
-  async pair(replace = false): Promise<void> {
-    const { code, sealed } = await this.web.prepareLocalPairing(replace);
+  /** WebUI のページを、別の origin で開く（CLI の要求も、その origin のサーバのものになる）。 */
+  openPage(origin: string): void {
+    this.page.origin = origin;
+  }
+
+  /** `serk agent pair-web --manual` と、WebUI でのペアリング。`fresh` は、WebUI の側だけで鍵を作り直す。 */
+  async pair(replace = false, fresh = replace): Promise<void> {
+    const { code, sealed } = await this.web.prepareLocalPairing(fresh);
     const { receipt } = await this.agent.cli<{ receipt: string }>("local_pair", {
-      transfer_origin: this.server.url,
+      transfer_origin: this.page.origin,
       transfer_account_id: this.account.account_id,
       transfer_account_tag: TAG,
       material: Buffer.from(code, "base64url").toString("base64"),
@@ -93,7 +107,7 @@ export class World {
     const { offer } = await this.agent.cli<{ offer: { request: { request_id: string } } }>("local_transfer_begin", {
       transfer_account_tag: TAG,
       transfer_scope: {
-        origin: this.server.url,
+        origin: this.page.origin,
         account_id: this.account.account_id,
         account_key_id: (await this.api.masterKdf()).account_key_id,
         subject: {
@@ -109,13 +123,38 @@ export class World {
     await this.web.registerLocalCreator(await localCheckpointTransport(true).offer(offer.request.request_id));
   }
 
-  /** `serk vault create --require-windows-hello`。 */
-  async createVault(name: string): Promise<ServerVault> {
+  /** Vault の作成の前半：常駐サービスが、Vault の ID と鍵と署名つきのラップを作る。 */
+  async beginVault(name: string): Promise<Draft> {
     const setup = await this.agent.cli("creator_setup", { creator_account: this.account });
     if (setup === null) throw new Error("Vault 作成用の公開鍵が登録されていません");
-    const draft = await this.agent.cli<Draft>("begin_vault_creation", {
-      vault_creation: { setup, id: randomId(), name, description: "" },
-    });
+    return this.agent.cli<Draft>("begin_vault_creation", { vault_creation: { setup, request_id: randomId(), name, description: "" } });
+  }
+
+  /** サーバが、Vault の行を差し替える（サーバも攻撃に加わった状態）。 */
+  replaceVaultRow(id: string, row: VaultKeyRow): void {
+    const db = new DatabaseSync(join(this.dir.path, "e2e.db"));
+    try {
+      const { changes } = db
+        .prepare("UPDATE vaults SET id = ?, encrypted_metadata = ?, wrapped_key = ? WHERE id = ?")
+        .run(row.id, row.encrypted_metadata, row.wrapped_key, id);
+      if (changes !== 1) throw new Error("Vault の行がありません");
+    } finally {
+      db.close();
+    }
+  }
+
+  /** 常駐サービスが Vault の鍵も記録も持たない状態にする（別の端末で作った Vault など）。 */
+  async forgetVault(vault: ServerVault): Promise<void> {
+    await this.agent.cli("forget_keys", { key_ids: [createdVaultKeyId(vault)] });
+    await this.agent.removeKeyRecords();
+    // 作成の下書きの控えも捨てる
+    await this.agent.cli("lock");
+    await this.agent.cli("unlock");
+  }
+
+  /** `serk vault create --require-windows-hello`。 */
+  async createVault(name: string): Promise<ServerVault> {
+    const draft = await this.beginVault(name);
     const vault = await this.api.request<ServerVault>("POST", "/vaults", {
       body: {
         id: draft.id,
@@ -136,6 +175,30 @@ export class World {
       vault_receipt: signature,
     });
     return vault;
+  }
+
+  /** `serk agent deposit-vault` の前半：常駐サービスで要求を始め、サーバに中継を頼む。 */
+  async beginDeposit(vault: ServerVault): Promise<LocalTransferOffer> {
+    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
+    const signer = vault.wrapped_key.split(":")[3]!;
+    const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_vault_deposit_begin", {
+      transfer_account_tag: TAG,
+      transfer_scope: {
+        origin: this.page.origin,
+        account_id: this.account.account_id,
+        account_key_id: vault.account_key_id,
+        subject: await createdVaultSubject(vault, setup?.signer_id === signer),
+      },
+    });
+    await this.api.request("POST", "/local-transfer", { body: offer });
+    return offer;
+  }
+
+  /** `serk agent deposit-vault` の後半：WebUI の応答を受け取り、承認して保存する。 */
+  async finishDeposit(id: string): Promise<{ recorded: boolean; reason: string | null }> {
+    const reply = await this.api.request("GET", `/local-transfer/${id}/reply`);
+    await this.agent.cli("local_transfer_finish", { transfer_reply: reply });
+    return this.agent.cli("local_transfer_commit", { request_nonce: id });
   }
 
   /** ログイン情報を 1 件取り込む（常駐サービスが預かっている鍵で暗号化する）。 */
@@ -204,7 +267,7 @@ export function createdVaultKeyId(vault: ServerVault): string {
 }
 
 /** WebUI のページのふりをする。拡張への要求は、拡張の検査を通してホストに渡す。 */
-function stubPage(origin: string, agent: AgentHarness): void {
+function stubPage(page: { origin: string }, agent: AgentHarness): void {
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (k: string) => stored.get(k) ?? null,
@@ -216,10 +279,11 @@ function stubPage(origin: string, agent: AgentHarness): void {
     },
     clear: () => stored.clear(),
   });
-  vi.stubGlobal("window", { location: { origin }, crypto: globalThis.crypto });
+  vi.stubGlobal("window", { location: page, crypto: globalThis.crypto });
   vi.stubGlobal("chrome", {
     runtime: {
       sendMessage: async (_id: string, message: unknown) => {
+        const { origin } = page;
         const url = `${origin}/setup/creator-checkpoint`;
         const request = externalRequest(message, { url, origin, frameId: 0 });
         return request ? agent.forward(request) : undefined;

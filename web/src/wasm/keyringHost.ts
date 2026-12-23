@@ -238,6 +238,15 @@ export class KeyringHost {
         const [offer, expected, sealed, wrapped, now] = args as [string, string, string, string, number];
         return this.keyring(handle).seal_local_vault(offer, expected, sealed, wrapped, BigInt(now));
       }
+      case "seal_local_created_vault": {
+        const [offer, expected, sealed, wrapped, key, registry, pin, now] = args as [
+          string, string, string, string, AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin, number,
+        ];
+        return this.keyring(handle).seal_local_created_vault(
+          offer, expected, sealed, wrapped, fromBase64Url(key.public_key), key.public_key_mac, key.wrapped_private_key,
+          JSON.stringify(registry), JSON.stringify(pin), BigInt(now),
+        );
+      }
       case "prepare_local_creator_registry": {
         const [offer, scope, pairing, registry, pin, now] = args as [
           string, string, string, string | undefined, string | undefined, number,

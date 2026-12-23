@@ -241,11 +241,16 @@ pub enum Command {
     CheckKeys {
         key_ids: Vec<String>,
     },
+    /// 解錠中に、`vault_id` の鍵の `key_id` をすべて返す（アカウントの識別子・種別・世代を問わない）。
+    /// 残っている鍵を消すときに、`forget_keys` に渡す一覧を作るため。
+    VaultKeyIds {
+        vault_id: String,
+    },
     CreatorSetup {
         account: serk_core::vault_creation::CreatorServiceAccount,
     },
     BeginVaultCreation {
-        request: Box<serk_core::vault_creation::VaultCreationRequest>,
+        request: Box<serk_core::vault_creation::NewVaultRequest>,
         resume_existing: bool,
     },
     CommitVaultCreation {
@@ -1182,7 +1187,9 @@ impl Command {
             },
             "begin_vault_creation" => Command::BeginVaultCreation {
                 request: serde_json::from_str(required(r.vault_creation, "vault_creation")?.get())
-                    .map_err(|_| "invalid vault_creation")?,
+                    .map_err(
+                        |_| "Vault の作成の要求の形が違います。serk の CLI を更新してください",
+                    )?,
                 resume_existing: r.resume_existing,
             },
             "commit_vault_creation" => Command::CommitVaultCreation {
@@ -1267,6 +1274,9 @@ impl Command {
             },
             "check_keys" => Command::CheckKeys {
                 key_ids: required(r.key_ids, "key_ids")?,
+            },
+            "vault_key_ids" => Command::VaultKeyIds {
+                vault_id: required(r.vault_id, "vault_id")?,
             },
             "local_transfer_commit" => Command::LocalTransferCommit {
                 request_id: required(r.request_nonce, "request_nonce")?,
@@ -1362,6 +1372,7 @@ impl Command {
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
             Command::CheckKeys { key_ids } => check_key_ids(key_ids),
+            Command::VaultKeyIds { vault_id } => check_id("vault_id", vault_id),
             Command::LocalCheckpointOffer { origin, request_id } => {
                 if origin.len() > 512 || request_id.len() != 22 {
                     return Err("invalid checkpoint request".into());
