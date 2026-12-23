@@ -4,12 +4,15 @@ use std::time::Duration;
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use serk_core::local_transfer::{PairingKey, Scope, Subject, pairing_slot};
+use serk_core::creator::SignedVaultWrap;
+use serk_core::local_transfer::{PairingKey, Scope, Subject, pairing_slot, wrapped_key_digest};
+use serk_core::vault_creation::CreatorServiceAccount;
 use zeroize::Zeroizing;
 
-use crate::agent::{AgentError, Link, LocalPairStatus};
+use crate::agent::{AgentError, Deposited, Leftovers, Link, LocalPairStatus};
+use crate::api::ApiError;
 use crate::session::{self, Ctx};
-use crate::state::{Account, Mode, StoredVault};
+use crate::state::{Account, CachedVault, Mode, StoredVault};
 
 fn service(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     account.ensure_logged_in()?;
@@ -80,9 +83,9 @@ pub(crate) fn pair_web_automatic(
     eprintln!("WebUI でペアリングを承認してください。");
     eprintln!("{page}");
     open_page(&page);
-    loop {
+    let leftovers = loop {
         match link.local_pair_status(&offer.request_id)? {
-            LocalPairStatus::Paired => break,
+            LocalPairStatus::Paired(leftovers) => break leftovers,
             LocalPairStatus::Gone => anyhow::bail!(
                 "ペアリングが中止されたか、期限が切れました。もう一度実行してください"
             ),
@@ -93,11 +96,9 @@ pub(crate) fn pair_web_automatic(
             anyhow::bail!("ペアリングが中止されたか、期限が切れました。もう一度実行してください");
         }
         session::pause(Duration::from_secs(1));
-    }
+    };
     if replace {
-        eprintln!(
-            "登録をやり直しました。拡張機能で使い続けるには、対象の Vault の鍵を WebUI から預け直し、Vault 作成用の受取先を登録し直してください。"
-        );
+        eprintln!("{}", replaced_guide(&leftovers));
     }
     Ok(if json {
         r#"{"paired":true}"#
@@ -123,16 +124,46 @@ fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
     let pairing = PairingKey::from_slice(&bytes)?;
     drop(bytes);
     drop(code);
-    let receipt = link.local_pair(&origin, id, &account.tag, &pairing, replace)?;
+    let (receipt, leftovers) = link.local_pair(&origin, id, &account.tag, &pairing, replace)?;
     pairing.verify_receipt(&origin, id, &receipt)?;
     println!("WebUI に次の登録確認コードを入力してください。");
     println!("{receipt}");
     if replace {
-        eprintln!(
-            "登録をやり直しました。拡張機能で使い続けるには、対象の Vault の鍵を WebUI から預け直し、Vault 作成用の受取先を登録し直してください。"
-        );
+        eprintln!("{}", replaced_guide(&leftovers));
     }
     Ok(())
+}
+
+/// `--replace` のあとにすること（ADR 0020 の「`--replace` で戻るものと、戻らないもの」）。
+fn replaced_guide(leftovers: &Leftovers) -> String {
+    let mut lines = vec![
+        "登録をやり直しました。続けて、次を行ってください。".to_owned(),
+        "- Windows Hello で Vault を作るか、作った Vault を預け直すなら、先に `serk account register-vault-creator` で公開鍵を登録し直す"
+            .to_owned(),
+    ];
+    match leftovers.redeposit.as_deref() {
+        Some([]) => {}
+        Some(vaults) => lines.push(format!(
+            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で預け直す。預け直すまで使えない Vault: {}",
+            vaults.join(", ")
+        )),
+        None => lines.push(
+            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で預け直す"
+                .to_owned(),
+        ),
+    }
+    lines.push(
+        "心当たりのない登録を解除したときは、預け直す前に、`serk agent forget --vault <Vault ID>` でその Vault の鍵を削除してください。\
+         偽の鍵が残っていると、預け直しが断られるか、拡張機能で使えないままになります。"
+            .to_owned(),
+    );
+    if let Some(vaults) = leftovers.unrecorded.as_deref().filter(|v| !v.is_empty()) {
+        lines.push(format!(
+            "預けた記録の無い鍵が残っている Vault（別の端末で作った Vault か、偽の鍵）: {}",
+            vaults.join(", ")
+        ));
+    }
+    lines.join("\n")
 }
 
 /// WebUI のペアリングの画面の URL（#277）。`#` の後ろはサーバに送られず、どちらも公開の値。
@@ -269,6 +300,104 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
     anyhow::bail!("署名鍵一覧の確認値の登録がタイムアウトしました")
 }
 
+/// 預託の用途。公開鍵ラップの Vault では、サーバの行とラップから組み立てる。
+fn deposit_subject(
+    link: &mut Link,
+    service: &CreatorServiceAccount,
+    account_key_id: &str,
+    vault: &CachedVault,
+) -> anyhow::Result<Subject> {
+    const REFUSED: &str = "この Vault の鍵は WebUI から預けられません";
+    anyhow::ensure!(
+        vault.account_key_id.as_deref() == Some(account_key_id),
+        REFUSED
+    );
+    let generation = u64::try_from(vault.generation)?;
+    let key_epoch = u64::try_from(vault.key_epoch)?;
+    if vault.wrapping.is_symmetric() {
+        anyhow::ensure!(
+            vault.wrapped_key.parse::<serk_core::Envelope>().is_ok(),
+            REFUSED
+        );
+        return Ok(Subject::VaultKey {
+            vault_id: vault.id.clone(),
+            generation,
+            key_epoch,
+        });
+    }
+    let signed = SignedVaultWrap::parse(&vault.wrapped_key).context(REFUSED)?;
+    let setup = link.creator_setup(service)?.context(
+        "Vault 作成用の公開鍵を `serk account register-vault-creator` で登録してください",
+    )?;
+    Ok(Subject::CreatedVaultKey {
+        vault_id: vault.id.clone(),
+        generation,
+        key_epoch,
+        recipient_key_id: vault.wrapping.recipient_key_id.clone().context(REFUSED)?,
+        recipient_generation: vault.wrapping.recipient_key_generation.context(REFUSED)?,
+        signer_id: signed.signer_id.to_owned(),
+        wrapped_key_sha256: wrapped_key_digest(&vault.wrapped_key),
+        extension: signed.signer_id == setup.signer_id,
+    })
+}
+
+/// 預託を断られたときの、次にすること。
+fn deposit_error(error: AgentError, vault_id: &str) -> anyhow::Error {
+    let guide = match &error {
+        AgentError::KeyNotFound => {
+            Some("先に `serk agent pair-web` で WebUI を登録してください".to_owned())
+        }
+        AgentError::Other { code, message } if code == "bad_request" => {
+            if message.contains("malformed fields") {
+                Some("Windows の serk を更新してください".to_owned())
+            } else if message.contains("別の鍵素材") || message.contains("預け済みです")
+            {
+                Some(format!(
+                    "この Vault の別の鍵が残っています。`serk agent forget --vault {vault_id}` で削除してから、もう一度実行してください"
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let error = anyhow::Error::new(error);
+    match guide {
+        Some(guide) => error.context(guide),
+        None => error,
+    }
+}
+
+/// 古いサーバは、知らない用途の要求を、本文を解釈する段階で断る。
+fn relay_error(error: anyhow::Error) -> anyhow::Error {
+    let outdated = matches!(
+        error.downcast_ref::<ApiError>(),
+        Some(ApiError::Status { status: 400, code, .. }) if code == "invalid_json"
+    );
+    if outdated {
+        error.context("サーバの serk を更新してください")
+    } else {
+        error
+    }
+}
+
+/// 預けたあとに出す文。
+fn deposited_message(vault: &CachedVault, deposited: &Deposited) -> String {
+    let mut message = "Vault の鍵を預けました。".to_owned();
+    if vault.wrapping.is_symmetric() || deposited.recorded != Some(false) {
+        return message;
+    }
+    message.push_str(
+        if deposited.reason.as_deref() == Some("created_by_another_service") {
+            "\nCLI で使えます。別の端末で作った Vault なので、拡張機能では使えません。\
+             拡張機能で使うには、WebUI で鍵をローテーションしてから預け直してください。"
+        } else {
+            "\nCLI で使えます。拡張機能では使えません。"
+        },
+    );
+    message
+}
+
 pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     let origin = account_origin(&account)?;
@@ -299,37 +428,29 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         .vaults
         .get(vault_id)
         .context("指定した Vault がありません")?;
-    anyhow::ensure!(
-        vault.wrapping.is_symmetric()
-            && vault.account_key_id.as_deref() == Some(account_key_id.as_str())
-            && vault.wrapped_key.parse::<serk_core::Envelope>().is_ok(),
-        "この Vault の鍵は WebUI から預けられません"
-    );
+    let service_account = CreatorServiceAccount {
+        origin: origin.clone(),
+        account_id: id.to_owned(),
+        account_tag: account.tag.clone(),
+    };
     let scope = Scope {
+        subject: deposit_subject(&mut link, &service_account, &account_key_id, vault)?,
         origin: origin.clone(),
         account_id: id.to_owned(),
         account_key_id,
-        subject: Subject::VaultKey {
-            vault_id: vault.id.clone(),
-            generation: u64::try_from(vault.generation)?,
-            key_epoch: u64::try_from(vault.key_epoch)?,
-        },
     };
     link.unlock()?;
     let offer = link
         .begin_local_vault_deposit(&scope, &account.tag)
-        .map_err(|e| match e {
-            crate::agent::AgentError::KeyNotFound => anyhow::Error::new(e)
-                .context("先に `serk agent pair-web` で WebUI を登録してください"),
-            other => other.into(),
-        })?;
+        .map_err(|e| deposit_error(e, vault_id))?;
     anyhow::ensure!(
         offer.request.scope == scope,
         "サービスの預託要求が一致しません"
     );
     let request = &offer.request;
     request.validate(crate::api::now_ms().max(0) as u64)?;
-    session::with_api(&ctx.home, &account, |api| api.relay_transfer(&offer))?;
+    session::with_api(&ctx.home, &account, |api| api.relay_transfer(&offer))
+        .map_err(relay_error)?;
     let request_id = &request.request_id;
     eprintln!("WebUI で Vault の鍵の預託を承認してください");
     eprintln!("{origin}/?local-transfer={request_id}");
@@ -347,16 +468,19 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
             }
             std::thread::sleep(Duration::from_secs(2));
         };
-        link.local_transfer_finish(&reply)?;
+        link.local_transfer_finish(&reply)
+            .map_err(|e| deposit_error(e, vault_id))?;
         let (latest, _) = session::sync_now(&ctx.home, &account)?;
         let latest_vault = latest
             .vaults
             .get(vault_id)
             .context("預託中に Vault が削除されました")?;
+        // 公開鍵ラップでは、預けた鍵がこのラップのものだと分かるように、ラップの全文も比べる
         anyhow::ensure!(
             latest_vault.generation == vault.generation
                 && latest_vault.key_epoch == vault.key_epoch
-                && latest_vault.wrapping.is_symmetric()
+                && latest_vault.wrapping.is_symmetric() == vault.wrapping.is_symmetric()
+                && (vault.wrapping.is_symmetric() || latest_vault.wrapped_key == vault.wrapped_key)
                 && latest_vault.account_key_id == vault.account_key_id,
             "預託中に Vault の鍵が変わりました。もう一度実行してください"
         );
@@ -366,7 +490,9 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                 && latest_state.account_key_id.as_deref() == Some(scope.account_key_id.as_str()),
             "預託中に Account Key が変わりました。もう一度実行してください"
         );
-        link.local_transfer_commit(request_id)?;
+        let deposited = link
+            .local_transfer_commit(request_id)
+            .map_err(|e| deposit_error(e, vault_id))?;
         ctx.home
             .update_account(|current| {
                 anyhow::ensure!(
@@ -385,17 +511,101 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                     .filter(|stored| stored.has_confirmed_metadata(latest_vault))
                     .cloned()
                     .unwrap_or_else(|| StoredVault::without_verified_metadata(latest_vault));
-                stored.web_deposited = true;
+                // 公開鍵ラップの鍵は `:c:` の名前で預かるので、WebUI から預けた印（`:w:`）を付けない
+                stored.web_deposited = latest_vault.wrapping.is_symmetric();
                 config.stored.insert(vault_id.to_owned(), stored);
                 Ok(())
             })?
             .context("預託中にこの端末の設定が消えました")?;
-        Ok(())
+        Ok(deposited)
     })();
     let _ = session::with_api(&ctx.home, &account, |api| {
         api.remove_local_transfer(request_id)
     });
-    result?;
-    println!("Vault の鍵を預けました。");
+    let deposited: Deposited = result?;
+    println!("{}", deposited_message(vault, &deposited));
     Ok(())
+}
+
+/// `serk agent forget --vault <Vault ID>`：Vault の鍵を、だれが預けたものかを問わずにサービスから消す。
+///
+/// 偽のペアリングで預けられた鍵は、この端末の識別子で始まるとは限らないので、サービスに一覧を聞く。
+pub(crate) fn forget_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    let mut link = service(ctx, &account)?;
+    link.unlock()?;
+    let key_ids = link.vault_key_ids(vault_id)?;
+    if key_ids.is_empty() {
+        println!("この Vault の鍵は預かっていません。");
+    } else {
+        let forgotten = link.forget_key_ids(&key_ids)?;
+        println!("{}", session::forgotten_message(&forgotten));
+    }
+    ctx.home.update_account(|current| {
+        if current.tag == account.tag {
+            if let Some(config) = current.agent.as_mut() {
+                config.stored.remove(vault_id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_pairing_explains_what_to_deposit_and_what_to_delete() {
+        let unknown = replaced_guide(&Leftovers::default());
+        assert!(unknown.contains("serk account register-vault-creator"));
+        assert!(unknown.contains("serk agent deposit-vault <Vault ID>"));
+        assert!(unknown.contains("serk agent forget --vault <Vault ID>"));
+        assert!(!unknown.contains("記録の無い"));
+        let known = replaced_guide(&Leftovers {
+            redeposit: Some(vec!["a".into(), "b".into()]),
+            unrecorded: Some(vec!["c".into()]),
+        });
+        assert!(known.contains("使えない Vault: a, b"));
+        assert!(known.lines().last().unwrap().ends_with(": c"));
+        let none = replaced_guide(&Leftovers {
+            redeposit: Some(vec![]),
+            unrecorded: Some(vec![]),
+        });
+        assert!(!none.contains("deposit-vault") && !none.contains("記録の無い"));
+    }
+
+    #[test]
+    fn refused_deposits_explain_what_to_do() {
+        let refused = |message: &str| {
+            let error = AgentError::Other {
+                code: "bad_request".into(),
+                message: message.into(),
+            };
+            deposit_error(error, "v1").to_string()
+        };
+        assert!(refused("invalid request: malformed fields").contains("Windows の serk を更新"));
+        for message in [
+            "この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か",
+            "この Vault の鍵は、別の CLI の設定で預け済みです",
+        ] {
+            assert!(refused(message).contains("serk agent forget --vault v1"));
+        }
+        assert!(
+            !refused("Vault の鍵かラップが、この端末に残っている記録と一致しません")
+                .contains("forget")
+        );
+
+        let server = |code: &str| {
+            relay_error(anyhow::Error::new(ApiError::Status {
+                status: 400,
+                code: code.into(),
+                current_version: None,
+            }))
+            .to_string()
+        };
+        assert!(server("invalid_json").contains("サーバの serk を更新"));
+        assert!(!server("invalid_local_transfer").contains("更新"));
+    }
 }

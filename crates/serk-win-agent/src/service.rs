@@ -738,6 +738,12 @@ impl<P: Platform> Service<P> {
                 Ok(available) => Response::ok(id, json!({"available": available})),
                 Err(e) => engine_err(id, &e),
             },
+            Command::VaultKeyIds { vault_id } => {
+                match self.core().vault_key_ids(self.now(), &vault_id) {
+                    Ok(key_ids) => Response::ok(id, json!({"key_ids": key_ids})),
+                    Err(e) => engine_err(id, &e),
+                }
+            }
             Command::LocalPair {
                 origin,
                 account_id,
@@ -6064,7 +6070,7 @@ mod tests {
         let status = c.signed.send(&pair_status_line(&p.request_id));
         assert_eq!(
             status["result"],
-            json!({"status": "paired", "redeposit": sorted(&["a", "b"])})
+            json!({"status": "paired", "redeposit": sorted(&["a", "b"]), "unrecorded": []})
         );
         // 預け直した Vault は外れる
         c.pairing =
@@ -6074,10 +6080,27 @@ mod tests {
         assert_eq!(c.deposit(&c.deposit_of(&a))["result"]["recorded"], true);
         let status = c.signed.send(&pair_status_line(&p.request_id));
         assert_eq!(status["result"]["redeposit"], sorted(&["b"]));
+        // 記録の無い鍵（別の端末のラップとして預けた鍵など）は、別に知らせる
+        let elsewhere = c.deposit_of(&c.foreign_vault("elsewhere"));
+        assert_eq!(c.deposit(&elsewhere)["result"]["recorded"], false);
+        let status = c.signed.send(&pair_status_line(&p.request_id));
+        assert_eq!(status["result"]["redeposit"], sorted(&["b"]));
+        assert_eq!(status["result"]["unrecorded"], json!(["elsewhere"]));
+        // 知らせた Vault の鍵を、識別子を問わずに探して消せる
+        let ids = c
+            .signed
+            .send(r#"{"v":2,"cmd":"vault_key_ids","vault_id":"elsewhere"}"#);
+        assert_eq!(ids["result"]["key_ids"], json!([c.key_id("elsewhere")]));
+        c.forget("elsewhere");
+        let ids = c
+            .signed
+            .send(r#"{"v":2,"cmd":"vault_key_ids","vault_id":"elsewhere"}"#);
+        assert_eq!(ids["result"]["key_ids"], json!([]));
         // 記録を読めなければ、分からないと答える
         c.signed.mock.st().fail_records_load = true;
         let reply = c.signed.approved(&replace(), key(), CHOICE_ONCE);
         assert_eq!(reply["result"]["redeposit"], Value::Null);
+        assert_eq!(reply["result"]["unrecorded"], Value::Null);
         assert_eq!(reply["result"]["paired"], true);
     }
 

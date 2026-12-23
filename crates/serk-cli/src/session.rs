@@ -3525,7 +3525,7 @@ fn clear_agent_state(account: &mut Account) {
     }
 }
 
-fn forgotten_message(f: &agent::Forgotten) -> String {
+pub(crate) fn forgotten_message(f: &agent::Forgotten) -> String {
     format!(
         "エージェントに預けた鍵を {} 件消しました{}。",
         f.forgotten,

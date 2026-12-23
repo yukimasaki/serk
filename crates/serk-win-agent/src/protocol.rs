@@ -241,6 +241,11 @@ pub enum Command {
     CheckKeys {
         key_ids: Vec<String>,
     },
+    /// 解錠中に、`vault_id` の鍵の `key_id` をすべて返す（アカウントの識別子・種別・世代を問わない）。
+    /// 残っている鍵を消すときに、`forget_keys` に渡す一覧を作るため。
+    VaultKeyIds {
+        vault_id: String,
+    },
     CreatorSetup {
         account: serk_core::vault_creation::CreatorServiceAccount,
     },
@@ -1270,6 +1275,9 @@ impl Command {
             "check_keys" => Command::CheckKeys {
                 key_ids: required(r.key_ids, "key_ids")?,
             },
+            "vault_key_ids" => Command::VaultKeyIds {
+                vault_id: required(r.vault_id, "vault_id")?,
+            },
             "local_transfer_commit" => Command::LocalTransferCommit {
                 request_id: required(r.request_nonce, "request_nonce")?,
             },
@@ -1364,6 +1372,7 @@ impl Command {
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
             Command::CheckKeys { key_ids } => check_key_ids(key_ids),
+            Command::VaultKeyIds { vault_id } => check_id("vault_id", vault_id),
             Command::LocalCheckpointOffer { origin, request_id } => {
                 if origin.len() > 512 || request_id.len() != 22 {
                     return Err("invalid checkpoint request".into());

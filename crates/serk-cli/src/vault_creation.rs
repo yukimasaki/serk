@@ -371,7 +371,7 @@ fn already_created(
             )
         }
         None => anyhow::bail!(
-            "Vault {} はサーバに作成済みです。解錠してローカルの鍵を預け直してください",
+            "Vault {} はサーバに作成済みです。`serk agent deposit-vault {0}` で鍵を預け直してください",
             vault.id
         ),
     }

@@ -625,6 +625,38 @@ impl AgentCore {
         Ok(key_ids.iter().all(|id| session.keys.contains_key(id)))
     }
 
+    /// `vault_id` の鍵の `key_id`（復元できていない鍵も含む）。
+    pub fn vault_key_ids(
+        &mut self,
+        now: Instant,
+        vault_id: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(session
+            .keys
+            .iter()
+            .map(|(id, k)| (id, &k.vault_id))
+            .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
+            .filter(|(_, v)| *v == vault_id)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    /// WebUI から預けた鍵（`:w:`・`:c:`）のうち、`records` に記録が無いものの Vault の ID。
+    pub fn unrecorded_deposits(
+        &mut self,
+        now: Instant,
+        records: &KeyRecords,
+    ) -> Result<BTreeSet<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(session
+            .keys
+            .iter()
+            .filter(|(id, _)| is_deposited_key_id(id) && !records.records.contains_key(*id))
+            .map(|(_, k)| k.vault_id.clone())
+            .collect())
+    }
+
     /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代を返す。
     /// 復元できなかった鍵と同じ ID なら `KeyConflict`。
     pub fn key_lookup(

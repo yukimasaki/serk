@@ -515,6 +515,7 @@ impl<P: Platform> Service<P> {
         let mut result = serde_json::json!({"paired": true, "receipt": receipt});
         if replace {
             result["redeposit"] = self.vaults_to_redeposit(origin, account_id);
+            result["unrecorded"] = self.vaults_with_unrecorded_keys();
         }
         Response::ok(id, result)
     }
@@ -542,6 +543,21 @@ impl<P: Platform> Service<P> {
             .map(|(_, record)| record.vault_id.as_str())
             .collect();
         serde_json::json!(vaults)
+    }
+
+    /// 記録の無い `:w:`・`:c:` の鍵が残っている Vault の ID。別の端末で作った Vault の鍵か、偽のペアリングで
+    /// 預けられた鍵で、どちらかは見分けられない。拡張には渡らず、同じ Vault の `:v:` も止めうる。
+    /// ロック中か、記録を読めないときは `null`（分からない）。
+    fn vaults_with_unrecorded_keys(&self) -> serde_json::Value {
+        let mut core = self.core();
+        let now = self.now();
+        if core.generation(now).is_err() {
+            return serde_json::Value::Null;
+        }
+        self.load_extension_records(None)
+            .ok()
+            .and_then(|records| core.unrecorded_deposits(now, &records).ok())
+            .map_or(serde_json::Value::Null, |vaults| serde_json::json!(vaults))
     }
 
     /// ペアリングを始める（#277。CLI だけが送れ、ホストは受け付けない）。コードを打つ今の
@@ -923,6 +939,7 @@ impl<P: Platform> Service<P> {
         if completed.replaced {
             result["redeposit"] =
                 self.vaults_to_redeposit(&completed.origin, &completed.account_id);
+            result["unrecorded"] = self.vaults_with_unrecorded_keys();
         }
         Response::ok(id, result)
     }
