@@ -220,6 +220,63 @@ fn an_unrecorded_creator_key_with_a_former_id_stops_a_symmetric_vault() {
     }
 }
 
+/// 前の形の ID の `:c:` の鍵に記録があれば（更新した直後の端末）、`:v:` では渡さない。鍵を消しても同じ。
+#[test]
+fn a_recorded_creator_key_with_a_former_id_stops_a_symmetric_vault() {
+    for created_here in [true, false] {
+        let w = World::new();
+        let web = w.pair(TAG, false);
+        let draft = w.create("mine");
+        let vault = draft.id.as_str();
+        if !created_here {
+            w.agent.remove_key_records();
+            w.forget(w.creator_key(TAG, vault));
+            ok(w.deposit(&web, TAG, vault, &draft.wrapped_key, &w.open(&draft)));
+        }
+        let former = w.make_former(vault);
+        w.store_symmetric(vault);
+        w.expose(vault);
+        assert!(!w.passes(vault, false), "自分で作った {created_here}");
+        w.forget(former);
+        assert!(!w.passes(vault, false), "自分で作った {created_here}");
+    }
+}
+
+/// 前の形の `:c:` の鍵が記録無しで残っていれば、違う鍵の預託を断る。復元できなければ比べられないので断る。
+/// 同じ鍵なら預け直せて、断られても消せば預け直せる。
+#[test]
+fn a_deposit_must_match_an_unrecorded_creator_key_with_a_former_id() {
+    for (tag, replace) in [(TAG, true), (TAG2, false)] {
+        for restored in [true, false] {
+            let w = World::new();
+            w.pair(TAG, false);
+            let draft = w.create("mine");
+            let vault = draft.id.as_str();
+            w.agent.remove_key_records();
+            let former = w.make_former(vault);
+            if !restored {
+                assert!(w.agent.corrupt_key(&former));
+            }
+            w.expose(vault);
+            let fake = w.pair(tag, replace);
+            let key = generate_vault_key().unwrap();
+            let reply = w.deposit(&fake, tag, vault, &draft.wrapped_key, &key);
+            assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
+            assert!(!w.passes(vault, true), "攻撃者の鍵が拡張に渡った");
+
+            let web = w.pair(TAG, true);
+            let deposit =
+                |w: &World| w.deposit(&web, TAG, vault, &draft.wrapped_key, &w.open(&draft));
+            if !restored {
+                assert_eq!(deposit(&w)["error"]["code"], "bad_request");
+                w.forget(former);
+            }
+            ok(deposit(&w));
+            assert!(w.passes(vault, true));
+        }
+    }
+}
+
 // ---- 拡張に出す Vault を増やすとき（ADR 0014 の 9-3） ----
 
 const VAULT: &str = "shared";

@@ -446,6 +446,31 @@ fn marks_compare_keys_of_other_urls_and_former_ids() {
     agent.assert_refused(1);
 }
 
+/// ローテーションのあと、サーバの URL が違う設定にも前の世代の鍵が残っていても、今の鍵があれば設定できる。
+/// 前の世代の鍵しか無ければ、同じ Vault か見分けられないので断る（#368）。
+#[test]
+fn marks_apply_after_a_rotation_with_a_profile_of_another_url() {
+    let elsewhere = ServerAccount::from_origin("https://other.example.com", &account_id()).unwrap();
+    for (epochs, applies) in [(&[1, 2][..], true), (&[1][..], false)] {
+        let agent = Agent::new();
+        agent.store(TAG, 1, OTHER_VALUE);
+        let key_id = agent.store(TAG, 2, VALUE);
+        for &epoch in epochs {
+            let value = if epoch == 1 { OTHER_VALUE } else { VALUE };
+            agent.ok(json!({
+                "cmd": "store_key", "vault_id": agent.vault(), "persist": true,
+                "key_id": vault_key_id(&elsewhere, OTHER_TAG, &agent.vault(), GENERATION, epoch),
+                "material": B64.encode(value),
+            }));
+        }
+        if applies {
+            agent.assert_applies(2, &key_id);
+        } else {
+            agent.assert_refused(2);
+        }
+    }
+}
+
 /// 値を比べられない鍵が残っていれば断る。
 #[test]
 fn marks_stay_refused_when_a_current_key_is_not_restored() {
