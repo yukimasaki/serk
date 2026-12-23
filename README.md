@@ -204,8 +204,7 @@ WSL2 で Windows サービスを使い、WebUI と CLI で同じサーバ・版 
 登録を更新するときは `serk agent pair-web --replace` を使います（アカウントの鍵を作り直したあとなど）。
 `--manual` のペアリングコードは、その画面を閉じても、同じブラウザから同じコードで再開できます。
 各 Vault の預託では、サーバが認証済みの要求と対象サービスに封じた応答を一時的に中継します。
-WebUI から預けた鍵は CLI で使えます。Windows Hello で作った Vault の鍵も、同じ手順で預け直せます。
-残っている鍵を Vault ごとに消すには `serk agent forget --vault <Vault ID>` を使います。
+対称ラップの Vault Key を対象とし、WebUI から預けた鍵は CLI で使えます。
 
 ### 上げる
 
