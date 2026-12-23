@@ -423,11 +423,6 @@ impl<P: Platform> Service<P> {
                 self.save_key_record(id, &mut core, now, pending.generation, &key_id, record, key)
                     .is_ok()
             });
-        if !pending.recorded {
-            eprintln!(
-                "serk-win-agent: 作成した Vault の記録を保存できませんでした。ブラウザ拡張に出すには、WebUI から鍵を預け直してください"
-            );
-        }
         let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|err| err.message);
         match core.store_key(
             now,
@@ -441,6 +436,11 @@ impl<P: Platform> Service<P> {
             Ok(()) => {
                 pending.key = None;
                 pending.committed_generation = Some(server_generation);
+                if !pending.recorded {
+                    eprintln!(
+                        "serk-win-agent: 作成した Vault の記録を保存できませんでした。ブラウザ拡張に出すには、WebUI から鍵を預け直してください"
+                    );
+                }
                 Response::ok(id, json!({"stored": true, "recorded": pending.recorded}))
             }
             Err(err) => engine_err(id, &err),
