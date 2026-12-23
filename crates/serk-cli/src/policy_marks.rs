@@ -15,12 +15,17 @@
 //!
 //! 適用したら、適用した版番号と、このアカウントの Vault の扱いを控える（[`PolicyMarks`]）。
 //! `serk agent status` は、控えとサービスの版番号と今の印を照らし、ずれを知らせる。自動では直さない。
+//! 高機密の Vault への取り込みは、同じ照合で毎回の承認を確かめられるまで止め、日常の書き込みは知らせて続ける。
 
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use crate::state::PolicyMarks;
+use crate::agent::AgentError;
+use crate::keys::Keys;
+use crate::session::Ctx;
+use crate::state::{CachedVault, PolicyMarks};
+use crate::store::Store;
 
 /// 1 つの Vault の扱いを変えたこと（利用者に出す）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,70 +141,218 @@ pub fn apply_marks(base: &str, marks: &[(String, bool)]) -> anyhow::Result<Marke
 /// 印とポリシーのずれ（[`drift`] の結果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drift {
-    /// 印からポリシーを作っていないのに、印の付いた Vault がある。
-    NotApplied { marked: usize },
-    /// 印から作ったあとに、ポリシーが変わった（ほかの `set-policy` など）。照らせない。
-    PolicyChanged { recorded: u64, current: u64 },
+    /// サービスにポリシーが無いので、印のある Vault も承認なしで読める。
+    NoPolicy(Vec<String>),
+    /// 印のある Vault があるのに、印からポリシーを作った控えが無い。
+    NotApplied(Vec<String>),
+    /// 印から作ったあとに、ポリシーが変わった（ほかの `set-policy` など）。印のある Vault（`marked`）が
+    /// 毎回の承認のままかは分からない。
+    PolicyChanged {
+        recorded: u64,
+        current: u64,
+        marked: Vec<String>,
+    },
     /// 印があるが、部分更新の結果から承認ポリシーを確かめられない Vault。
     Unverified(Vec<String>),
     /// 印があるのに、ポリシーでは毎回の承認にならない（守りが印より弱い）。
     MarkedButNotPrompted(Vec<String>),
     /// 印が無いのに、ポリシーで毎回の承認にしている（守りが印より強い）。
     PromptedButNotMarked(Vec<String>),
-    /// 印が分からない Vault がある（エージェントの方式で、名前を控えたあとに変わった）。
+    /// 印が分からず（エージェントの方式で、名前を控えたあとに変わった）、毎回の承認も確かめられない Vault。
+    UnknownAndUnverified(Vec<String>),
+    /// 印は分からないが、毎回の承認にしたと控えてある Vault の数。
     Unknown(usize),
 }
 
-/// 控え・サービスの今の版番号・今の印（`None` は分からない）から、ずれを求める。
+/// 控え・サービスの今の版番号（`None` ならポリシーが無い）・今の印（`None` は分からない）から、ずれを求める。
 pub fn drift(
     record: Option<&PolicyMarks>,
-    current_version: u64,
+    current: Option<u64>,
     marks: &[(String, Option<bool>)],
 ) -> Vec<Drift> {
     let mut out = Vec::new();
-    let unknown = marks.iter().filter(|(_, m)| m.is_none()).count();
-    match record {
-        None => {
-            let marked = marks.iter().filter(|(_, m)| *m == Some(true)).count();
-            if marked > 0 {
-                out.push(Drift::NotApplied { marked });
-            }
-        }
-        Some(r) if r.version != current_version => out.push(Drift::PolicyChanged {
+    let having = |mark: Option<bool>| -> Vec<String> {
+        marks
+            .iter()
+            .filter(|(_, m)| *m == mark)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let marked = having(Some(true));
+    // 今の版の控えだけが、ポリシーの中身を表す。
+    let valid = record.filter(|r| Some(r.version) == current);
+    match (current, record, valid) {
+        (None, _, _) if !marked.is_empty() => out.push(Drift::NoPolicy(marked)),
+        (Some(_), None, _) if !marked.is_empty() => out.push(Drift::NotApplied(marked)),
+        (Some(current), Some(r), None) => out.push(Drift::PolicyChanged {
             recorded: r.version,
-            current: current_version,
+            current,
+            marked,
         }),
-        Some(r) => {
-            let mut weak = Vec::new();
-            let mut strong = Vec::new();
-            let mut unverified = Vec::new();
-            for (id, mark) in marks {
-                let prompted = r.prompt.contains(id)
-                    || r.inherited_prompt.contains(id)
-                    || (r.default_prompt && !r.no_prompt.contains(id));
-                match mark {
-                    Some(true) if !prompted && r.partial => unverified.push(id.clone()),
-                    Some(true) if !prompted => weak.push(id.clone()),
-                    // default_vault による毎回の承認は、利用者が決めた安全側の設定なので、ずれにしない
-                    Some(false) if r.prompt.contains(id) => strong.push(id.clone()),
-                    _ => {}
-                }
-            }
+        (_, _, Some(r)) => {
+            let weak: Vec<_> = marked.into_iter().filter(|id| !r.prompts(id)).collect();
             if !weak.is_empty() {
-                out.push(Drift::MarkedButNotPrompted(weak));
+                out.push(if r.partial {
+                    Drift::Unverified(weak)
+                } else {
+                    Drift::MarkedButNotPrompted(weak)
+                });
             }
-            if !unverified.is_empty() {
-                out.push(Drift::Unverified(unverified));
-            }
+            // default_vault による毎回の承認は、利用者が決めた安全側の設定なので、ずれにしない
+            let mut strong = having(Some(false));
+            strong.retain(|id| r.prompt.contains(id));
             if !strong.is_empty() {
                 out.push(Drift::PromptedButNotMarked(strong));
             }
         }
+        _ => {}
     }
-    if unknown > 0 {
-        out.push(Drift::Unknown(unknown));
+    let (prompted, unverified): (Vec<_>, Vec<_>) = having(None)
+        .into_iter()
+        .partition(|id| valid.is_some_and(|r| r.prompts(id)));
+    if !unverified.is_empty() {
+        out.push(Drift::UnknownAndUnverified(unverified));
+    }
+    if !prompted.is_empty() {
+        out.push(Drift::Unknown(prompted.len()));
     }
     out
+}
+
+/// 指定した Vault に毎回の承認を設定するコマンド。
+pub(crate) fn apply_command(ids: &[String]) -> String {
+    let mut command = String::from("serk agent set-policy --from-marks");
+    for id in ids {
+        command.push_str(" --vault ");
+        command.push_str(id);
+    }
+    command
+}
+
+/// 利用者に出す「名前（ID）」。名前が分からなければ ID だけ。
+pub(crate) fn named(label: &str, id: &str) -> String {
+    if label == id {
+        id.to_owned()
+    } else {
+        format!("{label}（{id}）")
+    }
+}
+
+/// 高機密の印のとおりに守られていると確かめられない理由。
+enum Doubt {
+    /// 印があり、毎回の承認を確かめられない。
+    NotPrompted,
+    /// 印を確かめられない。
+    UnknownMark(anyhow::Error),
+}
+
+/// サービスにつないでいる端末で、`vault` が印のとおりに守られているかを、端末の控えと今の版番号で確かめる。
+/// 印が無いか、毎回の承認にしたと控えてあれば `None`。
+///
+/// サービスは Vault ごとのポリシーを返さないので、控えの版が今の版と違えば、確かめられないものとして扱う。
+/// `confirm` なら、分からない印を Vault の鍵で確かめる（承認の画面が出ることがある）。
+///
+/// これは事故を防ぐための確認で、攻撃への守りではない（守りはサービスのポリシーが決める）。
+fn doubt(
+    ctx: &Ctx,
+    store: &Store,
+    vault: &CachedVault,
+    confirm: bool,
+) -> anyhow::Result<Option<Doubt>> {
+    let mut keys = store.keys();
+    let Keys::Agent(agent) = &mut *keys else {
+        return Ok(None);
+    };
+    let status = agent.link.status()?;
+    if !agent.link.is_service() {
+        return Ok(None);
+    }
+    if status.locked {
+        return Err(AgentError::Locked.into());
+    }
+    let record = ctx.home.account()?.policy_marks;
+    if record.is_some_and(|r| Some(r.version) == status.policy_version && r.prompts(&vault.id)) {
+        return Ok(None);
+    }
+    let mark = match keys.vault_sensitive(vault)? {
+        None if confirm => match keys.confirm_sensitive(vault) {
+            Ok(mark) => mark,
+            Err(e) => return Ok(Some(Doubt::UnknownMark(e))),
+        },
+        mark => mark,
+    };
+    Ok(match mark {
+        Some(false) => None,
+        Some(true) => Some(Doubt::NotPrompted),
+        None => Some(Doubt::UnknownMark(anyhow::anyhow!(
+            "名前と印をまだ確かめていません"
+        ))),
+    })
+}
+
+/// 取り込みの前：対象のすべてが、印のとおりに守られていることを確かめる。1 つでも確かめられなければ、
+/// 全部を挙げて止める。
+///
+/// 本番の値がまとめて入り、入った時点から承認なしで読めてしまうのを防ぐ。
+pub(crate) fn ensure_protected_for_import(
+    ctx: &Ctx,
+    store: &Store,
+    vaults: &[CachedVault],
+) -> anyhow::Result<()> {
+    let mut problems = Vec::new();
+    let mut unprotected = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for vault in vaults.iter().filter(|v| seen.insert(v.id.as_str())) {
+        let Some(doubt) = doubt(ctx, store, vault, true)? else {
+            continue;
+        };
+        let name = named(&store.vault_label(vault)?, &vault.id);
+        problems.push(match doubt {
+            Doubt::NotPrompted => {
+                unprotected.insert(vault.id.clone());
+                format!("{name}: 高機密の Vault ですが、毎回の承認を確かめられません")
+            }
+            Doubt::UnknownMark(e) => format!("{name}: 高機密の印を確かめられません（{e:#}）"),
+        });
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let next = if unprotected.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n`{}` で毎回の承認を設定してから、もう一度実行してください（設定済みなら、承認の画面は出ません）",
+            apply_command(&unprotected.into_iter().collect::<Vec<_>>())
+        )
+    };
+    anyhow::bail!("取り込みを始めていません。\n{}{next}", problems.join("\n"))
+}
+
+/// 日常の書き込み：毎回の承認を確かめられない高機密の Vault なら、知らせるだけで続ける。暗号化のあとに呼ぶ
+/// （そのとき印を確かめてあるので、承認の画面を増やさない）。
+pub(crate) fn warn_unprotected(ctx: &Ctx, store: &Store, vault: &CachedVault) {
+    let marked = match doubt(ctx, store, vault, false) {
+        Ok(None) => return,
+        Ok(Some(Doubt::NotPrompted)) => true,
+        Ok(Some(Doubt::UnknownMark(_))) | Err(_) => false,
+    };
+    let label = store
+        .vault_label(vault)
+        .unwrap_or_else(|_| vault.id.clone());
+    let name = named(&label, &vault.id);
+    let command = apply_command(std::slice::from_ref(&vault.id));
+    crate::session::notify(&if marked {
+        format!(
+            "警告: 高機密の Vault {name} の毎回の承認を確かめられません。承認なしで読める可能性があります。\
+             `{command}` を実行してください"
+        )
+    } else {
+        format!(
+            "警告: Vault {name} の高機密の印と毎回の承認を確かめられません。高機密の Vault なら、\
+             `{command}` を実行してください"
+        )
+    });
 }
 
 #[cfg(test)]
@@ -300,7 +453,7 @@ mod tests {
         assert!(
             drift(
                 Some(&record),
-                3,
+                Some(3),
                 &now(&[("prod", Some(true)), ("dev", Some(false))])
             )
             .is_empty()
@@ -309,7 +462,7 @@ mod tests {
         assert_eq!(
             drift(
                 Some(&record),
-                3,
+                Some(3),
                 &now(&[
                     ("prod", Some(true)),
                     ("dev", Some(true)),
@@ -321,23 +474,45 @@ mod tests {
             [
                 Drift::MarkedButNotPrompted(vec!["dev".into(), "new".into()]),
                 Drift::PromptedButNotMarked(vec!["old".into()]),
-                Drift::Unknown(1),
+                Drift::UnknownAndUnverified(vec!["x".into()]),
             ]
         );
         // ポリシーが変わった
         assert_eq!(
-            drift(Some(&record), 4, &now(&[("prod", Some(true))])),
+            drift(Some(&record), Some(4), &now(&[("prod", Some(true))])),
             [Drift::PolicyChanged {
                 recorded: 3,
-                current: 4
+                current: 4,
+                marked: vec!["prod".into()],
             }]
         );
         // 印から作っていない
         assert_eq!(
-            drift(None, 1, &now(&[("a", Some(true)), ("b", Some(false))])),
-            [Drift::NotApplied { marked: 1 }]
+            drift(
+                None,
+                Some(1),
+                &now(&[("a", Some(true)), ("b", Some(false))])
+            ),
+            [Drift::NotApplied(vec!["a".into()])]
         );
-        assert!(drift(None, 1, &now(&[("a", Some(false))])).is_empty());
+        assert!(drift(None, Some(1), &now(&[("a", Some(false))])).is_empty());
+        // サービスにポリシーが無い。控えがあっても、今のポリシーは表さない
+        for record in [None, Some(&record)] {
+            assert_eq!(
+                drift(record, None, &now(&[("prod", Some(true)), ("x", None)])),
+                [
+                    Drift::NoPolicy(vec!["prod".into()]),
+                    Drift::UnknownAndUnverified(vec!["x".into()]),
+                ]
+            );
+        }
+        // 印が分からなくても、今の版で毎回の承認にしたと控えてあれば、守られていないとは言わない
+        let unknown = now(&[("prod", None)]);
+        assert_eq!(drift(Some(&record), Some(3), &unknown), [Drift::Unknown(1)]);
+        assert!(matches!(
+            drift(Some(&record), Some(4), &unknown).as_slice(),
+            [Drift::PolicyChanged { .. }, Drift::UnknownAndUnverified(_)]
+        ));
         // default_vault による毎回の承認は、ずれにしない
         let by_default = PolicyMarks {
             default_prompt: true,
@@ -346,7 +521,7 @@ mod tests {
         assert!(
             drift(
                 Some(&by_default),
-                3,
+                Some(3),
                 &now(&[("new", Some(false)), ("new2", Some(true))])
             )
             .is_empty()

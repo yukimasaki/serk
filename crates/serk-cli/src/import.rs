@@ -961,6 +961,7 @@ pub(crate) fn run(
 
     let (account, store) = items::open_for_write(ctx)?;
     let v = store.vault(vault)?;
+    crate::policy_marks::ensure_protected_for_import(ctx, &store, std::slice::from_ref(&v))?;
     let label = store.vault_label(&v)?;
     // 対応表に Vault の名前を使うのは、その名前で同じ Vault が 1 つに決まるときだけ。
     let unique_label = store

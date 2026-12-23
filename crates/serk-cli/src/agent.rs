@@ -107,6 +107,9 @@ pub enum AgentError {
     CryptoFailed,
     #[error("エージェントがエラーを返しました（{code}）: {message}")]
     Other { code: String, message: String },
+    /// エージェントが、利用者に伝える理由を付けて断った。
+    #[error("{0}")]
+    Refused(String),
     #[error("エージェントの応答の形式が不正です")]
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
@@ -1049,7 +1052,14 @@ impl Link {
         req.vaults = Some(vaults);
         let raw = self
             .roundtrip_once(&mut req)
-            .map_err(|e| unsupported(e, CMD))?;
+            .map_err(|e| match unsupported(e, CMD) {
+                // どの Vault を、なぜ設定できないかの文なので、コードを付けずにそのまま出す。
+                AgentError::Other { code, message } if code == "bad_request" => {
+                    let reason = message.strip_prefix("invalid request: ");
+                    AgentError::Refused(reason.unwrap_or(&message).to_owned())
+                }
+                e => e,
+            })?;
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 

@@ -1021,6 +1021,15 @@ pub struct PolicyMarks {
     pub default_prompt: bool,
 }
 
+impl PolicyMarks {
+    /// 控えた版のポリシーで、この Vault を毎回の承認にしたか。
+    pub fn prompts(&self, vault_id: &str) -> bool {
+        self.prompt.contains(vault_id)
+            || self.inherited_prompt.contains(vault_id)
+            || (self.default_prompt && !self.no_prompt.contains(vault_id))
+    }
+}
+
 /// 第 2 段のパラメータ（`/account/master-kdf` の応答と同じ形。ソルトは base64url の 16 バイト）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MasterKdfDto {

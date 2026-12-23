@@ -2808,11 +2808,11 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     );
     let marks = [(prod, Some(true)), (also_marked.clone(), Some(true))];
     assert_eq!(
-        crate::policy_marks::drift(Some(&record), 2, &marks),
+        crate::policy_marks::drift(Some(&record), Some(2), &marks),
         [crate::policy_marks::Drift::Unverified(vec![also_marked])]
     );
     assert!(matches!(
-        crate::policy_marks::drift(Some(&record), 3, &marks).as_slice(),
+        crate::policy_marks::drift(Some(&record), Some(3), &marks).as_slice(),
         [crate::policy_marks::Drift::PolicyChanged { .. }]
     ));
     let mut account = f.home.account().unwrap();
@@ -2875,7 +2875,7 @@ fn service_batches_marks_and_remembers_inherited_approval() {
     assert_eq!(record.prompt.len(), vaults.len() - 1);
     assert!(record.inherited_prompt.contains(inherited));
     assert!(
-        crate::policy_marks::drift(Some(&record), 4, &[(inherited.clone(), Some(false))])
+        crate::policy_marks::drift(Some(&record), Some(4), &[(inherited.clone(), Some(false))])
             .is_empty()
     );
     // 後続バッチの元の版が前回の結果と異なれば、先行バッチの確認結果を引き継がない。
@@ -2968,7 +2968,7 @@ fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
     let weak = session::policy_drift_lines_for_tests(Some(&record), 2, &vaults);
     assert_eq!(weak.len(), 1, "{weak:?}");
     assert!(
-        weak[0].contains("毎回の承認になっていない") && weak[0].contains("dev"),
+        weak[0].contains("毎回の承認になっていません") && weak[0].contains("dev"),
         "{weak:?}"
     );
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
