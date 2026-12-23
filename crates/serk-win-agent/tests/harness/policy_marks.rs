@@ -381,6 +381,14 @@ fn marks_stay_refused_when_a_current_key_is_not_restored() {
     assert!(agent.harness.corrupt_key(&webui));
     agent.unlock();
     agent.assert_refused(1);
+
+    // 別の識別子の、前の世代の鍵。復元できなくても、別のアカウントの Vault かもしれない。
+    let agent = Agent::new();
+    agent.deposit(2, VALUE);
+    let other = agent.store(OTHER_TAG, 1, VALUE);
+    assert!(agent.harness.corrupt_key(&other));
+    agent.unlock();
+    agent.assert_refused(2);
 }
 
 /// 断りの文は、どの Vault を、なぜ設定できないかを伝え、直らない `--rekey` を勧めない。
@@ -397,6 +405,11 @@ fn refusals_name_the_vault_and_the_reason() {
     let webui = broken.deposit(1, VALUE);
     broken.harness.corrupt_key(&webui);
     broken.unlock();
+    let broken_elsewhere = Agent::new();
+    broken_elsewhere.deposit(1, VALUE);
+    let other = broken_elsewhere.store(OTHER_TAG, 1, VALUE);
+    broken_elsewhere.harness.corrupt_key(&other);
+    broken_elsewhere.unlock();
 
     let mut wrong = Vec::new();
     for (agent, reason) in [
@@ -407,6 +420,10 @@ fn refusals_name_the_vault_and_the_reason() {
             "別のアカウントか、別の SERK_HOME にもあります",
         ),
         (&broken, "復元できない鍵があります"),
+        (
+            &broken_elsewhere,
+            "別のアカウントか、別の SERK_HOME の鍵を復元できません",
+        ),
     ] {
         let message = agent.assert_refused(1);
         if !message.contains(&format!("Vault {VAULT}: "))
@@ -444,4 +461,30 @@ fn one_refused_vault_leaves_the_whole_policy_unchanged() {
     assert!(agent.harness.take_approvals().is_empty());
     assert_eq!(agent.policy_version(), 0);
     assert_eq!(agent.approvals_to_use(&key_id), 0);
+}
+
+/// CLI は断りの文を 300 文字で切る。UUID の形の ID でも全文が収まり、それより長い ID で切れても、
+/// 結果と 1 件目の理由は残る。
+#[test]
+fn a_refusal_fits_in_the_message_the_cli_shows() {
+    let refusal = |id_chars: usize| {
+        let vaults: Vec<_> = (0..5)
+            .map(|i| json!({"vault_id": format!("{i:0>id_chars$}"), "generation": 1, "key_epoch": 1}))
+            .collect();
+        let mut request = Agent::marks(1);
+        request["vaults"] = json!(vaults);
+        let reply = Agent::new().send(request);
+        reply["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let uuid = refusal(36);
+    assert!(uuid.chars().count() <= 300, "{uuid}");
+    assert_eq!(uuid.matches("deposit-vault").count(), 1, "{uuid}");
+    assert!(uuid.contains("ほか 3 件"), "{uuid}");
+
+    let cut: String = refusal(128).chars().take(300).collect();
+    assert!(
+        cut.contains("ポリシーは変えていません。Vault ")
+            && cut.contains("今の世代の鍵を預かっていません"),
+        "{cut}"
+    );
 }

@@ -381,34 +381,38 @@ fn bad(id: Option<u64>, m: &str) -> Response {
     Response::err(id, ErrorCode::BadRequest, format!("invalid request: {m}"))
 }
 
-/// 高機密の印を反映できない Vault と理由。CLI が文を切り詰めるので、2 件までにする。
+/// 断りの文に出す Vault の数。CLI は 300 文字で切るので、長い ID でも、理由までが収まる数にする。
+const MAX_REFUSALS_SHOWN: usize = 2;
+
+/// 高機密の印を反映できない Vault と理由。末尾が切れても意味が変わらないよう、結果を先頭に置く。
 fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
-    let mut lines: Vec<String> = refused
-        .iter()
-        .take(2)
-        .map(|(vault, reason)| {
-            let reason = match reason {
-                MarkRefusal::Missing => format!(
-                    "今の世代の鍵を預かっていません。`serk agent deposit-vault {vault}` で預けてください"
-                ),
-                MarkRefusal::DifferentKeys => {
-                    "預かっている鍵の値が食い違っています。鍵を消して預け直してください".into()
-                }
-                MarkRefusal::OtherAccount => {
-                    "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります".into()
-                }
-                MarkRefusal::NotRestored => {
-                    "復元できない鍵があります。鍵を消して預け直してください".into()
-                }
-            };
-            format!("Vault {vault}: {reason}")
-        })
-        .collect();
-    if refused.len() > 2 {
-        lines.push(format!("ほか {} 件", refused.len() - 2));
+    let mut text = String::from("ポリシーは変えていません");
+    for (vault, reason) in refused.iter().take(MAX_REFUSALS_SHOWN) {
+        let reason = match reason {
+            MarkRefusal::Missing => "今の世代の鍵を預かっていません",
+            MarkRefusal::DifferentKeys => "預かっている鍵の値が食い違っています",
+            MarkRefusal::OtherAccount => {
+                "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります"
+            }
+            MarkRefusal::NotRestored => "復元できない鍵があります",
+            MarkRefusal::OtherNotRestored => {
+                "別のアカウントか、別の SERK_HOME の鍵を復元できません"
+            }
+        };
+        text.push_str(&format!("。Vault {vault}: {reason}"));
     }
-    lines.push("ポリシーは変えていません".into());
-    lines.join("。")
+    if refused.len() > MAX_REFUSALS_SHOWN {
+        text.push_str(&format!("。ほか {} 件", refused.len() - MAX_REFUSALS_SHOWN));
+    }
+    // 次の操作は、Vault ごとに繰り返さない。
+    let any = |reasons: &[MarkRefusal]| refused.iter().any(|(_, r)| reasons.contains(r));
+    if any(&[MarkRefusal::Missing]) {
+        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で預けられます");
+    }
+    if any(&[MarkRefusal::DifferentKeys, MarkRefusal::NotRestored]) {
+        text.push_str("。食い違う鍵と復元できない鍵は、消して預け直してください");
+    }
+    text
 }
 
 fn allowed_fields(a: &Allowed) -> (Value, Value) {

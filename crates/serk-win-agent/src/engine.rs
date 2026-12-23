@@ -134,8 +134,17 @@ impl Session {
                 .filter(|(_, e)| e.vault_id == vault.vault_id)
         };
         // 値を比べられない鍵があれば、同じ Vault の鍵とみなさない。
-        if lost().any(|(id, _)| extension_key_kind(id, hex).is_some()) {
-            return Err(MarkRefusal::NotRestored);
+        let mut lost_now = lost()
+            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .map(|(id, _)| extension_key_account_tag(id) == Some(account_tag))
+            .peekable();
+        if lost_now.peek().is_some() {
+            // 自分の鍵も壊れていれば、直せるほうの理由を返す。
+            return Err(if lost_now.any(|own| own) {
+                MarkRefusal::NotRestored
+            } else {
+                MarkRefusal::OtherNotRestored
+            });
         }
         let current: Vec<_> = restored()
             .filter(|(id, _)| extension_key_kind(id, hex).is_some())
@@ -246,6 +255,8 @@ pub enum MarkRefusal {
     OtherAccount,
     /// 今の世代の鍵を復元できず、値を比べられない。
     NotRestored,
+    /// 別の識別子の、今の世代の鍵を復元できず、値を比べられない。自分の鍵を預け直しても直らない。
+    OtherNotRestored,
 }
 
 /// 許可の経路。
