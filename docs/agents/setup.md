@@ -215,7 +215,7 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 - `サーバの公開鍵ラップによる Vault 作成が無効です` か `Windows Hello による Vault の作成を利用できません` で止まったら、利用者に WebUI の［新規 Vault］で作ってもらいます。続けて、エージェントが `serk vault list --json` で ID を確かめ、`serk agent deposit-vault <Vault ID>` を流します。利用者は WebUI と Windows Hello で承認します（6-b の預け方と同じ）
 - 高機密の Vault は、常駐サービスでは作れません（`--sensitive` を付けた作成も同じです）。WebUI の［新規 Vault］で高機密にして作ってもらいます。ただし、下のポリシーの設定は、パスワードでのログインか解錠で預けた鍵にだけ使えます。`serk agent deposit-vault` で預けた Vault では失敗するので、その高機密の Vault への取り込みは保留し、利用者に伝えます
 
-- 名前と高機密の印の変更は、利用者に WebUI で行ってもらいます。`serk login --approval` でログインした端末で `serk vault edit` を流すと、途中で止まり、その Vault に書き込めなくなることがあります（#359）。変えたあとの書き込みが `鍵が古いか、まだ預けていません` で止まったら、利用者の端末で `serk unlock --rekey` を流してもらいます（マスターパスワードと Secret Key を聞かれます）
+- **CLI から書き込む Vault の名前と高機密の印は、[#359](https://github.com/yukimasaki/serk/issues/359) が直るまで変えません。** `serk vault edit` は途中で止まることがあり、WebUI で変えても、Windows Hello で作った Vault には CLI から書き込めなくなる見込みです。どうしても変えたいときは、このことを伝え、利用者が選んだうえで WebUI で変えてもらいます。そのあとの書き込みが `鍵が古いか、まだ預けていません` で止まったら、利用者の端末で `serk unlock --rekey` を流してもらいます（マスターパスワードと Secret Key を聞かれます）
 
 **Linux と、`--no-agent` の WSL（カーネルの鍵束の方式）**
 
