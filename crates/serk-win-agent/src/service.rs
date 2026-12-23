@@ -373,6 +373,8 @@ fn engine_err(id: Option<u64>, e: &EngineError) -> Response {
         EngineError::NotFound => ErrorCode::NotFound,
         EngineError::KeyConflict | EngineError::RecordConflict => ErrorCode::BadRequest,
         EngineError::Crypto => ErrorCode::CryptoFailed,
+        EngineError::VaultKeyMismatch => ErrorCode::VaultKeyMismatch,
+        EngineError::MetadataRequired => ErrorCode::BadRequest,
         EngineError::Seal(_) | EngineError::Persist(_) => ErrorCode::Internal,
     };
     Response::err(id, code, e.to_string())
@@ -734,6 +736,8 @@ impl<P: Platform> Service<P> {
                     "max_plaintext_bytes": MAX_PLAINTEXT_LEN,
                     "max_line_bytes": MAX_LINE_BYTES,
                     "vault_metadata": true,
+                    // `encrypt` の `current_metadata` を確かめるか（古いエージェントは読み飛ばす）
+                    "encrypt_checks_current_metadata": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -966,6 +970,7 @@ impl<P: Platform> Service<P> {
                 record_kind,
                 revision,
                 plaintext,
+                current_metadata,
                 ctx,
             } => self.encrypt(
                 id,
@@ -975,6 +980,7 @@ impl<P: Platform> Service<P> {
                 record_kind,
                 revision,
                 plaintext,
+                current_metadata.as_deref(),
                 ctx,
                 proof,
             ),
@@ -2726,9 +2732,24 @@ impl<P: Platform> Service<P> {
         kind: RecordKind,
         revision: u64,
         plaintext: SecretString,
+        current_metadata: Option<&str>,
         ctx: CallerContext,
         proof: Option<&ApprovalProof>,
     ) -> Response {
+        let current = match current_metadata.map(Envelope::from_str) {
+            None => {
+                // 値の無い要求は、承認を求める前に断る（使うときにも、同じロックの中で確かめる）
+                match self.lookup(id, &key_id) {
+                    Ok((Some(vault), _)) if !is_device_vault(&vault) => {
+                        return engine_err(id, &EngineError::MetadataRequired);
+                    }
+                    Ok(_) => None,
+                    Err(resp) => return resp,
+                }
+            }
+            Some(Ok(envelope)) => Some(envelope),
+            Some(Err(_)) => return bad(id, "current_metadata is not a valid serk envelope"),
+        };
         let max = kind.max_plaintext_len();
         let Some(pt) = decode_secret(plaintext.expose()).filter(|p| p.len() <= max) else {
             return bad(
@@ -2739,7 +2760,16 @@ impl<P: Platform> Service<P> {
         drop(plaintext);
         let bind = Bind {
             revision: Some(revision),
-            payload_sha256: self.signed().map(|_| payload_digest("plaintext", &pt)),
+            // 承認のあとで、確かめに使う値を差し替えられないように、署名の対象に混ぜる
+            payload_sha256: self.signed().map(|_| {
+                let digest = payload_digest("plaintext", &pt);
+                match current_metadata {
+                    Some(metadata) => {
+                        payload_digest("encrypt", format!("{digest}:{metadata}").as_bytes())
+                    }
+                    None => digest,
+                }
+            }),
             ..Bind::default()
         };
         let (req, generation, allowed) = match self.authorize_key_use(
@@ -2767,6 +2797,7 @@ impl<P: Platform> Service<P> {
             kind,
             revision,
             &pt,
+            current.as_ref(),
         ) {
             Ok(e) => e,
             Err(e) => return engine_err(id, &e),
@@ -3142,9 +3173,10 @@ mod tests {
         ));
         assert_eq!(code(&v), "crypto_failed");
         // 暗号化した結果は、同じアイテムとして復号できる
-        let v = f.call(
-            r#"{"v":1,"cmd":"encrypt","key_id":"dev-key","item_id":"db","revision":1,"plaintext":"aGVsbG8="}"#,
-        );
+        let metadata = vault_metadata("dev", "開発用", &[1; 32]);
+        let v = f.call(&format!(
+            r#"{{"v":1,"cmd":"encrypt","key_id":"dev-key","item_id":"db","revision":1,"plaintext":"aGVsbG8=","current_metadata":"{metadata}"}}"#
+        ));
         let env2 = v["result"]["envelope"].as_str().unwrap().to_string();
         assert!(env2.starts_with("v1:xchacha20poly1305:"));
         let v = f.call(&format!(
@@ -3428,8 +3460,9 @@ mod tests {
             serde_json::from_slice(&B64.decode(plaintext).unwrap()).unwrap();
         assert_eq!(decoded, meta);
 
+        let current = vault_metadata("prod", "production", &[1; 32]);
         let request = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"vault","item_id":"","revision":0,"record_kind":"vault_metadata","plaintext":"{plaintext}"}}"#
+            r#"{{"v":1,"cmd":"encrypt","key_id":"vault","item_id":"","revision":0,"record_kind":"vault_metadata","plaintext":"{plaintext}","current_metadata":"{current}"}}"#
         );
         assert_eq!(code(&f.call(&request)), "denied");
         f.approve(APPROVE_ONCE);
@@ -3850,8 +3883,15 @@ mod tests {
         f.store("k", "dev", false);
         let pt: Vec<u8> = (0..MAX_PLAINTEXT_LEN).map(|i| (i % 251) as u8).collect();
         let line = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}"}}"#,
-            B64.encode(&pt)
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}","current_metadata":"{}"}}"#,
+            B64.encode(&pt),
+            // 最大のアイテムと一緒に送れる大きさのメタデータ
+            serk_core::encrypt(
+                &SymmetricKey::from_bytes([1; 32]),
+                &vec![b'x'; 380 * 1024],
+                &Aad::vault_metadata("dev")
+            )
+            .unwrap()
         );
         assert!(line.len() <= MAX_LINE_BYTES);
         let v = f.call(&line);
@@ -3881,10 +3921,16 @@ mod tests {
         let mut big = pt.clone();
         big.push(0);
         let line = format!(
-            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}"}}"#,
-            B64.encode(&big)
+            r#"{{"v":1,"cmd":"encrypt","key_id":"k","item_id":"big","revision":1,"plaintext":"{}","current_metadata":"{}"}}"#,
+            B64.encode(&big),
+            vault_metadata("dev", "開発用", &[1; 32])
         );
-        assert_eq!(code(&f.call(&line)), "bad_request");
+        let refused = f.call(&line);
+        assert_eq!(code(&refused), "bad_request");
+        assert!(
+            refused.to_string().contains("plaintext must be"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -5205,7 +5251,8 @@ mod tests {
         let item = signed.send(
             &json!({
                 "v":2, "cmd":"encrypt", "key_id":stored_key, "item_id":"new-item", "revision":1,
-                "plaintext": B64.encode(b"imported data")
+                "plaintext": B64.encode(b"imported data"),
+                "current_metadata": draft.encrypted_metadata
             })
             .to_string(),
         );
@@ -7033,8 +7080,23 @@ mod tests {
             assert_eq!(code(&v), "bad_request", "{edit:?} {v}");
         }
         // 暗号化：平文を差し替える
-        let enc = r#"{"v":2,"cmd":"encrypt","key_id":"p","item_id":"db","revision":1,"plaintext":"c2VjcmV0"}"#;
-        let c = f.challenge(enc);
+        let (metadata, renamed) = (
+            vault_metadata("prod", "本番", &[1; 32]),
+            vault_metadata("prod", "改名", &[1; 32]),
+        );
+        let enc = format!(
+            r#"{{"v":2,"cmd":"encrypt","key_id":"p","item_id":"db","revision":1,"plaintext":"c2VjcmV0","current_metadata":"{metadata}"}}"#
+        );
+        // 確かめに使う値を差し替える
+        let c = f.challenge(&enc);
+        let v = f.send(&with_proof(
+            &enc.replace(&metadata, &renamed),
+            &c,
+            key(),
+            CHOICE_ONCE,
+        ));
+        assert_eq!(code(&v), "bad_request");
+        let c = f.challenge(&enc);
         let v = f.send(&with_proof(
             &enc.replace("c2VjcmV0", "b3RoZXI="),
             &c,
@@ -7042,7 +7104,7 @@ mod tests {
             CHOICE_ONCE,
         ));
         assert_eq!(code(&v), "bad_request");
-        let v = f.approved(enc, key(), CHOICE_ONCE);
+        let v = f.approved(&enc, key(), CHOICE_ONCE);
         assert!(v["result"]["envelope"].is_string(), "{v}");
         // 別の要求（authorize）に付けた署名を、復号の要求のノンスで使う
         let c = f.challenge(&line);
@@ -7055,6 +7117,64 @@ mod tests {
         assert_eq!(code(&f.send(&v.to_string())), "denied");
         let v = f.send(&with_proof(authorize, &other_c, key(), CHOICE_ONCE));
         assert_eq!(v["result"]["via"], "prompt", "{v}");
+    }
+
+    /// Vault の鍵での暗号化は、その鍵で今のメタデータを開けるときだけ。正否は承認のあとまで分からない。
+    #[test]
+    fn encrypt_requires_metadata_that_the_key_opens() {
+        let f = Signed::new();
+        f.unlock();
+        assert_eq!(f.approved(STORE_PROD, key(), CHOICE_ONCE)["ok"], true);
+        let line = |metadata: Option<&str>| {
+            let mut request = json!({
+                "v": 2, "cmd": "encrypt", "key_id": "p", "item_id": "db", "revision": 1,
+                "plaintext": "c2VjcmV0",
+            });
+            if let Some(metadata) = metadata {
+                request["current_metadata"] = json!(metadata);
+            }
+            request.to_string()
+        };
+        // 値が無い・壊れている要求は、承認を求めずに断る
+        let missing = f.send(&line(None));
+        assert_eq!(code(&missing), "bad_request");
+        assert!(
+            missing.to_string().contains("更新してください"),
+            "{missing}"
+        );
+        assert_eq!(code(&f.send(&line(Some("broken")))), "bad_request");
+        for wrong in [
+            vault_metadata("prod", "ひみつの名前", &[2; 32]),
+            vault_metadata("dev", "ひみつの名前", &[1; 32]),
+        ] {
+            let line = line(Some(&wrong));
+            let asked = f.send(&line);
+            assert_eq!(code(&asked), "approval_required");
+            let refused = f.approved(&line, key(), CHOICE_ONCE);
+            assert_eq!(code(&refused), "vault_key_mismatch");
+            for reply in [asked, refused] {
+                let reply = reply.to_string();
+                assert!(!reply.contains("ひみつの名前") && !reply.contains(&wrong));
+            }
+        }
+        let good = line(Some(&vault_metadata("prod", "本番", &[1; 32])));
+        let reply = f.approved(&good, key(), CHOICE_ONCE);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(!reply.to_string().contains("本番"));
+
+        // 端末鍵の封印には要らない
+        let store = json!({
+            "v": 2, "cmd": "store_key", "key_id": "acc:local", "vault_id": "serk:acc",
+            "material": KEY_B64, "persist": true,
+        });
+        assert_eq!(f.send(&store.to_string())["ok"], true);
+        let seal = json!({
+            "v": 2, "cmd": "encrypt", "key_id": "acc:local", "item_id": "vault-names",
+            "revision": 0, "plaintext": "e30=",
+        });
+        assert_eq!(f.send(&seal.to_string())["ok"], true);
+        let ping = f.send(r#"{"v":2,"cmd":"ping"}"#);
+        assert_eq!(ping["result"]["encrypt_checks_current_metadata"], true);
     }
 
     #[test]
