@@ -394,7 +394,7 @@ fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> 
     } else if !symmetric && (elsewhere || deposited.recorded == Some(false)) {
         lines.push("CLI で使えます。別の端末で作った Vault なので、拡張機能では使えません。拡張機能で使うには、WebUI で鍵をローテーションしてから預け直してください。".to_owned());
     } else if !deposited.other_account_tags.is_empty() {
-        lines.push("CLI で使えます。別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行すると使えるようになります（その設定で預けた鍵はすべて消えます）。".to_owned());
+        lines.push("CLI で使えます。別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行してください（その設定で預けた鍵はすべて消えます）。それでも拡張機能で使えなければ、もう一度預けてください。".to_owned());
         for tag in &deposited.other_account_tags {
             lines.push(format!("serk agent forget {tag}"));
         }
@@ -619,7 +619,11 @@ mod tests {
             broken.contains("`serk agent forget --vault v1`"),
             "{broken}"
         );
-        assert!(message(Some("other_account_tags"), true, &["t"]).contains("serk agent forget t"));
+        // 復元できない鍵も重なっていると、消すだけでは使えないので、言い切らない。
+        let others = message(Some("other_account_tags"), true, &["t"]);
+        assert!(others.contains("serk agent forget t"), "{others}");
+        assert!(!others.contains("使えるようになります"), "{others}");
+        assert!(others.contains("もう一度預けて"), "{others}");
         assert!(message(Some("created_by_another_service"), false, &[]).contains("別の端末"));
     }
 

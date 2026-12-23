@@ -98,7 +98,7 @@ impl<P: Platform> Service<P> {
 
     /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることを見て、預けた鍵を拡張に出せるかを
     /// 返す。同じ Vault の鍵を別の識別子で預かっていて、いま拡張に渡せるときは断る（2 つになると、どちらも渡らず、
-    /// 使えていたものが止まるため）。ほかの用途なら `None`。
+    /// 使えていたものが止まるため）。毎回の承認の Vault は拡張に渡らないので、断らない。ほかの用途なら `None`。
     fn created_deposit_extension(
         &self,
         id: Option<u64>,
@@ -121,7 +121,13 @@ impl<P: Platform> Service<P> {
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
         let (key_id, vault) = target(account_tag, vault_id, *generation, *key_epoch);
-        if let Some(used) = self.record_in_extension_use(id, &vault)? {
+        let prompts = self.prompts_every_time(vault_id);
+        let in_use = if prompts {
+            None
+        } else {
+            self.record_in_extension_use(id, &vault)?
+        };
+        if let Some(used) = in_use {
             if used.account_tag != account_tag && is_same_account(&used, scope) {
                 let tag = used.account_tag;
                 return Err(bad(
@@ -137,7 +143,7 @@ impl<P: Platform> Service<P> {
         Ok(Some(
             signer.signer_id() == *signer_id
                 && others.is_empty()
-                && !self.prompts_every_time(vault_id)
+                && !prompts
                 && !self.has_unrestored_key(id, &vault)?,
         ))
     }

@@ -6579,6 +6579,43 @@ mod tests {
         assert!(c.has_key("v"));
     }
 
+    /// 毎回の承認の Vault は拡張に渡らないので、別の識別子の鍵があっても断らず、理由を返す。
+    #[test]
+    fn web_deposit_of_an_every_time_vault_is_accepted_from_another_account_tag() {
+        let mut c = Creator::new();
+        let draft = c.begin("v");
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        c.expose(&["v"]);
+        let first_key = c.key_id("v");
+        let policy =
+            json!({"vaults": {draft.id.clone(): {"require_prompt_every_time": true, "expose_to_extension": true}}}).to_string();
+        c.signed.set_policy(&policy);
+        c.switch_tag(SECOND_TAG, false);
+        let d = c.deposit_of(&draft);
+        let begun = c.begin_deposit(&d.scope);
+        assert_eq!(begun["ok"], true, "{begun}");
+        let result = c.deposit(&d)["result"].clone();
+        assert_eq!(result["reason"], "prompt_every_time", "{result}");
+        assert!(c.has_key("v"));
+        assert_ne!(c.key_id("v"), first_key);
+        let line = json!({"v": 2, "cmd": "vault_key_ids", "vault_id": draft.id}).to_string();
+        let ids = c.signed.send(&line)["result"]["key_ids"].clone();
+        assert!(
+            ids.as_array().unwrap().contains(&json!(first_key)),
+            "前の設定の鍵は消えない: {ids}"
+        );
+        // 拡張に出す設定が重なっていても、毎回の承認の Vault は渡らない
+        let refused = c.signed.send(
+            &json!({"v": 2, "cmd": "extension_unlock",
+                "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
+                "request_nonce": "00112233445566778899aabbccddeeff",
+                "vaults": [{"vault_id": draft.id, "generation": 42, "key_epoch": 1}],
+                "v2_vault_ids": [draft.id]})
+            .to_string(),
+        );
+        assert_eq!(code(&refused), "denied", "{refused}");
+    }
+
     /// 承認の画面に出した「拡張に出せるか」が、保存する前に変わったら、やり直してもらう。
     #[test]
     fn web_deposit_is_retried_when_the_extension_answer_changes() {
