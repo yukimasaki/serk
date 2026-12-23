@@ -90,6 +90,20 @@ pub struct KeyRecord {
     pub creator: Option<CreatorMetadata>,
 }
 
+/// 受取先の公開鍵の登録（`CreatorSetup`）が、どのペアリングで届いたかの控え（ADR 0020）。
+///
+/// `CreatorSetup` は知らないフィールドを断るので、形を変えずに別のファイルに置く。前の版の常駐サービスは、この
+/// ファイルを読まない。登録だけが書き換わったときは、`setup_sha256` が合わず、控えは使えなくなる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatorSetupSource {
+    /// 登録（`CreatorSetup` の JSON）の SHA-256。
+    pub setup_sha256: [u8; 32],
+    /// 登録を認証したペアリングの ID。
+    pub pairing_id: String,
+    /// そのペアリングの、やり直しの番号。
+    pub pairing_number: u64,
+}
+
 impl KeyRecord {
     /// 記録の MAC を、定数時間で照合する。
     ///

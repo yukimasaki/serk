@@ -14,7 +14,10 @@ use serk_core::vault_creation::{
 };
 use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
 
+use sha2::{Digest as _, Sha256};
+
 use super::*;
+use crate::key_records::{CreatorMetadata, CreatorState, RecordRoute};
 
 const DRAFT_TTL: Duration = Duration::from_secs(300);
 const MAX_DRAFTS: usize = 16;
@@ -28,6 +31,8 @@ pub(super) struct PendingVault {
     draft: CreatedVault,
     key: Option<SymmetricKey>,
     committed_generation: Option<i64>,
+    /// 拡張に渡すための記録を保存できたか。
+    recorded: bool,
     generation: u64,
     peer_pid: u32,
     until: Instant,
@@ -50,83 +55,45 @@ impl<P: Platform> Service<P> {
         if !valid_account(account) {
             return bad(id, "invalid creator account");
         }
-        match self.platform.load_creator_setup(account) {
-            Ok(setup) => Response::ok(id, json!(setup)),
+        match self.current_creator_setup(account) {
+            Ok(current) => Response::ok(id, json!(current.map(|(setup, _)| setup))),
             Err(err) => platform_err(id, err),
         }
     }
 
-    pub(super) fn register_vault_creator(
+    /// 今のペアリングで届いた受取先の登録と、その経路の控え（ADR 0020 の「ペアリングをやり直したとき」）。
+    ///
+    /// 控えが無い・中身が控えと違う・ペアリングをやり直した登録は、無いものとして扱う。だれの公開鍵かを
+    /// 確かめられないので、Vault の作成に使わない。登録し直すと使えるようになる。
+    pub(super) fn current_creator_setup(
         &self,
-        id: Option<u64>,
-        setup: &CreatorSetup,
-        proof: Option<&ApprovalProof>,
-    ) -> Response {
-        let Some(signed) = self.signed() else {
-            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        account: &CreatorServiceAccount,
+    ) -> Result<Option<(CreatorSetup, CreatorSetupSource)>, PlatformError> {
+        let (Some(setup), Some(source)) = (
+            self.platform.load_creator_setup(account)?,
+            self.platform.load_creator_setup_source(account)?,
+        ) else {
+            return Ok(None);
         };
-        if recipient(setup).is_none() {
-            return bad(id, "invalid creator setup");
-        }
-        let _serial = lock_ignoring_poison(&self.creator_lock);
-        match self.platform.load_creator_setup(&setup.service_account()) {
-            Ok(Some(old)) if old == *setup => return Response::ok(id, json!({"registered": true})),
-            Ok(Some(old)) if is_rollback(&old, setup) => {
-                return bad(id, "受取先鍵または署名鍵一覧が以前の版です");
-            }
-            Ok(_) => {}
-            Err(err) => return platform_err(id, err),
-        }
-        if let Err(response) = self.check_creator_checkpoint(id, setup) {
-            return response;
-        }
-        match self.platform.creator_signing_key(&setup.scope.account_id) {
-            Ok((signer, _)) if signer.signer_id() == setup.signer_id => {}
-            Ok(_) => return bad(id, "署名鍵が一致しません"),
-            Err(err) => return platform_err(id, err),
-        }
-        let prompt = ConfirmText {
-            heading: "Vault 作成用の公開鍵を登録しますか".into(),
-            body: format!(
-                "サーバ\n{}\n\nアカウント ID\n{}\n\n公開鍵 ID\n{}\n\n世代\n{}\n\n公開鍵\n{}\n\nサーバの検証鍵\n{}",
-                setup.scope.origin,
-                setup.scope.account_id,
-                setup.recipient.key_id,
-                setup.recipient.generation,
-                setup.recipient.public_key,
-                setup.receipt_public_key,
-            ),
-            approve_label: "登録".into(),
-            timed_label: None,
-        };
-        let Ok(body) = serde_json::to_vec(setup) else {
-            return bad(id, "invalid creator setup");
-        };
-        let generation = match self.approve_vault_creation(
-            signed,
-            id,
-            Subject::vault_creation("register-vault-creator", &body),
-            &prompt,
-            proof,
-        ) {
-            Ok(generation) => generation,
-            Err(response) => return response,
-        };
-        let mut core = self.core();
-        if core.generation(self.now()).ok() != Some(generation) {
-            return engine_err(id, &EngineError::SessionChanged);
-        }
-        match self.platform.save_creator_setup(setup) {
-            Ok(()) => Response::ok(id, json!({"registered": true})),
-            Err(err) => platform_err(id, err),
-        }
+        let current = source.setup_sha256 == setup_digest(&setup)?
+            && self.pairing_is_current(
+                &account.origin,
+                &account.account_id,
+                &account.account_tag,
+                &source.pairing_id,
+                source.pairing_number,
+            );
+        Ok(current.then_some((setup, source)))
     }
 
+    /// WebUI の応答として認証した登録を保存する。`pairing_id`・`pairing_number` は、認証に使ったペアリング。
     pub(super) fn install_verified_creator(
         &self,
         id: Option<u64>,
         setup: &CreatorSetup,
         generation: u64,
+        pairing_id: String,
+        pairing_number: u64,
     ) -> Response {
         let _serial = lock_ignoring_poison(&self.creator_lock);
         if recipient(setup).is_none() {
@@ -152,7 +119,7 @@ impl<P: Platform> Service<P> {
             if core.generation(self.now()).ok() != Some(generation) {
                 return engine_err(id, &EngineError::SessionChanged);
             }
-            if let Err(err) = self.platform.save_creator_setup(setup) {
+            if let Err(err) = self.save_registration(setup, pairing_id, pairing_number) {
                 return platform_err(id, err);
             }
         }
@@ -160,6 +127,27 @@ impl<P: Platform> Service<P> {
             Ok(()) => Response::ok(id, json!({"stored": true})),
             Err(err) => platform_err(id, err),
         }
+    }
+
+    /// 受取先の登録と、それを認証したペアリングの控えを、この順に保存する。
+    ///
+    /// あいだで止まると、控えのダイジェストが合わないので、登録は無いものとして扱われる。
+    pub(super) fn save_registration(
+        &self,
+        setup: &CreatorSetup,
+        pairing_id: String,
+        pairing_number: u64,
+    ) -> Result<(), PlatformError> {
+        let setup_sha256 = setup_digest(setup)?;
+        self.platform.save_creator_setup(setup)?;
+        self.platform.save_creator_setup_source(
+            &setup.service_account(),
+            &CreatorSetupSource {
+                setup_sha256,
+                pairing_id,
+                pairing_number,
+            },
+        )
     }
 
     pub(super) fn begin_vault_creation(
@@ -322,6 +310,7 @@ impl<P: Platform> Service<P> {
             },
             key: Some(key),
             committed_generation: None,
+            recorded: false,
             generation,
             peer_pid,
             until: self.now() + DRAFT_TTL,
@@ -351,9 +340,10 @@ impl<P: Platform> Service<P> {
         {
             return bad(id, "Vault の確定応答が作成時の暗号文と一致しません");
         }
-        if let Err(response) = self.check_registered_creator(id, &pending.setup) {
-            return response;
-        }
+        let source = match self.check_registered_creator(id, &pending.setup) {
+            Ok(source) => source,
+            Err(response) => return response,
+        };
         let verified = VaultReceiptVerifier::parse(&pending.setup.receipt_public_key)
             .and_then(|key| key.verify(&account.account_id, server_generation, draft, receipt));
         if verified.is_err() {
@@ -366,7 +356,7 @@ impl<P: Platform> Service<P> {
             KEY_EPOCH,
         );
         if pending.committed_generation == Some(server_generation) {
-            return Response::ok(id, json!({"stored": true}));
+            return Response::ok(id, json!({"stored": true, "recorded": pending.recorded}));
         }
         let Some(key) = pending.key.as_ref() else {
             return bad(id, "Vault の作成世代が一致しません");
@@ -377,6 +367,14 @@ impl<P: Platform> Service<P> {
             Ok((None, _)) => {}
             Err(err) => return engine_err(id, &err),
         }
+        // 自分で作ったラップなので、記録の中身はすべて手元にある。記録、鍵の順に保存する（ADR 0020）。
+        // 記録を保存できなくても、鍵は保存する。サーバには Vault が既にあり、ここで止めると鍵を失うため。
+        // 記録の無い鍵は拡張に渡らない。WebUI から預け直すと渡せる。
+        pending.recorded = created_key_record(&pending.setup, &source, draft, server_generation)
+            .is_some_and(|record| {
+                self.save_key_record(id, &mut core, now, pending.generation, &key_id, record, key)
+                    .is_ok()
+            });
         let mut save = |f: &SealedFile| self.platform.save_sealed(f).map_err(|err| err.message);
         match core.store_key(
             now,
@@ -390,7 +388,12 @@ impl<P: Platform> Service<P> {
             Ok(()) => {
                 pending.key = None;
                 pending.committed_generation = Some(server_generation);
-                Response::ok(id, json!({"stored": true}))
+                if !pending.recorded {
+                    eprintln!(
+                        "serk-win-agent: 作成した Vault の記録を保存できませんでした。ブラウザ拡張に出すには、WebUI から鍵を預け直してください"
+                    );
+                }
+                Response::ok(id, json!({"stored": true, "recorded": pending.recorded}))
             }
             Err(err) => engine_err(id, &err),
         }
@@ -453,9 +456,11 @@ impl<P: Platform> Service<P> {
         &self,
         id: Option<u64>,
         setup: &CreatorSetup,
-    ) -> Result<(), Response> {
-        match self.platform.load_creator_setup(&setup.service_account()) {
-            Ok(Some(expected)) if expected == *setup => self.check_creator_checkpoint(id, setup),
+    ) -> Result<CreatorSetupSource, Response> {
+        match self.current_creator_setup(&setup.service_account()) {
+            Ok(Some((expected, source))) if expected == *setup => {
+                self.check_creator_checkpoint(id, setup).map(|()| source)
+            }
             Ok(_) => Err(Response::err(
                 id,
                 ErrorCode::NotFound,
@@ -511,6 +516,49 @@ impl<P: Platform> Service<P> {
         )?;
         Ok(generation)
     }
+}
+
+fn setup_digest(setup: &CreatorSetup) -> Result<[u8; 32], PlatformError> {
+    let body = serde_json::to_vec(setup)
+        .map_err(|_| PlatformError::new(ErrorCode::Internal, "Vault 作成用の登録を読めません"))?;
+    Ok(Sha256::digest(body).into())
+}
+
+/// 常駐サービスが自分で作った Vault の記録。ラップは下書きのもの（サーバの証跡で確かめた、自分の署名つきのもの）、
+/// 一覧の確認値とペアリングは、作成に使った登録のもの。確認値が控えと食い違えば、渡すときに断る。
+fn created_key_record(
+    setup: &CreatorSetup,
+    source: &CreatorSetupSource,
+    draft: &CreatedVault,
+    server_generation: i64,
+) -> Option<KeyRecord> {
+    let registry_digest = URL_SAFE_NO_PAD
+        .decode(&setup.checkpoint.digest)
+        .ok()?
+        .try_into()
+        .ok()?;
+    Some(KeyRecord {
+        origin: setup.scope.origin.clone(),
+        account_id: setup.scope.account_id.clone(),
+        account_tag: setup.account_tag.clone(),
+        vault_id: draft.id.clone(),
+        generation: u64::try_from(server_generation).ok()?,
+        key_epoch: KEY_EPOCH as u64,
+        route: RecordRoute::CreatorVerified,
+        pairing_id: source.pairing_id.clone(),
+        pairing_number: source.pairing_number,
+        mac: String::new(),
+        creator: Some(CreatorMetadata {
+            account_key_id: draft.account_key_id.clone(),
+            recipient_key_id: draft.key_id.clone(),
+            recipient_key_epoch: draft.recipient_generation,
+            signing_key_id: setup.signer_id.clone(),
+            wrapped_key_sha256: Sha256::digest(draft.wrapped_key.as_bytes()).into(),
+            registry_version: setup.checkpoint.version,
+            registry_digest,
+            state: CreatorState::Verified,
+        }),
+    })
 }
 
 fn crypto_err(_: serk_core::Error) -> PlatformError {

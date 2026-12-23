@@ -12,6 +12,7 @@
     "typecheck": "bun run wasm && tsc --noEmit",
     "lint": "eslint .",
     "test": "bun run wasm && vitest run",
+    "test:agent": "vitest run --config vitest.agent-flow.config.ts",
     "e2e": "playwright test",
     "postinstall": "wxt prepare"
   },

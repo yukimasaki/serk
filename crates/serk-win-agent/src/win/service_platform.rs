@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use super::{dpapi, svcdir};
 use crate::engine::PromptText;
-use crate::key_records::SealedRecords;
+use crate::key_records::{CreatorSetupSource, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
@@ -123,6 +123,15 @@ fn creator_setup_file(account: &CreatorServiceAccount) -> Result<String, Platfor
     Ok(format!("create-vault-{:x}.json", Sha256::digest(identity)))
 }
 
+/// 受取先の登録が届いた経路の控え（[`CreatorSetupSource`]）のファイル。
+fn creator_setup_source_file(account: &CreatorServiceAccount) -> Result<String, PlatformError> {
+    let identity = serde_json::to_vec(account).map_err(|err| internal(err.to_string()))?;
+    Ok(format!(
+        "create-vault-source-{:x}.json",
+        Sha256::digest(identity)
+    ))
+}
+
 /// ペアリングのやり直しの番号のファイル（DPAPI。ペアリングの鍵と同じ守り方。名前は `web-pairing-` で
 /// 始まるので、`is_secret_file` の対象になる）。
 const PAIRING_NUMBERS_FILE: &str = "web-pairing-numbers.dpapi";
@@ -147,6 +156,25 @@ impl Platform for ServicePlatform {
     fn save_creator_setup(&self, setup: &CreatorSetup) -> Result<(), PlatformError> {
         let bytes = serde_json::to_vec(setup).map_err(|err| internal(err.to_string()))?;
         self.write(&creator_setup_file(&setup.service_account())?, &bytes)
+    }
+
+    fn load_creator_setup_source(
+        &self,
+        account: &CreatorServiceAccount,
+    ) -> Result<Option<CreatorSetupSource>, PlatformError> {
+        // 壊れた控えは、無いものとして扱う。登録し直すと書き直される
+        Ok(self
+            .read(&creator_setup_source_file(account)?)?
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+    }
+
+    fn save_creator_setup_source(
+        &self,
+        account: &CreatorServiceAccount,
+        source: &CreatorSetupSource,
+    ) -> Result<(), PlatformError> {
+        let bytes = serde_json::to_vec(source).map_err(|err| internal(err.to_string()))?;
+        self.write(&creator_setup_source_file(account)?, &bytes)
     }
 
     fn load_creator_checkpoint(

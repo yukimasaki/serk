@@ -4,7 +4,7 @@ import os
 import subprocess
 
 
-ALL_CHECKS = {"rust", "vectors", "licenses", "web", "web_tests", "extension"}
+ALL_CHECKS = {"rust", "vectors", "licenses", "web", "web_tests", "extension", "agent_flow"}
 SHARED_FILES = {
     b"Cargo.toml", b"Cargo.lock", b"package.json", b"bun.lock",
     b"rust-toolchain", b"rust-toolchain.toml",
@@ -26,18 +26,18 @@ def classify(paths):
         if path.startswith(VECTOR_PATHS):
             checks.add("vectors")
         if path.startswith((b"crates/serk-core/", b"crates/serk-wasm/")):
-            checks.update(("rust", "web", "web_tests", "extension"))
+            checks.update(("rust", "web", "web_tests", "extension", "agent_flow"))
         elif path.startswith((b"crates/serk-cli/", b"crates/serk-win-probe/",
                               b"crates/serk-win-setup/")):
             checks.add("rust")
         elif path.startswith(b"crates/serk-win-agent/"):
-            checks.update(("rust", "web", "web_tests"))
+            checks.update(("rust", "web", "web_tests", "agent_flow"))
         elif path.startswith(b"crates/serk-server/"):
-            checks.update(("rust", "web", "web_tests", "extension"))
+            checks.update(("rust", "web", "web_tests", "extension", "agent_flow"))
         elif path.startswith(b"web/"):
-            checks.update(("web", "web_tests", "extension"))
+            checks.update(("web", "web_tests", "extension", "agent_flow"))
         elif path.startswith(b"extension/"):
-            checks.update(("web_tests", "extension"))
+            checks.update(("web_tests", "extension", "agent_flow"))
         else:
             return ALL_CHECKS
     return checks
