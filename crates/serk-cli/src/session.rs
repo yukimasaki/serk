@@ -3575,13 +3575,16 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
         vaults: cache.vaults.len(),
         items: cache.items.values().map(|m| m.len()).sum(),
         cursor: cache.cursor,
-        undeposited: match (&account.mode, &account.agent) {
-            (Mode::Agent, Some(config)) => config
+        undeposited: match account.mode {
+            Mode::Agent => account
+                .agent
+                .clone()
+                .unwrap_or_default()
                 .undeposited_vaults(&cache)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            _ => Vec::new(),
+            Mode::Keyring => Vec::new(),
         },
         account,
     }))
@@ -3620,6 +3623,7 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
             "items": v.items,
             "cursor": v.cursor,
         },
+        "undeposited_vaults": v.undeposited,
     })
 }
 

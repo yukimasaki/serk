@@ -796,7 +796,7 @@ fn migration_works_with_a_vault_created_on_another_device() {
     session::agent_migrate_from(&ctx, PolicySource::None).unwrap();
     let config = device.agent_config();
     assert!(config.sealed_by_service && !config.user_mode_keys);
-    // ロックしてから消すので、端末鍵だけは user モードのエージェントに残る。Vault の鍵は残さない。
+    // ロックしてから消すので、端末鍵だけは user モードのエージェントに残る（#366）。Vault の鍵は残さない。
     let left = world.agent.user_disk.key_ids();
     assert!(left.iter().all(|id| id.ends_with(":local")), "{left:?}");
     device.write(&dev, "api").unwrap();
@@ -1133,7 +1133,10 @@ fn rekey_does_not_invent_a_record_for_a_created_vault() {
     assert_eq!(config.undeposited_created_vaults(&cache), [id.as_str()]);
     let (ctx, _) = device.ctx(&[]);
     let status = session::status_view(&ctx, true).unwrap().unwrap();
-    assert_eq!(status.undeposited, std::slice::from_ref(&id));
+    assert_eq!(
+        session::status_json(Some(&status))["undeposited_vaults"],
+        serde_json::json!([id])
+    );
     // パスワードで預けられない Vault のために、解錠のたびにパスワードを聞かない。
     device.unlock().unwrap();
 }
@@ -1178,4 +1181,96 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
     device.create_vault("second").unwrap();
     device.write(&first, "api").unwrap();
     assert!(device.agent_config().sealed_by_service);
+}
+
+/// 端末鍵を作るあいだに、ほかのプロセスが先に作ったら、その端末鍵を消さずに使う。
+#[test]
+fn a_device_key_created_by_another_process_is_used() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    let tag = device.home.account().unwrap().tag;
+    let key_id = device.device_key_id();
+    let script = world.agent.script.clone();
+    let other = SymmetricKey::from_bytes([7; 32]);
+    world
+        .agent
+        .before(format!("svc store_key {key_id}"), move || {
+            let vault_id = crate::keys::device_vault_id(&tag);
+            crate::agent::Link::service(script, None, Default::default())
+                .store_key(&crate::keys::device_key_id(&tag), &vault_id, &other, true)
+                .unwrap();
+        });
+    device.edit(&id, Some("renamed"), None).unwrap();
+    assert!(world.agent.interrupted());
+    device.assert_remembered(&id, "renamed", false);
+
+    // 封印に使ったのは、先に作られていた端末鍵。
+    let account = device.home.account().unwrap();
+    let sealed = device.agent_config().sealed_vault_names.unwrap();
+    let vault_id = crate::keys::device_vault_id(&account.tag);
+    let aad = serk_core::Aad::item(&vault_id, crate::keys::SEALED_VAULT_NAMES, 0);
+    let known = SymmetricKey::from_bytes([7; 32]);
+    serk_core::decrypt(&known, &sealed.parse().unwrap(), &aad).unwrap();
+}
+
+/// `account.json` を保存できない端末。書き込みのロックのファイルを、開けないものに置き換える。
+fn block_account(home: &Home) {
+    let lock = home.dir().join("account.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+}
+
+fn unblock_account(home: &Home) {
+    std::fs::remove_dir(home.dir().join("account.lock")).unwrap();
+}
+
+/// サーバを更新したあとに控えを保存できなくても、同じコマンドのやり直しで控えだけが進む。
+#[test]
+fn an_edit_whose_record_was_not_saved_is_finished_by_the_same_command() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.edit(&id, None, Some(false)).unwrap();
+    let before = device.agent_config();
+
+    // 新しい名前の一覧を封印する直前から、保存できなくする。
+    let home = device.home.clone();
+    let prefix = format!("svc encrypt {}", device.device_key_id());
+    world.agent.before(prefix, move || block_account(&home));
+    let error = device.edit(&id, Some("renamed"), None).unwrap_err();
+    assert!(world.agent.interrupted());
+    assert!(
+        error
+            .to_string()
+            .contains("サーバには変更が反映されています"),
+        "{error:#}"
+    );
+    assert_eq!(world.metadata(&id).name, "renamed");
+    assert_eq!(device.agent_config(), before);
+
+    unblock_account(&device.home);
+    let version = world.vault(&id).version;
+    device.edit(&id, Some("renamed"), None).unwrap();
+    assert_eq!(world.vault(&id).version, version);
+    device.assert_remembered(&id, "renamed", false);
+}
+
+/// 名前を確かめたあとに控えを保存できなくても、書き込みは通り、次に確かめ直す。
+#[test]
+fn writing_continues_when_the_verified_record_is_not_saved() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.edit(&id, None, Some(false)).unwrap();
+    world.edit_in_webui(&id, Some("renamed"), None);
+    let before = device.agent_config();
+
+    block_account(&device.home);
+    device.write(&id, "first").unwrap();
+    assert_eq!(device.agent_config(), before);
+
+    unblock_account(&device.home);
+    device.write(&id, "second").unwrap();
+    device.assert_remembered(&id, "renamed", false);
 }

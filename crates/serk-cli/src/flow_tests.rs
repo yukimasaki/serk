@@ -3709,6 +3709,7 @@ fn list_json_has_fixed_keys_and_no_secret_values() {
     assert_eq!(status["policy"], serde_json::Value::Null);
     assert_eq!(status["cache"]["vaults"], 2);
     assert_eq!(status["cache"]["items"], 2);
+    assert_eq!(status["undeposited_vaults"], serde_json::json!([]));
 
     let vaults = items::vault_list_json(&items::vault_rows(&ctx).unwrap());
     let mut list = vaults["vaults"].as_array().unwrap().clone();

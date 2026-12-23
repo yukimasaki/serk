@@ -257,6 +257,9 @@ impl Platform for Disk {
 /// 要求のうち、`<svc|user> <cmd> <key_id>` がこの文字列で始まるものを断る。
 type Refusals = Arc<Mutex<Vec<String>>>;
 
+/// 決めた要求を受けたときに、処理する前に 1 回だけ呼ぶ（ほかのプロセスの割り込みの代わり）。
+type Hook = (String, Box<dyn FnOnce() + Send>);
+
 #[derive(Clone)]
 struct Endpoint {
     service: Arc<Service<Disk>>,
@@ -264,6 +267,7 @@ struct Endpoint {
     log: Arc<Mutex<Vec<String>>>,
     approvals: Arc<Mutex<Vec<String>>>,
     refusals: Refusals,
+    hook: Arc<Mutex<Option<Hook>>>,
     offer: Arc<Mutex<Option<Offer>>>,
 }
 
@@ -336,6 +340,7 @@ rm -f "{d}/$$.in" "{d}/$$.out"
             log: Arc::default(),
             approvals: Arc::default(),
             refusals: Arc::default(),
+            hook: Arc::default(),
             offer: Arc::default(),
         };
         // 読み書きで開き、ブリッジが 1 つも無いあいだも FIFO を閉じない。
@@ -390,6 +395,16 @@ rm -f "{d}/$$.in" "{d}/$$.out"
     /// `prefix`（[`Self::log`] の形）で始まる要求を断る。`None` で戻す。
     pub fn refuse(&self, prefix: Option<String>) {
         *self.endpoint.refusals.lock().unwrap() = prefix.into_iter().collect();
+    }
+
+    /// `prefix`（[`Self::log`] の形）で始まる次の要求を処理する前に、`run` を呼ぶ。
+    pub fn before(&self, prefix: String, run: impl FnOnce() + Send + 'static) {
+        *self.endpoint.hook.lock().unwrap() = Some((prefix, Box::new(run)));
+    }
+
+    /// [`Self::before`] で決めた処理を、もう呼んだか。
+    pub fn interrupted(&self) -> bool {
+        self.endpoint.hook.lock().unwrap().is_none()
     }
 
     /// 最後に始めた Vault の預託の要求を取り出す（WebUI が URL から受け取る、の代わり）。
@@ -454,6 +469,14 @@ impl Endpoint {
             self.log.lock().unwrap().push(entry.clone());
         } else {
             self.approvals.lock().unwrap().push(text("cmd").to_owned());
+        }
+        let hook = self
+            .hook
+            .lock()
+            .unwrap()
+            .take_if(|(prefix, _)| entry.starts_with(prefix.as_str()));
+        if let Some((_, run)) = hook {
+            run();
         }
         if self
             .refusals
