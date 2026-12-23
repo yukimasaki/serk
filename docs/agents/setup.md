@@ -284,6 +284,9 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する。`--require-windows-hello` で作った Vault も同じ手順で預けられる。パスワードで預けるなら、利用者の端末で `serk unlock --rekey`（`--require-windows-hello` で作ったまま鍵をローテーションしていない Vault は飛ばされ、CLI が Vault ID と次の操作を出す） |
 | `serk agent deposit-vault` が `Vault 作成用の公開鍵を … 登録してください` で止まる | [7](#7-vault-を作る) の登録を先に行い、流し直す |
 | `この Vault の別の鍵が、この端末に残っています` | 利用者に伝えてから、エージェントが `serk agent forget --vault <Vault ID>` でその Vault の鍵を消し、`serk agent deposit-vault <Vault ID>` を流し直す |
+| `Vault … に書き込みませんでした` か `Vault … の名前を確かめられません`（`鍵が入れ替わったか、サーバが別の暗号文を返した疑いがあります` が続く） | 預けた鍵が、その Vault の今の鍵と違う。書き込みはされていない。エージェントが利用者に伝え、了承を得てから、表示のとおり `serk agent forget --vault <Vault ID>` で鍵を消し、預け直す。`serk agent deposit-vault <Vault ID>` が出ていれば、エージェントが流し、利用者が WebUI と Windows Hello で承認する。`serk unlock --rekey` が出ていれば、利用者の端末で流してもらう。WebUI の登録に心当たりが無いなら、預け直す前に `serk agent pair-web --replace` で登録をやり直す（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl) の確認をしてから）。預け直しても同じ表示が出たら、流し直さずに止め、利用者に伝える |
+| `アイテム … を復号できません` か `履歴（版 …）を復号できません`（`預けた鍵が入れ替わった疑いもあります` が続く） | 原因は 1 つに決まらない。エージェントが、同じ Vault のほかのアイテムも読めないかを確かめる。どれも読めなければ鍵が違うので、上の行と同じ手順で預け直す。読めないのが一部だけなら、サーバの古い版か改ざんの疑いなので、鍵は消さずに止め、利用者に伝える |
+| `この操作（書き込む前の鍵の確認）に対応していません` | Windows のサービス（serk-win-agent.exe）が古い。値は送られていない。利用者に、CLI と同じ版の `serk-setup-<版>.exe` で入れ直してもらう（預けた鍵は残る） |
 | `この Vault の鍵は WebUI から預けられません` | 利用者に WebUI で鍵をローテーションしてもらい、`serk agent deposit-vault <Vault ID>` を流し直す |
 | `先に serk agent migrate で…` | エージェントが `serk agent migrate` を流す（パスワードを聞かれたら、利用者の端末で流してもらう） |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
