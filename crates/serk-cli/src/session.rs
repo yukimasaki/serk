@@ -2146,7 +2146,7 @@ fn deposit_keys(
     Ok(())
 }
 
-/// 鍵を預け直して保存する。あいだにログアウトされて止まったら、預けた鍵を残さない。
+/// 鍵を預け直して保存する。あいだにログアウトか `serk purge` をされて止まったら、預けた鍵を残さない。
 fn deposit_and_save(
     home: &Home,
     link: &mut Link,
@@ -2161,17 +2161,27 @@ fn deposit_and_save(
         .inspect_err(|_| forget_after_logout(home, link, &before.tag))
 }
 
-/// ログアウトが鍵を消したあとに預けた鍵を消す。消す範囲は `serk logout` と同じ。
-fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
-    let logged_out =
-        matches!(home.load_account(), Ok(Some(disk)) if disk.logged_out && disk.tag == tag);
-    if !logged_out {
-        return;
-    }
-    if let Err(e) = forget_tag_keys(link, tag) {
-        notify(&format!(
-            "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。もう一度 `serk logout` を実行してください"
-        ));
+/// 鍵を預けるのに失敗したときの後始末。あいだに `serk logout` か `serk purge` が鍵を消していれば、その
+/// あとに預けた鍵を消す。消す範囲は、どちらのコマンドとも同じ。
+///
+/// 同じ識別子でログインしているあいだは消さない。消し終えるまで（承認を待つあいだも）ログインし直せない
+/// ように、`account.json` のロックの中で行う。
+pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
+    let result = home.with_account(|disk| {
+        let same = disk.filter(|account| account.tag == tag);
+        let hint = match &same {
+            Some(account) if !account.logged_out => return,
+            Some(_) => "もう一度 `serk logout` を実行してください".to_owned(),
+            None => purge_forget_hint(tag),
+        };
+        if let Err(e) = forget_tag_keys(link, tag) {
+            notify(&format!(
+                "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。{hint}"
+            ));
+        }
+    });
+    if let Err(e) = result {
+        eprintln!("警告: 預けた鍵の後始末が要るかを確かめられませんでした（{e:#}）");
     }
 }
 
@@ -3284,7 +3294,7 @@ fn read_policy_file(path: &std::path::Path, missing_ok: bool) -> anyhow::Result<
 /// | 2 | ポリシーのファイルを読んで形を確かめる（既定の user モードのものは、サービスが `policy_present: false` のときだけ、そのときの版 + 1 で送る） | 何も送っていない |
 /// | 3 | マスターパスワードと Secret Key で鍵を作り直して確かめる（Secret Key は user モードのエージェントの端末鍵で戻し、戻せなければ聞く。解錠した user モードのエージェントは、すぐロックに戻す） | サービスには何も送っていない |
 /// | 4 | ポリシーをサービスに送る（承認） | サービスのポリシーは前のまま。user モードはそのまま |
-/// | 5 | サービスを解錠し、端末鍵と Vault Key を預け、Secret Key と名前の一覧を封印し直す | サービスに一部の鍵が残る。`account.json` と user モードはそのまま |
+/// | 5 | サービスを解錠し、端末鍵と Vault Key を預け、Secret Key と名前の一覧を封印し直す | サービスに一部の鍵が残る（あいだにログアウトか `serk purge` をしていれば消す）。`account.json` と user モードはそのまま |
 /// | 6 | サービスで封印した Secret Key を戻して一致を確かめ、鍵の数を確かめる | 5 と同じ |
 /// | 7 | `account.json` に、サービスで封印した控えを書く（`sealed_by_service`。`account.json` のロックの中で読み直し、同じアカウントでログイン中のときだけ書く） | user モードはそのまま |
 /// | 8 | user モードのエージェントをロックし、このアカウントの鍵を消す | `user_mode_keys` は `true` のまま。`serk agent forget --user-mode` で消せる |
@@ -3378,21 +3388,32 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         .unlock()
         .context("サービスを解錠できませんでした。鍵は移していません")?;
     policy_notice(un.policy_trusted);
-    let before = same_account(ctx, &tag)?;
-    let mut account = before.clone();
-    deposit_keys(
-        &ctx.home,
-        &mut link,
-        &mut account,
-        &masters,
-        Some(&sk),
-        &cache,
-    )
-    .context("サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません")?;
+    migrate_keys(ctx, &mut link, &tag, &masters, sk, &cache)
+        .inspect_err(|_| forget_after_logout(&ctx.home, &mut link, &tag))?;
     drop(masters);
+    println!("サービスに Vault の鍵を預けました。");
+
+    // 8・9. user モードのエージェントの鍵を消す
+    forget_user_mode_after_migrate(ctx, &mut old, &tag)
+}
+
+/// 移行の 5 から 7（サービスを解錠したあと）：鍵を預け、確かめ、控えを書く。
+fn migrate_keys(
+    ctx: &Ctx,
+    link: &mut Link,
+    tag: &str,
+    masters: &Masters,
+    sk: SecretKey,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    let before = same_account(ctx, tag)?;
+    let mut account = before.clone();
+    deposit_keys(&ctx.home, link, &mut account, masters, Some(&sk), cache).context(
+        "サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません",
+    )?;
 
     // 6. サービスが鍵を持っていることを確かめる
-    verify_service_keys(&mut link, &account, Some(&sk)).context(
+    verify_service_keys(link, &account, Some(&sk)).context(
         "サービスに預けた鍵を確かめられませんでした。user モードのエージェントの鍵は消していません",
     )?;
     drop(sk);
@@ -3404,12 +3425,8 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         .context("エージェントの設定がありません")?;
     cfg.user_mode_keys = true;
     // ログアウトやアカウントの変更は、移行の文で断る。
-    same_account(ctx, &tag)?;
-    save_deposited_keys(&ctx.home, &before, Some(cfg))?;
-    println!("サービスに Vault の鍵を預けました。");
-
-    // 8・9. user モードのエージェントの鍵を消す
-    forget_user_mode_after_migrate(ctx, &mut old, &tag)
+    same_account(ctx, tag)?;
+    save_deposited_keys(&ctx.home, &before, Some(cfg))
 }
 
 /// 移行するポリシーの本文を決める（2）。既定（user モードのもの）は、サービスにまだポリシーが無いときだけ、
@@ -3686,6 +3703,12 @@ pub(crate) fn purge_steps(
                 "session.json を読めないので、サーバのセッションを失効できませんでした（{e:#}）"
             )),
         }
+        // `logout` と同じく、鍵を消す前に印を保存する。このあとに鍵を預けたほかのプロセスが、印を見て
+        // 自分で消せるようにする（保存できなくても続ける）。
+        let _ = ctx.home.update_account(|disk| {
+            disk.logged_out = true;
+            Ok(())
+        });
         // 解錠中なら、ロックする前に端末鍵も含めて消す（端末鍵は解錠中にしか消せない）。
         // 消せなかったときは、ロックしたあとに承認の要らない範囲（:v: の鍵）でもう一度試す
         let before_lock = if account.mode == Mode::Agent {

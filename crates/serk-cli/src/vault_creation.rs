@@ -277,15 +277,42 @@ pub(crate) fn create_if_supported(
     )?;
     pending.server_generation = Some(vault.generation);
     ctx.home.save_pending_vault_creation(&pending)?;
-    let recorded = link
-        .commit_vault_creation(&pending.account, &draft, vault.generation, &receipt)
+    vault.creator_registry = Some(registry.into());
+    let (account, recorded) = commit(ctx, &mut link, &pending, &draft, &vault, &receipt)
+        .inspect_err(|_| {
+            session::forget_after_logout(&ctx.home, &mut link, &pending.account.account_tag);
+        })
         .with_context(|| {
             format!(
-                "Vault {} はサーバに作成済みです。ローカルの鍵を確認してください",
+                "Vault {0} はサーバに作成済みです。ログアウトしていれば、ログインし直してから \
+                 `serk agent deposit-vault {0}` で鍵を預けてください。ログインしたままなら、\
+                 同じ名前と説明で再実行してください",
                 draft.id
             )
         })?;
-    vault.creator_registry = Some(registry.into());
+    ctx.home.clear_pending_vault_creation()?;
+    crate::items::after_write(ctx, &account);
+    println!("Vault を作りました: {name}（{}）", draft.id);
+    if !recorded {
+        eprintln!(
+            "ブラウザ拡張で使うには、`serk agent deposit-vault {}` で WebUI から鍵を預け直してください",
+            draft.id
+        );
+    }
+    Ok(true)
+}
+
+/// サービスに鍵を保存させ、端末の控えに入れる。2 つ目は、サービスが鍵の記録を作れたか。
+fn commit(
+    ctx: &Ctx,
+    link: &mut crate::agent::Link,
+    pending: &PendingVaultCreation,
+    draft: &CreatedVault,
+    vault: &CachedVault,
+    receipt: &str,
+) -> anyhow::Result<(Account, bool)> {
+    let recorded =
+        link.commit_vault_creation(&pending.account, draft, vault.generation, receipt)?;
     ctx.home.note_verified_all(
         &[],
         &[VerifiedVault {
@@ -295,6 +322,7 @@ pub(crate) fn create_if_supported(
         }],
     )?;
     let (account, ()) = ctx.home.update_master_kdf(|disk| {
+        disk.ensure_logged_in()?;
         anyhow::ensure!(
             service_account(disk)? == pending.account,
             "ログイン中のアカウントが変わりました"
@@ -307,19 +335,10 @@ pub(crate) fn create_if_supported(
         config.sealed_by_service |= config.has_no_keys();
         config
             .stored
-            .insert(vault.id.clone(), StoredVault::of(&vault));
+            .insert(vault.id.clone(), StoredVault::of(vault));
         Ok(())
     })?;
-    ctx.home.clear_pending_vault_creation()?;
-    crate::items::after_write(ctx, &account);
-    println!("Vault を作りました: {name}（{}）", draft.id);
-    if !recorded {
-        eprintln!(
-            "ブラウザ拡張で使うには、`serk agent deposit-vault {}` で WebUI から鍵を預け直してください",
-            draft.id
-        );
-    }
-    Ok(true)
+    Ok((account, recorded))
 }
 
 fn new_pending(

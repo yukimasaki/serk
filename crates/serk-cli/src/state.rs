@@ -134,6 +134,16 @@ impl Home {
         Ok(Some(r))
     }
 
+    /// `account.json` のロックの中で、今の内容を見て `f` を行う（ファイルは書かない）。そのあいだ、ほかの
+    /// プロセスはログインの設定を保存できない。
+    pub(crate) fn with_account<T>(
+        &self,
+        f: impl FnOnce(Option<Account>) -> T,
+    ) -> anyhow::Result<T> {
+        let _guard = self.lock(ACCOUNT_LOCK)?;
+        Ok(f(self.load_account()?))
+    }
+
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
         self.replace_account(|_| Ok(account.clone())).map(drop)
     }

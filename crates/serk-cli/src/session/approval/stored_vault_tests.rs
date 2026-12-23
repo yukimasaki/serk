@@ -1911,6 +1911,141 @@ fn keys_left_after_a_logout_are_explained() {
     assert_eq!(device.remaining_vault_keys(), 1);
 }
 
+impl Device<'_> {
+    /// サービスに残っている、識別子 `tag` の鍵（端末鍵を含む）。
+    fn service_keys(&self, tag: &str) -> Vec<String> {
+        let mut ids = self.world.agent.service.key_ids();
+        ids.retain(|id| id.starts_with(&format!("{tag}:")));
+        ids
+    }
+
+    /// 次に Vault の鍵を預ける直前に、ほかのプロセスが `serk purge` でファイルを消し、`then` を続ける。
+    fn purge_before_deposit(&self, then: impl FnOnce(&Home) + Send + 'static) -> String {
+        let home = self.home.clone();
+        let tag = home.account().unwrap().tag;
+        self.world
+            .agent
+            .before(format!("svc store_key {tag}:v:"), move || {
+                let (_, failed) = home.purge();
+                assert!(failed.is_empty(), "{failed:?}");
+                then(&home);
+            });
+        tag
+    }
+}
+
+/// 預け直しのあいだに `serk purge` されたら、そのあとに預けた鍵をサービスに残さない（#373）。
+#[test]
+fn rekey_removes_its_keys_after_a_purge() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let tag = device.purge_before_deposit(|_| {});
+    let left = notices(|| {
+        device.unlock_with_password().unwrap_err();
+    });
+    assert!(world.agent.interrupted());
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(device.service_keys(&tag), [""; 0]);
+}
+
+/// `serk purge` のあとに鍵を消せなければ、識別子を指定して消す方法を案内する。
+#[test]
+fn keys_left_after_a_purge_are_explained() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let tag = device.purge_before_deposit(|_| {});
+    world.agent.refuse(Some("svc forget_keys".into()));
+    let left = notices(|| {
+        device.unlock_with_password().unwrap_err();
+    });
+    world.agent.refuse(None);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        left[0].contains(&format!("`serk agent forget {tag}`")),
+        "{left:?}"
+    );
+    assert!(!device.service_keys(&tag).is_empty());
+}
+
+/// `serk purge` のあとに、同じアカウントでログインし直した端末の鍵は消さない。別のアカウントなら、
+/// 前のアカウントの鍵だけを消す。
+#[test]
+fn rekey_after_a_purge_keeps_the_keys_of_a_new_login() {
+    for same in [true, false] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("password");
+        let mut account = device.home.account().unwrap();
+        account.agent.as_mut().unwrap().sealed_secret_key = None;
+        if !same {
+            account.tag = "0123456789abcdef".into();
+        }
+        let tag = device.purge_before_deposit(move |home| home.save_account(&account).unwrap());
+        device.unlock_with_password().unwrap_err();
+        assert!(world.agent.interrupted());
+        assert_eq!(!device.service_keys(&tag).is_empty(), same);
+    }
+}
+
+/// `serk purge` は、鍵を消す前にログアウトの印を保存する。預け直しが、消したあとに預けた鍵に気づける。
+#[test]
+fn purge_marks_the_logout_before_removing_the_keys() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("password");
+    let home = device.home.clone();
+    let marked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = marked.clone();
+    world.agent.before("svc forget_keys".into(), move || {
+        let logged_out = home.account().is_ok_and(|account| account.logged_out);
+        seen.store(logged_out, std::sync::atomic::Ordering::Relaxed);
+    });
+    let (ctx, _) = device.ctx(&[]);
+    session::purge(&ctx, true).unwrap();
+    assert!(world.agent.interrupted());
+    assert!(marked.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// 移行のあいだにログアウトか `serk purge` をされたら、サービスに鍵を残さない（#373）。
+#[test]
+fn migration_leaves_no_keys_after_a_logout_or_a_purge() {
+    for purge in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        world.agent.use_service();
+        let tag = device.home.account().unwrap().tag;
+        if purge {
+            device.purge_before_deposit(|_| {});
+        } else {
+            device.log_out_before_deposit(|| {});
+        }
+        let (ctx, _) = device.ctx(&[PASSWORD]);
+        session::agent_migrate_from(&ctx, PolicySource::None).unwrap_err();
+        assert!(world.agent.interrupted());
+        assert_eq!(device.service_keys(&tag), [""; 0]);
+    }
+}
+
+/// 移行の途中で失敗しても、ログインしたままなら、サービスに預けた鍵を消さない。
+#[test]
+fn a_failed_migration_without_a_logout_keeps_the_keys() {
+    let world = World::new();
+    world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    world.agent.use_service();
+    let tag = device.home.account().unwrap().tag;
+    world.agent.refuse(Some(format!("svc decrypt {tag}:local")));
+    let (ctx, _) = device.ctx(&[PASSWORD]);
+    session::agent_migrate_from(&ctx, PolicySource::None).unwrap_err();
+    world.agent.refuse(None);
+    assert!(!device.service_keys(&tag).is_empty());
+}
+
 /// ログアウトしていなければ、預け直しに失敗しても、前からある鍵を消さない。
 #[test]
 fn a_failed_rekey_without_a_logout_keeps_the_keys() {
@@ -2953,4 +3088,82 @@ fn a_swapped_key_in_user_mode_can_be_repaired_as_guided() {
     device.unlock_with_password().unwrap();
     device.write(&id, "after").unwrap();
     device.assert_readable(&id, "after");
+}
+
+// ---------------------------------------------------------------------------
+// 9. 鍵を 1 つだけ預ける道の途中の、ログアウトと `serk purge`（#373）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    /// サービスが `cmd` で鍵を保存する直前に、ほかのプロセスが `serk logout` か `serk purge` で鍵を消し終える。
+    fn leave_before(&self, cmd: &str, purge: bool) -> String {
+        let home = self.home.clone();
+        self.world.agent.before(format!("svc {cmd}"), move || {
+            if purge {
+                home.purge();
+            } else {
+                home.update_account(|account| {
+                    account.logged_out = true;
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+        self.home.account().unwrap().tag
+    }
+
+    fn log_in_again(&self) {
+        self.log_in("new");
+        // `serk purge` は、署名鍵の一覧の確認値も消す
+        self.home.save_creator_pin(&self.world.pin, true).unwrap();
+    }
+}
+
+/// Vault の作成の途中で離れたら、鍵を残さない。サーバにできた Vault は、案内のとおりに使えるようになる。
+#[test]
+fn creation_leaves_no_key_after_a_logout_or_a_purge() {
+    for purge in [false, true] {
+        let world = World::new();
+        let device = world.approval_device("new");
+        let tag = device.leave_before("commit_vault_creation", purge);
+        let error = format!("{:#}", device.create("made").unwrap_err());
+        assert!(world.agent.interrupted());
+        assert_eq!(device.service_keys(&tag), [""; 0]);
+        let vaults = world.f.server_state().vaults;
+        assert_eq!(vaults.len(), 1);
+        let id = vaults.keys().next().unwrap();
+        assert!(
+            error.contains("サーバに作成済みです")
+                && error.contains(&format!("`serk agent deposit-vault {id}`")),
+            "{error}"
+        );
+
+        device.log_in_again();
+        assert_eq!(device.home.account().unwrap().tag, tag);
+        device.deposit(id).unwrap();
+        device.write(id, "api").unwrap();
+        if !purge {
+            // 保留の控えも、同じ名前で作り直すと片付く
+            device.create("made").unwrap();
+            assert!(device.home.pending_vault_creation().unwrap().is_none());
+        }
+        assert_eq!(world.f.server_state().vaults.len(), 1);
+    }
+}
+
+/// WebUI からの預託の途中で離れたら、鍵を残さない。ログインし直せば預けられる。
+#[test]
+fn a_deposit_leaves_no_key_after_a_logout_or_a_purge() {
+    for purge in [false, true] {
+        let world = World::new();
+        let id = world.create_vault("web");
+        let device = world.approval_device("new");
+        let tag = device.leave_before("local_transfer_commit", purge);
+        device.deposit(&id).unwrap_err();
+        assert!(world.agent.interrupted());
+        assert_eq!(device.service_keys(&tag), [""; 0]);
+        device.log_in_again();
+        device.deposit(&id).unwrap();
+        device.write(&id, "api").unwrap();
+    }
 }
