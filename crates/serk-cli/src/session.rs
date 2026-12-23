@@ -4305,6 +4305,21 @@ pub(crate) fn policy_drift_lines_for_tests(
     policy_drift_lines(record, current_version, vaults)
 }
 
+/// `serk agent status` に出す、印とポリシーのずれ。
+#[cfg(test)]
+pub(crate) fn policy_drift_for_tests(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
+    let status = link_for(ctx, &ctx.home.account()?)?.status()?;
+    let (account, vaults) = account_marks(ctx, false)?;
+    let current = status
+        .policy_version
+        .context("サービスモードではありません")?;
+    Ok(policy_drift_lines(
+        account.policy_marks.as_ref(),
+        current,
+        &vaults,
+    ))
+}
+
 /// サービスモードで解錠中なら、印とポリシーのずれを出す（`serk agent status`）。同期はせず、キャッシュと
 /// 封印した印だけを見る。確かめられなければ、その旨だけを出して続ける（状態の表示は止めない）。
 ///
