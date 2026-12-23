@@ -373,6 +373,12 @@ mod tests {
         assert_eq!(r.route, RecordRoute::WebDeposit);
         assert_eq!(r.creator, None);
         assert!(!r.is_creator());
+        // 経路だけでも `:c:` とみなす。
+        for route in [RecordRoute::CreatorVerified, RecordRoute::CreatorDeposited] {
+            let mut by_route = r.clone();
+            by_route.route = route;
+            assert!(by_route.is_creator());
+        }
         // creator の記録があるだけでも `:c:` とみなす。
         let mut with_creator = r.clone();
         with_creator.creator = Some(CreatorMetadata {

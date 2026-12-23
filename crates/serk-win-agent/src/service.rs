@@ -6273,6 +6273,23 @@ mod tests {
         assert!(!c.passes_to_extension("v"));
     }
 
+    /// 拡張に出す Vault を増やすときも、同じ記録を数えない。
+    #[test]
+    fn superseded_deposit_records_do_not_stop_adding_a_symmetric_vault() {
+        let add = |c: &Creator| {
+            let metadata = vault_metadata("v", "Development", &[1; 32]);
+            c.signed
+                .send(&extension_change_line(&[("v", 42, 1, metadata)], &[]))
+        };
+        let c = Creator::superseded("v");
+        c.signed.set_policy(r#"{"vaults":{}}"#);
+        assert_eq!(code(&add(&c)), "approval_required");
+        c.change_record("v", |r| {
+            r.creator.as_mut().unwrap().state = crate::key_records::CreatorState::Revoked;
+        });
+        assert_eq!(code(&add(&c)), "bad_request");
+    }
+
     /// 失効しているか、前のペアリングのものか、自分で作ったものかを確かめられない記録は、止める理由に数える。
     #[test]
     fn records_that_cannot_be_confirmed_still_stop_a_symmetric_vault() {
