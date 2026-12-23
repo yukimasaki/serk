@@ -808,22 +808,65 @@ pub fn track_account_id(home: &Home, fresh: bool) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    note_account(home, info, fresh).map(drop)
+    note_account(home, info, fresh, None).map(drop)
 }
 
-/// エージェントに鍵を預ける前の確かめ。[`track_account_id`] と違い、取れなければ（古いサーバの 404 も）
-/// 止める。確かめた ID を返す。
-pub(crate) fn confirm_account_id(home: &Home) -> anyhow::Result<String> {
-    let account = home.account()?;
-    let info = session::with_api(home, &account, |api| api.account()).context(
-        "アカウントを確かめられないので、鍵を預けませんでした。接続を確かめて、もう一度実行してください",
-    )?;
-    note_account(home, info, false)
+/// 鍵を預ける前の確かめで、応答を待つ時間の上限。
+#[cfg(not(test))]
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// アカウントの ID を取れなかったので、鍵を 1 つも預けていない（[`confirm_account_id`] のエラーの文）。
+#[derive(Debug)]
+pub(crate) struct Unconfirmed(&'static str);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
 }
 
-/// サーバの返したアカウントの情報を控える。違う ID なら（`fresh` でなければ）止める。ID を返す。
-fn note_account(home: &Home, info: crate::api::AccountInfo, fresh: bool) -> anyhow::Result<String> {
+/// エージェントに `account` の鍵を預ける前の確かめ。[`track_account_id`] と違い、取れなければ（古いサーバの
+/// 404 も）止める。端末の設定が `account` のものでなくなっていても止める。確かめた ID を返す。
+pub(crate) fn confirm_account_id(home: &Home, account: &Account) -> anyhow::Result<String> {
+    ensure_unchanged(&home.account()?, account)?;
+    let client = crate::api::Client::with_timeout(&account.server, CONFIRM_TIMEOUT);
+    let info = session::with_api_client(home, &client, |api| api.account()).map_err(|e| {
+        if matches!(status_code(&e), Some((404, _))) {
+            // API の共通のヒント（ほかの端末で削除された、など）は当てはまらないので、付けない
+            return anyhow::anyhow!("GET /account が 404 を返しました").context(Unconfirmed(
+                "サーバでアカウントを確かめられないので、鍵を預けませんでした。サーバの serk を更新してください",
+            ));
+        }
+        e.context(Unconfirmed(
+            "アカウントを確かめられないので、鍵を預けませんでした。サーバへの接続を確かめてください",
+        ))
+    })?;
+    note_account(home, info, false, Some(account))
+}
+
+/// ディスクの設定が、今も `account` のもので、ログイン中か。
+fn ensure_unchanged(disk: &Account, account: &Account) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        disk.tag == account.tag && disk.server == account.server && !disk.logged_out,
+        "端末の設定が変わったので、鍵を預けませんでした。もう一度実行してください"
+    );
+    Ok(())
+}
+
+/// サーバの返したアカウントの情報を控える。違う ID なら（`fresh` でなければ）止める。`expected` があれば、
+/// 端末の設定がそのアカウントのもののときだけ控える。ID を返す。
+fn note_account(
+    home: &Home,
+    info: crate::api::AccountInfo,
+    fresh: bool,
+    expected: Option<&Account>,
+) -> anyhow::Result<String> {
     let (_, notify) = home.update_master_kdf(|a| {
+        if let Some(expected) = expected {
+            ensure_unchanged(a, expected)?;
+        }
         match &a.account_id {
             Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
                 "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました。\
@@ -1152,7 +1195,9 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
             &masters.encode(),
             session::DEFAULT_UNLOCK_SECS,
         )?,
-        Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache)?,
+        Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache).context(
+            "Account Key は作り直しましたが、エージェントに鍵を預けていません。もう一度 `serk account rotate-key` を実行してください",
+        )?,
     }
     // 終えたので、確定の控えは要らない（ここまでに止まれば、次の実行で続きを済ませる）。
     home.update_master_kdf(|a| {
