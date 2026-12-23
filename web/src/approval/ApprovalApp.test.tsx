@@ -294,15 +294,18 @@ describe("ApprovalApp", () => {
     expect(chosen(sent)).toEqual([{ type: "choose", button: "deny", gen: 1 }]);
   });
 
-  it("拡張の解錠は、受取先の指紋を畳まずに出す", () => {
+  it("拡張の解錠は、相手のサーバとアカウント ID、受取先の指紋を畳まずに出す", () => {
     const { bridge, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     send({ type: "show", ...fixture.extension });
     expect(screen.getByRole("heading")).toHaveTextContent(/^ブラウザ拡張の解錠$/);
+    expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("https://serk.example.com")).toBeVisible();
+    expect(screen.getByText("AQEBAQEBAQEBAQEBAQEBAQ")).toBeVisible();
     expect(screen.getByText("d19b f3f0 8278 2c87")).toBeVisible();
     expect(screen.getByText("拡張のポップアップの指紋と照合")).toBeInTheDocument();
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "プログラムが Vault 2 件（dev、personal） の鍵を要求しています 常駐エージェントも解錠します 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
+      "プログラムが Vault 2 件（dev、personal） の鍵を要求しています 常駐エージェントも解錠します 要求されたサーバ https://serk.example.com 要求されたアカウント ID AQEBAQEBAQEBAQEBAQEBAQ 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
     );
     expect(screen.getByRole("button", { name: "解錠" })).toBeInTheDocument();
   });
