@@ -5535,7 +5535,7 @@ mod tests {
     }
 
     #[test]
-    fn created_record_without_a_key_does_not_open_the_vault_and_commit_can_be_retried() {
+    fn created_record_without_a_key_does_not_open_the_vault() {
         let c = Creator::new();
         let draft = c.begin("new-vault");
         c.signed.mock.st().fail_save = true;
