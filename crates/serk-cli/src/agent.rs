@@ -89,7 +89,8 @@ pub enum AgentError {
     #[error("エージェントで承認されませんでした{}", denied_detail(.detail))]
     Denied { detail: Option<String> },
     #[error(
-        "エージェントにこの Vault の鍵がありません。`serk unlock --rekey` で鍵を預け直してください"
+        "エージェントにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で預けてください\
+         （パスワードで預けた Vault は、`serk unlock --rekey` でも預け直せます）"
     )]
     KeyNotFound,
     #[error(
@@ -106,6 +107,9 @@ pub enum AgentError {
     CryptoFailed,
     #[error("エージェントがエラーを返しました（{code}）: {message}")]
     Other { code: String, message: String },
+    /// エージェントが、利用者に伝える理由を付けて断った。
+    #[error("{0}")]
+    Refused(String),
     #[error("エージェントの応答の形式が不正です")]
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
@@ -221,6 +225,17 @@ pub struct Status {
     pub policy_present: Option<bool>,
 }
 
+impl Status {
+    /// サービスで今使われているポリシーの版番号。ポリシーがまだ無ければ `None`。
+    ///
+    /// 端末の控え（[`crate::state::PolicyMarks`]）の版は、必ずこれと比べる。版番号はポリシーとは別の
+    /// ファイルにあり、ポリシーが無くなっても残ることがある。
+    pub fn applied_policy(&self) -> Option<u64> {
+        self.policy_version
+            .filter(|_| self.policy_present != Some(false))
+    }
+}
+
 /// `unlock` の結果。
 #[derive(Debug, Clone, Deserialize)]
 pub struct Unlocked {
@@ -285,14 +300,38 @@ pub(crate) struct LocalPairOffer {
 }
 
 /// `local_pair_status` の結果（#277）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocalPairStatus {
     /// WebUI がまだ登録を終えていない。
     Pending,
     /// WebUI の登録が済んだ。
-    Paired,
+    Paired(Leftovers),
     /// 要求が無い（取り消された・期限切れ・サービスが再起動した）。
     Gone,
+}
+
+/// ペアリングをやり直したあとに残っている鍵。サービスが分からない（ロック中・古い版）ときは `None`。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Leftovers {
+    /// WebUI から預け直すまで、ブラウザ拡張に渡らない Vault の ID。
+    #[serde(default)]
+    pub redeposit: Option<Vec<String>>,
+    /// WebUI から預けた記録の無い鍵が残っている Vault の ID。
+    #[serde(default)]
+    pub unrecorded: Option<Vec<String>>,
+}
+
+/// 預託の確定の応答。古いサービスは `recorded` を返さない。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Deposited {
+    /// ブラウザ拡張に渡すための記録を残せたか。
+    #[serde(default)]
+    pub recorded: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// 同じ Vault の鍵が残っている、ほかの識別子。
+    #[serde(default)]
+    pub other_account_tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -311,7 +350,7 @@ struct Req<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     creator_account: Option<&'a serk_core::vault_creation::CreatorServiceAccount>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    vault_creation: Option<&'a serk_core::vault_creation::VaultCreationRequest>,
+    vault_creation: Option<&'a serk_core::vault_creation::NewVaultRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_existing: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -395,6 +434,14 @@ pub struct PolicyMarkVault {
     pub vault_id: String,
     pub generation: u64,
     pub key_epoch: u64,
+}
+
+/// `set_extension_vaults` の結果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppliedExtensionVaults {
+    /// 変えるものが無ければ偽（版は進まない）。
+    pub applied: bool,
+    pub policy_version: u64,
 }
 
 /// `set_extension_vaults` で拡張に出す Vault を増やすときの 1 件（ADR 0014 の 9-3）。
@@ -831,7 +878,7 @@ impl Link {
 
     pub(crate) fn begin_vault_creation(
         &mut self,
-        creation: &serk_core::vault_creation::VaultCreationRequest,
+        creation: &serk_core::vault_creation::NewVaultRequest,
         resume_existing: bool,
     ) -> Result<serk_core::vault_creation::CreatedVault, AgentError> {
         let mut req = Req::new("begin_vault_creation");
@@ -840,19 +887,25 @@ impl Link {
         self.typed(req)
     }
 
+    /// 作成を確定する。返す値は、ブラウザ拡張に渡すための記録を残せたか。
     pub(crate) fn commit_vault_creation(
         &mut self,
         account: &serk_core::vault_creation::CreatorServiceAccount,
         draft: &serk_core::vault_creation::CreatedVault,
         server_generation: i64,
         receipt: &str,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
+        #[derive(Deserialize)]
+        struct Committed {
+            recorded: bool,
+        }
         let mut req = Req::new("commit_vault_creation");
         req.creator_account = Some(account);
         req.created_vault = Some(draft);
         req.server_generation = Some(server_generation);
         req.vault_receipt = Some(receipt);
-        self.roundtrip(req).map(drop)
+        self.typed::<Committed>(req)
+            .map(|committed| committed.recorded)
     }
 
     pub(crate) fn created_vault_metadata(
@@ -1018,24 +1071,27 @@ impl Link {
         req.vaults = Some(vaults);
         let raw = self
             .roundtrip_once(&mut req)
-            .map_err(|e| unsupported(e, CMD))?;
+            .map_err(|e| match unsupported(e, CMD) {
+                // どの Vault を、なぜ設定できないかの文なので、コードを付けずにそのまま出す。
+                AgentError::Other { code, message } if code == "bad_request" => {
+                    let reason = message.strip_prefix("invalid request: ");
+                    AgentError::Refused(reason.unwrap_or(&message).to_owned())
+                }
+                e => e,
+            })?;
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
     /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。ADR 0014 の 9-3）。
     ///
     /// サービスが現行のポリシーから変更後のポリシーを作り、承認の画面で要約を出して、Windows Hello で
-    /// 承認されたときだけ適用する。適用後のポリシーの版番号を返す。user モードでは送らずに断る。
+    /// 承認されたときだけ適用する。適用したかと、今のポリシーの版番号を返す。user モードでは送らずに断る。
     pub fn set_extension_vaults(
         &mut self,
         add: &[ExtensionVaultAddArg],
         remove: &[String],
-    ) -> Result<u64, AgentError> {
+    ) -> Result<AppliedExtensionVaults, AgentError> {
         const CMD: &str = "set_extension_vaults";
-        #[derive(Deserialize)]
-        struct R {
-            policy_version: u64,
-        }
         if !self.service {
             return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
         }
@@ -1049,8 +1105,7 @@ impl Link {
         let raw = self
             .roundtrip_once(&mut req)
             .map_err(|e| unsupported(e, CMD))?;
-        let r: R = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
-        Ok(r.policy_version)
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。
@@ -1078,10 +1133,12 @@ impl Link {
         tag: &str,
         key: &serk_core::local_transfer::PairingKey,
         replace: bool,
-    ) -> Result<String, AgentError> {
+    ) -> Result<(String, Leftovers), AgentError> {
         #[derive(Deserialize)]
         struct Paired {
             receipt: String,
+            #[serde(flatten)]
+            leftovers: Leftovers,
         }
         let mut material = Zeroizing::new(String::with_capacity(44));
         B64.encode_string(key.as_bytes(), &mut material);
@@ -1091,7 +1148,8 @@ impl Link {
         req.transfer_account_id = Some(account_id);
         req.transfer_account_tag = Some(tag);
         req.material = Some(&material);
-        self.typed::<Paired>(req).map(|paired| paired.receipt)
+        self.typed::<Paired>(req)
+            .map(|paired| (paired.receipt, paired.leftovers))
     }
 
     /// WebUI とのペアリングを始める（#277）。要求の ID・サービスの公開鍵 B・期限を受け取る。
@@ -1118,13 +1176,15 @@ impl Link {
         #[derive(Deserialize)]
         struct Status {
             status: String,
+            #[serde(flatten)]
+            leftovers: Leftovers,
         }
         let mut req = Req::new("local_pair_status");
         req.pair_request_id = Some(request_id);
         let status: Status = self.typed(req)?;
         match status.status.as_str() {
             "pending" => Ok(LocalPairStatus::Pending),
-            "paired" => Ok(LocalPairStatus::Paired),
+            "paired" => Ok(LocalPairStatus::Paired(status.leftovers)),
             "gone" => Ok(LocalPairStatus::Gone),
             _ => Err(AgentError::Malformed),
         }
@@ -1139,10 +1199,24 @@ impl Link {
         self.roundtrip(req).map(drop)
     }
 
-    pub(crate) fn local_transfer_commit(&mut self, request_id: &str) -> Result<(), AgentError> {
+    pub(crate) fn local_transfer_commit(
+        &mut self,
+        request_id: &str,
+    ) -> Result<Deposited, AgentError> {
         let mut req = Req::new("local_transfer_commit");
         req.request_nonce = Some(request_id);
-        self.roundtrip(req).map(drop)
+        self.typed(req)
+    }
+
+    /// 解錠中のエージェントが預かっている、`vault_id` の鍵の `key_id` のすべて（識別子を問わない）。
+    pub(crate) fn vault_key_ids(&mut self, vault_id: &str) -> Result<Vec<String>, AgentError> {
+        #[derive(Deserialize)]
+        struct Ids {
+            key_ids: Vec<String>,
+        }
+        let mut req = Req::new("vault_key_ids");
+        req.vault_id = Some(vault_id);
+        self.typed::<Ids>(req).map(|ids| ids.key_ids)
     }
 
     /// 解錠中のエージェントが、指定した Vault Key のすべてを保持しているか確認する。
@@ -1369,6 +1443,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
             "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
             "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
+            "vault_key_ids" => AgentError::Unsupported("Vault を指定した鍵の削除"),
             "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
             "set_extension_vaults" => AgentError::Unsupported("拡張に出す Vault の変更"),
             _ => AgentError::Unsupported("この要求"),

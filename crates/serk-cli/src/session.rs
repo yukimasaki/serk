@@ -12,6 +12,7 @@
 mod approval;
 
 pub(crate) use approval::USE_WEBUI;
+pub(crate) use approval::adopt_service_keys;
 pub use approval::login as login_with_approval;
 
 use std::collections::BTreeMap;
@@ -39,7 +40,7 @@ use crate::prompt::Prompter;
 use crate::secret_key;
 use crate::state::{
     Account, AccountEncryptionKey, AccountEncryptionState, AgentConfig, Cache, Home, KdfCandidate,
-    KdfDto, KnownMasterKdf, MasterKdfDto, Mode, StoredVault,
+    KdfDto, KeyMatch, KnownMasterKdf, MasterKdfDto, Mode, StoredVault,
 };
 use crate::sync::SyncOutcome;
 
@@ -689,14 +690,19 @@ pub fn open_keys(ctx: &Ctx, account: &Account) -> anyhow::Result<Keys> {
         Mode::Agent => {
             // 同期で補った記録（名前の暗号文のダイジェスト）を使う（ディスクを読み直す）。
             let disk = ctx.home.load_account()?;
-            let cfg = disk
+            let mut cfg = disk
                 .as_ref()
                 .filter(|d| d.tag == account.tag)
                 .and_then(|d| d.agent.clone())
                 .or_else(|| account.agent.clone())
                 .unwrap_or_default();
             let link = if account.approval_login {
-                approval::open_deposited_keys(ctx, account, &cfg)?
+                let link = approval::open_deposited_keys(ctx, account, &cfg)?;
+                // 接続のときに、サービスに預けた印を立てることがある。
+                if let Some(config) = ctx.home.account()?.agent {
+                    cfg = config;
+                }
+                link
             } else {
                 link_for(ctx, account)?
             };
@@ -1022,6 +1028,26 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     finish_login(ctx, &client, server, email, dto, first, sk, agent, &args)
 }
 
+/// パスワードでログインし直すときに引き継ぐ、エージェントに預けた鍵の控え。
+///
+/// Windows Hello で作った Vault の鍵は、パスワードでは預け直せない。控えを捨てると、鍵がサービスに
+/// 残っていても使えなくなる。ログアウトしておらず、控えがサービスのもので、今もサービスにつないで
+/// いるときだけ引き継ぐ。アカウントの ID は、呼び出し側が照らす。
+fn inherited_agent(config: &AgentConfig, link: &Link, previous: &Account) -> Option<AgentConfig> {
+    let old = previous.agent.as_ref()?;
+    (previous.mode == Mode::Agent
+        && !previous.logged_out
+        && previous.account_id.is_some()
+        && link.is_service()
+        && (old.sealed_by_service || old.only_created_vaults()))
+    .then(|| AgentConfig {
+        bridge: config.bridge.clone(),
+        pipe: config.pipe.clone(),
+        user_mode_keys: config.user_mode_keys || old.user_mode_keys,
+        ..old.clone()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_login(
     ctx: &Ctx,
@@ -1043,37 +1069,83 @@ pub(crate) fn finish_login(
         &device,
         args.recovery_code,
     )?;
-    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
-    if let (Ok(Some(_)), Ok(Some(old))) = (ctx.home.load_session(), ctx.home.load_account()) {
-        let _ = with_api(&ctx.home, &old, |api| api.logout());
+    let inherit = |disk: Option<&Account>| {
+        let previous = disk.filter(|p| p.server == server)?;
+        let (config, link) = agent.as_ref()?;
+        Some((inherited_agent(config, link, previous)?, previous.clone()))
+    };
+    // 引き継げる控えがあれば、端末の設定を書き換える前に、ログインしたアカウントの ID を照らす。
+    // 確かめられなければ、前の設定のまま止める。
+    let mut api = Authed::new(client, session);
+    let mut account_id = None;
+    if inherit(ctx.home.load_account().ok().flatten().as_ref()).is_some() {
+        match api.account() {
+            Ok(info) => account_id = Some(info.account_id),
+            Err(e) => {
+                let _ = api.logout();
+                return Err(api_error(e)).context(
+                    "ログインしたアカウントを確かめられないので、端末の設定を変えずに止めました",
+                );
+            }
+        }
     }
-    let mode = if agent.is_some() {
-        Mode::Agent
-    } else {
-        Mode::Keyring
+    let (mut previous, mut confirmed) = (None, false);
+    // 通信のあいだに、ほかのプロセスが控えを足したり、ログアウトしたりしていることがある。引き継ぐかは、
+    // 書き換えるときの内容で決める。
+    let saved = ctx.home.replace_account(|disk| {
+        previous = disk.cloned();
+        let inherited = inherit(disk);
+        anyhow::ensure!(
+            inherited.is_none() || account_id.is_some(),
+            "ログインのあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+        );
+        // 同じメールアドレスで作り直されたアカウントなら、前の鍵の控えは使わない。
+        let inherited = inherited.filter(|(_, p)| p.account_id == account_id);
+        confirmed = inherited.is_some();
+        let (agent_config, tag) = match inherited {
+            Some((config, previous)) => (Some(config), previous.tag),
+            None => (
+                agent.as_ref().map(|(config, _)| config.clone()),
+                Account::tag_for(&server, &email, ctx.home.dir()),
+            ),
+        };
+        Ok(Account {
+            tag,
+            server: server.clone(),
+            email,
+            kdf,
+            device_name: device,
+            mode: if agent.is_some() {
+                Mode::Agent
+            } else {
+                Mode::Keyring
+            },
+            agent: agent_config,
+            logged_out: false,
+            approval_login: false,
+            // 第 2 段のパラメータは、同じアカウントなら前の値が残る。
+            kdf_known: Vec::new(),
+            kdf_candidate: None,
+            policy_marks: None,
+            account_id: account_id.clone(),
+            finalizing_account_key_id: None,
+            discarded_account_key_ids: Default::default(),
+            recovery_notified: Default::default(),
+        })
+    });
+    let account = match saved {
+        Ok(account) => account,
+        Err(e) => {
+            let _ = api.logout();
+            return Err(e);
+        }
     };
-    let previous = ctx.home.load_account().ok().flatten();
-    let account = Account {
-        tag: Account::tag_for(&server, &email, ctx.home.dir()),
-        server,
-        email,
-        kdf,
-        device_name: device,
-        mode,
-        agent: agent.as_ref().map(|(cfg, _)| cfg.clone()),
-        logged_out: false,
-        approval_login: false,
-        kdf_known: Vec::new(),
-        kdf_candidate: None,
-        policy_marks: None,
-        account_id: None,
-        finalizing_account_key_id: None,
-        discarded_account_key_ids: Default::default(),
-        recovery_notified: Default::default(),
-    };
-    // 第 2 段のパラメータ（`kdf_known`・`kdf_candidate`）は、同じアカウントなら前の値を残す。
-    ctx.home.save_account(&account)?;
-    ctx.home.save_session(&session)?;
+    let old_session = ctx.home.load_session().ok().flatten();
+    ctx.home.save_session(&api.session)?;
+    // 以前のセッションが残っていれば失効させる（ベストエフォート）。
+    if let Some((old, previous)) = old_session.zip(previous.as_ref()) {
+        let _ = Authed::new(&Client::new(&previous.server), old).logout();
+    }
     // 第 2 段のパラメータと世代を取り込む（ログインしたので、オンラインで取れなければ止める）。
     let verify = masterkdf::verify_with_first(&first);
     // 取る前の控えと照らして取り込む（第 2 段を知らないサーバ（404）なら何もしない）。
@@ -1089,7 +1161,8 @@ pub(crate) fn finish_login(
     // ログインしたアカウントの ID を控える（ADR 0016 の 3-3）。前と同じサーバの同じアカウント
     // （ID が一致する）なら、`tag`（鍵束とエージェントの鍵の名前）は前のものを引き継ぐ。メールアドレスを
     // 変えたあとにログインし直しても、前の名前の鍵を残さない。
-    crate::account::track_account_id(&ctx.home, true)?;
+    // 控えを引き継いだときは ID を照らしてあるので、違う ID が返ったら止める。
+    crate::account::track_account_id(&ctx.home, !confirmed)?;
     if let Some(prev) = previous.filter(|p| p.server == account.server && p.account_id.is_some()) {
         ctx.home.update_master_kdf(|a| {
             if a.account_id == prev.account_id {
@@ -1098,6 +1171,8 @@ pub(crate) fn finish_login(
             Ok(())
         })?;
     }
+    // `tag` とメールアドレスは、上で変わっていることがある。
+    let account = ctx.home.account()?;
     // 前のアカウントのキャッシュは使わない（同じアカウントでも取り直す）。確認済みの版番号
     // （`known-revisions.json`、巻き戻しを比べる基準）は残す。別のアカウントでログインするには
     // `serk purge` が要り、そのときに消える（ADR 0006 の 2.1）。
@@ -1134,21 +1209,24 @@ pub(crate) fn finish_login(
         None => None,
     };
     drop(first);
-    let mut account = ctx.home.account()?;
     match link {
-        None => keyring_unlock(&ctx.home, &account, &masters, &sk, args.timeout)?,
+        None => keyring_unlock(&ctx.home, &ctx.home.account()?, &masters, &sk, args.timeout)?,
         Some(mut link) => {
-            deposit_keys(
+            adopt_before_deposit(ctx, &link)?;
+            let before = ctx.home.account()?;
+            let mut account = before.clone();
+            deposit_and_save(
                 &ctx.home,
                 &mut link,
+                &before,
                 &mut account,
                 &masters,
                 Some(&sk),
                 &cache,
             )?;
-            ctx.home.save_account(&account)?;
         }
     }
+    let account = ctx.home.account()?;
     println!(
         "ログインしました（{}、{}）。Vault {} 個・アイテム {} 件を同期しました。",
         account.email,
@@ -1941,23 +2019,97 @@ fn deposit_keys(
     cache: &Cache,
 ) -> anyhow::Result<()> {
     let tag = account.tag.clone();
-    // 先に全 Vault の鍵を取り出す（取り出せなければ、端末鍵を置き換える前に止める。置き換えてから
-    // 止まると、前の端末鍵で封印した Secret Key を戻せなくなる）。
+    let previous = account.agent.clone().unwrap_or_default();
+    // 先に全 Vault の鍵を取り出し、サービスにある鍵も確かめる。端末鍵を置き換えてから止まると、前の
+    // 端末鍵で封印した Secret Key と名前の一覧を戻せなくなる。
     let mut opened = Vec::with_capacity(cache.vaults.len());
+    let mut kept = Vec::new();
     for v in cache.vaults.values() {
         // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
-        let Some(vk) = vault_key_for_deposit(home, masters, v)? else {
+        let key = vault_key_for_deposit(home, masters, v)?;
+        if v.wrapping.is_symmetric() {
+            if let Some(stored) = previous.stored.get(&v.id) {
+                // 名前を確かめた版より古い版を、パスワードで開けただけで受け入れない。
+                anyhow::ensure!(
+                    !stored.same_key(v) || stored.version <= v.version || stored.matches(v),
+                    "Vault {} の名前が、確かめた版 {} より古い版 {} です。サーバが古い名前を返した疑いがあるので、鍵を預け直していません。\
+                     サーバを復元したのであれば、`serk agent deposit-vault {}` で預け直してください",
+                    v.id,
+                    stored.version,
+                    v.version,
+                    v.id
+                );
+            }
+            if let Some(vk) = key {
+                let meta = keys::decrypt_vault_meta(&vk, v)?;
+                opened.push((v, vk, meta.name.clone(), meta.sensitive));
+            }
+            continue;
+        }
+        // サービスは、Windows Hello で作った Vault の鍵を `store_key` で受け取らない。前からある控えだけを、
+        // 鍵がサービスに残っているときに引き継ぐ。`check_keys` は中身を確かめないので、控えの無い
+        // Vault を、鍵の ID があるというだけで預けたことにはしない。
+        // user モードのエージェントに預けた鍵の控えは、サービスの鍵のものとみなさない。
+        let Some(stored) = previous
+            .stored
+            .get(&v.id)
+            .filter(|_| previous.sealed_by_service == link.is_service())
+            .filter(|stored| stored.key_match(v) != KeyMatch::Changed)
+        else {
+            notify(&format!(
+                "鍵を預けずに飛ばしました。{}",
+                keys::created_vault_guide(&v.id)
+            ));
             continue;
         };
-        let meta = keys::decrypt_vault_meta(&vk, v)?;
-        opened.push((v, vk, meta.name.clone(), meta.sensitive));
+        if !link.check_keys(&[keys::vault_key_id(&tag, v)])? {
+            notify(&format!(
+                "鍵を預けずに飛ばしました。{}",
+                keys::created_vault_guide(&v.id)
+            ));
+            continue;
+        }
+        let name = key
+            .filter(|_| stored.has_confirmed_metadata(v))
+            .map(|vk| keys::decrypt_vault_meta(&vk, v))
+            .transpose()?;
+        kept.push((v, stored.clone(), name));
     }
+
+    // 同じ鍵の預け直しは何も変えないので、ここまでで止まっても、前の控えはそのまま使える。
+    let mut names = BTreeMap::new();
+    let mut sensitive = std::collections::BTreeSet::new();
+    let mut stored = BTreeMap::new();
+    for (v, vk, name, marked) in opened {
+        names.insert(v.id.clone(), name);
+        if marked {
+            sensitive.insert(v.id.clone());
+        }
+        link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
+        stored.insert(v.id.clone(), StoredVault::of(v));
+    }
+    for (v, record, meta) in kept {
+        if let Some(meta) = meta {
+            names.insert(v.id.clone(), meta.name.clone());
+            if meta.sensitive {
+                sensitive.insert(v.id.clone());
+            }
+        }
+        stored.insert(v.id.clone(), record);
+    }
+
     let sealed_sk = match sk {
+        Some(sk) if seals_secret_key(link, &tag, &previous, sk) => {
+            previous.sealed_secret_key.clone()
+        }
         Some(sk) => {
+            // 前の端末鍵で Secret Key を戻せないときだけ、端末鍵を作り直す。Secret Key の控えが無い端末の
+            // 端末鍵は、この CLI が作ったものとは限らない（[`keys::AgentKeys`] の `ensure_device_key`）ので、
+            // 必ず消してから新しい鍵で封印する。
             let device = SymmetricKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
-            // 端末鍵は預けるたびに作り直す。同じ key_id に別の鍵素材があると store_key が
-            // KeyConflict で断るので、先に消す（解錠中なら承認なしで消える。無ければ 0 件で成功する）
+            // 同じ key_id に別の鍵素材があると store_key が KeyConflict で断るので、先に消す
+            // （解錠中なら承認なしで消える。無ければ 0 件で成功する）
             link.forget_key_ids(&[keys::device_key_id(&tag)])?;
             link.store_key(
                 &keys::device_key_id(&tag),
@@ -1975,18 +2127,6 @@ fn deposit_keys(
         }
         None => None,
     };
-
-    let mut names = BTreeMap::new();
-    let mut sensitive = std::collections::BTreeSet::new();
-    let mut stored = BTreeMap::new();
-    for (v, vk, name, marked) in opened {
-        names.insert(v.id.clone(), name);
-        if marked {
-            sensitive.insert(v.id.clone());
-        }
-        link.store_key(&keys::vault_key_id(&tag, v), &v.id, &vk, true)?;
-        stored.insert(v.id.clone(), StoredVault::of(v));
-    }
     // 高機密の印も同じ一覧に入れる（端末鍵での復号を増やさない。#125）
     keys::add_marks_to_names(&mut names, &sensitive);
     let names_json = serk_core::json::to_vec_zeroizing(&names)
@@ -2004,6 +2144,104 @@ fn deposit_keys(
     cfg.sealed_marks = true;
     cfg.stored = stored;
     Ok(())
+}
+
+/// 鍵を預け直して保存する。あいだにログアウトされて止まったら、預けた鍵を残さない。
+fn deposit_and_save(
+    home: &Home,
+    link: &mut Link,
+    before: &Account,
+    account: &mut Account,
+    masters: &Masters,
+    sk: Option<&SecretKey>,
+    cache: &Cache,
+) -> anyhow::Result<()> {
+    deposit_keys(home, link, account, masters, sk, cache)
+        .and_then(|()| save_deposited_keys(home, before, account.agent.clone()))
+        .inspect_err(|_| forget_after_logout(home, link, &before.tag))
+}
+
+/// ログアウトが鍵を消したあとに預けた鍵を消す。消す範囲は `serk logout` と同じ。
+fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
+    let logged_out =
+        matches!(home.load_account(), Ok(Some(disk)) if disk.logged_out && disk.tag == tag);
+    if !logged_out {
+        return;
+    }
+    if let Err(e) = forget_tag_keys(link, tag) {
+        notify(&format!(
+            "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。もう一度 `serk logout` を実行してください"
+        ));
+    }
+}
+
+/// 預け直しの結果を保存する。
+///
+/// 鍵を預けるあいだに、ほかのプロセスが Vault を作ったり、ログアウトしたりしていることがある。
+/// `before`（預け始める前に読んだもの）から変わっていれば、上書きせずに止める。Windows Hello で作った
+/// Vault の控えは、消すとパスワードでは戻せない。預けた鍵は、やり直せば同じ状態になる。
+fn save_deposited_keys(
+    home: &Home,
+    before: &Account,
+    agent: Option<AgentConfig>,
+) -> anyhow::Result<()> {
+    home.update_account(|disk| {
+        disk.ensure_logged_in()?;
+        anyhow::ensure!(
+            disk.tag == before.tag
+                && disk.account_id == before.account_id
+                && disk.mode == before.mode
+                && disk.agent == before.agent,
+            "鍵を預けるあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+        );
+        disk.agent = agent;
+        Ok(())
+    })?
+    .context("鍵を預けるあいだに端末の設定が消えました")
+}
+
+/// 鍵を預け直す前に、サービスに預けた印を立て忘れた端末を直す（[`adopt_service_keys`]）。直せなければ、
+/// 控えは引き継がれない。
+fn adopt_before_deposit(ctx: &Ctx, link: &Link) -> anyhow::Result<()> {
+    let account = ctx.home.account()?;
+    let forgotten = account
+        .agent
+        .as_ref()
+        .is_some_and(|config| !config.sealed_by_service && config.only_created_vaults());
+    if forgotten && link.is_service() {
+        // user モードのエージェントに聞き直さないように、サービスに固定した接続で確かめる。
+        let adopted = link_for(ctx, &account)
+            .and_then(|link| adopt_service_keys(ctx, &account, &mut link.pin_service_mode()));
+        if let Err(e) = adopted {
+            eprintln!("警告: 前に預けた鍵を確かめられませんでした（{e:#}）");
+        }
+    }
+    Ok(())
+}
+
+/// 前に封印した Secret Key を、今つないでいるエージェントの端末鍵で開けて、`sk` と一致するか。
+/// 真なら、その端末鍵をそのまま使う。
+fn seals_secret_key(link: &mut Link, tag: &str, previous: &AgentConfig, sk: &SecretKey) -> bool {
+    let Some(sealed) = previous
+        .sealed_secret_key
+        .as_deref()
+        .filter(|_| previous.sealed_by_service == link.is_service())
+    else {
+        return false;
+    };
+    keys::unseal(link, tag, keys::SEALED_SECRET_KEY, sealed)
+        .is_ok_and(|opened| opened.as_bytes() == sk.as_bytes())
+}
+
+/// 使える鍵を預けていない、Windows Hello で作った Vault と、その戻し方を知らせる。
+pub(crate) fn print_undeposited(config: &AgentConfig, cache: &Cache) {
+    let ids = config.undeposited_created_vaults(cache);
+    if !ids.is_empty() {
+        eprintln!("鍵を預けていない Vault が {} 個あります。", ids.len());
+    }
+    for id in ids {
+        eprintln!("{}", keys::created_vault_guide(id));
+    }
 }
 
 /// エージェントの方式で Master Key を作る（マスターパスワードを聞き、Secret Key は端末鍵で戻す）。
@@ -2152,9 +2390,10 @@ pub fn deposit_vault_keys(
     if account.mode != Mode::Agent {
         return Ok(());
     }
+    let before = ctx.home.account()?;
+    account.agent.clone_from(&before.agent);
     let mut link = link_for(ctx, account)?;
-    deposit_keys(&ctx.home, &mut link, account, masters, None, cache)?;
-    ctx.home.save_account(account)
+    deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache)
 }
 
 /// `serk unlock`。
@@ -2252,6 +2491,14 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             let mut link = link_for(ctx, &account)?;
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
+            adopt_before_deposit(ctx, &link)?;
+            let mut account = ctx.home.account()?;
+            // 名前だけが変わった Vault は、預けた鍵で確かめれば、パスワードも預け直しも要らない。
+            if !rekey && link.is_service() {
+                let names = link_for(ctx, &account)?;
+                approval::refresh_names(ctx, names, &cache, false)?;
+                account = ctx.home.account()?;
+            }
             let cfg = account.agent.clone().unwrap_or_default();
             let stale = cfg.stale_vaults(&cache);
             // 印を足す前の CLI が封印した名前の一覧には、高機密の印が無い（#125）。預け直して入れる。
@@ -2306,7 +2553,8 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     (masters, cache)
                 };
                 drop(first);
-                let mut account = ctx.home.account()?;
+                let before = ctx.home.account()?;
+                let mut account = before.clone();
                 // 切り替えだけが理由で、預けた記録がキャッシュと一致していれば、預け直さない
                 // （端末鍵を作り直さない。Vault Key と名前は切り替えで変わらない。ADR 0012 の 6 節）。
                 if only_switch
@@ -2315,20 +2563,22 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         .as_ref()
                         .is_some_and(|cfg| cfg.stale_vaults(&cache).is_empty())
                 {
+                    print_undeposited(&cfg, &cache);
                     println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
                 } else {
-                    deposit_keys(
+                    deposit_and_save(
                         &ctx.home,
                         &mut link,
+                        &before,
                         &mut account,
                         &masters,
                         Some(&sk),
                         &cache,
                     )?;
-                    ctx.home.save_account(&account)?;
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
             } else {
+                print_undeposited(&cfg, &cache);
                 println!(
                     "解錠しました（エージェントが復元した鍵: {} 個）。",
                     un.restored_keys
@@ -2336,7 +2586,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             }
             if un.unrestored_keys > 0 {
                 eprintln!(
-                    "注意: エージェントが復元できなかった鍵が {} 個あります。`serk unlock --rekey` で預け直せます。",
+                    "注意: エージェントが復元できなかった鍵が {} 個あります。`serk unlock --rekey` で預け直せます（Windows Hello で作った Vault を除く）。",
                     un.unrestored_keys
                 );
             }
@@ -2749,6 +2999,9 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
                  `serk unlock` で預け直してください。"
             );
         }
+        if let Some(config) = &account.agent {
+            print_undeposited(config, &cache);
+        }
     }
     Ok(())
 }
@@ -2765,6 +3018,7 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
 /// ロックしたあとにもう一度、承認の要らない範囲（`:v:` の鍵）で試す。
 pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     let mut account = ctx.home.account()?;
+    let created = created_vault_ids(&account);
     let server = with_api(&ctx.home, &account, |api| api.logout());
     account.logged_out = true;
     clear_agent_state(&mut account);
@@ -2808,7 +3062,31 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
             e.root_cause()
         ),
     }
+    notify_removed_created_vaults(&created);
     Ok(())
+}
+
+/// Windows Hello で作った Vault のうち、この端末に控えのあるもの。控えだけから集め、鍵は使わない。
+fn created_vault_ids(account: &Account) -> Vec<String> {
+    account
+        .agent
+        .iter()
+        .flat_map(|config| &config.stored)
+        .filter(|(_, stored)| stored.public_wrap.is_some())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// `logout` と `purge` で控えを消したあとに、パスワードでは戻らない Vault を知らせる。漏えいのときに
+/// すぐ切れるように、消す前の確認は求めない。
+fn notify_removed_created_vaults(ids: &[String]) {
+    if !ids.is_empty() {
+        notify(&format!(
+            "Windows Hello で作った Vault の鍵と控えも、この端末から消しました: {}\n\
+             次に使うときは、WebUI からの預け直しが要ります（パスワードでは預けられません）。",
+            ids.join("、")
+        ));
+    }
 }
 
 /// エージェントに預けたこのアカウントの鍵（`<識別子>:` で始まる Vault Key と端末鍵）を、
@@ -3060,7 +3338,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
 
     // 前に鍵を預け終えていれば、預け直さずに削除から続ける（預け直すと、サービスの端末鍵を作り直してしまう）
     if cfg.sealed_by_service {
-        send_policy(&mut link, policy.as_ref())?;
+        send_policy(ctx, &mut link, policy.as_ref())?;
         match verify_service_keys(&mut link, &account, None) {
             Ok(()) => {
                 println!(
@@ -3092,7 +3370,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
 
     // 4. ポリシー（やり直しの経路で送ったものは、もう送らない）
     if !cfg.sealed_by_service {
-        send_policy(&mut link, policy.as_ref())?;
+        send_policy(ctx, &mut link, policy.as_ref())?;
     }
 
     // 5. 鍵を預け直す
@@ -3100,7 +3378,8 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         .unlock()
         .context("サービスを解錠できませんでした。鍵は移していません")?;
     policy_notice(un.policy_trusted);
-    let mut account = same_account(ctx, &tag)?;
+    let before = same_account(ctx, &tag)?;
+    let mut account = before.clone();
     deposit_keys(
         &ctx.home,
         &mut link,
@@ -3124,7 +3403,9 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         .clone()
         .context("エージェントの設定がありません")?;
     cfg.user_mode_keys = true;
-    update_same_account(ctx, &tag, |a| a.agent = Some(cfg))?;
+    // ログアウトやアカウントの変更は、移行の文で断る。
+    same_account(ctx, &tag)?;
+    save_deposited_keys(&ctx.home, &before, Some(cfg))?;
     println!("サービスに Vault の鍵を預けました。");
 
     // 8・9. user モードのエージェントの鍵を消す
@@ -3171,11 +3452,16 @@ fn migrate_policy(
 }
 
 /// 移行のポリシーをサービスに送る（4）。
-fn send_policy(link: &mut Link, policy: Option<&(String, Option<u64>)>) -> anyhow::Result<()> {
+fn send_policy(
+    ctx: &Ctx,
+    link: &mut Link,
+    policy: Option<&(String, Option<u64>)>,
+) -> anyhow::Result<()> {
     if let Some((body, version)) = policy {
         let applied = link.set_policy(body, *version).context(
             "ポリシーをサービスに移せませんでした。鍵は移していません（移さずに進めるときは --no-policy）",
         )?;
+        drop_outdated_marks(ctx, applied)?;
         println!("ポリシーをサービスに移しました（版 {applied}）。");
     }
     Ok(())
@@ -3304,7 +3590,7 @@ fn clear_agent_state(account: &mut Account) {
     }
 }
 
-fn forgotten_message(f: &agent::Forgotten) -> String {
+pub(crate) fn forgotten_message(f: &agent::Forgotten) -> String {
     format!(
         "エージェントに預けた鍵を {} 件消しました{}。",
         f.forgotten,
@@ -3420,6 +3706,9 @@ pub(crate) fn purge_steps(
         }
     }
     let (removed, failed) = ctx.home.purge();
+    if let Some(account) = &account {
+        notify_removed_created_vaults(&created_vault_ids(account));
+    }
     let removed = removed.into_iter().map(str::to_owned).collect();
     Ok((removed, failed, problems))
 }
@@ -3433,6 +3722,8 @@ pub(crate) struct StatusView {
     vaults: usize,
     items: usize,
     cursor: i64,
+    /// 使える鍵をエージェントに預けていない Vault の ID。
+    pub(crate) undeposited: Vec<String>,
 }
 
 enum UnlockState {
@@ -3465,7 +3756,7 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
         Mode::Agent => {
             let link = match &account.agent {
                 Some(config) if account.approval_login => {
-                    approval::open_deposited_keys(ctx, &account, config)
+                    approval::connect_deposited_keys(ctx, &account, config).map(|(link, _)| link)
                 }
                 _ => link_for(ctx, &account),
             };
@@ -3482,6 +3773,17 @@ pub(crate) fn status_view(ctx: &Ctx, json: bool) -> anyhow::Result<Option<Status
         vaults: cache.vaults.len(),
         items: cache.items.values().map(|m| m.len()).sum(),
         cursor: cache.cursor,
+        undeposited: match account.mode {
+            Mode::Agent => account
+                .agent
+                .clone()
+                .unwrap_or_default()
+                .undeposited_vaults(&cache)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            Mode::Keyring => Vec::new(),
+        },
         account,
     }))
 }
@@ -3519,6 +3821,7 @@ pub(crate) fn status_json(view: Option<&StatusView>) -> serde_json::Value {
             "items": v.items,
             "cursor": v.cursor,
         },
+        "undeposited_vaults": v.undeposited,
     })
 }
 
@@ -3585,6 +3888,15 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         "キャッシュ:   Vault {} 個・アイテム {} 件（カーソル {}）",
         view.vaults, view.items, view.cursor
     );
+    if !view.undeposited.is_empty() {
+        println!(
+            "未預託の鍵:   Vault {} 個（`serk agent deposit-vault <Vault ID>`）",
+            view.undeposited.len()
+        );
+        for id in &view.undeposited {
+            println!("  {id}");
+        }
+    }
     Ok(())
 }
 
@@ -3602,8 +3914,8 @@ fn mode_line(link: &Link) -> &'static str {
 /// 送る前に、ファイルの大きさ（64 KiB まで）と形を確かめる。サービスが承認の画面で要約を出し、利用者が
 /// Windows Hello で承認したときだけ適用される。user モードでは送らずに断る。
 ///
-/// ポリシーは serk のアカウントではなく Windows ユーザーごとなので、`account.json` を見ない（ログインの前や、
-/// 鍵束の方式のアカウントでも使える）。つなぎ先はサービスの登録だけから決め、user モードのブリッジは用意しない。
+/// ポリシーは serk のアカウントではなく Windows ユーザーごとなので、`account.json` が無くてもよい（ログインの
+/// 前や、鍵束の方式のアカウントでも使える）。あれば、前のポリシーの控えだけを片付ける。つなぎ先はサービスの登録だけから決め、user モードのブリッジは用意しない。
 pub fn agent_set_policy(
     ctx: &Ctx,
     path: &std::path::Path,
@@ -3649,7 +3961,28 @@ fn send_policy_to_service(ctx: &Ctx, body: &str, version: Option<u64>) -> anyhow
     // ping を挟まない（挟むと、サービスに登録されていない利用者では user モードに切り替わり、
     // 関係のない user モードのエージェントの失敗を返すため）。サービスに登録されていなければ、
     // set_policy が not_enrolled の案内を返す
-    Ok(link.set_policy(body, version)?)
+    let applied = link.set_policy(body, version)?;
+    drop_outdated_marks(ctx, applied)?;
+    Ok(applied)
+}
+
+/// 印の反映のほかの操作でポリシーを版 `applied` にしたあと、今の版と取り違えるおそれのある控えを捨てる
+/// （[`crate::policy_marks::surviving_record`]）。ログインしていなければ何もしない。
+fn drop_outdated_marks(ctx: &Ctx, applied: u64) -> anyhow::Result<()> {
+    use crate::policy_marks::{PolicyChange, surviving_record};
+    ctx.home
+        .update_account(|disk| {
+            disk.policy_marks =
+                surviving_record(disk.policy_marks.take(), PolicyChange::Other { applied });
+            Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "ポリシーは適用しましたが（版 {applied}）、この端末にある前のポリシーの控えを消せませんでした。\
+                 `serk agent set-policy --from-marks` で、高機密の Vault が毎回の承認になっているかを確かめてください"
+            )
+        })?;
+    Ok(())
 }
 
 /// Vault の ID・名前・高機密の印（分からなければ `None`）。
@@ -3691,10 +4024,17 @@ pub fn agent_set_policy_from_marks(
     let bytes = read_policy_arg(path)?;
     let base = agent::check_policy_body(&bytes)?;
     let (_, vaults) = account_marks(ctx, true)?;
-    let unknown = vaults.iter().filter(|(_, _, m)| m.is_none()).count();
+    let unknown: Vec<_> = vaults
+        .iter()
+        .filter(|(_, _, m)| m.is_none())
+        .map(|(id, label, _)| crate::policy_marks::named(label, id))
+        .collect();
     anyhow::ensure!(
-        unknown == 0,
-        "高機密の印を確認できない Vault が {unknown} 個あります。`serk unlock --rekey` で印を確認してから、もう一度実行してください"
+        unknown.is_empty(),
+        "高機密の印を確認できない Vault が {} 個あります: {}。`serk unlock` か、\
+         `serk agent set-policy --from-marks --vault <Vault ID>` で印を確かめてから、もう一度実行してください",
+        unknown.len(),
+        unknown.join("、")
     );
     let marks: Vec<(String, bool)> = vaults
         .iter()
@@ -3709,10 +4049,10 @@ pub fn agent_set_policy_from_marks(
         .map(|c| c.vault_id.as_str())
         .collect();
     let label = |id: &str| {
-        vaults
-            .iter()
-            .find(|(v, _, _)| v == id)
-            .map_or_else(|| id.to_owned(), |(_, l, _)| format!("{l}（{id}）"))
+        vaults.iter().find(|(v, _, _)| v == id).map_or_else(
+            || id.to_owned(),
+            |(_, l, _)| crate::policy_marks::named(l, id),
+        )
     };
     if plan.changes.is_empty() {
         eprintln!("元のファイルから変える Vault はありません（印と毎回の承認はそろっています）。");
@@ -3788,9 +4128,18 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
             .collect::<anyhow::Result<Vec<_>>>()?
     };
     let mut targets = BTreeMap::new();
-    let mut unknown = 0;
+    let mut unknown = Vec::new();
+    let mut names = BTreeMap::new();
     for vault in vaults {
-        match store.keys().vault_sensitive(&vault)? {
+        let mut mark = store.keys().vault_sensitive(&vault)?;
+        if mark.is_none() && !selected.is_empty() {
+            // 利用者が選んだ Vault なので、確かめるための承認を求めてよい。
+            mark = store
+                .keys()
+                .confirm_sensitive(&vault)
+                .with_context(|| format!("Vault {}: 高機密の印を確認できません", vault.id))?;
+        }
+        match mark {
             Some(true) => {
                 crate::keys::check_vault_epoch(Some(&ctx.home), &vault)?;
                 let target = agent::PolicyMarkVault {
@@ -3798,6 +4147,11 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
                     generation: u64::try_from(vault.generation)?,
                     key_epoch: u64::try_from(vault.key_epoch)?,
                 };
+                let label = store.vault_label(&vault)?;
+                names.insert(
+                    vault.id.clone(),
+                    crate::policy_marks::named(&label, &vault.id),
+                );
                 targets.insert(vault.id, target);
             }
             mark if !selected.is_empty() => {
@@ -3808,17 +4162,19 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
                 };
                 anyhow::bail!("Vault {}: {problem}", vault.id);
             }
-            None => unknown += 1,
+            None => unknown.push(vault.id),
             Some(false) => {}
         }
     }
-    if unknown > 0 {
+    if !unknown.is_empty() {
         eprintln!(
-            "高機密の印を確認できない Vault が {unknown} 件あります。反映の対象から除外しました。"
+            "高機密の印を確認できない Vault が {} 件あります。反映の対象から除外しました。1 つずつ確かめられます: {}",
+            unknown.len(),
+            crate::policy_marks::check_commands(&unknown)
         );
     }
     if targets.is_empty() {
-        anyhow::ensure!(unknown == 0, "反映できる Vault がありません");
+        anyhow::ensure!(unknown.is_empty(), "反映できる Vault がありません");
         println!("高機密の印が付いた Vault はありません。");
         return Ok(());
     }
@@ -3826,6 +4182,12 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
     let mut changed = false;
     let mut confirmed_version = None;
     for (i, batch) in targets.chunks(agent::MAX_POLICY_MARK_VAULTS).enumerate() {
+        // 承認の画面には、名前が出ず ID だけのことがある。
+        let shown: Vec<_> = batch.iter().map(|v| names[&v.vault_id].as_str()).collect();
+        notify(&format!(
+            "毎回の承認を設定します: {}（承認の画面が出たら、ID が同じことを確かめてください）",
+            shown.join("、")
+        ));
         let applied = link
             .set_policy_from_marks(&account.tag, batch)
             .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
@@ -3854,6 +4216,7 @@ fn remember_policy_marks(
     targets: &[agent::PolicyMarkVault],
     applied: &agent::AppliedPolicyMarks,
 ) -> anyhow::Result<()> {
+    use crate::policy_marks::{PolicyChange, surviving_record};
     let saved = ctx.home.update_account(|disk| {
         disk.ensure_logged_in()?;
         anyhow::ensure!(
@@ -3862,27 +4225,19 @@ fn remember_policy_marks(
                 && (account.account_id.is_none() || disk.account_id == account.account_id),
             "ログイン先が変わりました"
         );
-        if disk
-            .policy_marks
-            .as_ref()
-            .is_some_and(|r| r.version > applied.policy_version)
-        {
-            return Ok(());
-        }
-        let mut record = disk
-            .policy_marks
-            .take()
-            .filter(|r| {
-                r.version == applied.previous_policy_version || r.version == applied.policy_version
-            })
-            .unwrap_or_else(|| crate::state::PolicyMarks {
+        let change = PolicyChange::Marks {
+            previous: applied.previous_policy_version,
+        };
+        let mut record = surviving_record(disk.policy_marks.take(), change).unwrap_or_else(|| {
+            crate::state::PolicyMarks {
                 version: applied.policy_version,
                 partial: true,
                 inherited_prompt: Default::default(),
                 prompt: Default::default(),
                 no_prompt: Default::default(),
                 default_prompt: false,
-            });
+            }
+        });
         record.version = applied.policy_version;
         for target in targets {
             let id = &target.vault_id;
@@ -3954,7 +4309,11 @@ pub fn agent_set_extension_vaults(
         };
         removes.push(id);
     }
-    let version = link.set_extension_vaults(&adds, &removes)?;
+    let result = link.set_extension_vaults(&adds, &removes)?;
+    let version = result.policy_version;
+    if result.applied {
+        drop_outdated_marks(ctx, version)?;
+    }
     if json {
         println!("{}", serde_json::json!({ "policy_version": version }));
     } else {
@@ -3966,10 +4325,10 @@ pub fn agent_set_extension_vaults(
 /// 印とポリシーのずれを、利用者に出す文にする（[`crate::policy_marks::drift`]）。
 fn policy_drift_lines(
     record: Option<&crate::state::PolicyMarks>,
-    current_version: u64,
+    current: Option<u64>,
     vaults: &[VaultMark],
 ) -> Vec<String> {
-    use crate::policy_marks::Drift;
+    use crate::policy_marks::{Drift, apply_command, check_commands, named};
     let marks: Vec<(String, Option<bool>)> =
         vaults.iter().map(|(id, _, m)| (id.clone(), *m)).collect();
     let names = |ids: &[String]| {
@@ -3978,29 +4337,44 @@ fn policy_drift_lines(
                 vaults
                     .iter()
                     .find(|(v, _, _)| v == id)
-                    .map_or_else(|| id.clone(), |(_, l, _)| l.clone())
+                    .map_or_else(|| id.clone(), |(_, l, _)| named(l, id))
             })
             .collect::<Vec<_>>()
             .join("、")
     };
-    const FIX: &str = "`serk agent set-policy --from-marks` で反映してください";
-    crate::policy_marks::drift(record, current_version, &marks)
+    let fix = |ids: &[String]| format!("`{}` を実行してください", apply_command(ids));
+    const MAY_BE_OPEN: &str = "警告: 高機密の Vault が守られていない可能性があります";
+    crate::policy_marks::drift(record, current, &marks)
         .into_iter()
         .map(|d| match d {
-            Drift::NotApplied { marked } => format!(
-                "注意: 高機密の印が付いた Vault が {marked} 個ありますが、印からポリシーを作っていません。{FIX}"
+            Drift::NoPolicy(ids) => format!(
+                "警告: 高機密の Vault が、承認なしで読める状態です: {}。{}",
+                names(&ids),
+                fix(&ids)
             ),
-            Drift::PolicyChanged { recorded, current } => format!(
-                "注意: 印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）。\
-                 印とそろっているかは確かめられません。{FIX}"
+            Drift::NotApplied(ids) | Drift::Unverified(ids) => format!(
+                "{MAY_BE_OPEN}: {}。毎回の承認を確かめていません。{}",
+                names(&ids),
+                fix(&ids)
             ),
-            Drift::Unverified(ids) => format!(
-                "注意: 高機密の印がある Vault の承認設定を確認できません: {}。{FIX}",
-                names(&ids)
-            ),
+            Drift::PolicyChanged {
+                recorded,
+                current,
+                marked,
+            } => {
+                let changed = format!(
+                    "印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）"
+                );
+                if marked.is_empty() {
+                    format!("注意: {changed}")
+                } else {
+                    format!("{MAY_BE_OPEN}: {}。{changed}。{}", names(&marked), fix(&marked))
+                }
+            }
             Drift::MarkedButNotPrompted(ids) => format!(
-                "注意: 高機密の印があるのに、ポリシーで毎回の承認になっていない Vault があります: {}。{FIX}",
-                names(&ids)
+                "警告: 高機密の Vault が、毎回の承認になっていません: {}。{}",
+                names(&ids),
+                fix(&ids)
             ),
             Drift::PromptedButNotMarked(ids) => format!(
                 "注意: 高機密の印が無いのに、ポリシーで毎回の承認にしている Vault があります: {}。\
@@ -4008,8 +4382,14 @@ fn policy_drift_lines(
                  （ポリシーは安全側のままです）",
                 names(&ids)
             ),
+            Drift::UnknownAndUnverified(ids) => format!(
+                "警告: 高機密の印と毎回の承認を確かめられない Vault があります。守られていない可能性があります: {}。\
+                 高機密の Vault なら、1 つずつ実行してください: {}",
+                names(&ids),
+                check_commands(&ids)
+            ),
             Drift::Unknown(n) => format!(
-                "注意: 高機密の印が分からない Vault が {n} 個あります（`serk unlock` で読み直してください）"
+                "注意: 高機密の印が分からない Vault が {n} 個あります（毎回の承認にはなっています）"
             ),
         })
         .collect()
@@ -4026,7 +4406,28 @@ pub(crate) fn policy_drift_lines_for_tests(
     current_version: u64,
     vaults: &[VaultMark],
 ) -> Vec<String> {
-    policy_drift_lines(record, current_version, vaults)
+    policy_drift_lines(record, Some(current_version), vaults)
+}
+
+/// `serk agent status` に出す、印とポリシーのずれ。
+///
+/// この端末に鍵を預けていない Vault は、この端末のサービスからは読めないので入れない。
+fn policy_drift(ctx: &Ctx, status: &agent::Status) -> anyhow::Result<Vec<String>> {
+    let (account, mut vaults) = account_marks(ctx, false)?;
+    if let Some(config) = &account.agent {
+        vaults.retain(|(id, _, _)| config.stored.contains_key(id));
+    }
+    Ok(policy_drift_lines(
+        account.policy_marks.as_ref(),
+        status.applied_policy(),
+        &vaults,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn policy_drift_for_tests(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
+    let status = link_for(ctx, &ctx.home.account()?)?.status()?;
+    policy_drift(ctx, &status)
 }
 
 /// サービスモードで解錠中なら、印とポリシーのずれを出す（`serk agent status`）。同期はせず、キャッシュと
@@ -4034,15 +4435,16 @@ pub(crate) fn policy_drift_lines_for_tests(
 ///
 /// ポリシーが未承認のあいだは、エージェントはすべての Vault で毎回の承認を求める（安全側）ので照らさない。
 fn print_policy_drift(ctx: &Ctx, link: &Link, status: &agent::Status) {
-    let Some(current) = status.policy_version else {
-        return;
-    };
-    if !link.is_service() || status.locked || status.policy_trusted == Some(false) {
+    if status.policy_version.is_none()
+        || !link.is_service()
+        || status.locked
+        || status.policy_trusted == Some(false)
+    {
         return;
     }
-    match account_marks(ctx, false) {
-        Ok((account, vaults)) => {
-            for line in policy_drift_lines(account.policy_marks.as_ref(), current, &vaults) {
+    match policy_drift(ctx, status) {
+        Ok(lines) => {
+            for line in lines {
                 println!("{line}");
             }
         }

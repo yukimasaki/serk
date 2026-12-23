@@ -105,6 +105,27 @@ impl CreatorSigningKey {
         Ok(URL_SAFE_NO_PAD.encode(self.0.sign(&msg).to_bytes()))
     }
 
+    /// `envelope` が、この鍵で署名した、`binding` のとおりのラップかを確かめる。
+    ///
+    /// 確かめられるのは、このサービスがこの Vault と受取先のために作ったラップだということまで。中身の鍵と、
+    /// 署名の鍵が失効していないことは分からない（ADR 0020）。
+    pub fn verify_own_wrap(
+        &self,
+        account_key_id: &str,
+        binding: &PublicVaultKeyBinding<'_>,
+        envelope: &str,
+    ) -> Result<()> {
+        let signed = SignedVaultWrap::parse(envelope)?;
+        if signed.signer_id != self.signer_id() {
+            return Err(Error::Decryption);
+        }
+        let input = signature_input(signed.signer_id, account_key_id, binding, signed.wrapped)?;
+        self.0
+            .verifying_key()
+            .verify_strict(&input, &signed.signature)
+            .map_err(|_| Error::Decryption)
+    }
+
     /// サービスが承認後、自身で作ったラップに署名する。
     pub fn sign_vault_wrap(
         &self,
@@ -450,6 +471,58 @@ mod tests {
     use crate::test_vectors::{
         account_encryption as v, account_key_vectors, creator as cv, decode_hex,
     };
+
+    #[test]
+    fn own_wrap_is_bound_to_the_signer_vault_and_recipient() {
+        let key = CreatorSigningKey::from_slice(&[42; 32]).unwrap();
+        let signed = key
+            .sign_vault_wrap(
+                &key.signer_id(),
+                cv::ACCOUNT_KEY_ID,
+                &v::VAULT,
+                v::VAULT_WRAP,
+            )
+            .unwrap();
+        key.verify_own_wrap(cv::ACCOUNT_KEY_ID, &v::VAULT, &signed)
+            .unwrap();
+        let other = CreatorSigningKey::from_slice(&[43; 32]).unwrap();
+        assert!(
+            other
+                .verify_own_wrap(cv::ACCOUNT_KEY_ID, &v::VAULT, &signed)
+                .is_err()
+        );
+        // 署名の鍵の ID だけを書き換えても通らない
+        let renamed = signed.replace(&key.signer_id(), &other.signer_id());
+        assert!(
+            other
+                .verify_own_wrap(cv::ACCOUNT_KEY_ID, &v::VAULT, &renamed)
+                .is_err()
+        );
+        assert!(
+            key.verify_own_wrap(&"0".repeat(32), &v::VAULT, &signed)
+                .is_err()
+        );
+        let vault = PublicVaultKeyBinding {
+            vault_id: "other",
+            ..v::VAULT
+        };
+        assert!(
+            key.verify_own_wrap(cv::ACCOUNT_KEY_ID, &vault, &signed)
+                .is_err()
+        );
+        let epoch = PublicVaultKeyBinding {
+            key_epoch: v::VAULT.key_epoch + 1,
+            ..v::VAULT
+        };
+        assert!(
+            key.verify_own_wrap(cv::ACCOUNT_KEY_ID, &epoch, &signed)
+                .is_err()
+        );
+        assert!(
+            key.verify_own_wrap(cv::ACCOUNT_KEY_ID, &v::VAULT, v::VAULT_WRAP)
+                .is_err()
+        );
+    }
 
     #[test]
     fn enrollment_proof_is_bound_to_account_and_nonce() {

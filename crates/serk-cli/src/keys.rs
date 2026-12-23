@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::agent::{AgentError, Kind, Link};
 use crate::masterkdf::{Masters, WrapKey};
-use crate::state::{Account, AgentConfig, CachedVault, Home, Mode, StoredVault};
+use crate::state::{Account, AgentConfig, CachedVault, Home, KeyMatch, Mode, StoredVault};
 
 pub fn deposited_vault_key_id(
     tag: &str,
@@ -536,6 +536,15 @@ pub struct AgentKeys {
     names: Option<VaultNames>,
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
     stored: BTreeMap<String, StoredVault>,
+    sealed_by_service: bool,
+}
+
+/// サーバを更新する前に封印まで済ませた、名前と印の一覧（[`AgentKeys::prepare_metadata`]）。
+pub struct PreparedMetadata {
+    before: AgentConfig,
+    sealed: String,
+    /// 前の一覧を読めず、この Vault だけの一覧を作り直した。
+    rebuilt: bool,
 }
 
 impl AgentKeys {
@@ -548,6 +557,7 @@ impl AgentKeys {
             sealed_names: config.sealed_vault_names.clone(),
             names: None,
             stored: config.stored.clone(),
+            sealed_by_service: config.sealed_by_service,
         }
     }
 
@@ -563,77 +573,147 @@ impl AgentKeys {
         self.known.check(self.home.as_ref(), vault)
     }
 
+    /// 公開鍵ラップの Vault は、確かめた今の一覧で、作った署名鍵が有効なときだけ使う。
+    fn check_creator(&self, vault: &CachedVault) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            vault.wrapping.is_symmetric()
+                || has_current_creator_registry(self.home.as_ref(), vault)?,
+            "Vault {} を作った署名鍵を、今の署名鍵一覧で確かめられません（一覧が変わったか、失効しています）。\
+             `serk account trust-creator-checkpoint` で確認値を取り込んでから、もう一度実行してください",
+            vault.id
+        );
+        Ok(())
+    }
+
+    fn key_match(&self, vault: &CachedVault) -> Option<KeyMatch> {
+        self.stored
+            .get(&vault.id)
+            .map(|stored| stored.key_match(vault))
+    }
+
     /// 復号の前：鍵が替わっていれば、預けた鍵では読めない（預けた記録の無い古い設定は通す）。
     fn ensure_same_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
         self.check_epoch(vault)?;
-        if !vault.wrapping.is_symmetric() {
-            anyhow::ensure!(
-                has_current_creator_registry(self.home.as_ref(), vault)?,
-                "署名鍵一覧が変わりました。`serk unlock` で解錠してください"
-            );
+        self.check_creator(vault)?;
+        match self.key_match(vault) {
+            Some(KeyMatch::Same) => Ok(()),
+            Some(KeyMatch::NewerRegistry) => self.confirm_before_use(vault),
+            None if vault.wrapping.is_symmetric() => Ok(()),
+            Some(KeyMatch::Changed) | None => Err(self.key_unavailable(vault)),
         }
-        if let Some(stored) = self.stored.get(&vault.id) {
-            anyhow::ensure!(
-                stored.same_key(vault),
-                "Vault {} の鍵が替わりました（ローテーションか作り直し）。\
-                 `serk unlock` でエージェントに預け直してから、もう一度実行してください",
-                vault.id
-            );
-        } else if !vault.wrapping.is_symmetric() {
-            anyhow::bail!(
-                "Vault {} の鍵を確認できません。`serk unlock` で解錠してください",
-                vault.id
-            );
-        }
-        Ok(())
     }
 
-    /// 預けたときから世代・版が変わっていないか。変わっていれば、エージェントの鍵は古い
-    /// （作り直された Vault の鍵ではない）ので、その鍵で暗号化しない。
+    fn key_unavailable(&self, vault: &CachedVault) -> anyhow::Error {
+        if vault.wrapping.is_symmetric() {
+            anyhow::anyhow!(
+                "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
+                 `serk unlock` で預け直してから、もう一度実行してください",
+                vault.id
+            )
+        } else {
+            anyhow::anyhow!("{}", created_vault_guide(&vault.id))
+        }
+    }
+
+    /// 暗号化の前：預けた鍵が今の鍵で、名前と印も確かめてあるか。名前の暗号文だけが変わっていれば、
+    /// 預けた鍵で復号して確かめる。確かめられなければ、その鍵で暗号化しない。
     fn ensure_current_key(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
-        self.check_epoch(vault)?;
-        if !vault.wrapping.is_symmetric() {
+        self.ensure_same_key(vault)?;
+        match self.stored.get(&vault.id) {
+            None => Err(self.key_unavailable(vault)),
+            Some(stored) if stored.has_confirmed_metadata(vault) => Ok(()),
+            Some(_) => self.confirm_before_use(vault),
+        }
+    }
+
+    /// 名前と印を確かめる。控えの保存だけに失敗したら、鍵は確かめてあるので、知らせて続ける。
+    fn confirm_before_use(&mut self, vault: &CachedVault) -> anyhow::Result<()> {
+        let (_, saved) = self.confirm_metadata(vault)?;
+        if let Err(e) = saved {
+            let account = self.home()?.account()?;
             anyhow::ensure!(
-                has_current_creator_registry(self.home.as_ref(), vault)?,
-                "署名鍵一覧が変わりました。`serk unlock` で解錠してください"
+                account
+                    .agent
+                    .and_then(|config| config.stored.get(&vault.id).cloned())
+                    .is_some_and(|stored| stored.key_match(vault) != KeyMatch::Changed),
+                "エージェントに預けた鍵が変わりました。もう一度実行してください"
+            );
+            eprintln!(
+                "警告: Vault {} の名前と高機密の印を保存できませんでした（{e:#}）。次に使うときに確かめ直します",
+                vault.id
             );
         }
-        anyhow::ensure!(
-            self.stored
-                .get(&vault.id)
-                .is_some_and(|s| if s.web_deposited {
-                    s.same_key(vault) && vault.wrapping.is_symmetric()
-                } else {
-                    s.matches(vault)
-                }),
-            "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
-             `serk unlock` で預け直してから、もう一度実行してください",
-            vault.id
-        );
         Ok(())
     }
 
-    /// Vault の版だけが変わっていても、同じ Vault Key ならメタデータを編集できる。
-    fn metadata_key_id(&mut self, vault: &CachedVault) -> anyhow::Result<String> {
-        self.check_epoch(vault)?;
-        anyhow::ensure!(
-            self.stored
-                .get(&vault.id)
-                .is_some_and(|stored| stored.same_key(vault)),
-            "Vault {} の現行の鍵がエージェントにありません。`serk unlock` で預け直してください",
-            vault.id
-        );
-        Ok(vault_key_id(&self.tag, vault))
+    fn home(&self) -> anyhow::Result<Home> {
+        self.home
+            .clone()
+            .context("端末の状態のフォルダを確認できません")
     }
 
-    pub fn decrypt_vault_metadata(
+    /// 今の `encrypted_metadata` を、預けた鍵で復号して確かめ、端末の控えを進める。
+    ///
+    /// 控えを確認済みにするのは、この復号が通ったときだけにする。サーバの応答や、鍵の ID が
+    /// エージェントにあることだけでは進めない。復号できても控えを保存できなかったときは、2 つ目に
+    /// その理由を返す。
+    pub fn confirm_metadata(
         &mut self,
         vault: &CachedVault,
+    ) -> anyhow::Result<(serk_core::VaultMetadata, anyhow::Result<()>)> {
+        self.check_epoch(vault)?;
+        self.check_creator(vault)?;
+        let stored = self
+            .stored
+            .get(&vault.id)
+            .filter(|stored| stored.key_match(vault) != KeyMatch::Changed)
+            .cloned()
+            .ok_or_else(|| self.key_unavailable(vault))?;
+        anyhow::ensure!(
+            stored.version <= vault.version || stored.has_confirmed_metadata(vault),
+            "Vault {} の名前が、確かめた版 {} より古い版 {} です。サーバが古い名前を返した疑いがあるので使いません。\
+             `serk sync` のあとに、もう一度実行してください",
+            vault.id,
+            stored.version,
+            vault.version
+        );
+        let home = self.home()?;
+        let account = home.account()?;
+        let key = if stored.web_deposited {
+            deposited_vault_key_id(&self.tag, vault, Some(&stored))
+        } else {
+            vault_key_id(&self.tag, vault)
+        };
+        let metadata = self.decrypt_metadata_with(&key, vault)?;
+        let was_confirmed = stored.has_confirmed_metadata(vault);
+        let saved = self.remember_vault_metadata(&home, &account, vault, &metadata);
+        self.stored
+            .insert(vault.id.clone(), stored.confirmed(vault));
+        if metadata.sensitive && !was_confirmed {
+            eprintln!(
+                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません（`{}`）",
+                vault.id,
+                crate::policy_marks::apply_command(std::slice::from_ref(&vault.id))
+            );
+        }
+        Ok((metadata, saved))
+    }
+
+    fn decrypt_metadata_with(
+        &mut self,
+        key: &str,
+        vault: &CachedVault,
     ) -> anyhow::Result<serk_core::VaultMetadata> {
-        let key = self.metadata_key_id(vault)?;
         let plaintext =
             self.link
-                .decrypt(&key, "", Kind::VaultMetadata, &vault.encrypted_metadata)?;
+                .decrypt(key, "", Kind::VaultMetadata, &vault.encrypted_metadata)
+                .map_err(|e| match e {
+                    AgentError::CryptoFailed => anyhow::anyhow!(
+                        "Vault {} の名前を、預けた鍵で復号できません。サーバが別の暗号文を返したか、鍵が違う疑いがあります",
+                        vault.id
+                    ),
+                    e => e.into(),
+                })?;
         serde_json::from_slice(plaintext.as_bytes())
             .map_err(|_| anyhow::anyhow!("Vault のメタデータの形式が不正です"))
     }
@@ -643,10 +723,175 @@ impl AgentKeys {
         vault: &CachedVault,
         metadata: &serk_core::VaultMetadata,
     ) -> anyhow::Result<String> {
-        let key = self.metadata_key_id(vault)?;
+        self.check_epoch(vault)?;
+        // 控えの一致だけでは失効を見分けられないので、名前を書く前にも署名鍵を確かめる。
+        self.check_creator(vault)?;
+        let stored = self
+            .stored
+            .get(&vault.id)
+            .filter(|stored| stored.same_key(vault))
+            .ok_or_else(|| self.key_unavailable(vault))?;
+        let key = deposited_vault_key_id(&self.tag, vault, Some(stored));
         let json = serk_core::json::to_vec_zeroizing(metadata)
             .map_err(|_| anyhow::anyhow!("Vault のメタデータを書き出せません"))?;
         Ok(self.link.encrypt(&key, "", Kind::VaultMetadata, &json)?)
+    }
+
+    /// 端末鍵が無ければ、作ってエージェントに預ける（承認ログインだけで使う端末には無い）。
+    ///
+    /// ここで作る端末鍵で封印してよいのは、Vault の名前の一覧だけ。Secret Key は封印しない。同じ
+    /// Windows ユーザーのコードは、中身を知っている鍵を、先にこの ID で預けておける。その鍵で Secret Key
+    /// を封印すると、`account.json` を読むだけで開かれる。Secret Key を封印するときは、
+    /// `session::deposit_keys` が端末鍵を消して作り直す。
+    fn ensure_device_key(&mut self, home: &Home, account: &Account) -> anyhow::Result<()> {
+        let id = device_key_id(&self.tag);
+        let ids = [id.clone()];
+        if self.link.check_keys(&ids)? {
+            return Ok(());
+        }
+        let key = SymmetricKey::generate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Err(e) = self
+            .link
+            .store_key(&id, &device_vault_id(&self.tag), &key, true)
+        {
+            // ほかのプロセスが先に作っていれば、その端末鍵を使う。
+            if !self.link.check_keys(&ids)? {
+                return Err(e.into());
+            }
+        }
+        if !self.link.is_service() {
+            home.update_account(|disk| {
+                check_login(disk, account)?;
+                if let Some(config) = disk.agent.as_mut() {
+                    config.user_mode_keys = true;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `vault` の名前と印を `metadata` にした一覧を、端末鍵で封印する。控えが既に同じなら `None`。
+    pub fn prepare_metadata(
+        &mut self,
+        home: &Home,
+        account: &Account,
+        vault: &CachedVault,
+        metadata: &serk_core::VaultMetadata,
+    ) -> anyhow::Result<Option<PreparedMetadata>> {
+        self.check_epoch(vault)?;
+        let disk = home.account()?;
+        check_login(&disk, account)?;
+        let mut before = disk.agent.context("エージェントの設定がありません")?;
+        let stored = before
+            .stored
+            .get(&vault.id)
+            .filter(|s| s.key_match(vault) != KeyMatch::Changed)
+            .context("エージェントに預けた鍵が変わりました")?;
+        if stored.version > vault.version {
+            return Ok(None);
+        }
+        let known = match before.sealed_vault_names.as_deref() {
+            None => None,
+            Some(sealed) => match self.read_names(sealed) {
+                Ok(names) => Some(names),
+                Err(e) if self.names_are_lost(&e, before.sealed_by_service) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let rebuilt = known.is_none();
+        let mut names = known.unwrap_or_else(|| {
+            BTreeMap::from([(
+                SEALED_MARKS_KEY.to_owned(),
+                VaultNameValue(Zeroizing::default()),
+            )])
+        });
+        if !rebuilt
+            && stored.has_confirmed_metadata(vault)
+            && names.get(&vault.id).map(|name| name.0.as_str()) == Some(&metadata.name)
+            && sensitive_mark(&names, &vault.id) == Some(metadata.sensitive)
+        {
+            return Ok(None);
+        }
+        names.insert(
+            vault.id.clone(),
+            VaultNameValue(Zeroizing::new(metadata.name.clone())),
+        );
+        if let Some(marks) = names.get(SEALED_MARKS_KEY) {
+            let mut marks: BTreeSet<&str> =
+                marks.0.split(',').filter(|id| !id.is_empty()).collect();
+            if metadata.sensitive {
+                marks.insert(vault.id.as_str());
+            } else {
+                marks.remove(vault.id.as_str());
+            }
+            let packed = VaultNameValue(Zeroizing::new(pack_marks(marks.into_iter())));
+            names.insert(SEALED_MARKS_KEY.to_owned(), packed);
+        } else {
+            names.insert(
+                vault_mark_key(&vault.id),
+                VaultNameValue(Zeroizing::new(metadata.sensitive.to_string())),
+            );
+        }
+        if rebuilt {
+            self.ensure_device_key(home, account)?;
+            before.user_mode_keys |= !self.link.is_service();
+        }
+        let json = serk_core::json::to_vec_zeroizing(&names)
+            .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
+        let sealed = seal(&mut self.link, &self.tag, SEALED_VAULT_NAMES, &json)?;
+        Ok(Some(PreparedMetadata {
+            before,
+            sealed,
+            rebuilt,
+        }))
+    }
+
+    /// 封印した一覧と、確かめた `vault` の控えを、1 回の書き込みで保存する。封印のあとに設定が
+    /// 変わっていれば、保存せずに偽を返す。
+    pub fn commit_metadata(
+        &mut self,
+        home: &Home,
+        account: &Account,
+        prepared: PreparedMetadata,
+        vault: &CachedVault,
+    ) -> anyhow::Result<bool> {
+        let PreparedMetadata {
+            before,
+            sealed,
+            rebuilt,
+        } = prepared;
+        let saved = home
+            .update_account(|disk| {
+                check_login(disk, account)?;
+                let current = disk
+                    .agent
+                    .as_mut()
+                    .context("エージェントの設定がありません")?;
+                if *current != before {
+                    return Ok(None);
+                }
+                if rebuilt {
+                    unverify_names(current);
+                    current.sealed_marks = true;
+                }
+                current.sealed_vault_names = Some(sealed);
+                let stored = current
+                    .stored
+                    .get_mut(&vault.id)
+                    .filter(|stored| stored.key_match(vault) != KeyMatch::Changed)
+                    .context("エージェントに預けた鍵が変わりました")?;
+                *stored = stored.confirmed(vault);
+                Ok(Some(current.clone()))
+            })?
+            .context("ログイン先が変わりました")?;
+        let Some(config) = saved else {
+            return Ok(false);
+        };
+        self.stored = config.stored;
+        self.sealed_names = config.sealed_vault_names;
+        self.names = None;
+        Ok(true)
     }
 
     /// 承認を待つ間はアカウントをロックせず、保存時に読み取った控えと照合する。
@@ -657,76 +902,11 @@ impl AgentKeys {
         vault: &CachedVault,
         metadata: &serk_core::VaultMetadata,
     ) -> anyhow::Result<()> {
-        let config = |disk: &Account| -> anyhow::Result<()> {
-            disk.ensure_logged_in()?;
-            anyhow::ensure!(
-                disk.mode == Mode::Agent
-                    && disk.tag == account.tag
-                    && (disk.account_id == account.account_id || account.account_id.is_none()),
-                "ログイン先が変わりました"
-            );
-            Ok(())
-        };
         for _ in 0..3 {
-            self.check_epoch(vault)?;
-            let disk = home.account()?;
-            config(&disk)?;
-            let before = disk.agent.context("エージェントの設定がありません")?;
-            let stored = before
-                .stored
-                .get(&vault.id)
-                .filter(|s| s.same_key(vault))
-                .context("エージェントに預けた鍵が変わりました")?;
-            if stored.version > vault.version {
+            let Some(prepared) = self.prepare_metadata(home, account, vault, metadata)? else {
                 return Ok(());
-            }
-            let mut names = self.read_names(before.sealed_vault_names.as_deref())?;
-            let mark = sensitive_mark(&names, &vault.id);
-            if stored.matches(vault)
-                && names.get(&vault.id).map(|name| name.0.as_str()) == Some(&metadata.name)
-                && mark == Some(metadata.sensitive)
-            {
-                return Ok(());
-            }
-            names.insert(
-                vault.id.clone(),
-                VaultNameValue(Zeroizing::new(metadata.name.clone())),
-            );
-            if let Some(marks) = names.get(SEALED_MARKS_KEY) {
-                let mut marks: BTreeSet<&str> =
-                    marks.0.split(',').filter(|id| !id.is_empty()).collect();
-                if metadata.sensitive {
-                    marks.insert(vault.id.as_str());
-                } else {
-                    marks.remove(vault.id.as_str());
-                }
-                let packed = VaultNameValue(Zeroizing::new(pack_marks(marks.into_iter())));
-                names.insert(SEALED_MARKS_KEY.to_owned(), packed);
-            } else {
-                names.insert(
-                    vault_mark_key(&vault.id),
-                    VaultNameValue(Zeroizing::new(metadata.sensitive.to_string())),
-                );
-            }
-            let json = serk_core::json::to_vec_zeroizing(&names)
-                .map_err(|_| anyhow::anyhow!("Vault の名前の一覧を書き出せません"))?;
-            let sealed = seal(&mut self.link, &self.tag, SEALED_VAULT_NAMES, &json)?;
-            let saved = home.update_account(|disk| {
-                config(disk)?;
-                let current = disk
-                    .agent
-                    .as_mut()
-                    .context("エージェントの設定がありません")?;
-                if *current != before {
-                    return Ok(false);
-                }
-                current.sealed_vault_names = Some(sealed);
-                current
-                    .stored
-                    .insert(vault.id.clone(), StoredVault::of(vault));
-                Ok(true)
-            })?;
-            if saved.context("ログイン先が変わりました")? {
+            };
+            if self.commit_metadata(home, account, prepared, vault)? {
                 return Ok(());
             }
         }
@@ -735,28 +915,19 @@ impl AgentKeys {
 
     /// 預けたときから世代・版が変わっていない Vault の名前。
     fn current_name(&mut self, vault: &CachedVault) -> anyhow::Result<Option<String>> {
-        if !self
-            .stored
-            .get(&vault.id)
-            .is_some_and(|s| s.has_confirmed_metadata(vault))
-        {
-            return Ok(None);
-        }
-        let name = self.names()?.get(&vault.id).map(|name| name.0.to_string());
-        if name.is_none() && !vault.wrapping.is_symmetric() {
-            self.ensure_same_key(vault)?;
-            return self
-                .link
-                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
-                .map(|meta| Some(meta.name))
-                .map_err(Into::into);
-        }
-        Ok(name)
+        Ok(self.current_metadata(vault)?.map(|(name, _)| name))
     }
 
     /// 預けたときから世代・版が変わっていない Vault の高機密の印。分からなければ `None`
     /// （名前を控えたあとに Vault が変わった、印を足す前の CLI が控えた）。
     fn current_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
+        Ok(self.current_metadata(vault)?.and_then(|(_, mark)| mark))
+    }
+
+    fn current_metadata(
+        &mut self,
+        vault: &CachedVault,
+    ) -> anyhow::Result<Option<(String, Option<bool>)>> {
         if !self
             .stored
             .get(&vault.id)
@@ -765,21 +936,54 @@ impl AgentKeys {
             return Ok(None);
         }
         let names = self.names()?;
-        if !names.contains_key(&vault.id) && !vault.wrapping.is_symmetric() {
-            self.ensure_same_key(vault)?;
-            return self
-                .link
-                .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)
-                .map(|meta| Some(meta.sensitive))
-                .map_err(Into::into);
+        // 一覧に名前が無い Vault は、印の一覧に無くても「印なし」とは決めない。
+        if let Some(name) = names.get(&vault.id) {
+            return Ok(Some((name.0.to_string(), sensitive_mark(names, &vault.id))));
         }
-        Ok(sensitive_mark(names, &vault.id))
+        if vault.wrapping.is_symmetric() {
+            return Ok(None);
+        }
+        self.ensure_same_key(vault)?;
+        let metadata = self
+            .link
+            .created_vault_metadata(&vault_key_id(&self.tag, vault), &vault.encrypted_metadata)?;
+        Ok(Some((metadata.name, Some(metadata.sensitive))))
     }
 
-    fn read_names(&mut self, sealed: Option<&str>) -> anyhow::Result<VaultNames> {
-        let Some(sealed) = sealed else {
-            return Ok(BTreeMap::new());
-        };
+    /// 名前の一覧を封印した端末鍵が無くなったか、替わっている。封印したときと違う動き方の
+    /// エージェントにつないでいるとき（サービスへ移行する前）は、失ったとはみなさない。
+    fn names_are_lost(&self, error: &anyhow::Error, sealed_by_service: bool) -> bool {
+        sealed_by_service == self.link.is_service()
+            && matches!(
+                error.downcast_ref::<AgentError>(),
+                Some(AgentError::KeyNotFound | AgentError::CryptoFailed)
+            )
+    }
+
+    /// 開けなくなった名前の一覧を捨てる。名前は、次に使うときに Vault の鍵で確かめ直す。
+    pub fn discard_lost_names(&mut self) -> anyhow::Result<()> {
+        let lost = self.sealed_names.take();
+        self.names = Some(BTreeMap::new());
+        if let Some(home) = &self.home {
+            home.update_account(|disk| {
+                if let Some(config) = disk
+                    .agent
+                    .as_mut()
+                    .filter(|config| disk.tag == self.tag && config.sealed_vault_names == lost)
+                {
+                    config.sealed_vault_names = None;
+                    unverify_names(config);
+                }
+                Ok(())
+            })?;
+        }
+        for stored in self.stored.values_mut() {
+            stored.metadata_unverified |= stored.public_wrap.is_none();
+        }
+        Ok(())
+    }
+
+    fn read_names(&mut self, sealed: &str) -> anyhow::Result<VaultNames> {
         let pt = unseal(&mut self.link, &self.tag, SEALED_VAULT_NAMES, sealed)?;
         serde_json::from_slice(pt.as_bytes())
             .map_err(|_| anyhow::anyhow!("Vault の名前の一覧の形式が不正です"))
@@ -787,13 +991,65 @@ impl AgentKeys {
 
     fn names(&mut self) -> anyhow::Result<&VaultNames> {
         if self.names.is_none() {
-            let sealed = self.sealed_names.clone();
-            self.names = Some(self.read_names(sealed.as_deref())?);
+            let names = match self.sealed_names.clone() {
+                None => BTreeMap::new(),
+                Some(sealed) => match self.read_names(&sealed) {
+                    Ok(names) => names,
+                    Err(e) if self.names_are_lost(&e, self.sealed_by_service) => {
+                        self.discard_lost_names()?;
+                        BTreeMap::new()
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            self.names = Some(names);
         }
         self.names
             .as_ref()
             .context("Vault の名前の一覧を読めません")
     }
+
+    /// 預けた鍵で使える Vault のうち、名前と印を確かめていないもの。
+    pub fn unconfirmed<'a>(
+        &self,
+        vaults: impl Iterator<Item = &'a CachedVault>,
+    ) -> Vec<&'a CachedVault> {
+        vaults
+            .filter(|vault| {
+                self.stored.get(&vault.id).is_some_and(|stored| {
+                    stored.key_match(vault) != KeyMatch::Changed
+                        && !stored.has_confirmed_metadata(vault)
+                })
+            })
+            .collect()
+    }
+}
+
+/// 承認を待つあいだに、別のアカウントに変わっていないか。
+fn check_login(disk: &Account, account: &Account) -> anyhow::Result<()> {
+    disk.ensure_logged_in()?;
+    anyhow::ensure!(
+        disk.mode == Mode::Agent
+            && disk.tag == account.tag
+            && (disk.account_id == account.account_id || account.account_id.is_none()),
+        "ログイン先が変わりました"
+    );
+    Ok(())
+}
+
+/// 名前の一覧を失った設定で、名前を一覧からしか読めない Vault を未確認に戻す。
+fn unverify_names(config: &mut AgentConfig) {
+    for stored in config.stored.values_mut() {
+        stored.metadata_unverified |= stored.public_wrap.is_none();
+    }
+}
+
+/// パスワードでは預けられない Vault の、鍵の戻し方。
+pub fn created_vault_guide(vault_id: &str) -> String {
+    format!(
+        "Vault {vault_id} は Windows Hello で作った Vault なので、鍵をパスワードでは預けられません。\
+         `serk agent deposit-vault {vault_id}` を実行してください"
+    )
 }
 
 fn sensitive_mark(names: &VaultNames, vault_id: &str) -> Option<bool> {
@@ -871,6 +1127,23 @@ impl Keys {
                 decrypt_vault_meta(&key, vault).map(|m| Some(m.sensitive))
             }
             Keys::Agent(a) => a.current_sensitive(vault),
+        }
+    }
+
+    /// 分からない高機密の印を、Vault の鍵で確かめる。承認の画面が出ることがある。
+    pub fn confirm_sensitive(&mut self, vault: &CachedVault) -> anyhow::Result<Option<bool>> {
+        match self {
+            Keys::Local(_) => self.vault_sensitive(vault),
+            Keys::Agent(a) => {
+                let (metadata, saved) = a.confirm_metadata(vault)?;
+                if let Err(e) = saved {
+                    eprintln!(
+                        "警告: Vault {} の名前と高機密の印を保存できませんでした（{e:#}）",
+                        vault.id
+                    );
+                }
+                Ok(Some(metadata.sensitive))
+            }
         }
     }
 

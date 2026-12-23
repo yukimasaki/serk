@@ -535,17 +535,24 @@ pub(crate) fn vault_create_with_approval(
         if sensitive { "。高機密" } else { "" }
     );
     if sensitive {
-        policy_hint();
+        policy_hint(&id, true);
     }
     Ok(())
 }
 
 /// 高機密の印を変えたあとの案内（守りはポリシーで行う。ADR 0004）。
-fn policy_hint() {
-    eprintln!(
-        "高機密の印は表示と、エージェントのポリシーを作る元です。毎回の承認にするには \
-         `serk agent set-policy --from-marks <policy.json>` でポリシーに入れてください"
-    );
+fn policy_hint(vault_id: &str, sensitive: bool) {
+    if sensitive {
+        eprintln!(
+            "Windows の常駐サービスを使う端末では、`{}` を実行するまで、毎回の承認になりません",
+            crate::policy_marks::apply_command(&[vault_id.to_owned()])
+        );
+    } else {
+        eprintln!(
+            "印を外しても、常駐エージェントの毎回の承認は残ります。外すには、policy.json を用意して \
+             `serk agent set-policy --from-marks <policy.json> --allow-downgrade` を実行してください"
+        );
+    }
 }
 
 /// `serk vault edit <vault> [--name <名前>] [--sensitive | --no-sensitive]`：Vault の名前と
@@ -593,10 +600,22 @@ pub fn vault_edit(
     };
     let mut meta = match &mut key {
         EditKey::Local(key) => crate::keys::decrypt_vault_meta(key, &v)?,
-        EditKey::Agent(agent) => agent.decrypt_vault_metadata(&v)?,
+        EditKey::Agent(agent) => {
+            // 端末の控えを保存できない状態なら、サーバを更新する前に止める。
+            let (meta, saved) = agent.confirm_metadata(&v)?;
+            saved.with_context(|| {
+                format!(
+                    "この端末に Vault {} の名前と高機密の印を保存できないので、変更していません",
+                    v.id
+                )
+            })?;
+            meta
+        }
     };
     let mark_changed = sensitive.is_some_and(|s| s != meta.sensitive);
     let changed = new_name.is_some_and(|n| n != meta.name) || mark_changed;
+    // 変えなかったときの控えは、名前を確かめたときに保存してある。
+    let mut saved = !changed;
     let updated = if changed {
         if let Some(n) = new_name {
             n.clone_into(&mut meta.name);
@@ -604,26 +623,48 @@ pub fn vault_edit(
         if let Some(s) = sensitive {
             meta.sensitive = s;
         }
+        let mut prepared = None;
         // エージェントによる暗号化の時点で、対象 Vault への書き込みの承認を求める。
         let env = match &mut key {
             EditKey::Local(key) => serk_core::encrypt_vault_metadata(key, &v.id, &meta)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .to_string(),
-            EditKey::Agent(agent) => agent.encrypt_vault_metadata(&v, &meta)?,
+            EditKey::Agent(agent) => {
+                let env = agent.encrypt_vault_metadata(&v, &meta)?;
+                // 新しい名前の一覧も先に封印する。サーバを更新したあとは、エージェントを使わない。
+                prepared = agent
+                    .prepare_metadata(&ctx.home, &account, &v, &meta)
+                    .context(
+                        "この端末に新しい名前と高機密の印を保存できないので、変更していません",
+                    )?;
+                env
+            }
         };
-        let updated = CachedVault::from(session::with_api(&ctx.home, &account, |api| {
+        let mut updated = CachedVault::from(session::with_api(&ctx.home, &account, |api| {
             api.update_vault(&v.id, v.version, &env, v.key_epoch)
         })
         .context("Vault を更新できません（ほかの端末で変更されていれば、`serk sync` のあとにやり直してください）")?);
-        if matches!(key, EditKey::Agent(_)) {
+        if let EditKey::Agent(agent) = &mut key {
             anyhow::ensure!(
                 updated.id == v.id
                     && updated.generation == v.generation
                     && updated.key_epoch == v.key_epoch
+                    && updated.wrapped_key == v.wrapped_key
+                    && updated.wrapping == v.wrapping
+                    && updated.account_key_id == v.account_key_id
                     && updated.version > v.version
                     && updated.encrypted_metadata == env,
                 "Vault の更新結果を確認できませんでした。`serk sync` で確かめてください"
             );
+            // 更新の応答には、署名鍵の一覧と受取先の鍵が入らない。ラップは変わっていないので引き継ぐ。
+            updated.account_encryption.clone_from(&v.account_encryption);
+            updated.creator_registry.clone_from(&v.creator_registry);
+            if let Some(prepared) = prepared {
+                // 保存できなければ、このあとの控えの保存でやり直す。
+                saved = agent
+                    .commit_metadata(&ctx.home, &account, prepared, &updated)
+                    .unwrap_or(false);
+            }
         }
         after_write(ctx, &account);
         updated
@@ -632,7 +673,7 @@ pub fn vault_edit(
     };
     // サーバ側は更新できても端末の控えは保存できないことがある。同じ編集を ID でやり直せば
     // サーバへの書き込みは繰り返さず、控えだけを更新できる。
-    if let EditKey::Agent(agent) = &mut key {
+    if let (EditKey::Agent(agent), false) = (&mut key, saved) {
         let remembered = agent
             .remember_vault_metadata(&ctx.home, &account, &updated, &meta)
             .with_context(|| {
@@ -642,7 +683,7 @@ pub fn vault_edit(
                 )
             });
         if remembered.is_err() && mark_changed {
-            policy_hint();
+            policy_hint(&updated.id, meta.sensitive);
         }
         remembered?;
     }
@@ -657,7 +698,7 @@ pub fn vault_edit(
         if meta.sensitive { "。高機密" } else { "" }
     );
     if mark_changed {
-        policy_hint();
+        policy_hint(&updated.id, meta.sensitive);
     }
     Ok(())
 }
@@ -1241,6 +1282,7 @@ fn send_new_item(
 ) -> anyhow::Result<ItemDto> {
     let id = new_id()?;
     let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    crate::policy_marks::warn_unprotected(ctx, store, v);
     // サーバの上限（1 件の暗号文の大きさ）を超えるなら、送らずに止める。
     anyhow::ensure!(
         env.len() <= crate::agent::MAX_ENVELOPE,
@@ -1318,6 +1360,7 @@ pub fn import_env(
     anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
+    crate::policy_marks::ensure_protected_for_import(ctx, &store, std::slice::from_ref(&v))?;
     ensure_title_free(&store, &v, title, None)?;
     let mut payload = ItemPayload::new("secret_bundle".to_owned(), title);
     // 名前の重なりは `parse` が断っているので、検索せずに並べる。
@@ -1376,6 +1419,7 @@ fn update(
         store
             .keys()
             .encrypt_revision(&found.vault, &found.item.id, rev, &found.payload)?;
+    crate::policy_marks::warn_unprotected(ctx, store, &found.vault);
     let updated = session::with_api(&ctx.home, account, |api| {
         api.update_item(
             &found.vault.id,

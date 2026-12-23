@@ -2047,13 +2047,17 @@ pub(crate) fn import(
     // 指していても、1 つにまとめるため）。
     let mut targets = Vec::new();
     {
+        let mut vaults = Vec::new();
         let (_, store) = crate::items::open_for_write(ctx)?;
         for m in maps {
             let v = store
                 .vault(Some(&m.to))
                 .with_context(|| format!("serk の Vault {} がありません", m.to))?;
-            targets.push(v.id);
+            targets.push(v.id.clone());
+            vaults.push(v);
         }
+        // 途中の Vault で止まらないように、ここで全部を確かめる。
+        crate::policy_marks::ensure_protected_for_import(ctx, &store, &vaults)?;
     }
     // 対応表の出力先は、書き込む前に空のファイルとして作って押さえる。既にあるファイルは
     // 上書きしない（取り込み元の 1PUX や、前の回の対応表を消さないため）。

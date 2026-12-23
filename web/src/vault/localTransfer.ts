@@ -1,6 +1,15 @@
+/** 公開鍵ラップの Vault の鍵の預託（ADR 0020）。 */
+export type CreatedVaultKeySubject = {
+  purpose: "created_vault_key"; vault_id: string; generation: number; key_epoch: number;
+  recipient_key_id: string; recipient_generation: number; signer_id: string; wrapped_key_sha256: string;
+  /** 預けた鍵をブラウザ拡張に出せるか。サービスが、自分の署名の鍵と照らして答えた値。 */
+  extension: boolean;
+};
+
 /** ローカルサービスへの登録で使う、公開の要求と用途。 */
 export type LocalTransferSubject =
   | { purpose: "vault_key"; vault_id: string; generation: number; key_epoch: number }
+  | CreatedVaultKeySubject
   | { purpose: "creator_checkpoint" }
   | {
     purpose: "creator_registration"; account_tag: string; signer_id: string; service_id: string;

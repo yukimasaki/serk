@@ -106,6 +106,20 @@ pub enum Subject {
         generation: u64,
         key_epoch: u64,
     },
+    /// 公開鍵ラップの Vault の鍵（ADR 0020 の「WebUI からの `:c:` の預託で確かめること」）。`VaultKey` とは別の
+    /// 用途にし、対称ラップの預託の応答を流用できないようにする。応答の平文は [`CreatedVaultDeposit`]。
+    CreatedVaultKey {
+        vault_id: String,
+        generation: u64,
+        key_epoch: u64,
+        recipient_key_id: String,
+        recipient_generation: u64,
+        signer_id: String,
+        /// 署名を含むラップの完全なバイト列の SHA-256（base64url）。
+        wrapped_key_sha256: String,
+        /// 預けた鍵をブラウザ拡張に出せるか。ラップに署名したのがこのサービスのときだけ真。
+        extension: bool,
+    },
     CreatorCheckpoint,
     CreatorRegistration {
         account_tag: String,
@@ -123,6 +137,69 @@ impl Subject {
             Self::CreatorCheckpoint | Self::CreatorRegistration { .. }
         )
     }
+
+    /// Vault の鍵の預託か。同期サーバが中継する。
+    pub fn is_vault_deposit(&self) -> bool {
+        matches!(self, Self::VaultKey { .. } | Self::CreatedVaultKey { .. })
+    }
+}
+
+/// 公開鍵ラップの Vault の鍵の預託で、WebUI がサービスに渡す中身。
+///
+/// WebUI は、`registry` の版の一覧の MAC と、ラップの署名を確かめ、`wrapped_key` から開いた鍵だけを入れる。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatedVaultDeposit {
+    /// Vault Key（base64url）。
+    key: String,
+    /// 署名を含むラップ。
+    pub wrapped_key: String,
+    /// 確かめた署名鍵の一覧の版とダイジェスト。
+    pub registry: crate::creator::CreatorRegistryPin,
+}
+
+impl Drop for CreatedVaultDeposit {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.key.zeroize();
+    }
+}
+
+impl CreatedVaultDeposit {
+    pub fn new(
+        key: &crate::keys::SymmetricKey,
+        wrapped_key: String,
+        registry: crate::creator::CreatorRegistryPin,
+    ) -> Self {
+        Self {
+            key: B64.encode(key.as_bytes()),
+            wrapped_key,
+            registry,
+        }
+    }
+
+    pub fn from_slice(plaintext: &[u8]) -> Result<Self> {
+        serde_json::from_slice(plaintext).map_err(|_| Error::MalformedPayload)
+    }
+
+    pub fn to_vec(&self) -> Result<Zeroizing<Vec<u8>>> {
+        crate::json::to_vec_zeroizing(self).map_err(|_| Error::MalformedPayload)
+    }
+
+    pub fn key(&self) -> Result<crate::keys::SymmetricKey> {
+        let bytes = Zeroizing::new(decode::<32>(&self.key)?);
+        crate::keys::SymmetricKey::from_slice(bytes.as_slice())
+    }
+}
+
+/// ラップの完全なバイト列のダイジェスト（要求と記録の照合に使う）。
+pub fn wrapped_key_sha256(wrapped_key: &str) -> [u8; 32] {
+    Sha256::digest(wrapped_key.as_bytes()).into()
+}
+
+/// [`wrapped_key_sha256`] を、要求に入れる形（base64url）にする。
+pub fn wrapped_key_digest(wrapped_key: &str) -> String {
+    B64.encode(wrapped_key_sha256(wrapped_key))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,10 +255,32 @@ impl Scope {
                 return Err(Error::MalformedPayload);
             }
         }
+        if let Subject::CreatedVaultKey {
+            recipient_key_id,
+            recipient_generation,
+            signer_id,
+            wrapped_key_sha256,
+            ..
+        } = &self.subject
+        {
+            if !hex_id(recipient_key_id, 32)
+                || !hex_id(signer_id, 32)
+                || !(1..=i64::MAX as u64).contains(recipient_generation)
+                || decode::<32>(wrapped_key_sha256).is_err()
+            {
+                return Err(Error::MalformedPayload);
+            }
+        }
         if let Subject::VaultKey {
             vault_id,
             generation,
             key_epoch,
+        }
+        | Subject::CreatedVaultKey {
+            vault_id,
+            generation,
+            key_epoch,
+            ..
         } = &self.subject
         {
             if vault_id.is_empty()
@@ -515,6 +614,79 @@ mod tests {
                 .as_slice(),
             v::PIN.as_bytes()
         );
+    }
+
+    /// 公開鍵ラップの Vault の鍵の預託の、要求の認証と中身の形（WASM の側は `serk-wasm` のテスト）。
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn local_transfer_vector_created_vault() {
+        use super::test_vector as v;
+        use crate::test_vectors::{account_encryption as ae, creator as cv};
+        let pairing = PairingKey::from_slice(&v::PAIRING).unwrap();
+        let pending = v::created_pending().unwrap();
+        let offer = pending.offer().clone();
+        let scope = offer.request.scope.clone();
+        offer.verify(&pairing, &scope, v::NOW).unwrap();
+        assert!(scope.subject.is_vault_deposit() && !scope.subject.is_creator_transfer());
+        let Subject::CreatedVaultKey {
+            wrapped_key_sha256, ..
+        } = &scope.subject
+        else {
+            panic!("created_vault_key");
+        };
+        assert_eq!(wrapped_key_digest(cv::SIGNED), *wrapped_key_sha256);
+
+        let key = crate::keys::SymmetricKey::from_bytes(ae::VAULT_KEY);
+        let payload = CreatedVaultDeposit::new(&key, cv::SIGNED.into(), cv::pin())
+            .to_vec()
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&payload).unwrap(),
+            format!(
+                r#"{{"key":"{}","wrapped_key":"{}","registry":{}}}"#,
+                B64.encode(ae::VAULT_KEY),
+                cv::SIGNED,
+                serde_json::to_string(&cv::pin()).unwrap()
+            )
+        );
+        let reply = offer.respond(&pairing, &scope, v::NOW, &payload).unwrap();
+        let received =
+            CreatedVaultDeposit::from_slice(&pending.receive(&pairing, &reply, v::NOW).unwrap())
+                .unwrap();
+        assert!(received.key().unwrap() == key);
+
+        // 拡張に出せるかの表示を書き換えると、要求の認証が合わない
+        let mut changed = offer.clone();
+        if let Subject::CreatedVaultKey { extension, .. } = &mut changed.request.scope.subject {
+            *extension = false;
+        }
+        let expected = changed.request.scope.clone();
+        assert!(changed.verify(&pairing, &expected, v::NOW).is_err());
+    }
+
+    #[test]
+    fn created_vault_scope_is_validated() {
+        let good = test_vector::created_pending()
+            .unwrap()
+            .offer()
+            .request
+            .scope
+            .clone();
+        good.validate().unwrap();
+        for (field, value) in [
+            ("vault_id", serde_json::json!("")),
+            ("generation", serde_json::json!(0)),
+            ("key_epoch", serde_json::json!(0)),
+            ("recipient_key_id", serde_json::json!("ABC")),
+            ("recipient_generation", serde_json::json!(0)),
+            ("signer_id", serde_json::json!("x")),
+            ("wrapped_key_sha256", serde_json::json!("short")),
+        ] {
+            let mut bad = serde_json::to_value(&good).unwrap();
+            bad["subject"][field] = value;
+            let bad: Scope = serde_json::from_value(bad).unwrap();
+            assert!(bad.validate().is_err(), "{field}");
+        }
     }
 
     fn scope() -> Scope {

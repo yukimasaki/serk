@@ -135,9 +135,19 @@ impl Home {
     }
 
     pub fn save_account(&self, account: &Account) -> anyhow::Result<()> {
+        self.replace_account(|_| Ok(account.clone())).map(drop)
+    }
+
+    /// `account.json` のロックの中で、今の内容から作ったアカウントに置き換え、保存したものを返す。
+    /// 引き継ぐ値は [`Home::save_account`] と同じ。`build` がエラーを返したら書かない。
+    pub(crate) fn replace_account(
+        &self,
+        build: impl FnOnce(Option<&Account>) -> anyhow::Result<Account>,
+    ) -> anyhow::Result<Account> {
         let _guard = self.lock(ACCOUNT_LOCK)?;
-        let mut account = account.clone();
-        if let Some(disk) = self.load_account()? {
+        let disk = self.load_account()?;
+        let mut account = build(disk.as_ref())?;
+        if let Some(disk) = disk {
             if disk.server == account.server && disk.email == account.email {
                 account.kdf_known = disk.kdf_known;
                 account.kdf_candidate = disk.kdf_candidate;
@@ -158,7 +168,8 @@ impl Home {
                 *mine = (*mine).max(at);
             }
         }
-        self.write(ACCOUNT, &account)
+        self.write(ACCOUNT, &account)?;
+        Ok(account)
     }
 
     /// `account.json` の第 2 段のパラメータを、ロックの中で読み直してから変えて保存する。
@@ -708,10 +719,20 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingVaultCreation {
     pub account: serk_core::vault_creation::CreatorServiceAccount,
-    pub id: String,
+    /// 作成の要求の ID（再開の目印）。前の版の控えでは、Vault の ID と同じ値。
+    #[serde(alias = "id")]
+    pub request_id: String,
     pub request_digest: String,
     pub server_generation: Option<i64>,
+    /// サービスが作った下書き。Vault の ID もここに入る。サーバに送る前に控える。
     pub draft: Option<serk_core::vault_creation::CreatedVault>,
+}
+
+impl PendingVaultCreation {
+    /// サービスが決めた Vault の ID。下書きを受け取る前は `None`。
+    pub fn vault_id(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.id.as_str())
+    }
 }
 
 /// エージェントに鍵を預けたときの Vault の世代（作り直すと変わる）・鍵の世代（ローテーションで
@@ -778,6 +799,23 @@ fn public_wrap_digest(v: &CachedVault) -> Option<String> {
     Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn registry_checkpoint(v: &CachedVault) -> Option<serk_core::creator::CreatorRegistryPin> {
+    v.creator_registry
+        .as_ref()
+        .and_then(|registry| registry.checkpoint().ok())
+}
+
+/// 控えの鍵と、同期した Vault の鍵の関係（[`StoredVault::key_match`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyMatch {
+    Same,
+    /// ラップは 1 バイトも変わらず、署名鍵の一覧だけが新しい版になった。新しい一覧で署名が有効だと
+    /// 確かめ、この鍵で名前を復号できるまでは使わない（ほかの端末の登録と失効のどちらでも起きる）。
+    NewerRegistry,
+    /// 作り直し・ローテーション・一覧の巻き戻し・同じ版で中身の違う一覧。
+    Changed,
+}
+
 impl StoredVault {
     pub fn of(v: &CachedVault) -> Self {
         Self {
@@ -788,10 +826,7 @@ impl StoredVault {
             metadata_unverified: false,
             web_deposited: false,
             public_wrap: public_wrap_digest(v),
-            creator_checkpoint: v
-                .creator_registry
-                .as_ref()
-                .and_then(|registry| registry.checkpoint().ok()),
+            creator_checkpoint: registry_checkpoint(v),
         }
     }
 
@@ -807,15 +842,47 @@ impl StoredVault {
         !self.metadata_unverified && self.matches(v)
     }
 
+    /// 今の名前と印を、この Vault の鍵で確かめたあとの控え。
+    ///
+    /// 鍵の預け方（`web_deposited`・`public_wrap`）は変えない。呼び出し側は、[`Self::key_match`] が
+    /// [`KeyMatch::Changed`] でない控えと、復号できた `v` だけを渡す。
+    pub fn confirmed(&self, v: &CachedVault) -> Self {
+        Self {
+            version: v.version,
+            metadata: Some(metadata_digest(&v.encrypted_metadata)),
+            metadata_unverified: false,
+            creator_checkpoint: registry_checkpoint(v),
+            ..self.clone()
+        }
+    }
+
     /// 預けた鍵が、この Vault の今の鍵か（作り直されておらず、ローテーションもされていない）。
     pub fn same_key(&self, v: &CachedVault) -> bool {
-        self.generation == v.generation
-            && self.key_epoch == v.key_epoch
-            && self.public_wrap == public_wrap_digest(v)
-            && self.creator_checkpoint
-                == v.creator_registry
-                    .as_ref()
-                    .and_then(|registry| registry.checkpoint().ok())
+        self.key_match(v) == KeyMatch::Same
+    }
+
+    /// 預けた鍵と、この Vault の今の鍵を比べる。
+    pub fn key_match(&self, v: &CachedVault) -> KeyMatch {
+        if self.generation != v.generation
+            || self.key_epoch != v.key_epoch
+            || self.public_wrap != public_wrap_digest(v)
+        {
+            return KeyMatch::Changed;
+        }
+        let current = registry_checkpoint(v);
+        if self.creator_checkpoint == current {
+            return KeyMatch::Same;
+        }
+        match (&self.creator_checkpoint, &current) {
+            (Some(old), Some(new))
+                if old.account_id == new.account_id
+                    && old.account_key_id == new.account_key_id
+                    && old.version < new.version =>
+            {
+                KeyMatch::NewerRegistry
+            }
+            _ => KeyMatch::Changed,
+        }
     }
 
     /// 預けた鍵と名前が、この Vault の今のものか（作り直されておらず、鍵も名前も変わっていない）。
@@ -834,13 +901,56 @@ impl StoredVault {
 
 impl AgentConfig {
     /// エージェントに預けた鍵か名前が古い（まだ預けていない、作り直された、鍵や名前が変わった）Vault。
+    /// パスワードで預け直せるもの（対称ラップ）だけを返す。
     pub fn stale_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
         cache
             .vaults
             .values()
+            .filter(|v| v.wrapping.is_symmetric())
             .filter(|v| !self.stored.get(&v.id).is_some_and(|s| s.matches(v)))
             .map(|v| v.id.as_str())
             .collect()
+    }
+
+    /// 使える鍵を預けていない Vault（まだ預けていない、作り直された、鍵が変わった）。
+    pub fn undeposited_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| {
+                self.stored
+                    .get(&v.id)
+                    .is_none_or(|s| s.key_match(v) == KeyMatch::Changed)
+            })
+            .map(|v| v.id.as_str())
+            .collect()
+    }
+
+    /// [`Self::undeposited_vaults`] のうち、パスワードでは預けられない Vault（公開鍵ラップ）。
+    pub fn undeposited_created_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
+        self.undeposited_vaults(cache)
+            .into_iter()
+            .filter(|id| !cache.vaults[*id].wrapping.is_symmetric())
+            .collect()
+    }
+
+    /// どのエージェントにも鍵を預けていない。
+    pub fn has_no_keys(&self) -> bool {
+        self.stored.is_empty()
+            && self.sealed_secret_key.is_none()
+            && self.sealed_vault_names.is_none()
+    }
+
+    /// 控えが、Windows Hello で作った Vault のものだけか。`sealed_by_service` を立て忘れた端末の候補で、
+    /// 立てる前に、鍵がすべてサービスにあることも確かめる。
+    pub fn only_created_vaults(&self) -> bool {
+        !self.stored.is_empty()
+            && self.sealed_secret_key.is_none()
+            && self.sealed_vault_names.is_none()
+            && self
+                .stored
+                .values()
+                .all(|s| s.public_wrap.is_some() && !s.web_deposited)
     }
 }
 
@@ -920,6 +1030,15 @@ pub struct PolicyMarks {
     pub no_prompt: BTreeSet<String>,
     /// `default_vault` が毎回の承認か（`vaults` に無い Vault に当たる）。
     pub default_prompt: bool,
+}
+
+impl PolicyMarks {
+    /// 控えた版のポリシーで、この Vault を毎回の承認にしたか。
+    pub fn prompts(&self, vault_id: &str) -> bool {
+        self.prompt.contains(vault_id)
+            || self.inherited_prompt.contains(vault_id)
+            || (self.default_prompt && !self.no_prompt.contains(vault_id))
+    }
 }
 
 /// 第 2 段のパラメータ（`/account/master-kdf` の応答と同じ形。ソルトは base64url の 16 バイト）。

@@ -115,6 +115,64 @@ impl Session {
         self.grants.clear();
     }
 
+    /// 1 つの Vault について、預かっている鍵の ID をすべて返す（[`AgentCore::policy_mark_keys`]）。
+    fn mark_keys(
+        &self,
+        account_tag: &str,
+        vault: &ExtensionVaultRef,
+    ) -> Result<Vec<String>, MarkRefusal> {
+        let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        let restored = || {
+            self.keys
+                .iter()
+                .filter(|(_, k)| k.vault_id == vault.vault_id)
+        };
+        let lost = || {
+            self.unrestored
+                .iter()
+                .filter(|(_, e)| e.vault_id == vault.vault_id)
+        };
+        // 値を比べられない鍵があれば、同じ Vault の鍵とみなさない。
+        let mut lost_now = lost()
+            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .map(|(id, _)| extension_key_account_tag(id) == Some(account_tag))
+            .peekable();
+        if lost_now.peek().is_some() {
+            // 自分の鍵も壊れていれば、直せるほうの理由を返す。
+            return Err(if lost_now.any(|own| own) {
+                MarkRefusal::NotRestored
+            } else {
+                MarkRefusal::OtherNotRestored
+            });
+        }
+        let current: Vec<_> = restored()
+            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .map(|(id, k)| (extension_key_account_tag(id), k.key.as_bytes()))
+            .collect();
+        let own: Vec<_> = current
+            .iter()
+            .filter(|(tag, _)| *tag == Some(account_tag))
+            .map(|(_, key)| *key)
+            .collect();
+        let key = *own.first().ok_or(MarkRefusal::Missing)?;
+        if own.iter().any(|other| !ct_eq_bytes(*other, key)) {
+            return Err(MarkRefusal::DifferentKeys);
+        }
+        // ほかの識別子（別のアカウントか、同じアカウントの別の設定フォルダ）は、今の世代の同じ鍵を
+        // 持っているときだけ、同じ Vault とみなす。前の世代の鍵だけでは見分けられない。
+        let known = |id: &str| {
+            let tag = extension_key_account_tag(id);
+            current.iter().any(|(t, _)| *t == tag)
+        };
+        let ids = || restored().map(|(id, _)| id).chain(lost().map(|(id, _)| id));
+        if current.iter().any(|(_, other)| !ct_eq_bytes(*other, key)) || !ids().all(|id| known(id))
+        {
+            return Err(MarkRefusal::OtherAccount);
+        }
+        Ok(ids().cloned().collect())
+    }
+
     #[cfg(test)]
     fn is_wiped(&self) -> bool {
         self.unlock_key.iter().all(|&b| b == 0) && self.keys.is_empty() && self.grants.is_empty()
@@ -172,6 +230,33 @@ pub struct AccessRequest {
     pub pipe_client_pid: u32,
     /// 鍵の所属を確かめたときの解錠の世代。違う解錠になっていたら判断しない。
     pub generation: Option<u64>,
+}
+
+/// [`AgentCore::policy_mark_keys`] の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkKeys {
+    /// すべての Vault に反映できる。`key_ids` は、承認に結び付ける鍵の ID。
+    Ready {
+        generation: u64,
+        key_ids: Vec<String>,
+    },
+    /// 反映できない Vault の ID と理由。1 つでもあれば、どの Vault にも反映しない。
+    Refused(Vec<(String, MarkRefusal)>),
+}
+
+/// 高機密の印を反映できない理由（[`AgentCore::policy_mark_keys`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkRefusal {
+    /// 今の世代の鍵を預かっていない。
+    Missing,
+    /// 同じアカウントの、今の世代の鍵の値が違う。
+    DifferentKeys,
+    /// 同じ ID の Vault が、別のアカウントにもある。
+    OtherAccount,
+    /// 今の世代の鍵を復元できず、値を比べられない。
+    NotRestored,
+    /// 別の識別子の、今の世代の鍵を復元できず、値を比べられない。自分の鍵を預け直しても直らない。
+    OtherNotRestored,
 }
 
 /// 許可の経路。
@@ -387,6 +472,8 @@ pub enum EngineError {
         "この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か、復元できなかった鍵として預かっています"
     )]
     KeyConflict,
+    #[error("Vault の鍵かラップが、この端末に残っている記録と一致しません")]
+    RecordConflict,
     #[error(
         "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
     )]
@@ -623,6 +710,38 @@ impl AgentCore {
         Ok(key_ids.iter().all(|id| session.keys.contains_key(id)))
     }
 
+    /// `vault_id` の鍵の `key_id`（復元できていない鍵も含む）。
+    pub fn vault_key_ids(
+        &mut self,
+        now: Instant,
+        vault_id: &str,
+    ) -> Result<Vec<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(session
+            .keys
+            .iter()
+            .map(|(id, k)| (id, &k.vault_id))
+            .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
+            .filter(|(_, v)| *v == vault_id)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    /// WebUI から預けた鍵（`:w:`・`:c:`）のうち、`records` に記録が無いものの Vault の ID。
+    pub fn unrecorded_deposits(
+        &mut self,
+        now: Instant,
+        records: &KeyRecords,
+    ) -> Result<BTreeSet<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(session
+            .keys
+            .iter()
+            .filter(|(id, _)| is_deposited_key_id(id) && !records.records.contains_key(*id))
+            .map(|(_, k)| k.vault_id.clone())
+            .collect())
+    }
+
     /// 鍵の所属（無ければ `None`）と、確かめた時点の解錠の世代を返す。
     /// 復元できなかった鍵と同じ ID なら `KeyConflict`。
     pub fn key_lookup(
@@ -637,62 +756,33 @@ impl AgentCore {
         Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
     }
 
-    /// 現行の Vault Key が預託済みかを確かめ、承認に結び付ける鍵 ID を返す。
-    /// ポリシーは Vault ID 単位なので、別のアカウントと ID が重複していれば断る。
+    /// 今の Vault の鍵を預かっているかを確かめ、承認に結び付ける鍵 ID を返す。
+    ///
+    /// 鍵の預け方（`:v:`・`:w:`・`:c:`）は問わない。ポリシーは Vault ID 単位なので、同じ ID の
+    /// Vault が別のアカウントにもあるか、鍵の値を確かめられなければ断る。
     pub fn policy_mark_keys(
         &mut self,
         now: Instant,
         account_tag: &str,
-        vaults: &[crate::protocol::ExtensionVaultRef],
-    ) -> Result<(u64, Vec<String>), EngineError> {
+        vaults: &[ExtensionVaultRef],
+    ) -> Result<MarkKeys, EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
-        use subtle::ConstantTimeEq as _;
-
         let mut targets = Vec::new();
+        let mut refused = Vec::new();
         for vault in vaults {
-            let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
-            let expected = format!("{account_tag}{suffix}");
-            let key = session
-                .keys
-                .get(&expected)
-                .filter(|key| key.vault_id == vault.vault_id)
-                .ok_or(EngineError::NotFound)?;
-            // 識別子は状態ディレクトリごとに異なる。現行の Vault Key と同じ世代・同じ鍵を
-            // 預かっている識別子は、同じ Vault の別プロファイルとして扱う。
-            let profiles: BTreeSet<_> = session
-                .keys
-                .iter()
-                .filter_map(|(id, candidate)| {
-                    let tag = id.strip_suffix(&suffix)?;
-                    (candidate.vault_id == vault.vault_id
-                        && bool::from(candidate.key.as_bytes().ct_eq(key.key.as_bytes())))
-                    .then_some(tag)
-                })
-                .collect();
-            targets.push(expected);
-            for (id, vault_id) in session
-                .keys
-                .iter()
-                .map(|(id, key)| (id, &key.vault_id))
-                .chain(
-                    session
-                        .unrestored
-                        .iter()
-                        .map(|(id, key)| (id, &key.vault_id)),
-                )
-            {
-                if vault_id == &vault.vault_id {
-                    if !id
-                        .split_once(":v:")
-                        .is_some_and(|(tag, _)| profiles.contains(tag))
-                    {
-                        return Err(EngineError::KeyConflict);
-                    }
-                    targets.push(id.clone());
-                }
+            match session.mark_keys(account_tag, vault) {
+                Ok(ids) => targets.extend(ids),
+                Err(reason) => refused.push((vault.vault_id.clone(), reason)),
             }
         }
-        Ok((session.generation, targets))
+        Ok(if refused.is_empty() {
+            MarkKeys::Ready {
+                generation: session.generation,
+                key_ids: targets,
+            }
+        } else {
+            MarkKeys::Refused(refused)
+        })
     }
 
     /// 操作を許可するか、承認ダイアログが要るかを決める。
@@ -803,6 +893,35 @@ impl AgentCore {
         }
     }
 
+    /// 同じ `key_id` で預かっている鍵があれば、同じ Vault の同じ鍵素材か（定数時間で比べる）を確かめる。
+    /// 違うか、復元できていない鍵なら `KeyConflict`。
+    ///
+    /// 鍵より先に記録を保存する経路は、記録を書き換える前にこれを呼ぶ（[`AgentCore::store_key`] が断る鍵で、
+    /// 正しい記録を上書きしないため）。
+    pub fn check_same_key(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        key: &SymmetricKey,
+    ) -> Result<(), EngineError> {
+        use subtle::ConstantTimeEq as _;
+        let session = self.session_for(now, generation)?;
+        if session.unrestored.contains_key(key_id) {
+            return Err(EngineError::KeyConflict);
+        }
+        match session.keys.get(key_id) {
+            Some(old)
+                if old.vault_id != vault_id
+                    || !bool::from(old.key.as_bytes().ct_eq(key.as_bytes())) =>
+            {
+                Err(EngineError::KeyConflict)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Vault 鍵を預かる（承認は済んでいること）。
     ///
     /// ディスクに保存している鍵の集まりが変わるなら、新しい集まりを封印して `save` に渡し、
@@ -824,28 +943,18 @@ impl AgentCore {
         persist: bool,
         save: &mut dyn FnMut(&SealedFile) -> Result<(), String>,
     ) -> Result<(), EngineError> {
+        self.check_same_key(now, generation, key_id, vault_id, &key)?;
         let session = self.session_for(now, generation)?;
-        if session.unrestored.contains_key(key_id) {
-            return Err(EngineError::KeyConflict);
-        }
-        match session.keys.get(key_id) {
-            Some(old) if old.vault_id != vault_id => return Err(EngineError::KeyConflict),
-            Some(old) => {
-                use subtle::ConstantTimeEq as _;
-                if !bool::from(old.key.as_bytes().ct_eq(key.as_bytes())) {
-                    return Err(EngineError::KeyConflict);
-                }
-                if old.persist == persist {
-                    // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
-                    return Ok(());
-                }
-                // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
-                // 消すのは承認の要る forget_keys の経路だけにする
-                if old.persist {
-                    return Err(EngineError::KeyConflict);
-                }
+        if let Some(old) = session.keys.get(key_id) {
+            if old.persist == persist {
+                // 同じ鍵を同じ保存の設定で預け直すだけなので、何もしない
+                return Ok(());
             }
-            None => {}
+            // 保存済みの鍵を `persist: false` で預け直すと、黙ってディスクから消えてしまう。
+            // 消すのは承認の要る forget_keys の経路だけにする
+            if old.persist {
+                return Err(EngineError::KeyConflict);
+            }
         }
         if persist {
             let mut file = SealedFile::default();
@@ -908,6 +1017,131 @@ impl AgentCore {
         ));
         records.records.insert(key_id.to_string(), record);
         Ok(records.seal(&session.unlock_key)?)
+    }
+
+    /// `vault_id` の鍵（種別と世代を問わない。復元できていない鍵も含む）か記録があるか。
+    pub fn knows_vault(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        vault_id: &str,
+        current: Option<&SealedRecords>,
+    ) -> Result<bool, EngineError> {
+        let session = self.session_for(now, generation)?;
+        if session.keys.values().any(|k| k.vault_id == vault_id)
+            || session.unrestored.values().any(|e| e.vault_id == vault_id)
+        {
+            return Ok(true);
+        }
+        let Some(sealed) = current else {
+            return Ok(false);
+        };
+        let records = sealed.open(&session.unlock_key)?;
+        Ok(records.records.values().any(|r| r.vault_id == vault_id))
+    }
+
+    /// テストで、解錠中の鍵を 1 つ足す。
+    #[cfg(test)]
+    pub(crate) fn insert_key_for_test(&mut self, key_id: &str, vault_id: &str) {
+        let key = StoredKey {
+            vault_id: vault_id.into(),
+            key: SymmetricKey::from_bytes([7; 32]),
+            persist: true,
+        };
+        self.session
+            .as_mut()
+            .unwrap()
+            .keys
+            .insert(key_id.into(), key);
+    }
+
+    /// 同じ Vault・作成世代・鍵の世代の `:c:` の鍵（復元できていない鍵も含む）を預かっている、`key_id` のほかの識別子。
+    pub fn other_creator_tags(
+        &mut self,
+        now: Instant,
+        key_id: &str,
+        target: &ExtensionVaultRef,
+    ) -> Result<BTreeSet<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        Ok(session
+            .keys
+            .iter()
+            .map(|(id, k)| (id, &k.vault_id))
+            .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
+            .filter(|(id, vault_id)| {
+                *id != key_id
+                    && **vault_id == target.vault_id
+                    && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
+            })
+            .filter_map(|(id, _)| extension_key_account_tag(id).map(str::to_owned))
+            .collect())
+    }
+
+    /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
+    pub fn creator_record_for_extension(
+        &mut self,
+        now: Instant,
+        target: &ExtensionVaultRef,
+        records: &KeyRecords,
+        (registry_version, registry_digest): (u64, [u8; 32]),
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<Option<KeyRecord>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(select_creator_extension_key(
+            &session.keys,
+            &session.unrestored,
+            &session.unlock_key,
+            records,
+            target,
+            registry_version,
+            &registry_digest,
+            is_current_pairing,
+        )
+        .map(|selected| selected.record.clone()))
+    }
+
+    /// `:c:` の預託で届いたラップと鍵を、同じ Vault・作成世代・鍵の世代の `:c:` の記録と照らす（ADR 0020 の
+    /// 「偽のペアリングでできること」）。`binds` が真を返す記録と、ラップのダイジェスト・署名の鍵の ID・鍵の
+    /// どれかが違えば `RecordConflict`。鍵は、記録に残る MAC で比べるので、鍵を消したあとでも比べられる。
+    ///
+    /// アカウントの識別子では絞らない。別の識別子でペアリングして、照合を避けられないようにするため。
+    /// 返す値は、`key_id` の記録が、常駐サービスが自分で作ったものか。
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_creator_records(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        target: &ExtensionVaultRef,
+        wrapped_key_sha256: &[u8; 32],
+        signing_key_id: &str,
+        key: &SymmetricKey,
+        current: Option<&SealedRecords>,
+        binds: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<bool, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let Some(sealed) = current else {
+            return Ok(false);
+        };
+        let records = sealed.open(&session.unlock_key)?;
+        let same = |id: &str, r: &KeyRecord| {
+            r.creator.as_ref().is_some_and(|c| {
+                c.wrapped_key_sha256 == *wrapped_key_sha256 && c.signing_key_id == signing_key_id
+            }) && r.verify_mac(&session.unlock_key, id, key.as_bytes())
+        };
+        if records
+            .records
+            .iter()
+            .any(|(id, r)| is_creator_record_of(id, r, target) && binds(r) && !same(id, r))
+        {
+            return Err(EngineError::RecordConflict);
+        }
+        Ok(records
+            .records
+            .get(key_id)
+            .is_some_and(|r| r.route == RecordRoute::CreatorVerified))
     }
 
     /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
@@ -1758,6 +1992,19 @@ pub enum ExtensionMetadataKey {
     Redeposit,
 }
 
+/// `target` の Vault・作成世代・鍵の世代の、公開鍵ラップ（`:c:`）の記録か。
+///
+/// `key_id` の種別が `:c:` でなくても、中身が `:c:` の記録（[`KeyRecord::is_creator`]）ならそうみなす。
+fn is_creator_record_of(id: &str, record: &KeyRecord, target: &ExtensionVaultRef) -> bool {
+    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+    extension_key_kind(id, hex)
+        .is_some_and(|kind| kind == ExtensionKeyKind::Creator || record.is_creator())
+        && record.vault_id == target.vault_id
+        && record.generation == target.generation
+        && record.key_epoch == target.key_epoch
+}
+
 /// 拡張に渡す Vault の鍵を選ぶ（ADR 0014 の 9-1）。
 ///
 /// 1. `target` の Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の `key_id` を探す
@@ -1766,6 +2013,9 @@ pub enum ExtensionMetadataKey {
 /// 4. `:v:` と `:w:` の候補は、アカウントの識別子がそろい、鍵の値がすべて同じときだけ渡す。
 ///    `:v:` があればそれを返す。`:w:` だけなら、記録の MAC・中身・今のペアリングのすべてが
 ///    合うときだけ返す
+///
+/// `records` からは、3 で数えない記録（ペアリングをやり直す前に WebUI から預かった `:c:` の記録）を、
+/// 呼び出し側が除いておく（`service::created_deposit` の `extension_records`）。
 ///
 /// `is_current_pairing` は、記録が今のペアリングで作られたものかを返す
 /// （[`CurrentPairingCheck::is_current`] など）。
@@ -1815,13 +2065,12 @@ fn select_extension_key_with_id<'a>(
         return None;
     }
     // `:c:` の記録は、鍵を消しても残す（同じ Vault・世代に記録があるあいだは渡さない）。
-    // 記録の経路（route）では絞らない。`:c:` の記録はどの経路でも安全側に倒す。
-    if records.records.iter().any(|(id, record)| {
-        extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
-            && record.vault_id == target.vault_id
-            && record.generation == target.generation
-            && record.key_epoch == target.key_epoch
-    }) {
+    // 記録の経路（route）では絞らない。数えなくてよい記録は、呼び出し側が先に除く。
+    if records
+        .records
+        .iter()
+        .any(|(id, record)| is_creator_record_of(id, record, target))
+    {
         return None;
     }
 
@@ -1892,7 +2141,8 @@ pub struct SelectedCreatorKey<'a> {
 /// 1. `target` の Vault の ID・作成世代・鍵の世代に合う鍵が復元できなかった（`unrestored`）なら `None`
 /// 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つであること（0 件でも 2 件以上でも `None`。
 ///    違うアカウントの識別子で 2 つ以上ある場合も `None`）
-/// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] で、作成者の記録が
+/// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] か
+///    [`RecordRoute::CreatorDeposited`] で、作成者の記録が
 ///    [`CreatorState::Verified`] であること（`Revoked`・`Unverified` は `None`）
 /// 4. 記録の MAC が合うこと（`key_id`・Vault の ID・鍵の値を縛る）
 /// 5. 記録の Vault の ID・作成世代・鍵の世代が `target` と同じであること
@@ -1935,7 +2185,10 @@ pub fn select_creator_extension_key<'a>(
 
     // 3. 記録があり、経路も状態も検証済み。
     let record = records.records.get(key_id)?;
-    if record.route != RecordRoute::CreatorVerified {
+    if !matches!(
+        record.route,
+        RecordRoute::CreatorVerified | RecordRoute::CreatorDeposited
+    ) {
         return None;
     }
     let creator = record.creator.as_ref()?;

@@ -17,5 +17,5 @@
     "types": ["node", "chrome", "vitest/globals", "@testing-library/jest-dom"],
     "paths": { "@web/*": ["../web/src/*"], "vitest": ["./node_modules/vitest"] }
   },
-  "include": ["src", "e2e", "wxt.config.ts", "vitest.config.ts", "playwright.config.ts"]
+  "include": ["src", "e2e", "agent-flow", "wxt.config.ts", "vitest.config.ts", "vitest.agent-flow.config.ts", "playwright.config.ts"]
 }
