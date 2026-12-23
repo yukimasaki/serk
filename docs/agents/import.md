@@ -55,7 +55,14 @@ Windows Hello を使う構成で移行先を新しく作るときは、エージ
 
 Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
 
-`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。`serk agent deposit-vault` で預けた Vault と、`--require-windows-hello` で作った Vault には、今は毎回の承認を設定できず（[#364](https://github.com/yukimasaki/serk/issues/364)）、`serk unlock --rekey` でも直りません。どちらの Vault も無い端末で、パスワードだけで鍵を預けている場合に限り、利用者の端末で `serk unlock --rekey` を流してもらい、エージェントが `set-policy` を再実行します（マスターパスワードと Secret Key は、会話ではなくその端末に入力してもらう）。`--require-windows-hello` で作った Vault がある端末では、`--rekey` が途中で止まるので流しません（[#359](https://github.com/yukimasaki/serk/issues/359)）。
+`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。`serk agent deposit-vault` で預けた Vault と、`--require-windows-hello` で作った Vault には、今は `--from-marks` で毎回の承認を設定できません（[#364](https://github.com/yukimasaki/serk/issues/364)）。`serk unlock --rekey` でも直らないので、CLI がそう案内しても流しません。
+
+`serk unlock --rekey` を試してよいのは、利用者が承認を断ったのではなく、次の 2 つを両方満たすときだけです。分からなければ流しません。
+
+- 対象の Vault の鍵を、パスワードだけで預けている
+- アカウントに、`--require-windows-hello` で作ったまま鍵をローテーションしていない Vault が 1 つも無い。別の端末で作ったものも数える（1 つでもあると、鍵の預け直しが途中で止まり、端末の控えを開けなくなることがある。[#359](https://github.com/yukimasaki/serk/issues/359)）
+
+利用者の端末で流してもらい、マスターパスワードと Secret Key は、会話ではなくその端末に入力してもらいます。終わったら、エージェントが `serk agent set-policy --from-marks --vault <VaultのID>` を再実行し、反映を確かめてから取り込みます。
 
 ## 3. 1Password から移す
 
