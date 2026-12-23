@@ -115,6 +115,64 @@ impl Session {
         self.grants.clear();
     }
 
+    /// 1 つの Vault について、預かっている鍵の ID をすべて返す（[`AgentCore::policy_mark_keys`]）。
+    fn mark_keys(
+        &self,
+        account_tag: &str,
+        vault: &ExtensionVaultRef,
+    ) -> Result<Vec<String>, MarkRefusal> {
+        let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
+        let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+        let restored = || {
+            self.keys
+                .iter()
+                .filter(|(_, k)| k.vault_id == vault.vault_id)
+        };
+        let lost = || {
+            self.unrestored
+                .iter()
+                .filter(|(_, e)| e.vault_id == vault.vault_id)
+        };
+        // 値を比べられない鍵があれば、同じ Vault の鍵とみなさない。
+        let mut lost_now = lost()
+            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .map(|(id, _)| extension_key_account_tag(id) == Some(account_tag))
+            .peekable();
+        if lost_now.peek().is_some() {
+            // 自分の鍵も壊れていれば、直せるほうの理由を返す。
+            return Err(if lost_now.any(|own| own) {
+                MarkRefusal::NotRestored
+            } else {
+                MarkRefusal::OtherNotRestored
+            });
+        }
+        let current: Vec<_> = restored()
+            .filter(|(id, _)| extension_key_kind(id, hex).is_some())
+            .map(|(id, k)| (extension_key_account_tag(id), k.key.as_bytes()))
+            .collect();
+        let own: Vec<_> = current
+            .iter()
+            .filter(|(tag, _)| *tag == Some(account_tag))
+            .map(|(_, key)| *key)
+            .collect();
+        let key = *own.first().ok_or(MarkRefusal::Missing)?;
+        if own.iter().any(|other| !ct_eq_bytes(*other, key)) {
+            return Err(MarkRefusal::DifferentKeys);
+        }
+        // ほかの識別子（別のアカウントか、同じアカウントの別の設定フォルダ）は、今の世代の同じ鍵を
+        // 持っているときだけ、同じ Vault とみなす。前の世代の鍵だけでは見分けられない。
+        let known = |id: &str| {
+            let tag = extension_key_account_tag(id);
+            current.iter().any(|(t, _)| *t == tag)
+        };
+        let ids = || restored().map(|(id, _)| id).chain(lost().map(|(id, _)| id));
+        if current.iter().any(|(_, other)| !ct_eq_bytes(*other, key)) || !ids().all(|id| known(id))
+        {
+            return Err(MarkRefusal::OtherAccount);
+        }
+        Ok(ids().cloned().collect())
+    }
+
     #[cfg(test)]
     fn is_wiped(&self) -> bool {
         self.unlock_key.iter().all(|&b| b == 0) && self.keys.is_empty() && self.grants.is_empty()
@@ -172,6 +230,33 @@ pub struct AccessRequest {
     pub pipe_client_pid: u32,
     /// 鍵の所属を確かめたときの解錠の世代。違う解錠になっていたら判断しない。
     pub generation: Option<u64>,
+}
+
+/// [`AgentCore::policy_mark_keys`] の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkKeys {
+    /// すべての Vault に反映できる。`key_ids` は、承認に結び付ける鍵の ID。
+    Ready {
+        generation: u64,
+        key_ids: Vec<String>,
+    },
+    /// 反映できない Vault の ID と理由。1 つでもあれば、どの Vault にも反映しない。
+    Refused(Vec<(String, MarkRefusal)>),
+}
+
+/// 高機密の印を反映できない理由（[`AgentCore::policy_mark_keys`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkRefusal {
+    /// 今の世代の鍵を預かっていない。
+    Missing,
+    /// 同じアカウントの、今の世代の鍵の値が違う。
+    DifferentKeys,
+    /// 同じ ID の Vault が、別のアカウントにもある。
+    OtherAccount,
+    /// 今の世代の鍵を復元できず、値を比べられない。
+    NotRestored,
+    /// 別の識別子の、今の世代の鍵を復元できず、値を比べられない。自分の鍵を預け直しても直らない。
+    OtherNotRestored,
 }
 
 /// 許可の経路。
@@ -671,62 +756,33 @@ impl AgentCore {
         Ok((s.keys.get(key_id).map(|k| k.vault_id.clone()), s.generation))
     }
 
-    /// 現行の Vault Key が預託済みかを確かめ、承認に結び付ける鍵 ID を返す。
-    /// ポリシーは Vault ID 単位なので、別のアカウントと ID が重複していれば断る。
+    /// 今の Vault の鍵を預かっているかを確かめ、承認に結び付ける鍵 ID を返す。
+    ///
+    /// 鍵の預け方（`:v:`・`:w:`・`:c:`）は問わない。ポリシーは Vault ID 単位なので、同じ ID の
+    /// Vault が別のアカウントにもあるか、鍵の値を確かめられなければ断る。
     pub fn policy_mark_keys(
         &mut self,
         now: Instant,
         account_tag: &str,
-        vaults: &[crate::protocol::ExtensionVaultRef],
-    ) -> Result<(u64, Vec<String>), EngineError> {
+        vaults: &[ExtensionVaultRef],
+    ) -> Result<MarkKeys, EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
-        use subtle::ConstantTimeEq as _;
-
         let mut targets = Vec::new();
+        let mut refused = Vec::new();
         for vault in vaults {
-            let suffix = extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
-            let expected = format!("{account_tag}{suffix}");
-            let key = session
-                .keys
-                .get(&expected)
-                .filter(|key| key.vault_id == vault.vault_id)
-                .ok_or(EngineError::NotFound)?;
-            // 識別子は状態ディレクトリごとに異なる。現行の Vault Key と同じ世代・同じ鍵を
-            // 預かっている識別子は、同じ Vault の別プロファイルとして扱う。
-            let profiles: BTreeSet<_> = session
-                .keys
-                .iter()
-                .filter_map(|(id, candidate)| {
-                    let tag = id.strip_suffix(&suffix)?;
-                    (candidate.vault_id == vault.vault_id
-                        && bool::from(candidate.key.as_bytes().ct_eq(key.key.as_bytes())))
-                    .then_some(tag)
-                })
-                .collect();
-            targets.push(expected);
-            for (id, vault_id) in session
-                .keys
-                .iter()
-                .map(|(id, key)| (id, &key.vault_id))
-                .chain(
-                    session
-                        .unrestored
-                        .iter()
-                        .map(|(id, key)| (id, &key.vault_id)),
-                )
-            {
-                if vault_id == &vault.vault_id {
-                    if !id
-                        .split_once(":v:")
-                        .is_some_and(|(tag, _)| profiles.contains(tag))
-                    {
-                        return Err(EngineError::KeyConflict);
-                    }
-                    targets.push(id.clone());
-                }
+            match session.mark_keys(account_tag, vault) {
+                Ok(ids) => targets.extend(ids),
+                Err(reason) => refused.push((vault.vault_id.clone(), reason)),
             }
         }
-        Ok((session.generation, targets))
+        Ok(if refused.is_empty() {
+            MarkKeys::Ready {
+                generation: session.generation,
+                key_ids: targets,
+            }
+        } else {
+            MarkKeys::Refused(refused)
+        })
     }
 
     /// 操作を許可するか、承認ダイアログが要るかを決める。

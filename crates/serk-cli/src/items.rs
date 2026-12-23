@@ -535,17 +535,24 @@ pub(crate) fn vault_create_with_approval(
         if sensitive { "。高機密" } else { "" }
     );
     if sensitive {
-        policy_hint();
+        policy_hint(&id, true);
     }
     Ok(())
 }
 
 /// 高機密の印を変えたあとの案内（守りはポリシーで行う。ADR 0004）。
-fn policy_hint() {
-    eprintln!(
-        "高機密の印は表示と、エージェントのポリシーを作る元です。毎回の承認にするには \
-         `serk agent set-policy --from-marks <policy.json>` でポリシーに入れてください"
-    );
+fn policy_hint(vault_id: &str, sensitive: bool) {
+    if sensitive {
+        eprintln!(
+            "Windows の常駐サービスを使う端末では、`{}` を実行するまで、毎回の承認になりません",
+            crate::policy_marks::apply_command(&[vault_id.to_owned()])
+        );
+    } else {
+        eprintln!(
+            "印を外しても、常駐エージェントの毎回の承認は残ります。外すには、policy.json を用意して \
+             `serk agent set-policy --from-marks <policy.json> --allow-downgrade` を実行してください"
+        );
+    }
 }
 
 /// `serk vault edit <vault> [--name <名前>] [--sensitive | --no-sensitive]`：Vault の名前と
@@ -676,7 +683,7 @@ pub fn vault_edit(
                 )
             });
         if remembered.is_err() && mark_changed {
-            policy_hint();
+            policy_hint(&updated.id, meta.sensitive);
         }
         remembered?;
     }
@@ -691,7 +698,7 @@ pub fn vault_edit(
         if meta.sensitive { "。高機密" } else { "" }
     );
     if mark_changed {
-        policy_hint();
+        policy_hint(&updated.id, meta.sensitive);
     }
     Ok(())
 }
@@ -1275,6 +1282,7 @@ fn send_new_item(
 ) -> anyhow::Result<ItemDto> {
     let id = new_id()?;
     let env = store.keys().encrypt_item(v, &id, 1, payload)?;
+    crate::policy_marks::warn_unprotected(ctx, store, v);
     // サーバの上限（1 件の暗号文の大きさ）を超えるなら、送らずに止める。
     anyhow::ensure!(
         env.len() <= crate::agent::MAX_ENVELOPE,
@@ -1352,6 +1360,7 @@ pub fn import_env(
     anyhow::ensure!(!vars.is_empty(), "変数がありません。何も保存していません");
     let (account, store) = open_for_write(ctx)?;
     let v = store.vault(vault)?;
+    crate::policy_marks::ensure_protected_for_import(ctx, &store, std::slice::from_ref(&v))?;
     ensure_title_free(&store, &v, title, None)?;
     let mut payload = ItemPayload::new("secret_bundle".to_owned(), title);
     // 名前の重なりは `parse` が断っているので、検索せずに並べる。
@@ -1410,6 +1419,7 @@ fn update(
         store
             .keys()
             .encrypt_revision(&found.vault, &found.item.id, rev, &found.payload)?;
+    crate::policy_marks::warn_unprotected(ctx, store, &found.vault);
     let updated = session::with_api(&ctx.home, account, |api| {
         api.update_item(
             &found.vault.id,

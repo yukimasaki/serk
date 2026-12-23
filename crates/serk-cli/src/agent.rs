@@ -107,6 +107,9 @@ pub enum AgentError {
     CryptoFailed,
     #[error("エージェントがエラーを返しました（{code}）: {message}")]
     Other { code: String, message: String },
+    /// エージェントが、利用者に伝える理由を付けて断った。
+    #[error("{0}")]
+    Refused(String),
     #[error("エージェントの応答の形式が不正です")]
     Malformed,
     #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
@@ -220,6 +223,17 @@ pub struct Status {
     /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_present: Option<bool>,
+}
+
+impl Status {
+    /// サービスで今使われているポリシーの版番号。ポリシーがまだ無ければ `None`。
+    ///
+    /// 端末の控え（[`crate::state::PolicyMarks`]）の版は、必ずこれと比べる。版番号はポリシーとは別の
+    /// ファイルにあり、ポリシーが無くなっても残ることがある。
+    pub fn applied_policy(&self) -> Option<u64> {
+        self.policy_version
+            .filter(|_| self.policy_present != Some(false))
+    }
 }
 
 /// `unlock` の結果。
@@ -420,6 +434,14 @@ pub struct PolicyMarkVault {
     pub vault_id: String,
     pub generation: u64,
     pub key_epoch: u64,
+}
+
+/// `set_extension_vaults` の結果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppliedExtensionVaults {
+    /// 変えるものが無ければ偽（版は進まない）。
+    pub applied: bool,
+    pub policy_version: u64,
 }
 
 /// `set_extension_vaults` で拡張に出す Vault を増やすときの 1 件（ADR 0014 の 9-3）。
@@ -1049,24 +1071,27 @@ impl Link {
         req.vaults = Some(vaults);
         let raw = self
             .roundtrip_once(&mut req)
-            .map_err(|e| unsupported(e, CMD))?;
+            .map_err(|e| match unsupported(e, CMD) {
+                // どの Vault を、なぜ設定できないかの文なので、コードを付けずにそのまま出す。
+                AgentError::Other { code, message } if code == "bad_request" => {
+                    let reason = message.strip_prefix("invalid request: ");
+                    AgentError::Refused(reason.unwrap_or(&message).to_owned())
+                }
+                e => e,
+            })?;
         serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
     /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。ADR 0014 の 9-3）。
     ///
     /// サービスが現行のポリシーから変更後のポリシーを作り、承認の画面で要約を出して、Windows Hello で
-    /// 承認されたときだけ適用する。適用後のポリシーの版番号を返す。user モードでは送らずに断る。
+    /// 承認されたときだけ適用する。適用したかと、今のポリシーの版番号を返す。user モードでは送らずに断る。
     pub fn set_extension_vaults(
         &mut self,
         add: &[ExtensionVaultAddArg],
         remove: &[String],
-    ) -> Result<u64, AgentError> {
+    ) -> Result<AppliedExtensionVaults, AgentError> {
         const CMD: &str = "set_extension_vaults";
-        #[derive(Deserialize)]
-        struct R {
-            policy_version: u64,
-        }
         if !self.service {
             return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
         }
@@ -1080,8 +1105,7 @@ impl Link {
         let raw = self
             .roundtrip_once(&mut req)
             .map_err(|e| unsupported(e, CMD))?;
-        let r: R = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
-        Ok(r.policy_version)
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。

@@ -690,14 +690,10 @@ impl AgentKeys {
         self.stored
             .insert(vault.id.clone(), stored.confirmed(vault));
         if metadata.sensitive && !was_confirmed {
-            let next = if stored.web_deposited || !vault.wrapping.is_symmetric() {
-                "この Vault には、`serk agent set-policy --from-marks --vault` では今は設定できません".to_owned()
-            } else {
-                format!("`serk agent set-policy --from-marks --vault {}`", vault.id)
-            };
             eprintln!(
-                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません（{next}）",
-                vault.id
+                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません（`{}`）",
+                vault.id,
+                crate::policy_marks::apply_command(std::slice::from_ref(&vault.id))
             );
         }
         Ok((metadata, saved))
@@ -1148,17 +1144,6 @@ impl Keys {
                 }
                 Ok(Some(metadata.sensitive))
             }
-        }
-    }
-
-    /// 鍵を、パスワードとは別の道で預けた Vault か（WebUI からの預託、Windows Hello での作成）。
-    pub fn is_deposited_elsewhere(&self, vault: &CachedVault) -> bool {
-        match self {
-            Keys::Local(_) => false,
-            Keys::Agent(a) => a
-                .stored
-                .get(&vault.id)
-                .is_some_and(|stored| stored.web_deposited || !vault.wrapping.is_symmetric()),
         }
     }
 

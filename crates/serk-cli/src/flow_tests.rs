@@ -2322,7 +2322,19 @@ fn migrate_moves_the_user_mode_policy_only_to_a_service_without_one() {
     }
     // サービスにポリシーが無い：移す（本文はファイルのまま）
     fake.flag("policy-present", false);
+    // サービスのデータを作り直す前の控えは、振り直した版と取り違えないように捨てる
+    let mut account = f.home.account().unwrap();
+    account.policy_marks = Some(crate::state::PolicyMarks {
+        partial: true,
+        inherited_prompt: Default::default(),
+        version: 2,
+        prompt: ["old".to_owned()].into(),
+        no_prompt: Default::default(),
+        default_prompt: false,
+    });
+    f.home.save_account(&account).unwrap();
     assert_eq!(migrate(&[PASSWORD]), 1);
+    assert!(f.home.account().unwrap().policy_marks.is_none());
     let req = std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap();
     assert!(req.contains(r#""policy":"{\"vaults\":{}}""#), "{req}");
     // そのときの版 + 1 を付けて送る（あいだに入ったポリシーを上書きしない）
@@ -2808,11 +2820,11 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     );
     let marks = [(prod, Some(true)), (also_marked.clone(), Some(true))];
     assert_eq!(
-        crate::policy_marks::drift(Some(&record), 2, &marks),
+        crate::policy_marks::drift(Some(&record), Some(2), &marks),
         [crate::policy_marks::Drift::Unverified(vec![also_marked])]
     );
     assert!(matches!(
-        crate::policy_marks::drift(Some(&record), 3, &marks).as_slice(),
+        crate::policy_marks::drift(Some(&record), Some(3), &marks).as_slice(),
         [crate::policy_marks::Drift::PolicyChanged { .. }]
     ));
     let mut account = f.home.account().unwrap();
@@ -2823,6 +2835,62 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     assert!(format!("{error:#}").contains("常駐エージェント方式でログイン"));
     assert!(fake.log().is_empty());
     assert!(prompt.asked.borrow().is_empty());
+    crate::agent::test_mode::set(crate::agent::AgentMode::User);
+}
+
+/// 版番号はポリシーとは別のファイルにあるので、ポリシーが無くなっても残ることがある。版が控えと同じでも、
+/// ポリシーが無ければ、毎回の承認を確かめられたことにしない。
+#[test]
+fn a_recorded_version_without_a_policy_does_not_count_as_protected() {
+    let mut f = Fixture::new(Mode::Keyring);
+    let vault = f.create_vault("prod");
+    let (item, payload) = f.create_item(&vault, "existing");
+    let envelope = f
+        .server_state()
+        .item(&vault, &item)
+        .unwrap()
+        .encrypted_payload
+        .clone();
+    let fake = f.use_fake_agent();
+    fake.set_item(&item, &payload);
+    fake.set_envelope(&envelope);
+    crate::agent::test_mode::set(crate::agent::AgentMode::Service {
+        bridge: fake.script.clone(),
+    });
+    let mut names = std::collections::BTreeMap::from([(vault.clone(), "prod".to_owned())]);
+    crate::keys::add_marks_to_names(&mut names, &[vault.clone()].into());
+    fake.set_plaintext(
+        crate::keys::SEALED_VAULT_NAMES,
+        &serde_json::to_vec(&names).unwrap(),
+    );
+    let mut account = f.home.account().unwrap();
+    let config = account.agent.as_mut().unwrap();
+    config.sealed_vault_names = Some("sealed".into());
+    account.policy_marks = Some(crate::state::PolicyMarks {
+        partial: true,
+        inherited_prompt: Default::default(),
+        version: 7,
+        prompt: [vault.clone()].into(),
+        no_prompt: Default::default(),
+        default_prompt: false,
+    });
+    f.home.save_account(&account).unwrap();
+    std::fs::write(fake.dir.join("policy-version"), "7").unwrap();
+    let ctx = f.ctx(Scripted::new(&[]));
+    let source = f.dir.path().join("import.env");
+    std::fs::write(&source, "EXAMPLE=fixture\n").unwrap();
+    let import = || items::import_env(&ctx, Some(&vault), "imported", Some(&source), &[]);
+    let count = || f.server.scalar("SELECT COUNT(*) FROM items");
+
+    let error = format!("{:#}", import().unwrap_err());
+    assert!(error.contains("毎回の承認を確かめられません"), "{error}");
+    assert_eq!(count(), 1);
+    let lines = session::policy_drift_for_tests(&ctx).unwrap().join("\n");
+    assert!(lines.contains("承認なしで読める状態です"), "{lines}");
+
+    std::fs::write(fake.dir.join("policy-present"), "true").unwrap();
+    import().unwrap();
+    assert_eq!(count(), 2);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
 
@@ -2875,7 +2943,7 @@ fn service_batches_marks_and_remembers_inherited_approval() {
     assert_eq!(record.prompt.len(), vaults.len() - 1);
     assert!(record.inherited_prompt.contains(inherited));
     assert!(
-        crate::policy_marks::drift(Some(&record), 4, &[(inherited.clone(), Some(false))])
+        crate::policy_marks::drift(Some(&record), Some(4), &[(inherited.clone(), Some(false))])
             .is_empty()
     );
     // 後続バッチの元の版が前回の結果と異なれば、先行バッチの確認結果を引き継がない。
@@ -2968,7 +3036,7 @@ fn set_policy_from_marks_sends_the_marked_policy_and_records_it() {
     let weak = session::policy_drift_lines_for_tests(Some(&record), 2, &vaults);
     assert_eq!(weak.len(), 1, "{weak:?}");
     assert!(
-        weak[0].contains("毎回の承認になっていない") && weak[0].contains("dev"),
+        weak[0].contains("毎回の承認になっていません") && weak[0].contains("dev"),
         "{weak:?}"
     );
     crate::agent::test_mode::set(crate::agent::AgentMode::User);

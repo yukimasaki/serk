@@ -487,6 +487,14 @@ mod tests {
         let mut account = f.home.account().unwrap();
         let config = account.agent.as_mut().unwrap();
         config.sealed_by_service = true;
+        // 高機密の印が無いと分かっている Vault（印が分からなければ、取り込みは止まる）。
+        config.sealed_vault_names = Some("sealed".into());
+        let mut names = std::collections::BTreeMap::from([(vault.clone(), "dev".to_owned())]);
+        crate::keys::add_marks_to_names(&mut names, &Default::default());
+        fake.set_plaintext(
+            crate::keys::SEALED_VAULT_NAMES,
+            &serde_json::to_vec(&names).unwrap(),
+        );
         test_mode::set(AgentMode::Service {
             bridge: config.bridge.clone(),
         });

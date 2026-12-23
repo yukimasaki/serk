@@ -267,6 +267,7 @@ pub fn vault_transfer(
         target_digests.insert(item.id.clone(), payload_digest(&payload)?);
     }
 
+    let mut warned = false;
     let mut summary = TransferSummary {
         from_id: from_v.id.clone(),
         from_label,
@@ -414,6 +415,9 @@ pub fn vault_transfer(
         };
         // 平文はもう要らない（次のアイテムへ行く前に捨てる）。
         drop(payload);
+        if !std::mem::replace(&mut warned, true) {
+            crate::policy_marks::warn_unprotected(ctx, &store, &to_v);
+        }
         // サーバとエージェントの上限（1 件の暗号文の大きさ）を超えるなら、送らずに記録する。
         if env.len() > crate::agent::MAX_ENVELOPE {
             summary.failed.push(TransferNote {

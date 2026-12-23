@@ -22,6 +22,8 @@ use crate::state::{AgentConfig, CachedVault, Home, Mode};
 use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
+mod policy_marks;
+
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
     iterations: 1,
@@ -1974,30 +1976,6 @@ fn applying_marks_checks_the_selected_vault_first() {
     world.agent.take_approvals();
     device.read(&id, "api").unwrap();
     assert!(!world.agent.take_approvals().is_empty());
-}
-
-/// 鍵を預けてあるのに毎回の承認を設定できない Vault に、鍵の預け直しを勧めない。
-#[test]
-fn marks_that_cannot_be_applied_are_explained() {
-    let world = World::new();
-    let device = world.approval_device("new");
-    let web = device.deposit_new_vault("web");
-    let made = device.create_vault("made").unwrap();
-    for id in [web, made] {
-        world.edit_in_webui(&id, None, Some(true));
-        let error = device
-            .without_password(|ctx| {
-                session::agent_apply_policy_marks(ctx, std::slice::from_ref(&id))
-            })
-            .unwrap_err();
-        let text = format!("{error:#}");
-        assert!(text.contains("今は毎回の承認を設定できません"), "{text}");
-        assert!(
-            text.contains(&id) && !text.contains("deposit-vault"),
-            "{text}"
-        );
-        assert!(!text.contains("--rekey"), "{text}");
-    }
 }
 
 // ---------------------------------------------------------------------------
