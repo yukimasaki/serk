@@ -32,5 +32,5 @@
 
 ## 終わったあと
 
-- ほかの端末は、次の同期で失効を反映します。常駐エージェントの方式で `署名鍵を、今の署名鍵一覧で確かめられません` と出たら、エージェントが `serk account trust-creator-checkpoint` を流し、利用者が WebUI と Windows Hello で承認します。失効していない署名鍵で作った Vault は、そのあと使えます
+- ほかの端末は、次の同期で失効を反映します。常駐エージェントの方式で `署名鍵を、今の署名鍵一覧で確かめられません` と出たら、エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認します。失効していない署名鍵で作った Vault は、そのあと使えます
 - WebUI で鍵をローテーションした Vault は、常駐エージェントに預けた鍵が古くなります。エージェントが `serk agent deposit-vault <Vault ID>` と `serk unlock` を流し、利用者が WebUI と Windows Hello で承認します（[setup.md の 6-b](setup.md#6-b-ログインと解錠)）

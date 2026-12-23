@@ -53,13 +53,17 @@ Windows Hello を使う構成で移行先を新しく作るときは、エージ
 2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す（それでも `null` なら、ID で指定する。理由は [setup.md の 7](setup.md#7-vault-を作る)）。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
 3. **移行後に使いたい機能**：Chrome 拡張の自動入力、TOTP（ワンタイムコード）の表示、`serk run` など。自動入力か TOTP が目的なら、移行を始める前に README の「取り込むもの・取り込まないもの」を読み、TOTP が移るかと URL の扱いを利用者に伝える
 
-Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
+Windows の常駐サービスを使って高機密の Vault に取り込むときは、先に [setup.md の 7 の「毎回の承認」](setup.md#7-vault-を作る) を設定します。エージェントが `serk agent set-policy --from-marks --vault <Vault ID>` を流し、利用者が Windows Hello で承認します。
 
-`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。`serk agent deposit-vault` で預けた Vault と、`--require-windows-hello` で作った Vault には、今は `--from-marks` で毎回の承認を設定できません（[#364](https://github.com/yukimasaki/serk/issues/364)）。`serk unlock --rekey` でも直らないので流しません。
+`serk import` は、高機密の Vault の毎回の承認を確かめられるまで、1 件も書き込まずに止まります。止まったら、エージェントが、表示された `serk agent set-policy --from-marks --vault <Vault ID>` を流します。設定済みなら、承認の画面は出ずに終わり、そのまま取り込めます。拡張に出す Vault を変えたあとなど、設定済みの Vault でも止まることがあります。
 
-`serk unlock --rekey` を試してよいのは、対象の Vault の鍵をパスワードだけで預けていて、利用者が承認を断ったのではないときだけです。分からなければ流しません。
+`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。利用者が承認しなかったのなら、流し直しません。鍵が原因なら、表示に従って進めます。
 
-利用者の端末で流してもらい、マスターパスワードと Secret Key は、会話ではなくその端末に入力してもらいます。終わったら、エージェントが `serk agent set-policy --from-marks --vault <VaultのID>` を再実行し、反映を確かめてから取り込みます。
+| 表示 | エージェントがすること | 利用者がすること |
+|---|---|---|
+| `今の世代の鍵を預かっていません` | `serk agent deposit-vault <Vault ID>` を流し、`set-policy` を流し直す | WebUI と Windows Hello で承認する |
+| `鍵の値が食い違っています`・`復元できない鍵があります` | 利用者に伝えてから、`serk agent forget --vault <Vault ID>` でその Vault の鍵を消す。続けて、上の行と同じ | 鍵を消してよいかを答える。WebUI と Windows Hello で承認する |
+| `別のアカウントか、別の SERK_HOME` を含む | 止める。ほかの設定で預けた鍵なので、エージェントの判断で消さない | その設定を使っているかを確かめる |
 
 ## 3. 1Password から移す
 
