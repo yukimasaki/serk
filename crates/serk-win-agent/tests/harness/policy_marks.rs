@@ -492,6 +492,25 @@ fn a_refusal_fits_in_the_message_the_cli_shows() {
     assert_eq!(uuid.matches("deposit-vault").count(), 1, "{uuid}");
     assert!(uuid.contains("ほか 3 件"), "{uuid}");
 
+    // 次の操作が 2 種類とも出る、いちばん長い組み合わせ。
+    let agent = Agent::new();
+    agent.vault.replace("a".repeat(36));
+    let broken = agent.deposit(1, VALUE);
+    agent.harness.corrupt_key(&broken);
+    agent.unlock();
+    let mut request = agent.marks(1);
+    for i in 0..18 {
+        let vault = json!({"vault_id": format!("{i:0>36}"), "generation": 1, "key_epoch": 1});
+        request["vaults"].as_array_mut().unwrap().push(vault);
+    }
+    let reply = agent.send(request);
+    let both = reply["error"]["message"].as_str().unwrap();
+    assert!(both.chars().count() <= 300, "{both}");
+    assert!(
+        both.contains("deposit-vault <Vault ID>") && both.contains("forget --vault <Vault ID>"),
+        "{both}"
+    );
+
     let cut: String = refusal(128).chars().take(300).collect();
     assert!(
         cut.contains("ポリシーは変えていません。Vault ")

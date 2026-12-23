@@ -432,7 +432,7 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
         text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で預けられます");
     }
     if any(&[MarkRefusal::DifferentKeys, MarkRefusal::NotRestored]) {
-        text.push_str("。食い違う鍵と復元できない鍵は、消して預け直してください");
+        text.push_str("。食い違う鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で消して預け直してください");
     }
     text
 }
