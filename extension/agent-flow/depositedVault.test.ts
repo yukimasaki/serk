@@ -39,3 +39,50 @@ it("既にある Vault を WebUI から預けると、ログイン情報が拡�
   const synced = await w.call({ type: "sync" });
   expect(synced.view.items.map((i) => i.title)).toEqual(["Example"]);
 });
+
+it("預託の途中でサーバが Vault の行か署名鍵の一覧を替えたら、WebUI は鍵を封じない", async () => {
+  const w = (world = await World.start());
+  await w.pair();
+  await w.registerCreator();
+  const vault = await w.createVault("移行先");
+  const other = await w.createVault("別の Vault");
+  await w.agent.removeKeyRecords();
+  const id = (await w.beginDeposit(vault)).request.request_id;
+  const { offer } = await w.web.localVaultOffer(id);
+  const refused = async () => {
+    await expect(w.web.submitLocalVault(offer)).rejects.toThrow();
+    // 応答は送られていない
+    expect(await w.api.request("GET", `/local-transfer/${id}/reply`)).not.toHaveProperty("ciphertext");
+  };
+  const sync = w.api.sync.bind(w.api);
+  const creatorRegistry = w.api.creatorRegistry.bind(w.api);
+
+  // 確かめたあとの一覧だけを替える（版を下げる・失効を足す・無くす）
+  const registry = (await creatorRegistry())!;
+  for (const altered of [
+    { ...registry, version: registry.version - 1 },
+    { ...registry, signers: registry.signers.map((s) => ({ ...s, revoked: true })) },
+    { ...registry, signers: [] },
+    null,
+  ]) {
+    const spy = vi.spyOn(w.api, "creatorRegistry").mockImplementationOnce(creatorRegistry).mockResolvedValueOnce(altered);
+    await refused();
+    expect(spy).toHaveBeenCalledTimes(2);
+    spy.mockRestore();
+  }
+
+  // 封じているあいだに、行を別のラップに替える
+  const swapped = vi.spyOn(w.api, "sync").mockImplementation(async (...args) => {
+    const page = await sync(...args);
+    return { ...page, vaults: [{ ...vault, wrapped_key: other.wrapped_key, version: vault.version + 1 }] };
+  });
+  swapped.mockImplementationOnce(sync);
+  const during = vi.spyOn(w.api, "creatorRegistry").mockImplementationOnce(creatorRegistry).mockImplementationOnce(async () => {
+    await w.web.sync();
+    return creatorRegistry();
+  });
+  await refused();
+  expect(during.mock.calls.length).toBeGreaterThanOrEqual(2);
+  // 送る前に替わっていたとき
+  await refused();
+});
