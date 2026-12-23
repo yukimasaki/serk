@@ -313,6 +313,10 @@ impl Device<'_> {
     }
 
     fn assert_readable(&self, id: &str, title: &str) {
+        self.read(id, title).unwrap();
+    }
+
+    fn read(&self, id: &str, title: &str) -> anyhow::Result<()> {
         self.without_password(|ctx| {
             let (_, store) = items::open_store(ctx)?;
             let vault = store.vault(Some(id))?;
@@ -320,7 +324,6 @@ impl Device<'_> {
             assert_eq!(item.payload.tags, [format!("{title}-tag")]);
             Ok(())
         })
-        .unwrap();
     }
 
     /// 控えから読む名前と印が、サーバの今の値と同じ。
@@ -783,4 +786,89 @@ fn migration_works_with_a_vault_created_on_another_device() {
     assert!(config.sealed_by_service && !config.user_mode_keys);
     assert!(world.agent.user_disk.key_ids().is_empty());
     device.write(&dev, "api").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 6. 署名鍵の一覧の版が進んだあとの `:c:`
+// ---------------------------------------------------------------------------
+
+/// 署名鍵の一覧を次の版にし、`device` が新しい確認値を取り込んで同期するところまで進める。
+fn advance_registry(
+    device: &Device<'_>,
+    acknowledged: &[String],
+    change: impl FnOnce(&mut Vec<CreatorSigner>),
+) {
+    let world = device.world;
+    let account = &world.f.account;
+    let mut registry = session::with_api(&world.f.home, account, |api| api.creator_registry())
+        .unwrap()
+        .unwrap();
+    registry.version += 1;
+    change(&mut registry.signers);
+    let pin = registry.authenticate(&world.keys.account_key).unwrap();
+    // パスキーの確認は、このテストでは対象にしない。
+    world.f.server.exec("DELETE FROM webauthn_credentials", &[]);
+    let first = session::first_stage(&account.kdf_params().unwrap(), PASSWORD, &world.f.sk);
+    let auth = session::auth_key_b64(&first.unwrap()).unwrap();
+    session::with_api(&world.f.home, account, |api| {
+        api.put_creator_registry(&registry, &auth, acknowledged)
+    })
+    .unwrap();
+    world.f.home.save_creator_pin(&pin, true).unwrap();
+    device.home.save_creator_pin(&pin, true).unwrap();
+    session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
+}
+
+/// 別の端末が署名鍵を登録しても、この端末で作った Vault を使い続けられる。
+#[test]
+fn created_vault_stays_usable_after_another_device_registers() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    device.deposit_new_vault("web");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "before").unwrap();
+
+    advance_registry(&device, &[], |signers| {
+        let other = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        signers.push(CreatorSigner {
+            signer_id: other.signer_id(),
+            service_id: "1".repeat(32),
+            public_key: other.public_key(),
+            revoked: false,
+        });
+    });
+    device.assert_readable(&id, "before");
+    device.write(&id, "after").unwrap();
+    device.assert_remembered(&id, "made", false);
+}
+
+/// 作った署名鍵が失効したら、解錠し直しても使えないままで、控えも進まない。
+#[test]
+fn created_vault_stays_closed_after_its_signer_is_revoked() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let web = device.deposit_new_vault("web");
+    let id = device.create_vault("made").unwrap();
+    device.write(&id, "before").unwrap();
+    let stored = device.agent_config().stored[&id].clone();
+    let version = world.vault(&id).version;
+
+    advance_registry(&device, std::slice::from_ref(&id), |signers| {
+        signers[0].revoked = true;
+    });
+    for _ in 0..2 {
+        for result in [
+            device.read(&id, "before"),
+            device.write(&id, "after"),
+            device.edit(&id, Some("renamed"), None),
+        ] {
+            result.unwrap_err();
+        }
+        assert_eq!(device.agent_config().stored[&id], stored);
+        assert_eq!(world.f.server_state().vaults[&id].version, version);
+        world.agent.lock();
+        let _ = device.unlock();
+    }
+    // ほかの Vault は使える。
+    device.write(&web, "api").unwrap();
 }
