@@ -202,6 +202,24 @@ impl<P: Platform> Service<P> {
             if at_capacity {
                 return bad(id, "保留中の Vault の作成が上限に達しました");
             }
+            // 既に知っている Vault のラップには署名しない（署名したラップを、WebUI からの預託に使わせない。ADR 0020 の
+            // 「偽のペアリングでできること」）。新しい Vault の ID は毎回新しいので、正しい作成は止まらない
+            let known = self
+                .platform
+                .load_key_records()
+                .map_err(|err| platform_err(id, err))
+                .and_then(|records| {
+                    self.core()
+                        .knows_vault(now, generation, &req.id, records.as_ref())
+                        .map_err(|err| engine_err(id, &err))
+                });
+            match known {
+                Ok(false) => {}
+                Ok(true) => {
+                    return bad(id, "この Vault ID の鍵か記録が、この端末に既にあります");
+                }
+                Err(response) => return response,
+            }
         }
 
         let prompt = ConfirmText {

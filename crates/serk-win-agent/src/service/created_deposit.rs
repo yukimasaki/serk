@@ -27,7 +27,51 @@ fn account(scope: &Scope, account_tag: &str) -> CreatorServiceAccount {
     }
 }
 
+/// 拡張が求める形で表した、預託の対象の Vault と、その `key_id`。
+fn target(
+    account_tag: &str,
+    vault_id: &str,
+    generation: u64,
+    key_epoch: u64,
+) -> (String, ExtensionVaultRef) {
+    (
+        created_vault_key_id(account_tag, vault_id, generation as i64, key_epoch as i64),
+        ExtensionVaultRef {
+            vault_id: vault_id.to_owned(),
+            generation,
+            key_epoch,
+        },
+    )
+}
+
 impl<P: Platform> Service<P> {
+    /// 拡張に渡す鍵を選ぶときに使う記録（ADR 0020 の「偽のペアリングでできること」）。
+    ///
+    /// WebUI から預かった `:c:` の記録のうち、ペアリングをやり直す前のものは除く。偽のペアリングで作られた
+    /// 記録が、対称ラップの Vault を止め続けないようにするため。署名の鍵の失効を反映していないかもしれない
+    /// 記録は残し、`:v:`・`:w:` を止める理由に数える。記録そのものは消さない。
+    pub(super) fn extension_records(&self, id: Option<u64>) -> Result<KeyRecords, Response> {
+        let mut records = self.load_extension_records(id)?;
+        records.records.retain(|_, record| {
+            !(self.is_superseded_deposit(record)
+                && record
+                    .creator
+                    .as_ref()
+                    .is_some_and(|c| c.state == CreatorState::Verified)
+                && self.recorded_registry(record).is_some())
+        });
+        Ok(records)
+    }
+
+    /// WebUI から預かった `:c:` の記録で、そのあとにペアリングをやり直したもの。
+    ///
+    /// 自分で作った記録と、知らない組み合わせ（作成者の情報が無いなど）は含めない。
+    fn is_superseded_deposit(&self, record: &KeyRecord) -> bool {
+        record.route == RecordRoute::CreatorDeposited
+            && record.creator.is_some()
+            && self.pairing_was_replaced(record)
+    }
+
     /// 承認の画面を出す前に、預託の要求を確かめる。ほかの用途なら何もしない。
     ///
     /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることと、拡張に出せるかの表示が
@@ -138,6 +182,27 @@ impl<P: Platform> Service<P> {
             .platform
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
+        // 残っている記録と違うラップか鍵なら断る。ペアリングをやり直す前に WebUI から預かった記録だけは、
+        // 偽のものかもしれないので比べない（比べると、正しい預け直しまで断る）
+        let (key_id, vault) = target(&deposit.tag, vault_id, *generation, *key_epoch);
+        let current = self
+            .platform
+            .load_key_records()
+            .map_err(|err| platform_err(id, err))?;
+        let own_record = self
+            .core()
+            .check_creator_records(
+                self.now(),
+                deposit.generation,
+                &key_id,
+                &vault,
+                &digest,
+                signer_id,
+                &key,
+                current.as_ref(),
+                |record| !self.is_superseded_deposit(record),
+            )
+            .map_err(|err| engine_err(id, &err))?;
         let record = if signer.signer_id() == *signer_id {
             let binding = PublicVaultKeyBinding {
                 recipient: AccountEncryptionBinding {
@@ -163,7 +228,12 @@ impl<P: Platform> Service<P> {
                 vault_id: vault_id.clone(),
                 generation: *generation,
                 key_epoch: *key_epoch,
-                route: RecordRoute::CreatorVerified,
+                // 自分で作った記録と同じラップ・同じ鍵なら、自分で作ったという印を残す
+                route: if own_record {
+                    RecordRoute::CreatorVerified
+                } else {
+                    RecordRoute::CreatorDeposited
+                },
                 pairing_id: deposit.pairing_id.clone(),
                 pairing_number: deposit.pairing_number,
                 mac: String::new(),
@@ -205,12 +275,7 @@ impl<P: Platform> Service<P> {
         else {
             return bad(id, "invalid Vault deposit");
         };
-        let key_id = created_vault_key_id(
-            &deposit.tag,
-            vault_id,
-            *generation as i64,
-            *key_epoch as i64,
-        );
+        let (key_id, _) = target(&deposit.tag, vault_id, *generation, *key_epoch);
         let mut core = self.core();
         let now = self.now();
         if let Err(e) = core.check_same_key(now, deposit.generation, &key_id, vault_id, &key) {

@@ -387,6 +387,8 @@ pub enum EngineError {
         "この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か、復元できなかった鍵として預かっています"
     )]
     KeyConflict,
+    #[error("Vault の鍵かラップが、この端末に残っている記録と一致しません")]
+    RecordConflict,
     #[error(
         "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
     )]
@@ -927,6 +929,69 @@ impl AgentCore {
         ));
         records.records.insert(key_id.to_string(), record);
         Ok(records.seal(&session.unlock_key)?)
+    }
+
+    /// `vault_id` の鍵（種別と世代を問わない。復元できていない鍵も含む）か記録があるか。
+    pub fn knows_vault(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        vault_id: &str,
+        current: Option<&SealedRecords>,
+    ) -> Result<bool, EngineError> {
+        let session = self.session_for(now, generation)?;
+        if session.keys.values().any(|k| k.vault_id == vault_id)
+            || session.unrestored.values().any(|e| e.vault_id == vault_id)
+        {
+            return Ok(true);
+        }
+        let Some(sealed) = current else {
+            return Ok(false);
+        };
+        let records = sealed.open(&session.unlock_key)?;
+        Ok(records.records.values().any(|r| r.vault_id == vault_id))
+    }
+
+    /// `:c:` の預託で届いたラップと鍵を、同じ Vault・作成世代・鍵の世代の `:c:` の記録と照らす（ADR 0020 の
+    /// 「偽のペアリングでできること」）。`binds` が真を返す記録と、ラップのダイジェスト・署名の鍵の ID・鍵の
+    /// どれかが違えば `RecordConflict`。鍵は、記録に残る MAC で比べるので、鍵を消したあとでも比べられる。
+    ///
+    /// アカウントの識別子では絞らない。別の識別子でペアリングして、照合を避けられないようにするため。
+    /// 返す値は、`key_id` の記録が、常駐サービスが自分で作ったものか。
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_creator_records(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        target: &ExtensionVaultRef,
+        wrapped_key_sha256: &[u8; 32],
+        signing_key_id: &str,
+        key: &SymmetricKey,
+        current: Option<&SealedRecords>,
+        binds: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<bool, EngineError> {
+        let session = self.session_for(now, generation)?;
+        let Some(sealed) = current else {
+            return Ok(false);
+        };
+        let records = sealed.open(&session.unlock_key)?;
+        let same = |id: &str, r: &KeyRecord| {
+            r.creator.as_ref().is_some_and(|c| {
+                c.wrapped_key_sha256 == *wrapped_key_sha256 && c.signing_key_id == signing_key_id
+            }) && r.verify_mac(&session.unlock_key, id, key.as_bytes())
+        };
+        if records
+            .records
+            .iter()
+            .any(|(id, r)| is_creator_record_of(id, r, target) && binds(r) && !same(id, r))
+        {
+            return Err(EngineError::RecordConflict);
+        }
+        Ok(records
+            .records
+            .get(key_id)
+            .is_some_and(|r| r.route == RecordRoute::CreatorVerified))
     }
 
     /// 鍵が無くなった `:w:`（`WebDeposit`）の記録を消した、封印済みの記録を作る。消すものが無ければ `None`。
@@ -1777,6 +1842,19 @@ pub enum ExtensionMetadataKey {
     Redeposit,
 }
 
+/// `target` の Vault・作成世代・鍵の世代の、公開鍵ラップ（`:c:`）の記録か。
+///
+/// `key_id` の種別が `:c:` でなくても、中身が `:c:` の記録（[`KeyRecord::is_creator`]）ならそうみなす。
+fn is_creator_record_of(id: &str, record: &KeyRecord, target: &ExtensionVaultRef) -> bool {
+    let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
+    let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
+    extension_key_kind(id, hex)
+        .is_some_and(|kind| kind == ExtensionKeyKind::Creator || record.is_creator())
+        && record.vault_id == target.vault_id
+        && record.generation == target.generation
+        && record.key_epoch == target.key_epoch
+}
+
 /// 拡張に渡す Vault の鍵を選ぶ（ADR 0014 の 9-1）。
 ///
 /// 1. `target` の Vault の ID・作成世代・鍵の世代に合う `:v:`・`:w:`・`:c:` の `key_id` を探す
@@ -1785,6 +1863,9 @@ pub enum ExtensionMetadataKey {
 /// 4. `:v:` と `:w:` の候補は、アカウントの識別子がそろい、鍵の値がすべて同じときだけ渡す。
 ///    `:v:` があればそれを返す。`:w:` だけなら、記録の MAC・中身・今のペアリングのすべてが
 ///    合うときだけ返す
+///
+/// `records` からは、3 で数えない記録（ペアリングをやり直す前に WebUI から預かった `:c:` の記録）を、
+/// 呼び出し側が除いておく（`service::created_deposit` の `extension_records`）。
 ///
 /// `is_current_pairing` は、記録が今のペアリングで作られたものかを返す
 /// （[`CurrentPairingCheck::is_current`] など）。
@@ -1834,13 +1915,12 @@ fn select_extension_key_with_id<'a>(
         return None;
     }
     // `:c:` の記録は、鍵を消しても残す（同じ Vault・世代に記録があるあいだは渡さない）。
-    // 記録の経路（route）では絞らない。`:c:` の記録はどの経路でも安全側に倒す。
-    if records.records.iter().any(|(id, record)| {
-        extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
-            && record.vault_id == target.vault_id
-            && record.generation == target.generation
-            && record.key_epoch == target.key_epoch
-    }) {
+    // 記録の経路（route）では絞らない。数えなくてよい記録は、呼び出し側が先に除く。
+    if records
+        .records
+        .iter()
+        .any(|(id, record)| is_creator_record_of(id, record, target))
+    {
         return None;
     }
 
@@ -1911,7 +1991,8 @@ pub struct SelectedCreatorKey<'a> {
 /// 1. `target` の Vault の ID・作成世代・鍵の世代に合う鍵が復元できなかった（`unrestored`）なら `None`
 /// 2. 同じ Vault・世代の `:c:` の鍵がちょうど 1 つであること（0 件でも 2 件以上でも `None`。
 ///    違うアカウントの識別子で 2 つ以上ある場合も `None`）
-/// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] で、作成者の記録が
+/// 3. その `key_id` の記録があり、経路が [`RecordRoute::CreatorVerified`] か
+///    [`RecordRoute::CreatorDeposited`] で、作成者の記録が
 ///    [`CreatorState::Verified`] であること（`Revoked`・`Unverified` は `None`）
 /// 4. 記録の MAC が合うこと（`key_id`・Vault の ID・鍵の値を縛る）
 /// 5. 記録の Vault の ID・作成世代・鍵の世代が `target` と同じであること
@@ -1954,7 +2035,10 @@ pub fn select_creator_extension_key<'a>(
 
     // 3. 記録があり、経路も状態も検証済み。
     let record = records.records.get(key_id)?;
-    if record.route != RecordRoute::CreatorVerified {
+    if !matches!(
+        record.route,
+        RecordRoute::CreatorVerified | RecordRoute::CreatorDeposited
+    ) {
         return None;
     }
     let creator = record.creator.as_ref()?;

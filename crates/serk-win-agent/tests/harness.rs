@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "harness/fake_pairing.rs"]
+mod fake_pairing;
+
 use serde_json::{Value, json};
 use serk_win_agent::service::test_support::{Harness, Store};
 

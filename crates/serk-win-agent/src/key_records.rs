@@ -38,8 +38,10 @@ const MAC_LABEL: &[u8] = b"serk-win-agent/v1/key-record";
 pub enum RecordRoute {
     /// ペアリング済みの WebUI からの預託。
     WebDeposit,
-    /// 作成者の検証を済ませた公開鍵ラップ（`:c:`）。
+    /// 常駐サービスが自分で作った公開鍵ラップ（`:c:`）。ラップと鍵の対応を、サービス自身が知っている。
     CreatorVerified,
+    /// ペアリング済みの WebUI から預かった公開鍵ラップ（`:c:`）。鍵がラップの中身であることは、WebUI の検証に頼る。
+    CreatorDeposited,
 }
 
 /// 公開鍵ラップの記録の検証の状態。
@@ -124,7 +126,10 @@ impl KeyRecord {
 
     /// 公開鍵ラップ（`:c:`）の記録か。経路か、検証の記録のどちらかがあればそうみなす。
     pub fn is_creator(&self) -> bool {
-        self.route == RecordRoute::CreatorVerified || self.creator.is_some()
+        matches!(
+            self.route,
+            RecordRoute::CreatorVerified | RecordRoute::CreatorDeposited
+        ) || self.creator.is_some()
     }
 }
 

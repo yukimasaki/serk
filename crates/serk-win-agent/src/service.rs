@@ -371,7 +371,7 @@ fn engine_err(id: Option<u64>, e: &EngineError) -> Response {
     let code = match e {
         EngineError::Locked | EngineError::SessionChanged => ErrorCode::Locked,
         EngineError::NotFound => ErrorCode::NotFound,
-        EngineError::KeyConflict => ErrorCode::BadRequest,
+        EngineError::KeyConflict | EngineError::RecordConflict => ErrorCode::BadRequest,
         EngineError::Crypto => ErrorCode::CryptoFailed,
         EngineError::Seal(_) | EngineError::Persist(_) => ErrorCode::Internal,
     };
@@ -1232,6 +1232,20 @@ impl<P: Platform> Service<P> {
             && numbers.current(&scope) == pairing_number
     }
 
+    /// 記録を作ったあとに、ペアリングをやり直した（`--replace`）と確かめられるか。
+    ///
+    /// やり直しの番号は `--replace` のたびに必ず上がる。番号を読めなければ、確かめられないので偽
+    /// （[`Self::is_current_pairing`] の否定ではない）。
+    fn pairing_was_replaced(&self, record: &KeyRecord) -> bool {
+        let (Ok(scope), Ok(numbers)) = (
+            serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id),
+            self.platform.load_pairing_numbers(),
+        ) else {
+            return false;
+        };
+        numbers.current(&scope) > record.pairing_number
+    }
+
     /// ブラウザ拡張のための状態（ADR 0014 の 6）。ホストが定期的に照会し、変わったら拡張に知らせる。
     fn extension_status(&self, s: &Signed, id: Option<u64>) -> Response {
         // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
@@ -1356,7 +1370,7 @@ impl<P: Platform> Service<P> {
         }
         // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。記録のファイルがあるのに
         // 読めないときは、`:v:` を含めて 1 つも渡さない（`:c:` の記録の有無を確かめられないため）
-        let records = match self.load_extension_records(id) {
+        let records = match self.extension_records(id) {
             Ok(records) => records,
             Err(resp) => return resp,
         };
@@ -1456,7 +1470,6 @@ impl<P: Platform> Service<P> {
         records: &KeyRecords,
         vault: &ExtensionVaultRef,
     ) -> Option<(u64, [u8; 32])> {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let hex =
             crate::engine::extension_key_suffix(&vault.vault_id, vault.generation, vault.key_epoch);
         let suffix = format!(":c:{}", hex.strip_prefix(":v:")?);
@@ -1482,6 +1495,13 @@ impl<P: Platform> Service<P> {
         let [record] = live.as_slice() else {
             return None;
         };
+        self.recorded_registry(record)
+    }
+
+    /// 記録を確かめたときの署名の鍵の一覧が、今の控えと同じなら、その版とダイジェスト。控えが無い・読めない・
+    /// 違うときは `None`（記録のあとに失効したかもしれない）。
+    fn recorded_registry(&self, record: &KeyRecord) -> Option<(u64, [u8; 32])> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let creator = record.creator.as_ref()?;
         let scope = Scope {
             origin: record.origin.clone(),
@@ -1787,7 +1807,7 @@ impl<P: Platform> Service<P> {
                 );
             };
             // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。読めなければ断る
-            let records = match self.load_extension_records(id) {
+            let records = match self.extension_records(id) {
                 Ok(records) => records,
                 Err(resp) => return resp,
             };
@@ -5681,6 +5701,15 @@ mod tests {
                 .unwrap()
         }
 
+        fn deposited_like(&self, d: &Deposit) -> Deposit {
+            Deposit {
+                scope: d.scope.clone(),
+                key: d.key.clone(),
+                wrapped_key: d.wrapped_key.clone(),
+                registry: d.registry.clone(),
+            }
+        }
+
         fn begin_deposit(&self, scope: &Scope) -> Value {
             self.signed.send(
                 &json!({"v": 2, "cmd": "local_vault_deposit_begin", "transfer_scope": scope,
@@ -6021,6 +6050,377 @@ mod tests {
         let reply = c.signed.approved(&replace(), key(), CHOICE_ONCE);
         assert_eq!(reply["result"]["redeposit"], Value::Null);
         assert_eq!(reply["result"]["paired"], true);
+    }
+
+    // ---------------------------------------------------------------------
+    // 偽のペアリングへの守り（ADR 0020 の「偽のペアリングでできること」）。攻撃の手順の全体は `tests/harness`
+    // ---------------------------------------------------------------------
+
+    impl Creator {
+        fn own_signer(&self) -> serk_core::creator::CreatorSigningKey {
+            self.signed
+                .mock
+                .creator_signing_key(&self.setup.scope.account_id)
+                .unwrap()
+                .0
+        }
+
+        /// `signer` が署名したラップを、`key` と一緒に預ける中身。
+        fn signed_deposit(
+            &self,
+            id: &str,
+            key: &SymmetricKey,
+            signer: &serk_core::creator::CreatorSigningKey,
+        ) -> Deposit {
+            let mut draft = self.foreign_vault(id);
+            draft.wrapped_key = self.wrap_for(id, key, signer);
+            self.deposit_of(&draft)
+        }
+
+        /// WebUI から預かった記録だけがある Vault。
+        fn deposited_vault(&self, id: &str) -> Deposit {
+            let key = serk_core::generate_vault_key().unwrap();
+            let d = self.signed_deposit(id, &key, &self.own_signer());
+            assert_eq!(self.deposit(&d)["result"]["recorded"], true);
+            assert_eq!(
+                self.record(id).unwrap().route,
+                crate::key_records::RecordRoute::CreatorDeposited
+            );
+            d
+        }
+
+        fn forget(&self, id: &str) {
+            let line = json!({"v": 2, "cmd": "forget_keys", "key_ids": [self.key_id(id)]});
+            let reply = self.signed.approved_if_asked(&line.to_string());
+            assert_eq!(reply["result"]["forgotten"], 1, "{reply}");
+        }
+
+        fn change_records(&self, change: impl FnOnce(&mut crate::key_records::KeyRecords)) {
+            let mut st = self.signed.mock.st();
+            let luk = &self.signed.mock.luk;
+            let mut records = st.key_records.as_ref().unwrap().open(luk).unwrap();
+            change(&mut records);
+            st.key_records = Some(records.seal(luk).unwrap());
+        }
+
+        fn change_record(&self, id: &str, change: impl FnOnce(&mut KeyRecord)) {
+            self.change_records(|r| change(r.records.get_mut(&self.key_id(id)).unwrap()));
+        }
+
+        /// 対称ラップの Vault として、CLI が鍵を預ける。
+        fn store_symmetric(&self, id: &str) {
+            let key_id =
+                serk_core::local_transfer::vault_key_id(&self.setup.account_tag, id, 42, 1);
+            let line = json!({"v": 2, "cmd": "store_key", "key_id": key_id, "vault_id": id,
+                "material": B64.encode([1; 32]), "persist": true});
+            assert_eq!(self.signed.approved_if_asked(&line.to_string())["ok"], true);
+        }
+
+        /// 拡張が形 1 で求めたときに、対称ラップの鍵が渡るか。
+        fn passes_as_symmetric(&self, id: &str) -> bool {
+            let v = self.signed.approved(
+                &json!({"v": 2, "cmd": "extension_unlock", "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
+                    "request_nonce": "00112233445566778899aabbccddeeff",
+                    "vaults": [{"vault_id": id, "generation": 42, "key_epoch": 1}]})
+                .to_string(),
+                key(),
+                CHOICE_ONCE,
+            );
+            assert_eq!(v["ok"], true, "{v}");
+            v["result"]["vaults"][0]["wrapped"].is_string()
+        }
+
+        /// WebUI から預かった `:c:` の記録だけが残り、同じ Vault の鍵が `:v:` で預けてあり、ペアリングを
+        /// やり直した状態。
+        fn superseded(id: &str) -> Self {
+            let mut c = Self::new();
+            c.deposited_vault(id);
+            c.forget(id);
+            c.store_symmetric(id);
+            c.expose(&[id]);
+            // 今のペアリングの記録は、止める理由に数える
+            assert!(!c.passes_as_symmetric(id));
+            c.replace_pairing();
+            c
+        }
+    }
+
+    impl Signed {
+        fn approved_if_asked(&self, line: &str) -> Value {
+            let reply = self.send(line);
+            if reply["error"]["code"] == "approval_required" {
+                return self.approved(line, key(), CHOICE_ONCE);
+            }
+            reply
+        }
+    }
+
+    /// 今のペアリングで預かった記録とは、ラップと鍵が同じ預託だけを受ける。
+    #[test]
+    fn web_deposit_must_match_the_record_from_the_current_pairing() {
+        let c = Creator::new();
+        let d = c.deposited_vault("v");
+        let before = c.record("v");
+        c.forget("v");
+        let other = serk_core::generate_vault_key().unwrap();
+        let refused = |d: &Deposit| {
+            assert_eq!(code(&c.deposit(d)), "bad_request");
+            assert_eq!(c.record("v"), before);
+            assert!(!c.has_key("v"));
+        };
+        // 同じ鍵の、作り直したラップ（ダイジェストだけが違う）
+        refused(&c.signed_deposit("v", &d.key, &c.own_signer()));
+        // 別の端末が署名したラップも、鍵だけを預かることもしない
+        let foreign = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        refused(&c.signed_deposit("v", &d.key, &foreign));
+        // 同じラップで、鍵が違う（記録に残る MAC と合わない）
+        let mut swapped = c.deposited_like(&d);
+        swapped.key = other;
+        refused(&swapped);
+        // 記録の署名の鍵の ID だけが違う
+        c.change_record("v", |r| {
+            r.creator.as_mut().unwrap().signing_key_id = "44".repeat(16);
+        });
+        assert_eq!(code(&c.deposit(&d)), "bad_request");
+        c.change_record("v", |r| {
+            r.creator.as_mut().unwrap().signing_key_id = c.setup.signer_id.clone();
+        });
+        // 正しい預け直し
+        assert_eq!(c.deposit(&d)["result"]["recorded"], true);
+    }
+
+    /// 前のペアリングで預かった記録とは比べない（偽の記録が先にできても、正しい預け直しを断らない）。
+    #[test]
+    fn web_deposit_after_replacing_the_pairing_ignores_an_earlier_deposit() {
+        let mut c = Creator::new();
+        c.deposited_vault("v");
+        c.forget("v");
+        c.replace_pairing();
+        assert_eq!(c.register()["result"]["stored"], true);
+        let key = serk_core::generate_vault_key().unwrap();
+        let genuine = c.signed_deposit("v", &key, &c.own_signer());
+        // やり直しの番号を読めなければ、前のペアリングのものと確かめられないので比べる
+        c.change_record("v", |r| r.pairing_number += 1);
+        assert_eq!(code(&c.deposit(&genuine)), "bad_request");
+        c.change_record("v", |r| r.pairing_number -= 1);
+        // 作成者の情報が無い記録は、比べられないので断る
+        let creator = c.record("v").unwrap().creator;
+        c.change_record("v", |r| r.creator = None);
+        assert_eq!(code(&c.deposit(&genuine)), "bad_request");
+        c.change_record("v", |r| r.creator = creator);
+        assert_eq!(c.deposit(&genuine)["result"]["recorded"], true);
+        c.expose(&["v"]);
+        assert!(c.passes_to_extension("v"));
+    }
+
+    /// 自分で作った記録とは、ペアリングをやり直したあとも比べる。預け直しても、自分で作ったという印を残す。
+    #[test]
+    fn web_deposit_must_match_a_vault_created_here_after_replacing_the_pairing() {
+        let mut c = Creator::new();
+        let draft = c.begin("v");
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        let d = c.deposit_of(&draft);
+        c.forget("v");
+        for _ in 0..2 {
+            c.replace_pairing();
+            assert_eq!(c.register()["result"]["stored"], true);
+            let rewrapped = c.signed_deposit("v", &d.key, &c.own_signer());
+            assert_eq!(code(&c.deposit(&rewrapped)), "bad_request");
+            let mut swapped = c.deposited_like(&d);
+            swapped.key = serk_core::generate_vault_key().unwrap();
+            assert_eq!(code(&c.deposit(&swapped)), "bad_request");
+
+            assert_eq!(c.deposit(&d)["result"]["recorded"], true);
+            c.expose(&["v"]);
+            assert!(c.passes_to_extension("v"));
+            assert_eq!(
+                c.record("v").unwrap().route,
+                crate::key_records::RecordRoute::CreatorVerified
+            );
+            c.forget("v");
+        }
+    }
+
+    /// 別の識別子の記録とも比べる。
+    #[test]
+    fn web_deposit_must_match_records_of_other_account_tags() {
+        let c = Creator::new();
+        let d = c.deposited_vault("v");
+        c.forget("v");
+        c.change_records(|r| {
+            let record = r.records.remove(&c.key_id("v")).unwrap();
+            let id = serk_core::local_transfer::created_vault_key_id("aabbccddeeff", "v", 42, 1);
+            r.records.insert(id, record);
+        });
+        // MAC は `key_id` にも結び付くので、移した記録とはどの鍵も合わない
+        assert_eq!(code(&c.deposit(&d)), "bad_request");
+        // 世代の違う記録とは比べない
+        c.change_records(|r| {
+            for record in r.records.values_mut() {
+                record.generation += 1;
+            }
+        });
+        assert_eq!(c.deposit(&d)["result"]["recorded"], true);
+    }
+
+    /// 前のペアリングで預かった `:c:` の記録は、`:v:` を止める理由に数えない。
+    #[test]
+    fn superseded_deposit_records_do_not_stop_a_symmetric_vault() {
+        let c = Creator::superseded("v");
+        assert!(c.record("v").is_some());
+        assert!(c.passes_as_symmetric("v"));
+        // `:c:` としては渡らない
+        assert!(!c.passes_to_extension("v"));
+    }
+
+    /// 失効しているか、前のペアリングのものか、自分で作ったものかを確かめられない記録は、止める理由に数える。
+    #[test]
+    fn records_that_cannot_be_confirmed_still_stop_a_symmetric_vault() {
+        use crate::key_records::{CreatorState, RecordRoute};
+        type Change = fn(&mut KeyRecord);
+        let changes: [(&str, Change); 7] = [
+            ("失効", |r| {
+                r.creator.as_mut().unwrap().state = CreatorState::Revoked;
+            }),
+            ("未確認", |r| {
+                r.creator.as_mut().unwrap().state = CreatorState::Unverified;
+            }),
+            ("一覧の版が控えと違う", |r| {
+                r.creator.as_mut().unwrap().registry_version -= 1;
+            }),
+            ("作成者の情報が無い", |r| r.creator = None),
+            ("自分で作った", |r| {
+                r.route = RecordRoute::CreatorVerified
+            }),
+            ("知らない組み合わせ", |r| {
+                r.route = RecordRoute::WebDeposit
+            }),
+            ("今の番号より新しい", |r| r.pairing_number += 5),
+        ];
+        for (name, change) in changes {
+            let c = Creator::superseded("v");
+            c.change_record("v", change);
+            assert!(!c.passes_as_symmetric("v"), "{name}");
+        }
+        // 控えが進んだ・読めない・番号を読めない
+        let c = Creator::superseded("v");
+        let mut pin = c.setup.checkpoint.clone();
+        pin.version += 1;
+        c.signed
+            .mock
+            .save_creator_checkpoint(&c.setup.scope, &pin)
+            .unwrap();
+        assert!(!c.passes_as_symmetric("v"));
+        c.signed.mock.st().checkpoints.clear();
+        assert!(!c.passes_as_symmetric("v"));
+        let c = Creator::superseded("v");
+        c.signed.mock.st().fail_numbers_load = true;
+        assert!(!c.passes_as_symmetric("v"));
+        c.signed.mock.st().fail_numbers_load = false;
+        assert!(c.passes_as_symmetric("v"));
+    }
+
+    /// 種別が `:w:` の `key_id` に、公開鍵ラップの記録が入っていても、止める理由に数える。
+    #[test]
+    fn creator_records_under_another_kind_stop_a_symmetric_vault() {
+        let c = Creator::new();
+        c.deposited_vault("v");
+        c.forget("v");
+        c.store_symmetric("v");
+        c.expose(&["v"]);
+        c.change_records(|r| {
+            let record = r.records.remove(&c.key_id("v")).unwrap();
+            let id = serk_core::local_transfer::web_vault_key_id(&c.setup.account_tag, "v", 42, 1);
+            r.records.insert(id, record);
+        });
+        // 解錠のし直しをはさまない（鍵の無い記録の片付けは、`:c:` の記録を消さない）
+        assert!(!c.passes_as_symmetric("v"));
+    }
+
+    /// ローテーションした Vault（対称ラップになり、鍵の世代が進む）の預託は、前の世代の記録に止められない。
+    #[test]
+    fn web_deposit_after_a_rotation_is_not_stopped_by_the_old_record() {
+        let c = Creator::new();
+        assert_eq!(c.commit(&c.begin("v"))["result"]["recorded"], true);
+        let scope = Scope {
+            subject: TransferSubject::VaultKey {
+                vault_id: "v".into(),
+                generation: 42,
+                key_epoch: 2,
+            },
+            ..c.setup.scope.clone()
+        };
+        let (approved, id) = c.approve_payload(&scope, &[8; 32]);
+        assert_eq!(approved["ok"], true, "{approved}");
+        assert_eq!(c.commit_deposit(&id)["result"]["stored"], true);
+        c.expose(&["v"]);
+        let v = c.signed.approved(
+            &json!({"v": 2, "cmd": "extension_unlock", "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
+                "request_nonce": "00112233445566778899aabbccddeeff",
+                "vaults": [{"vault_id": "v", "generation": 42, "key_epoch": 2}]})
+            .to_string(),
+            key(),
+            CHOICE_ONCE,
+        );
+        assert!(v["result"]["vaults"][0]["wrapped"].is_string(), "{v}");
+    }
+
+    /// 鍵か記録がある Vault の ID では、作成を始めない。中断からの再開と、確定のやり直しは止めない。
+    #[test]
+    fn creation_is_refused_when_the_vault_is_already_known() {
+        // 鍵だけがある
+        let c = Creator::new();
+        c.store_symmetric("key");
+        assert_eq!(code(&c.signed.send(&c.begin_line("key"))), "bad_request");
+        assert_eq!(
+            code(&c.signed.send(&c.begin_line("new"))),
+            "approval_required"
+        );
+        // 記録だけがある
+        c.deposited_vault("record");
+        c.forget("record");
+        assert_eq!(code(&c.signed.send(&c.begin_line("record"))), "bad_request");
+        // 復元できていない鍵だけがある
+        c.signed
+            .mock
+            .st()
+            .sealed
+            .as_mut()
+            .unwrap()
+            .keys
+            .values_mut()
+            .for_each(|entry| entry.ciphertext = B64.encode([0; 48]));
+        c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+        c.signed.unlock();
+        assert_eq!(code(&c.signed.send(&c.begin_line("key"))), "bad_request");
+        // 記録を読めなければ、確かめられないので始めない
+        c.signed.mock.st().fail_records_load = true;
+        assert_eq!(code(&c.signed.send(&c.begin_line("new"))), "internal");
+    }
+
+    #[test]
+    fn creation_can_be_resumed_and_committed_again() {
+        let c = Creator::new();
+        let resume = |id: &str| {
+            let mut line: Value = serde_json::from_str(&c.begin_line(id)).unwrap();
+            line["resume_existing"] = json!(true);
+            c.signed.approved_if_asked(&line.to_string())
+        };
+        // 記録を保存したあと、鍵の保存に失敗しても、再開して確定できる
+        let draft = c.begin("v");
+        c.signed.mock.st().fail_save = true;
+        assert_eq!(c.commit(&draft)["ok"], false);
+        assert!(c.record("v").is_some());
+        c.signed.mock.st().fail_save = false;
+        assert_eq!(resume("v")["result"], json!(draft));
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        // 確定したあとも、下書きがあるあいだは同じ応答を返す
+        assert_eq!(resume("v")["result"], json!(draft));
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        // 下書きが無くなったあとの再開は、今までどおり「無い」と答える（CLI がサーバの Vault を見て片付ける）
+        c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+        c.signed.unlock();
+        assert_eq!(code(&resume("v")), "not_found");
     }
 
     /// 確認値だけが先に進んだら、作った Vault は渡らない（失効を反映していないかもしれない）。
