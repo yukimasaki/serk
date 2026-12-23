@@ -3581,3 +3581,140 @@ fn an_old_server_is_told_to_update_before_depositing() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// サーバを復元したあとの、署名鍵の失効（#390）
+// ---------------------------------------------------------------------------
+
+impl World {
+    fn registry(&self) -> CreatorRegistry {
+        session::with_api(&self.f.home, &self.f.account, |api| api.creator_registry())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// サーバの署名鍵一覧だけを `registry` に置き換える。
+    fn serve_registry(&self, registry: &CreatorRegistry) {
+        self.f.server.exec(
+            &format!(
+                "UPDATE creator_registries SET version = {}, registry_json = ?",
+                registry.version
+            ),
+            &[&serde_json::to_string(registry).unwrap()],
+        );
+    }
+}
+
+impl Device<'_> {
+    /// 別の端末の署名鍵を登録し、バックアップのあとに失効させる。バックアップの一覧と、その署名鍵の ID を返す。
+    fn revoke_after_backup(&self) -> (CreatorRegistry, String) {
+        let other = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        let id = other.signer_id();
+        advance_registry(self, &[], |signers| {
+            signers.push(CreatorSigner {
+                signer_id: other.signer_id(),
+                service_id: "1".repeat(32),
+                public_key: other.public_key(),
+                revoked: false,
+            });
+        });
+        let backup = self.world.registry();
+        advance_registry(self, &[], |signers| {
+            signers
+                .iter_mut()
+                .find(|s| s.signer_id == id)
+                .unwrap()
+                .revoked = true;
+        });
+        // 常駐サービスは、失効させたあとの一覧を確認済みにしている。
+        self.install_setup(&self.home.creator_pin().unwrap().unwrap());
+        (backup, id)
+    }
+
+    /// 端末の確認値を消してログインし直し、常駐サービスの控えを取り込む。
+    fn take_the_checkpoint_again(&self) -> anyhow::Result<()> {
+        let pin = self.home.creator_pin().unwrap();
+        std::fs::remove_file(self.home.dir().join("creator-registry-pin.json")).unwrap();
+        let result = self.login_with_password();
+        assert_eq!(self.home.creator_pin().unwrap(), pin);
+        result
+    }
+
+    /// `serk account revoke-creator-key` が止まり、サーバの一覧も端末の確認値も変わらない。そのエラーの文を返す。
+    fn revocation_error(&self, signer_id: &str) -> String {
+        let (registry, pin) = (self.world.registry(), self.home.creator_pin().unwrap());
+        let sk = self.world.f.sk_text();
+        let (ctx, _) = self.ctx(&[PASSWORD, &sk]);
+        let error = crate::account::revoke_creator(&ctx, signer_id, false).unwrap_err();
+        assert_eq!(self.world.registry(), registry);
+        assert_eq!(self.home.creator_pin().unwrap(), pin);
+        format!("{error:#}")
+    }
+}
+
+const AFTER_RESTORE: &str = "「サーバを復元したあとに失効し直す」";
+
+/// サーバを復元したあとの失効は、止まった理由と手順を示す。Windows Hello で作った Vault だけでも同じ。
+#[test]
+fn a_revocation_stopped_after_a_restore_shows_the_guide() {
+    for only_created in [false, true] {
+        let world = World::new();
+        let device = if only_created {
+            let device = world.approval_device("device");
+            device.create_vault("made").unwrap();
+            device
+        } else {
+            world.create_vault("dev");
+            world.password_device("device")
+        };
+        let (backup, id) = device.revoke_after_backup();
+        world.serve_registry(&backup);
+        assert_eq!(device.take_the_checkpoint_again().is_err(), only_created);
+
+        let error = device.revocation_error(&id);
+        assert!(
+            error.contains("版 2")
+                && error.contains("版 3")
+                && error.contains("サーバを復元した場合は"),
+            "{error}"
+        );
+        assert!(
+            error.contains("docs/agents/creator-key-revocation.md")
+                && error.contains(AFTER_RESTORE),
+            "{error}"
+        );
+        assert!(!error.contains("復号に失敗しました"), "{error}");
+    }
+    // 案内する節が、手順書にある。
+    let guide = include_str!("../../../../../docs/agents/creator-key-revocation.md");
+    let heading = AFTER_RESTORE.trim_matches(['「', '」']);
+    assert!(guide.lines().any(|line| line == format!("## {heading}")));
+}
+
+/// 改ざんされた一覧と、同じ版で内容の違う一覧は、復元の案内を出さない。
+#[test]
+fn a_broken_registry_is_not_explained_as_a_restore() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    let (backup, id) = device.revoke_after_backup();
+    let current = world.registry();
+
+    let mut forged = backup.clone();
+    forged.signers.retain(|s| s.signer_id == id);
+    let mut same_version = current.clone();
+    for signer in &mut same_version.signers {
+        signer.revoked = false;
+    }
+    same_version.authenticate(&world.keys.account_key).unwrap();
+    let mut newer = current.clone();
+    newer.version += 1;
+    for registry in [forged, same_version, newer] {
+        world.serve_registry(&registry);
+        let error = device.revocation_error(&id);
+        assert!(
+            error.contains("復号に失敗しました") && !error.contains("復元"),
+            "{error}"
+        );
+    }
+}

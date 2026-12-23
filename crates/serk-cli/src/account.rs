@@ -243,6 +243,29 @@ pub(crate) fn registry_update_error(e: anyhow::Error, forced: bool) -> anyhow::E
     }
 }
 
+/// 検証を断られた一覧が、確認値より前に、このアカウントの鍵で認証したものか（サーバの復元か、サーバが古い
+/// 一覧を返した）。エラーの文を選ぶためだけに使う。
+fn is_older_registry(
+    registry: &serk_core::creator::CreatorRegistry,
+    key: &serk_core::AccountKey,
+    pin: &serk_core::creator::CreatorRegistryPin,
+) -> bool {
+    registry.version < pin.version
+        && registry.checkpoint().is_ok_and(|own| {
+            registry
+                .verify(key, &pin.account_id, &pin.account_key_id, &own)
+                .is_ok()
+        })
+}
+
+fn older_registry_error(served: u64, known: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "サーバの署名鍵一覧（版 {served}）が、この端末の確認値（版 {known}）より古いため、署名鍵を失効していません。\n\
+         サーバを復元した場合は、docs/agents/creator-key-revocation.md の「サーバを復元したあとに失効し直す」の手順で失効してください。\n\
+         復元していない場合は、サーバの管理者に連絡してください"
+    )
+}
+
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
@@ -300,7 +323,16 @@ fn update_creator_registry(
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
             // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
-            let verified = registry.verify(key, account_id, id, &pin)?.pin;
+            let verified = registry
+                .verify(key, account_id, id, &pin)
+                .map_err(|e| {
+                    if revoke.is_some() && is_older_registry(&registry, key, &pin) {
+                        older_registry_error(registry.version, pin.version)
+                    } else {
+                        e.into()
+                    }
+                })?
+                .pin;
             home.save_creator_pin(&verified, false)?;
             registry
         }
