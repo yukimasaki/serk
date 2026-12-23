@@ -353,3 +353,167 @@ fn user_mode_is_not_affected() {
     });
     assert!(shown.is_empty(), "{shown:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 常駐サービスのデータを作り直した端末（鍵とポリシーが消え、版番号が振り直される）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn recorded(&self) -> crate::state::PolicyMarks {
+        self.home.account().unwrap().policy_marks.unwrap()
+    }
+
+    /// サービスのデータを作り直し、`ids` の鍵を預け直す。
+    fn rebuild_service_data(&self, ids: &[&str]) {
+        let service = &self.world.agent.service;
+        for key in service.key_ids() {
+            if key.contains(":w:") {
+                service.remove_key(&key);
+            }
+        }
+        service.install_policy(0, br#"{"vaults":{}}"#).unwrap();
+        self.link().unlock().unwrap();
+        for id in ids {
+            self.deposit(id).unwrap();
+        }
+    }
+
+    fn set_policy_file(&self) {
+        let path = self.home.dir().join("policy.json");
+        std::fs::write(&path, r#"{"vaults":{}}"#).unwrap();
+        self.without_password(|ctx| session::agent_set_policy(ctx, &path, None))
+            .unwrap();
+    }
+
+    fn expose_to_extension(&self, id: &str) {
+        self.without_password(|ctx| {
+            session::agent_set_extension_vaults(ctx, &[id.to_owned()], &[], false)
+        })
+        .unwrap();
+    }
+}
+
+/// 作り直したあとに `change` でポリシーを変え、版番号が前の控えと同じになった端末で、高機密の Vault が
+/// 守られているとみなされないこと。`change` は、もう 1 つの Vault の ID を受け取る。
+fn check_rebuilt(change: impl FnOnce(&Device<'_>, &str)) {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    let other = device.deposit_new_vault("other");
+    device.edit(&id, None, Some(true)).unwrap();
+    device.apply_marks(&id).unwrap();
+    let before = device.recorded().version;
+
+    device.rebuild_service_data(&[&id, &other]);
+    change(&device, &other);
+    let status = device.link().status().unwrap();
+    assert_eq!(status.policy_version, Some(before));
+
+    device.import_env(&id, "env").unwrap_err();
+    assert_eq!(world.items(&id), 0);
+    // 取り込みの確認で印を確かめ直したので、名前つきで警告される。
+    assert!(device.status_lines().contains(&id));
+    device.apply_marks(&id).unwrap();
+    device.import_env(&id, "env").unwrap();
+}
+
+#[test]
+fn a_record_from_before_a_rebuild_does_not_survive_a_policy_file() {
+    check_rebuilt(|device, _| device.set_policy_file());
+}
+
+#[test]
+fn a_record_from_before_a_rebuild_does_not_survive_an_extension_change() {
+    check_rebuilt(|device, other| device.expose_to_extension(other));
+}
+
+#[test]
+fn a_record_from_before_a_rebuild_does_not_survive_marks_of_another_vault() {
+    check_rebuilt(|device, other| {
+        device.edit(other, None, Some(true)).unwrap();
+        device.apply_marks(other).unwrap();
+        device.import_env(other, "env").unwrap();
+    });
+}
+
+/// 前の控えの版のほうが大きくても、案内のコマンドを 1 回流せば取り込める。
+#[test]
+fn a_larger_recorded_version_does_not_block_a_new_setting() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.edit(&id, None, Some(true)).unwrap();
+    device.set_policy_file();
+    device.set_policy_file();
+    device.apply_marks(&id).unwrap();
+    assert_eq!(device.recorded().version, 3);
+
+    device.rebuild_service_data(&[&id]);
+    device.import_env(&id, "env").unwrap_err();
+    device.apply_marks(&id).unwrap();
+    device.import_env(&id, "env").unwrap();
+    assert_eq!(device.status_lines(), "");
+}
+
+/// 版が続いている普通の使い方では、控えを引き継ぐ。
+#[test]
+fn records_are_kept_while_the_versions_continue() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let first = device.deposit_new_vault("first");
+    let second = device.deposit_new_vault("second");
+    for id in [&first, &second] {
+        device.edit(id, None, Some(true)).unwrap();
+        device.apply_marks(id).unwrap();
+    }
+    // 変更の無い流し直しと、変更の無い拡張の設定。
+    device.apply_marks(&first).unwrap();
+    let nothing: &[String] = &[];
+    device
+        .without_password(|ctx| {
+            session::agent_set_extension_vaults(ctx, nothing, std::slice::from_ref(&first), false)
+        })
+        .unwrap();
+    let record = device.recorded();
+    assert_eq!(record.version, 2);
+    assert!(record.prompts(&first) && record.prompts(&second));
+    assert_eq!(device.status_lines(), "");
+    for id in [&first, &second] {
+        device.import_env(id, "env").unwrap();
+    }
+}
+
+/// この端末に鍵を預けていない Vault は、この端末のサービスからは読めないので、警告に入れない。
+#[test]
+fn status_does_not_warn_about_vaults_not_deposited_here() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("web");
+    device.edit(&id, None, Some(true)).unwrap();
+    device.apply_marks(&id).unwrap();
+    let elsewhere = world.create_vault("elsewhere");
+    device.sync();
+    let lines = device.status_lines();
+    assert!(!lines.contains(&elsewhere), "{lines}");
+    assert_eq!(lines, "");
+}
+
+/// 印の分からない Vault には、1 つずつのコマンドを出す（並べると、印の無い Vault が 1 つあるだけで止まる）。
+#[test]
+fn unknown_marks_are_checked_one_by_one() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let ids = ["a", "b", "c"].map(|name| device.deposit_new_vault(name));
+    for id in &ids {
+        world.edit_in_webui(id, Some(&format!("renamed-{id}")), Some(*id == ids[2]));
+    }
+    device.sync();
+    let lines = device.status_lines();
+    for id in &ids {
+        let command = format!("`serk agent set-policy --from-marks --vault {id}`");
+        assert!(lines.contains(&command), "{lines}");
+        let _ = device.apply_marks(id);
+    }
+    assert!(device.recorded().prompts(&ids[2]));
+    assert_eq!(device.status_lines(), "");
+}

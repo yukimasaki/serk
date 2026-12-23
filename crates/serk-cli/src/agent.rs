@@ -436,6 +436,14 @@ pub struct PolicyMarkVault {
     pub key_epoch: u64,
 }
 
+/// `set_extension_vaults` の結果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppliedExtensionVaults {
+    /// 変えるものが無ければ偽（版は進まない）。
+    pub applied: bool,
+    pub policy_version: u64,
+}
+
 /// `set_extension_vaults` で拡張に出す Vault を増やすときの 1 件（ADR 0014 の 9-3）。
 ///
 /// `metadata_ciphertext` は Vault のメタデータのエンベロープ（キャッシュの
@@ -1077,17 +1085,13 @@ impl Link {
     /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。ADR 0014 の 9-3）。
     ///
     /// サービスが現行のポリシーから変更後のポリシーを作り、承認の画面で要約を出して、Windows Hello で
-    /// 承認されたときだけ適用する。適用後のポリシーの版番号を返す。user モードでは送らずに断る。
+    /// 承認されたときだけ適用する。適用したかと、今のポリシーの版番号を返す。user モードでは送らずに断る。
     pub fn set_extension_vaults(
         &mut self,
         add: &[ExtensionVaultAddArg],
         remove: &[String],
-    ) -> Result<u64, AgentError> {
+    ) -> Result<AppliedExtensionVaults, AgentError> {
         const CMD: &str = "set_extension_vaults";
-        #[derive(Deserialize)]
-        struct R {
-            policy_version: u64,
-        }
         if !self.service {
             return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
         }
@@ -1101,8 +1105,7 @@ impl Link {
         let raw = self
             .roundtrip_once(&mut req)
             .map_err(|e| unsupported(e, CMD))?;
-        let r: R = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
-        Ok(r.policy_version)
+        serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)
     }
 
     /// Vault Key を預ける。`persist` なら、エージェントのアンロック鍵で封印して保存させる。

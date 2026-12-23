@@ -138,6 +138,28 @@ pub fn apply_marks(base: &str, marks: &[(String, bool)]) -> anyhow::Result<Marke
     })
 }
 
+/// ポリシーを変えたときの、版番号の動き。
+#[derive(Debug, Clone, Copy)]
+pub enum PolicyChange {
+    /// 印を反映した（`set-policy --from-marks`）。`previous` は、サービスが元にした版。
+    Marks { previous: u64 },
+    /// ほかの変更（ファイルからの `set-policy`、拡張に出す Vault、移行）で、版 `applied` になった。
+    Other { applied: u64 },
+}
+
+/// ポリシーを変えたあとも残してよい控え。
+///
+/// 常駐サービスのデータを作り直すと、版番号は振り直される。前の控えを残すと、振り直した版が控えの版と
+/// 同じになったときに、守られていない Vault を守られているとみなしてしまう。
+/// - 印を反映したときは、控えがサービスの元にした版のものなら、続きとして引き継ぐ
+/// - ほかの変更では、新しい版が控えの版より大きければ残す（版が違うので、ずれとして知らせる）
+pub fn surviving_record(record: Option<PolicyMarks>, change: PolicyChange) -> Option<PolicyMarks> {
+    record.filter(|r| match change {
+        PolicyChange::Marks { previous } => r.version == previous,
+        PolicyChange::Other { applied } => r.version < applied,
+    })
+}
+
 /// 印とポリシーのずれ（[`drift`] の結果）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Drift {
@@ -227,6 +249,14 @@ pub(crate) fn apply_command(ids: &[String]) -> String {
         command.push_str(id);
     }
     command
+}
+
+/// 印の分からない Vault を、1 つずつ確かめるコマンド。並べて渡すと、印の無い Vault が 1 つあるだけで止まる。
+pub(crate) fn check_commands(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| format!("`{}`", apply_command(std::slice::from_ref(id))))
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 /// 利用者に出す「名前（ID）」。名前が分からなければ ID だけ。

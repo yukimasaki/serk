@@ -2322,7 +2322,19 @@ fn migrate_moves_the_user_mode_policy_only_to_a_service_without_one() {
     }
     // サービスにポリシーが無い：移す（本文はファイルのまま）
     fake.flag("policy-present", false);
+    // サービスのデータを作り直す前の控えは、振り直した版と取り違えないように捨てる
+    let mut account = f.home.account().unwrap();
+    account.policy_marks = Some(crate::state::PolicyMarks {
+        partial: true,
+        inherited_prompt: Default::default(),
+        version: 2,
+        prompt: ["old".to_owned()].into(),
+        no_prompt: Default::default(),
+        default_prompt: false,
+    });
+    f.home.save_account(&account).unwrap();
     assert_eq!(migrate(&[PASSWORD]), 1);
+    assert!(f.home.account().unwrap().policy_marks.is_none());
     let req = std::fs::read_to_string(fake.dir.join("set-policy-req")).unwrap();
     assert!(req.contains(r#""policy":"{\"vaults\":{}}""#), "{req}");
     // そのときの版 + 1 を付けて送る（あいだに入ったポリシーを上書きしない）
