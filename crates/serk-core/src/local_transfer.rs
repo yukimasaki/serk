@@ -211,6 +211,38 @@ pub struct Scope {
     pub subject: Subject,
 }
 
+/// 鍵とペアリングの相手：同期サーバの origin とアカウント ID の組。
+///
+/// [`pairing_slot`] の検査を通った組だけを持つ。サーバの URL から origin を作る式は、ここだけに置く。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerAccount {
+    origin: String,
+    account_id: String,
+}
+
+impl ServerAccount {
+    /// サーバの URL（パスが付いていてもよい）とアカウント ID から作る。
+    pub fn from_server(server: &str, account_id: &str) -> Result<Self> {
+        let origin = url::Url::parse(server)
+            .map_err(|_| Error::MalformedPayload)?
+            .origin()
+            .ascii_serialization();
+        pairing_slot(&origin, account_id)?;
+        Ok(Self {
+            origin,
+            account_id: account_id.to_owned(),
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+}
+
 /// スコープのローカル保存先を導く。ペアリング鍵は識別子に含めない。
 pub fn pairing_slot(origin: &str, account_id: &str) -> Result<String> {
     let parsed = url::Url::parse(origin).map_err(|_| Error::MalformedPayload)?;
@@ -600,6 +632,38 @@ fn response_bytes(sender: &[u8; 32], nonce: &[u8; NONCE_LEN], ciphertext: &[u8])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_account_accepts_only_what_a_pairing_accepts() {
+        const ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+        for (server, origin) in [
+            ("https://serk.example.com", "https://serk.example.com"),
+            (
+                "https://Serk.Example.com:443/base",
+                "https://serk.example.com",
+            ),
+            (
+                "https://serk.example.com:8443/",
+                "https://serk.example.com:8443",
+            ),
+            ("http://localhost:3000", "http://localhost:3000"),
+        ] {
+            let account = ServerAccount::from_server(server, ID).unwrap();
+            assert_eq!((account.origin(), account.account_id()), (origin, ID));
+        }
+        for (server, id) in [
+            ("serk.example.com", ID),
+            ("http://serk.example.com", ID),
+            ("file:///tmp", ID),
+            ("https://serk.example.com", ""),
+            ("https://serk.example.com", "AAAA"),
+        ] {
+            assert!(
+                ServerAccount::from_server(server, id).is_err(),
+                "{server} {id}"
+            );
+        }
+    }
 
     #[test]
     fn checkpoint_wire_format_matches_golden_vector() {

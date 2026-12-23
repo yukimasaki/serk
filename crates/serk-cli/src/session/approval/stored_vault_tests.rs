@@ -1705,15 +1705,45 @@ fn relay(
     run: impl FnOnce() + Send + 'static,
     replace: Option<(String, String)>,
 ) -> String {
+    let hook = std::sync::Mutex::new(Some(run));
+    let forward = move |sent: &[u8]| {
+        if sent.starts_with(request) {
+            if let Some(run) = hook.lock().unwrap().take() {
+                run();
+            }
+        }
+        Relayed::Forward
+    };
+    relay_if(url, forward, replace)
+}
+
+/// 中継が、要求をどう扱うか。
+#[derive(Clone, Copy)]
+enum Relayed {
+    Forward,
+    /// サーバに送らず、つながりを切る。
+    Close,
+    /// サーバに送らず、返事もしない。
+    Hang,
+    /// サーバに送らず、404 を返す。
+    NotFound,
+}
+
+/// [`relay`] の中継。`forward` が、要求ごとの扱いを決める。
+fn relay_if(
+    url: &str,
+    forward: impl Fn(&[u8]) -> Relayed + Send + Sync + 'static,
+    replace: Option<(String, String)>,
+) -> String {
     use std::io::{Read as _, Write as _};
     use std::net::{Shutdown, TcpListener, TcpStream};
     let server = url.strip_prefix("http://").unwrap().to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let hook = std::sync::Arc::new(std::sync::Mutex::new(Some(run)));
+    let forward = std::sync::Arc::new(forward);
     std::thread::spawn(move || {
         for client in listener.incoming() {
-            let (mut client, hook) = (client.unwrap(), hook.clone());
+            let (mut client, forward) = (client.unwrap(), forward.clone());
             let replace = replace.clone();
             let mut server = TcpStream::connect(&server).unwrap();
             let (mut replies, mut back) =
@@ -1739,13 +1769,14 @@ fn relay(
             std::thread::spawn(move || {
                 let mut buffer = [0; 16 * 1024];
                 while let Ok(n @ 1..) = client.read(&mut buffer) {
-                    if buffer[..n].starts_with(request) {
-                        if let Some(run) = hook.lock().unwrap().take() {
-                            run();
+                    match forward(&buffer[..n]) {
+                        Relayed::Forward if server.write_all(&buffer[..n]).is_ok() => {}
+                        Relayed::Hang => {}
+                        Relayed::NotFound => {
+                            let reply = b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\n{}";
+                            client.write_all(reply).unwrap();
                         }
-                    }
-                    if server.write_all(&buffer[..n]).is_err() {
-                        break;
+                        Relayed::Forward | Relayed::Close => break,
                     }
                 }
                 let _ = server.shutdown(Shutdown::Both);
@@ -3291,4 +3322,234 @@ fn a_deposit_leaves_no_key_after_a_logout_or_a_purge() {
         device.deposit(&id).unwrap();
         device.write(&id, "api").unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10. 鍵を預ける前に、アカウントの ID を確かめる（#368）
+// ---------------------------------------------------------------------------
+
+impl Device<'_> {
+    fn migrate_to_service(&self) -> anyhow::Result<()> {
+        session::agent_migrate_from(&self.ctx(&[PASSWORD]).0, PolicySource::None)
+    }
+
+    fn set_server(&self, url: &str) {
+        self.home
+            .update_account(|account| {
+                account.server = url.into();
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// `run` のあいだに、エージェントが受けた `store_key` の要求。
+    fn stored_during<T>(&self, run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let before = self.world.agent.log().len();
+        let result = run();
+        let mut log = self.world.agent.log().split_off(before);
+        log.retain(|line| line.contains(" store_key "));
+        (result, log)
+    }
+
+    /// 同期せずに、パスワードで鍵を預け直す。
+    fn rekey_without_sync(&self) -> anyhow::Result<()> {
+        let sk = self.world.f.sk_text();
+        let (mut ctx, _) = self.ctx(&[PASSWORD, &sk]);
+        ctx.no_sync = true;
+        session::unlock(&ctx, 60, true)
+    }
+}
+
+impl World {
+    /// `GET /account` だけを `how` で扱うサーバの URL。
+    fn with_account_request(&self, how: Relayed) -> String {
+        let forward = move |sent: &[u8]| {
+            if sent.starts_with(b"GET /api/v1/account ") {
+                how
+            } else {
+                Relayed::Forward
+            }
+        };
+        relay_if(&self.f.server.url, forward, None)
+    }
+}
+
+/// アカウントを確かめられなければ、どの道でも鍵を 1 つも預けずに止まる。確かめられれば、やり直しで預ける。
+#[test]
+fn keys_are_not_deposited_until_the_account_is_confirmed() {
+    type Run = fn(&Device<'_>) -> anyhow::Result<()>;
+    let cases: [(&str, Run); 4] = [
+        ("解錠", |device| device.unlock_with_password()),
+        ("同期しない解錠", |device| {
+            device.rekey_without_sync()
+        }),
+        ("ログイン", |device| {
+            // ログアウトのあとは控えを引き継がないので、鍵を預けるまで ID を照らさない
+            device
+                .home
+                .update_account(|account| {
+                    account.logged_out = true;
+                    Ok(())
+                })
+                .unwrap();
+            let server = device.home.account()?.server;
+            device.login_with_password_through(&server)
+        }),
+        ("移行", |device| device.migrate_to_service()),
+    ];
+    for (name, run) in cases {
+        let world = World::new();
+        let id = world.create_vault("dev");
+        if name == "移行" {
+            world.agent.use_user_mode();
+        }
+        let device = world.password_device("device");
+        world.agent.use_service();
+        device.set_server(&world.with_account_request(Relayed::Close));
+        let (result, stored) = device.stored_during(|| run(&device));
+        let error = format!("{:#}", result.unwrap_err());
+        assert_eq!(stored, [""; 0], "{name}");
+        assert!(
+            error.contains("アカウントを確かめられないので、鍵を預けませんでした"),
+            "{name}: {error}"
+        );
+
+        device.set_server(&world.origin());
+        let (result, stored) = device.stored_during(|| run(&device));
+        result.unwrap();
+        assert!(!stored.is_empty(), "{name}");
+        device.write(&id, "api").unwrap();
+    }
+}
+
+/// パスワードで Vault を作ったあとに確かめられなければ、作った Vault の鍵の預け方を案内する。
+#[test]
+fn a_created_vault_is_not_lost_when_the_account_is_not_confirmed() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.set_server(&world.with_account_request(Relayed::Close));
+    // 高機密の Vault は、パスワードで作る
+    let create = || items::vault_create(&device.ctx(&[PASSWORD]).0, "made", "", true);
+    let (result, stored) = device.stored_during(create);
+    let error = format!("{:#}", result.unwrap_err());
+    assert_eq!(stored, [""; 0]);
+    assert!(error.contains("`serk unlock`"), "{error}");
+    let vaults = world.f.server_state().vaults;
+    assert_eq!(vaults.len(), 2);
+    let made = vaults.keys().find(|id| world.metadata(id).name == "made");
+
+    device.set_server(&world.origin());
+    device.unlock_with_password().unwrap();
+    device.write(made.unwrap(), "api").unwrap();
+}
+
+/// 同じメールアドレスで作り直されたアカウントには、前の ID のまま鍵を預けない。
+#[test]
+fn keys_are_not_deposited_with_the_id_of_a_previous_account() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    let set_id = |id: Option<&str>| {
+        device
+            .home
+            .update_account(|account| {
+                account.account_id = id.map(str::to_owned);
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_id(Some("AAAAAAAAAAAAAAAAAAAAAA"));
+    let (result, stored) = device.stored_during(|| device.rekey_without_sync());
+    let error = format!("{:#}", result.unwrap_err());
+    assert_eq!(stored, [""; 0]);
+    assert!(error.contains("ID が変わりました"), "{error}");
+
+    // 控えが無ければ、控えてから預ける
+    set_id(None);
+    let (result, stored) = device.stored_during(|| device.rekey_without_sync());
+    result.unwrap();
+    assert!(!stored.is_empty());
+    assert_eq!(
+        device.home.account().unwrap().account_id.as_ref(),
+        Some(&world.account_id)
+    );
+}
+
+/// 確かめるあいだに、端末の設定が別のアカウント・サーバに替わるかログアウトしたら、1 つも預けない。
+#[test]
+fn keys_are_not_deposited_when_the_device_changes_during_the_check() {
+    for change in [
+        (|account| account.tag = "ffffffffffff".into()) as fn(&mut crate::state::Account),
+        |account| account.server = "https://serk.example.com".into(),
+        |account| account.logged_out = true,
+    ] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("device");
+        let home = device.home.clone();
+        let run = move || {
+            home.update_account(|account| {
+                account.account_id = None;
+                change(account);
+                Ok(())
+            })
+            .unwrap();
+        };
+        device.set_server(&before_account_request(&world.f.server.url, run));
+        let (result, stored) = device.stored_during(|| device.rekey_without_sync());
+        result.unwrap_err();
+        assert_eq!(stored, [""; 0]);
+        // 前のアカウントの ID を、替わった設定に控えない
+        assert_eq!(device.home.account().unwrap().account_id, None);
+    }
+}
+
+/// 解錠は済み、預け直しだけが止まったら、長く待たせずに、解錠したことと前の鍵を使えることを知らせる。
+#[test]
+fn an_unlock_that_cannot_deposit_says_what_still_works() {
+    let world = World::new();
+    let old = world.create_vault("old");
+    let device = world.password_device("device");
+    device.write(&old, "api").unwrap();
+    let fresh = world.create_vault("fresh");
+    session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
+    device.link().lock().unwrap();
+    device.set_server(&world.with_account_request(Relayed::Hang));
+    let unlock = || {
+        let (mut ctx, _) = device.ctx(&[PASSWORD]);
+        ctx.no_sync = true;
+        session::unlock(&ctx, 60, false)
+    };
+    let started = std::time::Instant::now();
+    let (result, stored) = device.stored_during(unlock);
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let error = format!("{:#}", result.unwrap_err());
+    assert_eq!(stored, [""; 0]);
+    assert!(
+        error.contains("解錠はしました") && error.contains("前に預けた鍵は使えます"),
+        "{error}"
+    );
+    device.set_server(&world.origin());
+    device.read(&old, "api").unwrap();
+    unlock().unwrap();
+    device.write(&fresh, "api").unwrap();
+}
+
+/// 確かめに対応していないサーバでは、接続ではなく、サーバの更新を案内する。
+#[test]
+fn an_old_server_is_told_to_update_before_depositing() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.set_server(&world.with_account_request(Relayed::NotFound));
+    let (result, stored) = device.stored_during(|| device.rekey_without_sync());
+    let error = format!("{:#}", result.unwrap_err());
+    assert_eq!(stored, [""; 0]);
+    assert!(
+        error.contains("サーバの serk を更新してください")
+            && !error.contains("接続")
+            && !error.contains("serk sync"),
+        "{error}"
+    );
 }

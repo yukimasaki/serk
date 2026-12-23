@@ -529,7 +529,8 @@ pub(crate) fn vault_create_with_approval(
     after_write(ctx, &account);
     // エージェントの方式では、新しい Vault の鍵を預ける。
     let cache = ctx.home.load_cache()?;
-    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?;
+    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
+        .context(session::DEPOSIT_LEFT)?;
     println!(
         "Vault を作りました: {name}（{id}）{}",
         if sensitive { "。高機密" } else { "" }
@@ -733,7 +734,8 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
     // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
     match session::sync_now(&ctx.home, &account) {
-        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)?,
+        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
+            .context(session::DEPOSIT_LEFT)?,
         Err(e) => eprintln!(
             "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
              エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",

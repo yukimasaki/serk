@@ -2,6 +2,7 @@
 use anyhow::Context as _;
 use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
 use serk_core::creator::{CreatorRegistry, SignedVaultWrap};
+use serk_core::local_transfer::ServerAccount;
 use serk_core::vault_creation::{
     CreatedVault, CreatorServiceAccount, CreatorSetup, NewVaultRequest, VaultReceiptVerifier,
     VaultRecipient, valid_vault_text,
@@ -17,14 +18,14 @@ use crate::state::{
 use crate::store::Store;
 
 fn service_account(account: &Account) -> anyhow::Result<CreatorServiceAccount> {
+    let account_id = account
+        .account_id
+        .as_deref()
+        .context("アカウント ID を確認できません")?;
+    let peer = ServerAccount::from_server(&account.server, account_id)?;
     Ok(CreatorServiceAccount {
-        origin: url::Url::parse(&account.server)?
-            .origin()
-            .ascii_serialization(),
-        account_id: account
-            .account_id
-            .clone()
-            .context("アカウント ID を確認できません")?,
+        origin: peer.origin().to_owned(),
+        account_id: account_id.to_owned(),
         account_tag: account.tag.clone(),
     })
 }

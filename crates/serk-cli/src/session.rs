@@ -24,7 +24,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serk_core::account_encryption::{
     AccountEncryptionBinding, AccountEncryptionSecret, verify_public_key,
 };
-use serk_core::local_transfer::{Scope, Subject};
+use serk_core::local_transfer::{Scope, ServerAccount, Subject};
 use serk_core::{FirstStage, MasterKdfParams, MasterKey, SecretKey, SymmetricKey};
 use zeroize::Zeroizing;
 
@@ -204,10 +204,9 @@ pub(crate) fn take_local_creator_checkpoint(
     else {
         return Ok(());
     };
+    let peer = ServerAccount::from_server(&account.server, account_id)?;
     let scope = Scope {
-        origin: url::Url::parse(&account.server)?
-            .origin()
-            .ascii_serialization(),
+        origin: peer.origin().to_owned(),
         account_id: account_id.clone(),
         account_key_id: account_key_id.clone(),
         subject: Subject::CreatorCheckpoint,
@@ -2010,6 +2009,9 @@ fn vault_key_for_deposit(
 ///
 /// `sk` を渡したときは端末鍵を作り直し、Secret Key を暗号化し直す。渡さないときは、
 /// 預けてある端末鍵で Vault の名前の一覧だけを暗号化し直す。
+///
+/// 先に、サーバのアカウントの ID を控えと照らす。前のアカウントの ID を控えたまま預けると、鍵をどの
+/// アカウントのものとして預けたかが食い違うため。確かめられなければ、鍵を 1 つも預けない。
 fn deposit_keys(
     home: &Home,
     link: &mut Link,
@@ -2018,6 +2020,7 @@ fn deposit_keys(
     sk: Option<&SecretKey>,
     cache: &Cache,
 ) -> anyhow::Result<()> {
+    account.account_id = Some(crate::account::confirm_account_id(home, account)?);
     let tag = account.tag.clone();
     let previous = account.agent.clone().unwrap_or_default();
     // 先に全 Vault の鍵を取り出し、サービスにある鍵も確かめる。端末鍵を置き換えてから止まると、前の
@@ -2157,7 +2160,7 @@ fn deposit_and_save(
     cache: &Cache,
 ) -> anyhow::Result<()> {
     deposit_keys(home, link, account, masters, sk, cache)
-        .and_then(|()| save_deposited_keys(home, before, account.agent.clone()))
+        .and_then(|()| save_deposited_keys(home, before, account))
         .inspect_err(|_| forget_after_logout(home, link, &before.tag))
 }
 
@@ -2188,23 +2191,19 @@ pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
 /// 預け直しの結果を保存する。
 ///
 /// 鍵を預けるあいだに、ほかのプロセスが Vault を作ったり、ログアウトしたりしていることがある。
-/// `before`（預け始める前に読んだもの）から変わっていれば、上書きせずに止める。Windows Hello で作った
-/// Vault の控えは、消すとパスワードでは戻せない。預けた鍵は、やり直せば同じ状態になる。
-fn save_deposited_keys(
-    home: &Home,
-    before: &Account,
-    agent: Option<AgentConfig>,
-) -> anyhow::Result<()> {
+/// `before`（預け始める前に読んだもの。アカウントの ID は、預ける前に確かめた値）から変わっていれば、
+/// 上書きせずに止める。Windows Hello で作った Vault の控えは、消すとパスワードでは戻せない。預けた鍵は、やり直せば同じ状態になる。
+fn save_deposited_keys(home: &Home, before: &Account, deposited: &Account) -> anyhow::Result<()> {
     home.update_account(|disk| {
         disk.ensure_logged_in()?;
         anyhow::ensure!(
             disk.tag == before.tag
-                && disk.account_id == before.account_id
+                && disk.account_id == deposited.account_id
                 && disk.mode == before.mode
                 && disk.agent == before.agent,
             "鍵を預けるあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
         );
-        disk.agent = agent;
+        disk.agent.clone_from(&deposited.agent);
         Ok(())
     })?
     .context("鍵を預けるあいだに端末の設定が消えました")
@@ -2406,6 +2405,9 @@ pub fn deposit_vault_keys(
     deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache)
 }
 
+/// [`deposit_vault_keys`] が、サーバを変えたあとで失敗したときの文（`serk unlock` で済む操作）。
+pub(crate) const DEPOSIT_LEFT: &str = "サーバの変更は済みましたが、エージェントに鍵を預けていません。`serk unlock` を実行してください";
+
 /// `serk unlock`。
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
@@ -2584,7 +2586,14 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         &masters,
                         Some(&sk),
                         &cache,
-                    )?;
+                    )
+                    .map_err(|e| {
+                        if e.is::<crate::account::Unconfirmed>() {
+                            e.context("解錠はしました。前に預けた鍵は使えます")
+                        } else {
+                            e
+                        }
+                    })?;
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
             } else {
@@ -3432,14 +3441,14 @@ fn migrate_keys(
     drop(sk);
 
     // 7. 控えを書く（user モードの鍵を消すまでは、user_mode_keys を true のままにする）
-    let mut cfg = account
+    account
         .agent
-        .clone()
-        .context("エージェントの設定がありません")?;
-    cfg.user_mode_keys = true;
+        .as_mut()
+        .context("エージェントの設定がありません")?
+        .user_mode_keys = true;
     // ログアウトやアカウントの変更は、移行の文で断る。
     same_account(ctx, tag)?;
-    save_deposited_keys(&ctx.home, &before, Some(cfg))
+    save_deposited_keys(&ctx.home, &before, &account)
 }
 
 /// 移行するポリシーの本文を決める（2）。既定（user モードのもの）は、サービスにまだポリシーが無いときだけ、
