@@ -770,6 +770,18 @@ fn stopped_rekey_keeps_the_previous_record_readable() {
     assert!(prompts.asked.borrow().is_empty());
 }
 
+/// 前の Secret Key の控えを開ける端末鍵は、預け直しでも消さずに使い続ける。
+#[test]
+fn rekey_keeps_a_working_device_key() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    let device = world.password_device("password");
+    let prefix = format!("svc store_key {}", device.device_key_id());
+    world.agent.refuse(Some(prefix));
+    device.unlock_with_password().unwrap();
+    device.assert_remembered(&dev, "dev", false);
+}
+
 /// ほかの端末が Windows Hello で Vault を作っていても、サービスへ移行できる。
 #[test]
 fn migration_works_with_a_vault_created_on_another_device() {
