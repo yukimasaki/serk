@@ -89,7 +89,8 @@ pub enum AgentError {
     #[error("エージェントで承認されませんでした{}", denied_detail(.detail))]
     Denied { detail: Option<String> },
     #[error(
-        "エージェントにこの Vault の鍵がありません。`serk unlock --rekey` で鍵を預け直してください"
+        "エージェントにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で預けてください\
+         （パスワードで預けた Vault は、`serk unlock --rekey` でも預け直せます）"
     )]
     KeyNotFound,
     #[error(

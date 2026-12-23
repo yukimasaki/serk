@@ -6,6 +6,7 @@
 mod fake_pairing;
 
 use serde_json::{Value, json};
+use serk_win_agent::native_host::resend_with_proof;
 use serk_win_agent::service::test_support::{Harness, Store};
 
 const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
@@ -91,4 +92,32 @@ fn user_mode_speaks_the_first_protocol_with_a_trusted_policy() {
     assert_eq!(agent.cli(&line)["ok"], true);
     assert_eq!(agent.key_ids(), ["acc:v:1"]);
     assert!(agent.install_policy(1, br#"{"vaults":{}}"#).is_err());
+}
+
+/// 製品と同じく、ポリシーを変えると、前のポリシーで作った承認の要求は使えない。
+#[test]
+fn installing_a_policy_discards_pending_approvals() {
+    const POLICY: &[u8] = br#"{"vaults":{"dev":{"expose_to_extension":true}}}"#;
+    let recipient = serk_core::transfer::TransferSecret::generate()
+        .unwrap()
+        .public_key();
+    let line = json!({
+        "v": 2, "id": 5, "cmd": "extension_unlock",
+        "recipient": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, recipient),
+        "request_nonce": "00112233445566778899aabbccddeeff",
+        "vaults": [{"vault_id": "dev", "generation": 1, "key_epoch": 1}],
+    })
+    .to_string();
+    let resend = |change_policy: bool| -> Value {
+        let agent = Harness::service().unwrap();
+        agent.install_policy(1, POLICY).unwrap();
+        let reply = agent.bridge(line.as_bytes(), 8);
+        if change_policy {
+            agent.install_policy(2, POLICY).unwrap();
+        }
+        let signed = resend_with_proof(line.as_bytes(), &reply).unwrap();
+        serde_json::from_slice(&agent.bridge(&signed, 8)).unwrap()
+    };
+    assert_eq!(resend(false)["ok"], true);
+    assert_eq!(resend(true)["error"]["code"], "denied");
 }

@@ -11,7 +11,7 @@ use crate::agent::AgentError;
 use crate::api::{ApiError, VaultDto};
 use crate::session::{self, Ctx};
 use crate::state::{
-    Account, AccountEncryptionKey, CachedVault, Mode, PendingVaultCreation, StoredVault,
+    Account, AccountEncryptionKey, CachedVault, KeyMatch, Mode, PendingVaultCreation, StoredVault,
     VerifiedVault,
 };
 use crate::store::Store;
@@ -171,6 +171,18 @@ pub(crate) fn create_if_supported(
         }
     };
     link.unlock()?;
+    // 混ざった控えに Windows Hello の Vault を足すと戻せなくなるので、サーバに作る前に止める。
+    let config = account
+        .agent
+        .as_ref()
+        .context("Windows サービスの設定がありません")?;
+    if !config.sealed_by_service && !config.has_no_keys() {
+        anyhow::ensure!(
+            config.only_created_vaults(),
+            "先に `serk agent migrate` でエージェントの鍵をサービスへ移行してください"
+        );
+        session::adopt_service_keys(ctx, account, &mut link)?;
+    }
     let keys = session::open_keys(ctx, account)?;
     let store = Store::new(cache, keys).with_home(ctx.home.clone());
     crate::items::ensure_vault_name_free(&store, name, Some(&pending.id))?;
@@ -309,9 +321,13 @@ pub(crate) fn create_if_supported(
             service_account(disk)? == pending.account,
             "ログイン中のアカウントが変わりました"
         );
-        disk.agent
+        let config = disk
+            .agent
             .as_mut()
-            .context("Windows サービスの設定がありません")?
+            .context("Windows サービスの設定がありません")?;
+        // ほかに預けた鍵が無ければ、この端末の鍵はすべて、いま確定を返したサービスにある。
+        config.sealed_by_service |= config.has_no_keys();
+        config
             .stored
             .insert(vault.id.clone(), StoredVault::of(&vault));
         Ok(())
@@ -469,7 +485,10 @@ fn recovered_vault(
         return None;
     }
     let same = same_created_binding(vault, draft);
-    if stored.is_some_and(|stored| stored.same_key(vault)) && (same || vault.key_epoch > 1) {
+    // 作成が済んだかだけを見る。署名鍵の一覧が新しくなっていても、作った Vault であることは変わらない。
+    if stored.is_some_and(|stored| stored.key_match(vault) != KeyMatch::Changed)
+        && (same || vault.key_epoch > 1)
+    {
         return Some(Recovery::Stored);
     }
     if same && vault.encrypted_metadata != draft.encrypted_metadata {
