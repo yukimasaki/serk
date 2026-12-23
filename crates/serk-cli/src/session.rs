@@ -3156,9 +3156,14 @@ fn lock_agents(ctx: &Ctx, account: &Account) -> Vec<String> {
 }
 
 /// アカウントの識別子（`tag`）で始まる鍵を、エージェントに消させる。消せなかったら理由の文を返す
-/// （末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
+/// （[`forget_error`]）。
 pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
-    link.forget_keys(&format!("{tag}:")).map_err(|e| match e {
+    link.forget_keys(&format!("{tag}:")).map_err(forget_error)
+}
+
+/// 鍵を消せなかった理由の文（末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
+fn forget_error(e: AgentError) -> String {
+    match e {
         AgentError::NotRunning | AgentError::ServiceNotRunning => {
             "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
@@ -3168,7 +3173,7 @@ pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgo
             detail.map(|d| format!("（{d}）")).unwrap_or_default()
         ),
         e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
-    })
+    }
 }
 
 /// アカウントの識別子として受け付ける形か（`Account::tag_for` が作る 16 進の文字列）。
@@ -3552,10 +3557,10 @@ fn forget_user_mode_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten,
         Ok(f) => match link.forget_keys(&format!("{tag}:")) {
             Ok(_) => return Ok(f),
             Err(AgentError::Locked) => f.forgotten,
-            Err(_) => return forget_tag_keys(link, tag),
+            Err(e) => return Err(forget_error(e)),
         },
         Err(AgentError::Locked) => 0,
-        Err(_) => return forget_tag_keys(link, tag),
+        Err(e) => return Err(forget_error(e)),
     };
     link.unlock().map_err(|e| {
         format!("user モードのエージェントを解錠できないので、端末鍵などが残っています（{e}）")
