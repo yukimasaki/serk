@@ -868,6 +868,8 @@ impl<P: Platform> Service<P> {
                 request_nonce,
                 vaults,
                 v2_vault_ids,
+                origin,
+                account_id,
             } => match self.signed() {
                 Some(s) => self.extension_unlock(
                     s,
@@ -876,6 +878,10 @@ impl<P: Platform> Service<P> {
                     &request_nonce,
                     &vaults,
                     &v2_vault_ids,
+                    crate::protocol::ExtensionPeer {
+                        origin: &origin,
+                        account_id: &account_id,
+                    },
                     proof,
                 ),
                 None => Response::err(
@@ -1307,22 +1313,25 @@ impl<P: Platform> Service<P> {
                 "unlock_generation": generation,
                 "policy_version": policy_version,
                 "extension_vaults": core.config().extension_vaults(),
-                // 対応している受け渡しの形（ADR 0014 の 9-2）。拡張はこれを見てから形 2 を求める
-                "transfer_formats": [1, 2],
+                // 対応している受け渡しの形（ADR 0014 の 9-2）。形 3 が無ければ、拡張は鍵を求めない
+                "transfer_formats": [2, 3],
             }),
         )
     }
 
     /// ブラウザ拡張に Vault の鍵を渡す（ADR 0014 の 6）。
     ///
-    /// 1 回目は、受取先の公開鍵・要求のノンス・Vault の一覧・常駐エージェントも解錠するかを対象にした
+    /// 1 回目は、受取先の公開鍵・要求のノンス・Vault の一覧・相手・常駐エージェントも解錠するかを対象にした
     /// 承認の要求（[`crate::approval::EXTENSION_REQUEST_FORMAT`]）を返す。署名つきの送り直しでは、署名を
     /// 確かめ、ロック中なら解錠してから、署名の対象に書かれた公開鍵で、ポリシーで拡張に出す Vault の鍵
     /// だけを包んで返す。拡張に出さない Vault を 1 つでも含む要求は断る（承認の画面も出さない）。
     ///
     /// `v2_vault_ids` に入れた Vault は形 2（ADR 0014 の 9-2）で包み、署名の鍵の一覧の版とダイジェストも
-    /// 返す。入っていない Vault は形 1 で包む。求めた形と鍵の種別が合わなければ `wrapped` を `null` に
-    /// する（形 2 の Vault を形 1 で渡すことはしない）。
+    /// 返す。入っていない Vault は形 3 で包む。求めた形と鍵の種別が合わなければ `wrapped` を `null` に
+    /// する（形 2 の Vault を形 3 で渡すことはしない）。
+    ///
+    /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID。#368）。承認の対象と画面、形 3 の AAD、
+    /// 応答に入れるだけで、鍵を選ぶ条件には使わない。形 2 の AAD には、今までどおり記録の値が入る。
     #[allow(clippy::too_many_arguments)]
     fn extension_unlock(
         &self,
@@ -1332,6 +1341,7 @@ impl<P: Platform> Service<P> {
         request_nonce: &str,
         vaults: &[crate::protocol::ExtensionVaultRef],
         v2_vault_ids: &[String],
+        peer: crate::protocol::ExtensionPeer<'_>,
         proof: Option<&ApprovalProof>,
     ) -> Response {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1378,13 +1388,14 @@ impl<P: Platform> Service<P> {
         let unlock_agent = generation.is_none();
         let text = ConfirmText::extension_unlock(
             &names,
+            peer,
             unlock_agent,
             &serk_core::transfer::recipient_fingerprint(recipient),
         );
         if let Err(resp) = self.signed_gate(
             s,
             id,
-            Subject::extension_unlock(recipient, request_nonce, vaults, unlock_agent),
+            Subject::extension_unlock(recipient, request_nonce, vaults, peer, unlock_agent),
             &text,
             None,
             epoch,
@@ -1422,18 +1433,19 @@ impl<P: Platform> Service<P> {
         };
         // 記録が今のペアリングで作られたものか（ADR 0020 の「ペアリングをやり直したとき」）
         let is_current_pairing = |record: &KeyRecord| self.is_current_pairing(record);
-        // 形 2 で求める Vault は、形 1 の包みから外す（求めた形と違う形では渡さない）
+        // 形 2 で求める Vault は、形 3 の包みから外す（求めた形と違う形では渡さない）
         let wants_v2 = |v: &crate::protocol::ExtensionVaultRef| {
             v2_vault_ids.iter().any(|id| id == &v.vault_id)
         };
-        let v1_vaults: Vec<crate::protocol::ExtensionVaultRef> =
+        let v3_vaults: Vec<crate::protocol::ExtensionVaultRef> =
             vaults.iter().filter(|v| !wants_v2(v)).cloned().collect();
-        let mut v1_wrapped = match core.wrap_for_extension_with_records(
+        let mut v3_wrapped = match core.wrap_for_extension_with_records(
             self.now(),
             generation,
             recipient,
             request_nonce,
-            &v1_vaults,
+            peer,
+            &v3_vaults,
             &records,
             is_current_pairing,
         ) {
@@ -1448,12 +1460,12 @@ impl<P: Platform> Service<P> {
                 "key_epoch": v.key_epoch,
             });
             if !wants_v2(v) {
-                item["wrapped"] = json!(v1_wrapped.next().flatten());
-                item["transfer_format"] = json!(1);
+                item["wrapped"] = json!(v3_wrapped.next().flatten());
+                item["transfer_format"] = json!(3);
                 items.push(item);
                 continue;
             }
-            // 形 2（ADR 0014 の 9-2）。求めた形が 2 なら、合わなくても形 1 で渡さない
+            // 形 2（ADR 0014 の 9-2）。求めた形が 2 なら、合わなくても形 3 で渡さない
             item["transfer_format"] = json!(2);
             let Some((registry_version, registry_digest)) =
                 self.creator_registry(&mut core, &records, v)
@@ -1498,6 +1510,8 @@ impl<P: Platform> Service<P> {
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
                 "policy_version": policy_version,
+                "origin": peer.origin,
+                "account_id": peer.account_id,
                 "vaults": items,
             }),
         )
@@ -5508,6 +5522,7 @@ mod tests {
             let v = self.signed.approved(
                 &json!({"v": 2, "cmd": "extension_unlock", "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
                     "request_nonce": "00112233445566778899aabbccddeeff",
+                    "transfer_origin": self.setup.scope.origin, "transfer_account_id": self.setup.scope.account_id,
                     "vaults": [{"vault_id": id, "generation": 42, "key_epoch": 1}], "v2_vault_ids": [id]})
                 .to_string(),
                 key(),
@@ -6299,11 +6314,12 @@ mod tests {
             assert_eq!(self.signed.approved_if_asked(&line.to_string())["ok"], true);
         }
 
-        /// 拡張が形 1 で求めたときに、対称ラップの鍵が渡るか。
+        /// 拡張が形 3 で求めたときに、対称ラップの鍵が渡るか。
         fn passes_as_symmetric(&self, id: &str) -> bool {
             let v = self.signed.approved(
                 &json!({"v": 2, "cmd": "extension_unlock", "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
                     "request_nonce": "00112233445566778899aabbccddeeff",
+                    "transfer_origin": self.setup.scope.origin, "transfer_account_id": self.setup.scope.account_id,
                     "vaults": [{"vault_id": id, "generation": 42, "key_epoch": 1}]})
                 .to_string(),
                 key(),
@@ -6609,6 +6625,7 @@ mod tests {
             &json!({"v": 2, "cmd": "extension_unlock",
                 "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
                 "request_nonce": "00112233445566778899aabbccddeeff",
+                    "transfer_origin": c.setup.scope.origin, "transfer_account_id": c.setup.scope.account_id,
                 "vaults": [{"vault_id": draft.id, "generation": 42, "key_epoch": 1}],
                 "v2_vault_ids": [draft.id]})
             .to_string(),
@@ -6738,6 +6755,7 @@ mod tests {
         let v = c.signed.approved(
             &json!({"v": 2, "cmd": "extension_unlock", "recipient": B64.encode(serk_core::transfer::TransferSecret::generate().unwrap().public_key()),
                 "request_nonce": "00112233445566778899aabbccddeeff",
+                    "transfer_origin": c.setup.scope.origin, "transfer_account_id": c.setup.scope.account_id,
                 "vaults": [{"vault_id": c.vault_id("v"), "generation": 42, "key_epoch": 2}]})
             .to_string(),
             key(),
@@ -7983,7 +8001,7 @@ mod tests {
 
     fn ext_line(recipient: &[u8; 32], vaults: &str) -> String {
         format!(
-            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults}}}"#,
+            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults},"transfer_origin":"{PAIR_ORIGIN}","transfer_account_id":"{PAIR_ACCOUNT}"}}"#,
             b64(recipient)
         )
     }
@@ -7991,7 +8009,7 @@ mod tests {
     /// 形 2（ADR 0014 の 9-2）で求める Vault の ID を添えた `extension_unlock`。
     fn ext_line_v2(recipient: &[u8; 32], vaults: &str, v2_vault_ids: &str) -> String {
         format!(
-            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults},"v2_vault_ids":{v2_vault_ids}}}"#,
+            r#"{{"v":2,"cmd":"extension_unlock","recipient":"{}","request_nonce":"00112233445566778899aabbccddeeff","vaults":{vaults},"v2_vault_ids":{v2_vault_ids},"transfer_origin":"{PAIR_ORIGIN}","transfer_account_id":"{PAIR_ACCOUNT}"}}"#,
             b64(recipient)
         )
     }
@@ -7999,19 +8017,18 @@ mod tests {
     const WEB_REF: &str = r#"[{"vault_id":"web","generation":1,"key_epoch":2}]"#;
 
     fn open_web(secret: &serk_core::transfer::TransferSecret, wrapped: &str) -> [u8; 32] {
-        *serk_core::transfer::unwrap(
-            secret,
-            wrapped,
-            &serk_core::transfer::TransferBinding {
-                vault_id: "web",
-                generation: 1,
-                key_epoch: 2,
-                request_nonce: "00112233445566778899aabbccddeeff",
-            },
-        )
-        .unwrap()
-        .as_bytes()
+        *secret.unwrap_v3(wrapped, &WEB_BINDING).unwrap().as_bytes()
     }
+
+    const WEB_BINDING: serk_core::transfer::TransferBindingV3<'static> =
+        serk_core::transfer::TransferBindingV3 {
+            vault_id: "web",
+            generation: 1,
+            key_epoch: 2,
+            request_nonce: "00112233445566778899aabbccddeeff",
+            origin: PAIR_ORIGIN,
+            account_id: PAIR_ACCOUNT,
+        };
 
     // ---------------------------------------------------------------------
     // 拡張に出す Vault を CLI から変える（ADR 0014 の 9-3）
@@ -8249,7 +8266,7 @@ mod tests {
         assert_eq!(a["locked"], false, "{a}");
         assert_eq!(a["policy_version"], 1);
         // 対応している受け渡しの形（ADR 0014 の 9-2）。形 1 と形 2 の両方
-        assert_eq!(a["transfer_formats"], json!([1, 2]), "{a}");
+        assert_eq!(a["transfer_formats"], json!([2, 3]), "{a}");
         // 高機密の prod は、expose_to_extension でも出さない
         assert_eq!(a["extension_vaults"], json!(["web", "web2"]));
         f.send(r#"{"v":2,"cmd":"lock"}"#);
@@ -8309,22 +8326,127 @@ mod tests {
         assert!(!v.to_string().contains(&b64(&WEB_KEY)), "{v}");
         assert_eq!(open_web(&r, wrapped), WEB_KEY);
         // 受取先でない鍵では開けない
-        assert!(
-            serk_core::transfer::unwrap(
-                &other,
-                wrapped,
-                &serk_core::transfer::TransferBinding {
-                    vault_id: "web",
-                    generation: 1,
-                    key_epoch: 2,
-                    request_nonce: "00112233445566778899aabbccddeeff",
-                }
-            )
-            .is_err()
-        );
+        assert!(other.unwrap_v3(wrapped, &WEB_BINDING).is_err());
         // 使った署名は送り直せない
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(code(&v), "denied", "{v}");
+    }
+
+    /// `ext_line` の相手（origin とアカウント ID）を替えた要求。
+    fn ext_line_for(line: &str, origin: &str, account_id: &str) -> String {
+        let mut line: Value = serde_json::from_str(line).unwrap();
+        line["transfer_origin"] = json!(origin);
+        line["transfer_account_id"] = json!(account_id);
+        line.to_string()
+    }
+
+    const OTHER_ORIGIN: &str = "https://other.example.com";
+    const OTHER_ACCOUNT: &str = "AgICAgICAgICAgICAgICAg";
+
+    /// 相手が無い・正規の形でない要求は、承認を求める前に断る（#368）。
+    #[test]
+    fn extension_unlock_refuses_an_invalid_peer_before_asking() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        for field in ["transfer_origin", "transfer_account_id"] {
+            let mut missing: Value = serde_json::from_str(&line).unwrap();
+            missing.as_object_mut().unwrap().remove(field);
+            let v = f.send(&missing.to_string());
+            assert_eq!(code(&v), "bad_request", "{v}");
+            assert!(
+                v.to_string()
+                    .contains(crate::protocol::EXTENSION_UPDATE_REQUIRED),
+                "{v}"
+            );
+        }
+        for (origin, account_id) in [
+            ("https://example.com/", PAIR_ACCOUNT),
+            ("https://Example.com", PAIR_ACCOUNT),
+            ("http://example.com", PAIR_ACCOUNT),
+            (PAIR_ORIGIN, "short"),
+        ] {
+            let v = f.send(&ext_line_for(&line, origin, account_id));
+            assert_eq!(code(&v), "bad_request", "{origin} {account_id}: {v}");
+        }
+    }
+
+    /// 承認の画面と署名の対象に、要求の相手が入る。同じ origin の別のアカウントも画面で見分けられる（#368）。
+    #[test]
+    fn extension_unlock_shows_and_signs_the_requested_peer() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let line = ext_line(&r.public_key(), WEB_REF);
+        let shown = |origin: &str, account_id: &str| {
+            let req = request_of(&f.challenge(&ext_line_for(&line, origin, account_id)));
+            assert_eq!(req["subject"]["extension_origin"], origin);
+            assert_eq!(req["subject"]["extension_account_id"], account_id);
+            let body = req["prompt"]["body"].as_str().unwrap().to_string();
+            let lines: Vec<&str> = body.split('\n').collect();
+            assert!(
+                lines.contains(&format!("要求されたサーバ: {origin}").as_str()),
+                "{body}"
+            );
+            assert!(
+                lines.contains(&format!("要求されたアカウント ID: {account_id}").as_str()),
+                "{body}"
+            );
+            body
+        };
+        assert_ne!(
+            shown(PAIR_ORIGIN, PAIR_ACCOUNT),
+            shown(PAIR_ORIGIN, OTHER_ACCOUNT)
+        );
+    }
+
+    /// 承認のあとに相手を替えた送り直しは断り、鍵を渡さない。ロック中なら解錠もしない（#368）。
+    #[test]
+    fn extension_unlock_refuses_a_peer_changed_after_the_approval() {
+        for locked in [false, true] {
+            for (origin, account_id) in [(OTHER_ORIGIN, PAIR_ACCOUNT), (PAIR_ORIGIN, OTHER_ACCOUNT)]
+            {
+                let f = ext_service();
+                if locked {
+                    f.send(r#"{"v":2,"cmd":"lock"}"#);
+                }
+                let r = serk_core::transfer::TransferSecret::generate().unwrap();
+                let line = ext_line(&r.public_key(), WEB_REF);
+                let c = f.challenge(&line);
+                let changed = ext_line_for(&line, origin, account_id);
+                let v = f.send(&with_proof(&changed, &c, key(), CHOICE_ONCE));
+                assert_eq!(code(&v), "bad_request", "{v}");
+                assert!(v["result"].is_null(), "{v}");
+                let st = f.send(r#"{"v":2,"cmd":"status"}"#);
+                assert_eq!(st["result"]["locked"], locked, "{st}");
+            }
+        }
+    }
+
+    /// 応答は承認した相手を返し、包んだ鍵はその相手のものとしてしか開けない（#368）。
+    #[test]
+    fn extension_unlock_binds_the_wrapped_key_to_the_peer() {
+        let f = ext_service();
+        let r = serk_core::transfer::TransferSecret::generate().unwrap();
+        let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
+        assert_eq!(v["result"]["origin"], PAIR_ORIGIN, "{v}");
+        assert_eq!(v["result"]["account_id"], PAIR_ACCOUNT, "{v}");
+        let item = &v["result"]["vaults"][0];
+        assert_eq!(item["transfer_format"], 3, "{v}");
+        let wrapped = item["wrapped"].as_str().unwrap();
+        assert!(wrapped.starts_with(serk_core::transfer::PREFIX_V3));
+        assert_eq!(open_web(&r, wrapped), WEB_KEY);
+        for changed in [
+            serk_core::transfer::TransferBindingV3 {
+                origin: OTHER_ORIGIN,
+                ..WEB_BINDING
+            },
+            serk_core::transfer::TransferBindingV3 {
+                account_id: OTHER_ACCOUNT,
+                ..WEB_BINDING
+            },
+        ] {
+            assert!(r.unwrap_v3(wrapped, &changed).is_err());
+        }
     }
 
     #[test]
@@ -8653,11 +8775,11 @@ mod tests {
         let f = creator_ext_service();
         let r = TransferSecret::generate().unwrap();
 
-        // 形 2 の指定が無ければ、`:c:` の鍵は渡さない（形 1 のまま）
+        // 形 2 の指定が無ければ、`:c:` の鍵は渡さない（形 3 で求めたとみなす）
         let v = f.approved(&ext_line(&r.public_key(), WEB_REF), key(), CHOICE_ONCE);
         assert_eq!(v["ok"], true, "{v}");
         let item = &v["result"]["vaults"][0];
-        assert_eq!(item["transfer_format"], 1, "{v}");
+        assert_eq!(item["transfer_format"], 3, "{v}");
         assert!(item["wrapped"].is_null(), "{v}");
 
         // 形 2 の指定があれば、包んで、拡張が照合する値を添えて渡す
@@ -8739,7 +8861,7 @@ mod tests {
         assert_eq!(v["ok"], true, "{v}");
         assert!(v["result"]["vaults"][0]["wrapped"].is_null(), "{v}");
 
-        // `:v:` の鍵を形 2 で求めても渡さない（形 1 に切り替えない）
+        // `:v:` の鍵を形 2 で求めても渡さない（形 3 に切り替えない）
         let g = ext_service();
         let v = g.approved(
             &ext_line_v2(&r.public_key(), WEB_REF, r#"["web"]"#),

@@ -17,6 +17,8 @@
     "heading": "ブラウザ拡張を解錠しますか",
     "lines": [
       "渡す Vault（2 件）: dev、personal",
+      "要求されたサーバ: https://serk.example.com",
+      "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ",
       "受取先の指紋: d19b f3f0 8278 2c87",
       "常駐エージェントも解錠します"
     ],

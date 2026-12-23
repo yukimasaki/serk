@@ -21,7 +21,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{EXTENSION_NONCE_HEX_LEN, ExtensionVaultRef, SERVICE_PROTOCOL_VERSION};
+use crate::protocol::{
+    EXTENSION_NONCE_HEX_LEN, EXTENSION_UPDATE_REQUIRED, ExtensionVaultRef, SERVICE_PROTOCOL_VERSION,
+};
 
 /// ホストの名前（拡張の `chrome.runtime.connectNative` に渡す名前と、レジストリのキーの名前）。
 pub const HOST_NAME: &str = "serk.agent";
@@ -74,6 +76,9 @@ pub enum ExtensionRequest {
         vaults: Vec<ExtensionVaultRef>,
         /// 形 2（ADR 0014 の 9-2）で求める Vault の ID 一覧。承認の署名の対象（`vaults`）には入れない。
         v2_vault_ids: Vec<String>,
+        /// 鍵を使うサーバの origin とアカウント ID（拡張のログイン中のアカウント。#368）。
+        origin: String,
+        account_id: String,
     },
     /// WebUI の確認値の受取要求（Vault Key の預託には使えない）。
     CheckpointOffer { origin: String, request_id: String },
@@ -115,6 +120,10 @@ struct RawRequest {
     #[serde(default)]
     v2_vault_ids: Option<Vec<String>>,
     #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
     checkpoint_request_id: Option<String>,
     #[serde(default)]
     checkpoint_reply: Option<serk_core::local_transfer::Reply>,
@@ -139,7 +148,9 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     let unlock_fields = r.recipient.is_some()
         || r.request_nonce.is_some()
         || r.vaults.is_some()
-        || r.v2_vault_ids.is_some();
+        || r.v2_vault_ids.is_some()
+        || r.origin.is_some()
+        || r.account_id.is_some();
     let checkpoint_fields = r.checkpoint_request_id.is_some()
         || r.checkpoint_reply.is_some()
         || r.checkpoint_origin.is_some();
@@ -217,6 +228,8 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
                 .ok_or("request_nonce の形が違います")?,
             vaults: r.vaults.ok_or("vaults がありません")?,
             v2_vault_ids: r.v2_vault_ids.unwrap_or_default(),
+            origin: r.origin.ok_or(EXTENSION_UPDATE_REQUIRED)?,
+            account_id: r.account_id.ok_or(EXTENSION_UPDATE_REQUIRED)?,
         },
         _ => return Err("知らない種類の要求です".into()),
     };
@@ -270,6 +283,8 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
             request_nonce,
             vaults,
             v2_vault_ids,
+            origin,
+            account_id,
         } => {
             let mut line = json!({
                 "v": v,
@@ -278,8 +293,10 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
                 "recipient": recipient,
                 "request_nonce": request_nonce,
                 "vaults": vaults,
+                "transfer_origin": origin,
+                "transfer_account_id": account_id,
             });
-            // 形 1 の JSON と完全一致させるため、空のときは付けない。
+            // 形 2 で求める Vault が無いときは付けない。
             if !v2_vault_ids.is_empty() {
                 line["v2_vault_ids"] = json!(v2_vault_ids);
             }
@@ -366,7 +383,7 @@ pub struct AgentStatus {
     pub unlock_generation: Option<u64>,
     pub policy_version: u64,
     pub extension_vaults: Vec<String>,
-    /// 常駐サービスが対応している受け渡しの形（`1` / `2`）。古いサービスが省いたときは空（形 1 のみとみなす）。
+    /// 常駐サービスが対応している受け渡しの形（`2` / `3`）。古いサービスが省いたときは空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfer_formats: Vec<u32>,
 }
@@ -458,7 +475,7 @@ mod tests {
             Ok((2, ExtensionRequest::Lock))
         );
         let (id, req) = parse_request(
-            br#"{"id":3,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":1}]}"#,
+            br#"{"id":3,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":1}],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#,
         )
         .unwrap();
         assert_eq!(id, 3);
@@ -496,11 +513,11 @@ mod tests {
             br#"{"id":1,"type":"status","cmd":"decrypt"}"#,
             br#"{"id":1,"type":"status","vaults":[]}"#,
             br#"{"type":"status"}"#,
-            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00","vaults":[]}"#,
-            br#"{"id":1,"type":"unlock","request_nonce":"00112233445566778899aabbccddeeff","vaults":[]}"#,
+            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00","vaults":[],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#,
+            br#"{"id":1,"type":"unlock","request_nonce":"00112233445566778899aabbccddeeff","vaults":[],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#,
             // ペアリングのフィールドを、ほかの要求や別のペアリングの要求に混ぜる
             br#"{"id":1,"type":"status","pair_origin":"https://example.com"}"#,
-            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[],"pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
+            br#"{"id":1,"type":"unlock","recipient":"AA==","request_nonce":"00112233445566778899aabbccddeeff","vaults":[],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
             br#"{"id":1,"type":"checkpoint_offer","checkpoint_origin":"https://example.com","checkpoint_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
             br#"{"id":1,"type":"pair_commit","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
             br#"{"id":1,"type":"pair_cancel","pair_origin":"https://example.com","pair_request_id":"AAAAAAAAAAAAAAAAAAAAAA","pair_commitment":"x"}"#,
@@ -511,6 +528,58 @@ mod tests {
             br#"{"id":1,"type":"local_pair","transfer_origin":"https://example.com"}"#,
         ] {
             assert!(parse_request(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// 相手（origin とアカウント ID）は `unlock` に必須で、ほかの種類の要求には付けられない（#368）。
+    #[test]
+    fn the_peer_is_required_for_unlock_and_refused_elsewhere() {
+        let peer = [
+            ("origin", "https://example.com"),
+            ("account_id", "AQEBAQEBAQEBAQEBAQEBAQ"),
+        ];
+        let id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let value = "A".repeat(43);
+        let unlock = json!({
+            "id": 1, "type": "unlock", "recipient": "AA==",
+            "request_nonce": "00112233445566778899aabbccddeeff", "vaults": [],
+            "origin": peer[0].1, "account_id": peer[1].1,
+        });
+        assert!(parse_request(unlock.to_string().as_bytes()).is_ok());
+        for (field, _) in peer {
+            let mut line = unlock.clone();
+            line.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                parse_request(line.to_string().as_bytes()),
+                Err(EXTENSION_UPDATE_REQUIRED.into())
+            );
+        }
+        let reply = serde_json::to_value(serk_core::local_transfer::Reply {
+            request_id: id.into(),
+            sender: value.clone(),
+            nonce: "A".repeat(32),
+            ciphertext: "AA".into(),
+            authentication: value.clone(),
+        })
+        .unwrap();
+        for line in [
+            json!({"id": 1, "type": "status"}),
+            json!({"id": 1, "type": "lock"}),
+            json!({"id": 1, "type": "checkpoint_offer", "checkpoint_origin": peer[0].1, "checkpoint_request_id": id}),
+            json!({"id": 1, "type": "checkpoint_finish", "checkpoint_origin": peer[0].1, "checkpoint_reply": reply}),
+            json!({"id": 1, "type": "pair_commit", "pair_origin": peer[0].1, "pair_request_id": id, "pair_commitment": value}),
+            json!({"id": 1, "type": "pair_reveal", "pair_origin": peer[0].1, "pair_request_id": id, "pair_public": value, "pair_random": value}),
+            json!({"id": 1, "type": "pair_cancel", "pair_origin": peer[0].1, "pair_request_id": id}),
+        ] {
+            assert!(parse_request(line.to_string().as_bytes()).is_ok(), "{line}");
+            for (field, v) in peer {
+                let mut mixed = line.clone();
+                mixed[field] = json!(v);
+                assert!(
+                    parse_request(mixed.to_string().as_bytes()).is_err(),
+                    "{mixed}"
+                );
+            }
         }
     }
 
@@ -535,6 +604,8 @@ mod tests {
                 key_epoch: 2,
             }],
             v2_vault_ids: vec![],
+            origin: "https://example.com".into(),
+            account_id: "AQEBAQEBAQEBAQEBAQEBAQ".into(),
         };
         let line = agent_line(&req, 6);
         // サービスがそのまま解釈できる
@@ -583,10 +654,10 @@ mod tests {
         }
     }
 
-    /// 形 2 の指定が無い要求では、ホストは形 1 のままの JSON をサービスに送る（ADR 0014 の 9-2）。
+    /// 形 2 の指定が無い要求では、ホストは `v2_vault_ids` を付けずにサービスに送る（ADR 0014 の 9-2）。
     #[test]
-    fn unlock_request_without_v2_vault_ids_keeps_v1_agent_line() {
-        let body = br#"{"id":6,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}]}"#;
+    fn unlock_request_without_v2_vault_ids_omits_the_field() {
+        let body = br#"{"id":6,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#;
         let (id, req) = parse_request(body).unwrap();
         let line: Value = serde_json::from_slice(&agent_line(&req, id)).unwrap();
         assert_eq!(
@@ -598,6 +669,8 @@ mod tests {
                 "recipient": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
                 "request_nonce": "00112233445566778899aabbccddeeff",
                 "vaults": [{"vault_id": "w", "generation": 1, "key_epoch": 2}],
+                "transfer_origin": "https://example.com",
+                "transfer_account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
             })
         );
         assert!(line.get("v2_vault_ids").is_none());
@@ -606,11 +679,11 @@ mod tests {
     /// 形 2 で求める Vault は別のフィールドで送り、承認の署名の対象（`vaults`）は変えない（ADR 0014 の 9-2）。
     #[test]
     fn unlock_request_with_v2_vault_ids_forwards_separate_field() {
-        let body = br#"{"id":7,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}],"v2_vault_ids":["vault-c"]}"#;
+        let body = br#"{"id":7,"type":"unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{"vault_id":"w","generation":1,"key_epoch":2}],"v2_vault_ids":["vault-c"],"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#;
         let (id, req) = parse_request(body).unwrap();
         let line: Value = serde_json::from_slice(&agent_line(&req, id)).unwrap();
         assert_eq!(line["v2_vault_ids"], json!(["vault-c"]));
-        // 承認の署名の対象は形 1 のまま（形 2 の Vault を vaults に混ぜない）。
+        // 承認の署名の対象の `vaults` は変わらない（形 2 の Vault を vaults に混ぜない）。
         assert_eq!(
             line["vaults"],
             json!([{"vault_id": "w", "generation": 1, "key_epoch": 2}])
@@ -733,11 +806,11 @@ mod tests {
         };
         let with_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
-            "policy_version": 3, "extension_vaults": ["w"], "transfer_formats": [1, 2],
+            "policy_version": 3, "extension_vaults": ["w"], "transfer_formats": [2, 3],
         }));
-        assert_eq!(with_formats.transfer_formats, vec![1, 2]);
+        assert_eq!(with_formats.transfer_formats, vec![2, 3]);
         // 拡張への知らせにも載せる
-        assert_eq!(with_formats.event()["transfer_formats"], json!([1, 2]));
+        assert_eq!(with_formats.event()["transfer_formats"], json!([2, 3]));
         // このフィールドを知らない古いサービス（形 1 だけ）の応答
         let without_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,

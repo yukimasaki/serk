@@ -431,8 +431,22 @@ pub enum Command {
         /// 形 2（ADR 0014 の 9-2）で渡す Vault の ID。承認の署名の対象には入れない
         /// （中継の途中で書き換えられても、`:c:` の鍵が渡らないか、拡張が開けないかのどちらかになる）。
         v2_vault_ids: Vec<String>,
+        /// 鍵を使うサーバの origin とアカウント ID（拡張のログイン中のアカウント。#368）。申告の値なので、
+        /// 承認の画面に出して署名の対象に入れ、形 3 の AAD にも入れる。
+        origin: String,
+        account_id: String,
     },
 }
+
+/// `extension_unlock` で鍵を使う相手（サーバの origin とアカウント ID の組）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionPeer<'a> {
+    pub origin: &'a str,
+    pub account_id: &'a str,
+}
+
+/// `extension_unlock` に相手が無いときの文。相手を送らない古い拡張からの要求で起きる。
+pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張を更新してください";
 
 /// 拡張の受取先の公開鍵（X25519）の長さ。
 pub const EXTENSION_RECIPIENT_LEN: usize = 32;
@@ -1316,6 +1330,8 @@ impl Command {
                 request_nonce: required(r.request_nonce, "request_nonce")?,
                 vaults: required(r.vaults, "vaults")?,
                 v2_vault_ids: r.v2_vault_ids.unwrap_or_default(),
+                origin: r.transfer_origin.ok_or(EXTENSION_UPDATE_REQUIRED)?,
+                account_id: r.transfer_account_id.ok_or(EXTENSION_UPDATE_REQUIRED)?,
             },
             "set_policy_from_marks" => Command::SetPolicyFromMarks {
                 account_tag: required(r.account_tag, "account_tag")?,
@@ -1513,8 +1529,12 @@ impl Command {
                 request_nonce,
                 vaults,
                 v2_vault_ids,
+                origin,
+                account_id,
                 ..
             } => {
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid transfer scope")?;
                 if request_nonce.len() != EXTENSION_NONCE_HEX_LEN
                     || !request_nonce
                         .bytes()
@@ -2016,12 +2036,70 @@ mod tests {
         }
     }
 
+    /// 相手（origin とアカウント ID）が無い要求と、正規の形でない要求を断る（#368）。
+    #[test]
+    fn extension_unlock_requires_a_canonical_peer() {
+        const ACCOUNT: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+        let parse = |origin: Option<&str>, account_id: Option<&str>| {
+            let mut line = serde_json::json!({
+                "v": 2, "cmd": "extension_unlock",
+                "recipient": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "request_nonce": "00112233445566778899aabbccddeeff",
+                "vaults": [{"vault_id": "w", "generation": 1, "key_epoch": 2}],
+            });
+            if let Some(v) = origin {
+                line["transfer_origin"] = v.into();
+            }
+            if let Some(v) = account_id {
+                line["transfer_account_id"] = v.into();
+            }
+            parse_request_version(line.to_string().as_bytes(), SERVICE_PROTOCOL_VERSION)
+                .map(|r| r.command)
+        };
+        for origin in ["https://example.com", "http://localhost:3000"] {
+            match parse(Some(origin), Some(ACCOUNT)).unwrap() {
+                Command::ExtensionUnlock {
+                    origin: got,
+                    account_id,
+                    ..
+                } => assert_eq!((got.as_str(), account_id.as_str()), (origin, ACCOUNT)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        for (origin, account_id) in [(None, Some(ACCOUNT)), (Some("https://example.com"), None)] {
+            let refused = parse(origin, account_id).unwrap_err();
+            assert_eq!(refused.error_code(), Some(ErrorCode::BadRequest));
+            assert!(
+                serde_json::to_string(&refused)
+                    .unwrap()
+                    .contains(EXTENSION_UPDATE_REQUIRED)
+            );
+        }
+        for (origin, account_id) in [
+            ("https://example.com/", ACCOUNT),
+            ("https://Example.com", ACCOUNT),
+            ("https://example.com:443", ACCOUNT),
+            ("http://example.com", ACCOUNT),
+            ("", ACCOUNT),
+            ("https://example.com", "short"),
+            ("https://example.com", ""),
+        ] {
+            assert_eq!(
+                parse(Some(origin), Some(account_id))
+                    .unwrap_err()
+                    .error_code(),
+                Some(ErrorCode::BadRequest),
+                "{origin} {account_id}"
+            );
+        }
+    }
+
     /// 形 2 で渡す Vault の ID は、承認の署名の対象（`vaults`）と別に受ける（ADR 0014 の 9-2）。
     #[test]
     fn parses_extension_unlock_with_v2_vault_ids_and_checks_them() {
         let line = |ids: &str| {
             format!(
-                r#"{{"v":2,"cmd":"extension_unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{{"vault_id":"w","generation":1,"key_epoch":2}}],"v2_vault_ids":{ids}}}"#
+                r#"{{"v":2,"cmd":"extension_unlock","recipient":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","request_nonce":"00112233445566778899aabbccddeeff","vaults":[{{"vault_id":"w","generation":1,"key_epoch":2}}],"v2_vault_ids":{ids},"transfer_origin":"https://example.com","transfer_account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}}"#
             )
         };
         let parse = |line: String| {
