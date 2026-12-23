@@ -267,7 +267,7 @@ serk agent set-policy --from-marks --vault <VaultのID>
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。`serk agent deposit-vault <Vault ID>` を流し、WebUI で承認してもらう。パスワードで預けるなら、利用者の端末で `serk unlock --rekey` |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
-| `この Vault の操作は WebUI で行ってください` | 承認ログインのセッションで、マスターパスワードが要る操作（Vault の作成・編集・鍵のローテーションなど）を CLI で流した。WebUI で行う |
+| `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。当たるのは、鍵のローテーション（`serk vault rotate-key`）と、Windows Hello で作れない Vault の作成（高機密の Vault や、作成に対応していないサーバ。[7](#7-vault-を作る)）。利用者に WebUI で行ってもらう。ふつうの Vault の作成（`serk vault create <名前> --require-windows-hello`）と、名前・高機密の印の変更（`serk vault edit`）は、エージェントが流せる |
 | `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
 | `ロックされています。serk unlock を実行してください` | 解錠が切れた。WSL の常駐エージェントはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者の端末で `serk unlock` を流してもらう |
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
