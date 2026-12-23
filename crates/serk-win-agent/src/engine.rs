@@ -984,15 +984,28 @@ impl AgentCore {
         Ok(records.records.values().any(|r| r.vault_id == vault_id))
     }
 
-    /// 同じ Vault・作成世代・鍵の世代の `:c:` の鍵（復元できていない鍵も含む）を、`key_id` のほかに預かっているか。
-    ///
-    /// 2 つあると、どちらも拡張に渡せない（[`select_creator_extension_key`]）。
-    pub fn has_other_creator_key(
+    /// テストで、解錠中の鍵を 1 つ足す。
+    #[cfg(test)]
+    pub(crate) fn insert_key_for_test(&mut self, key_id: &str, vault_id: &str) {
+        let key = StoredKey {
+            vault_id: vault_id.into(),
+            key: SymmetricKey::from_bytes([7; 32]),
+            persist: true,
+        };
+        self.session
+            .as_mut()
+            .unwrap()
+            .keys
+            .insert(key_id.into(), key);
+    }
+
+    /// 同じ Vault・作成世代・鍵の世代の `:c:` の鍵（復元できていない鍵も含む）を預かっている、`key_id` のほかの識別子。
+    pub fn other_creator_tags(
         &mut self,
         now: Instant,
         key_id: &str,
         target: &ExtensionVaultRef,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<BTreeSet<String>, EngineError> {
         let session = self.active(now).ok_or(EngineError::Locked)?;
         let suffix = extension_key_suffix(&target.vault_id, target.generation, target.key_epoch);
         let hex = suffix.strip_prefix(":v:").unwrap_or(&suffix);
@@ -1001,11 +1014,36 @@ impl AgentCore {
             .iter()
             .map(|(id, k)| (id, &k.vault_id))
             .chain(session.unrestored.iter().map(|(id, e)| (id, &e.vault_id)))
-            .any(|(id, vault_id)| {
-                id != key_id
-                    && *vault_id == target.vault_id
+            .filter(|(id, vault_id)| {
+                *id != key_id
+                    && **vault_id == target.vault_id
                     && extension_key_kind(id, hex) == Some(ExtensionKeyKind::Creator)
-            }))
+            })
+            .filter_map(|(id, _)| extension_key_account_tag(id).map(str::to_owned))
+            .collect())
+    }
+
+    /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
+    pub fn creator_record_for_extension(
+        &mut self,
+        now: Instant,
+        target: &ExtensionVaultRef,
+        records: &KeyRecords,
+        (registry_version, registry_digest): (u64, [u8; 32]),
+        is_current_pairing: impl Fn(&KeyRecord) -> bool,
+    ) -> Result<Option<KeyRecord>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(select_creator_extension_key(
+            &session.keys,
+            &session.unrestored,
+            &session.unlock_key,
+            records,
+            target,
+            registry_version,
+            &registry_digest,
+            is_current_pairing,
+        )
+        .map(|selected| selected.record.clone()))
     }
 
     /// `:c:` の預託で届いたラップと鍵を、同じ Vault・作成世代・鍵の世代の `:c:` の記録と照らす（ADR 0020 の

@@ -146,7 +146,15 @@ impl World {
             },
             ..self.setup.scope.clone()
         };
-        let offer = self.offer("local_vault_deposit_begin", &scope, tag);
+        let begun = self.agent.cli(&json!({
+            "v": 2, "cmd": "local_vault_deposit_begin", "transfer_scope": scope,
+            "transfer_account_tag": tag,
+        }));
+        let Ok(offer) = serde_json::from_value::<Offer>(begun["result"]["offer"].clone()) else {
+            return begun;
+        };
+        // 拡張に出せるかは、サービスが決めた値を使う
+        let scope = offer.request.scope.clone();
         let body = CreatedVaultDeposit::new(key, wrapped.into(), self.setup.checkpoint.clone())
             .to_vec()
             .unwrap();
@@ -413,4 +421,86 @@ fn a_genuine_wrap_cannot_carry_another_key() {
         assert_eq!(reply["result"]["recorded"], true);
         assert!(w.passes(mine, true));
     }
+}
+
+/// 失効しているかを確かめられない正しい記録は、攻撃者が別の Account Key の ID で登録しても、数えられ続ける。
+#[test]
+fn a_registration_of_another_account_key_does_not_drop_the_guard() {
+    let mut w = World::new();
+    let web = w.pair(TAG, false);
+    let draft = w.create("mine");
+    let mine = draft.id.clone();
+    w.agent.remove_key_records();
+    ok(w.deposit(&web, TAG, &mine, &draft.wrapped_key, &w.open(&draft)));
+    w.expose(&mine);
+    // 一覧の版が進む（失効など）
+    w.setup.checkpoint.version += 1;
+    w.pair(TAG, true);
+    w.forget(creator_key(TAG, &mine));
+    w.store_symmetric(&mine);
+    assert!(!w.passes(&mine, false));
+
+    let genuine = w.setup.clone();
+    w.setup.account_tag = TAG2.into();
+    w.setup.scope.account_key_id = "99".repeat(16);
+    w.setup.checkpoint.account_key_id = "99".repeat(16);
+    for replace in [false, true] {
+        w.pair(TAG2, replace);
+        assert!(
+            !w.passes(&mine, false),
+            "偽の登録（やり直し {replace}）で守りが外れた"
+        );
+    }
+    w.setup = genuine;
+    w.pair(TAG, true);
+    assert!(!w.passes(&mine, false));
+}
+
+/// 別の origin の偽のペアリングで、本物のラップと違う鍵を預けられても、正しい預け直しは通る。
+#[test]
+fn a_deposit_from_another_origin_does_not_block_a_genuine_deposit() {
+    for tag in [TAG2, TAG] {
+        let mut w = World::new();
+        w.pair(TAG, false);
+        // 記録が入る前の版で作った Vault
+        let draft = w.create("mine");
+        let mine = draft.id.clone();
+        w.agent.remove_key_records();
+        w.expose(&mine);
+        w.forget(creator_key(TAG, &mine));
+
+        let genuine = w.setup.clone();
+        w.setup.scope.origin = "https://other.example.com".into();
+        let fake = w.pair(tag, false);
+        let wrong = generate_vault_key().unwrap();
+        ok(w.deposit(&fake, tag, &mine, &draft.wrapped_key, &wrong));
+        w.setup = genuine;
+        let web = w.pair(TAG, true);
+        let deposit = |w: &World| w.deposit(&web, TAG, &mine, &draft.wrapped_key, &w.open(&draft));
+        if tag == TAG {
+            // 自分の識別子に残った鍵は、自動では置き換えない
+            assert_eq!(deposit(&w)["error"]["code"], "bad_request");
+            w.forget(creator_key(TAG, &mine));
+        } else {
+            let reply = ok(deposit(&w));
+            assert_eq!(reply["result"]["other_account_tags"], json!([TAG2]));
+            w.forget(creator_key(TAG2, &mine));
+        }
+        ok(deposit(&w));
+        assert!(w.passes(&mine, true));
+    }
+}
+
+/// 自分で作った記録とは、別の origin からの預託でも比べる。
+#[test]
+fn a_deposit_from_another_origin_must_match_a_vault_created_here() {
+    let mut w = World::new();
+    w.pair(TAG, false);
+    let draft = w.create("mine");
+    w.forget(creator_key(TAG, &draft.id));
+    w.setup.scope.origin = "https://other.example.com".into();
+    let fake = w.pair(TAG2, false);
+    let wrong = generate_vault_key().unwrap();
+    let reply = w.deposit(&fake, TAG2, &draft.id, &draft.wrapped_key, &wrong);
+    assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
 }

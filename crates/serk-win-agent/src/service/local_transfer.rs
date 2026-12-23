@@ -947,7 +947,7 @@ impl<P: Platform> Service<P> {
     pub(super) fn local_transfer_begin(
         &self,
         id: Option<u64>,
-        scope: Scope,
+        mut scope: Scope,
         account_tag: String,
         vault_deposit: bool,
     ) -> Response {
@@ -987,7 +987,7 @@ impl<P: Platform> Service<P> {
             }
         }
         // 承認の画面を出す前に、預かれない要求を断る
-        if let Err(response) = self.check_created_deposit_request(id, &scope, &account_tag) {
+        if let Err(response) = self.prepare_created_deposit(id, &mut scope, &account_tag) {
             return response;
         }
         let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {

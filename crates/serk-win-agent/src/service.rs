@@ -5762,6 +5762,8 @@ mod tests {
             let offer: serk_core::local_transfer::Offer =
                 serde_json::from_value(begun["result"]["offer"].clone())
                     .unwrap_or_else(|_| panic!("{begun}"));
+            // 拡張に出せるかは、サービスが決めた値を使う
+            let scope = &with_extension_of(scope, &offer.request.scope);
             let reply = offer
                 .respond(
                     &self.pairing,
@@ -5799,6 +5801,16 @@ mod tests {
             self.signed.mock.st().key_records = None;
             draft
         }
+    }
+
+    /// `scope` の `extension` だけを、`offered` の値にする。
+    fn with_extension_of(scope: &Scope, offered: &Scope) -> Scope {
+        let mut scope = scope.clone();
+        if let TransferSubject::CreatedVaultKey { extension, .. } = &offered.subject {
+            let offered = *extension;
+            created_subject(&mut scope, |_, extension, _| *extension = offered);
+        }
+        scope
     }
 
     fn created_subject(scope: &mut Scope, change: impl FnOnce(&mut String, &mut bool, &mut u64)) {
@@ -5859,10 +5871,11 @@ mod tests {
         c.expose(&["elsewhere"]);
         assert!(!c.passes_to_extension("elsewhere"));
 
-        // 拡張に出せると偽った要求は、承認の画面を出す前に断る
+        // 拡張に出せると偽っても、サービスが決めた値になる
         let mut lie = d.scope.clone();
         created_subject(&mut lie, |_, extension, _| *extension = true);
-        assert_eq!(code(&c.begin_deposit(&lie)), "bad_request");
+        let offered = &c.begin_deposit(&lie)["result"]["offer"]["request"]["scope"];
+        assert_eq!(offered["subject"]["extension"], false);
         // 署名の鍵をこのサービスのものと偽っても、ラップの署名が合わない
         let mut forged = c.deposit_of(&c.foreign_vault("elsewhere-2"));
         let own = c.setup.signer_id.clone();
@@ -6389,33 +6402,6 @@ mod tests {
         assert!(c.passes_as_symmetric("v"));
     }
 
-    /// 今の登録と Account Key の ID が違う、前のペアリングの預託は、その ID の控えだけが進んでいても数えない。
-    #[test]
-    fn superseded_deposits_of_another_account_key_do_not_stop_a_symmetric_vault() {
-        let mut c = Creator::new();
-        c.store_symmetric("v");
-        c.expose(&["v"]);
-        let genuine = c.setup.clone();
-        // 別の識別子と、別の Account Key の ID で登録し、預けたあとに、その ID の控えを進める
-        c.setup.account_tag = "aabbccddeeff".into();
-        c.setup.scope.account_key_id = "99".repeat(16);
-        c.setup.checkpoint.account_key_id = "99".repeat(16);
-        c.pairing = pair_browser(&c.signed, &c.setup.service_account(), false);
-        assert_eq!(c.register()["result"]["stored"], true);
-        c.deposited_vault("v");
-        c.setup.checkpoint.version += 1;
-        assert_eq!(c.register()["result"]["stored"], true);
-        c.forget("v");
-        assert!(!c.passes_as_symmetric("v"));
-
-        c.setup = genuine;
-        c.replace_pairing();
-        // 登録し直すまでは、確かめられないので数える
-        assert!(!c.passes_as_symmetric("v"));
-        assert_eq!(c.register()["result"]["stored"], true);
-        assert!(c.passes_as_symmetric("v"));
-    }
-
     /// 正しい Account Key のローテーションのあとも、前の Account Key の記録を数え続ける。
     #[test]
     fn rotating_the_account_key_keeps_counting_the_old_records() {
@@ -6431,28 +6417,133 @@ mod tests {
         assert!(!c.passes_as_symmetric("v"));
     }
 
-    /// 同じ Vault の鍵を別の識別子で預かっていれば、承認の画面を出す前に断り、使えているものを止めない。
+    const SECOND_TAG: &str = "aabbccddeeff";
+
+    impl Creator {
+        /// `tag` の識別子で、WebUI のペアリングと受取先の登録を済ませる。
+        fn switch_tag(&mut self, tag: &str, replace: bool) {
+            self.setup.account_tag = tag.into();
+            self.pairing = pair_browser(&self.signed, &self.setup.service_account(), replace);
+            assert_eq!(self.register()["result"]["stored"], true);
+        }
+
+        /// 残っている `SECOND_TAG` の鍵を、案内どおりに消す。
+        fn forget_second_tag(&self) {
+            let line =
+                json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{SECOND_TAG}:")});
+            let reply = self.signed.approved_if_asked(&line.to_string());
+            assert_eq!(reply["result"]["forgotten"], 1, "{reply}");
+        }
+    }
+
+    /// 別の識別子の鍵がいま拡張に渡せるなら、承認の画面を出す前に断り、使えているものを止めない。
     #[test]
-    fn web_deposit_from_a_second_account_tag_is_refused_before_approval() {
+    fn web_deposit_does_not_stop_a_key_another_account_tag_is_using() {
         let mut c = Creator::new();
         let draft = c.begin("v");
         assert_eq!(c.commit(&draft)["result"]["recorded"], true);
         c.expose(&["v"]);
         let first = c.setup.account_tag.clone();
-        c.setup.account_tag = "aabbccddeeff".into();
-        c.pairing = pair_browser(&c.signed, &c.setup.service_account(), false);
-        assert_eq!(c.register()["result"]["stored"], true);
+        c.switch_tag(SECOND_TAG, false);
         let d = c.deposit_of(&draft);
         let refused = c.begin_deposit(&d.scope);
         assert_eq!(code(&refused), "bad_request");
-        assert!(refused.to_string().contains("別の CLI の設定で預け済み"));
+        let guide = format!("`serk agent forget {first}`");
+        assert!(refused.to_string().contains(&guide), "{refused}");
         assert!(c.passes_to_extension("v"));
-        // 前の鍵を消せば預けられる
-        c.setup.account_tag = first;
+
+        // 前の設定のペアリングがやり直されて渡らなくなっていれば、自分で作った Vault でも、こちらから預けられる
+        c.switch_tag(SECOND_TAG, true);
+        assert_eq!(
+            c.deposit(&d)["result"]["other_account_tags"],
+            json!([first])
+        );
+        assert!(c.has_key("v"));
+    }
+
+    /// 承認の画面に出した「拡張に出せるか」が、保存する前に変わったら、やり直してもらう。
+    #[test]
+    fn web_deposit_is_retried_when_the_extension_answer_changes() {
+        let c = Creator::new();
+        let draft = c.old_vault("v");
         c.forget("v");
-        c.setup.account_tag = "aabbccddeeff".into();
-        assert_eq!(c.deposit(&d)["result"]["recorded"], true);
-        assert!(c.passes_to_extension("v"));
+        let (approved, id) = c.approve_deposit(&c.deposit_of(&draft));
+        assert_eq!(approved["ok"], true);
+        // 別の識別子の鍵が増えた（復元できていない鍵として置く）
+        let other = serk_core::local_transfer::created_vault_key_id(SECOND_TAG, &draft.id, 42, 1);
+        let mut st = c.signed.mock.st();
+        let entry = seal(&c.signed.mock.luk, &other, &draft.id, &[7; 32]).unwrap();
+        st.sealed
+            .get_or_insert_with(SealedFile::default)
+            .keys
+            .insert(other.clone(), entry);
+        drop(st);
+        c.signed.svc.core().insert_key_for_test(&other, &draft.id);
+        let refused = c.commit_deposit(&id);
+        assert!(refused.to_string().contains("状態が変わった"), "{refused}");
+        assert!(!c.has_key("v"));
+    }
+
+    /// 偽のペアリングで別の識別子に残された鍵は、正しい預託を止めない。CLI には鍵が入り、案内どおりに消すと
+    /// 拡張にも渡る。
+    #[test]
+    fn leftover_keys_of_another_account_tag_do_not_block_a_genuine_deposit() {
+        for recorded in [false, true] {
+            let mut c = Creator::new();
+            let draft = c.old_vault("v");
+            c.forget("v");
+            let first = c.setup.account_tag.clone();
+            c.switch_tag(SECOND_TAG, false);
+            let key = serk_core::generate_vault_key().unwrap();
+            let signer = if recorded {
+                c.own_signer()
+            } else {
+                serk_core::creator::CreatorSigningKey::generate().unwrap()
+            };
+            let fake = c.signed_deposit("v", &key, &signer);
+            assert_eq!(c.deposit(&fake)["result"]["recorded"], recorded);
+            c.expose(&["v"]);
+            // 記録があるものも、ペアリングをやり直したあとは「渡せる状態」にならない
+            c.switch_tag(&first, true);
+            let d = c.deposit_of(&draft);
+            assert_eq!(
+                c.deposit(&d)["result"],
+                json!({"stored": true, "recorded": true, "reason": "other_account_tags",
+                    "other_account_tags": [SECOND_TAG]})
+            );
+            assert!(c.has_key("v"));
+            assert!(!c.passes_to_extension("v"));
+            c.forget_second_tag();
+            assert!(c.passes_to_extension("v"));
+        }
+    }
+
+    /// 別の識別子の鍵が復元できていないだけなら、断らない。
+    #[test]
+    fn unrestored_keys_of_another_account_tag_do_not_block_a_genuine_deposit() {
+        let mut c = Creator::new();
+        let draft = c.begin("v");
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        c.expose(&["v"]);
+        for entry in c
+            .signed
+            .mock
+            .st()
+            .sealed
+            .as_mut()
+            .unwrap()
+            .keys
+            .values_mut()
+        {
+            entry.ciphertext = B64.encode([0; 48]);
+        }
+        c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+        c.signed.unlock();
+        let first = c.setup.account_tag.clone();
+        c.switch_tag(SECOND_TAG, false);
+        let reply = c.deposit(&c.deposit_of(&draft));
+        assert_eq!(reply["result"]["other_account_tags"], json!([first]));
+        assert!(c.has_key("v"));
     }
 
     /// 種別が `:w:` の `key_id` に、公開鍵ラップの記録が入っていても、止める理由に数える。

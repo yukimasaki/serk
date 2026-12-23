@@ -1,4 +1,6 @@
 //! WebUI からの、公開鍵ラップの Vault の鍵（`:c:`）の預託（ADR 0020 の「WebUI からの `:c:` の預託で確かめること」）。
+use std::collections::BTreeSet;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serk_core::account_encryption::{AccountEncryptionBinding, PublicVaultKeyBinding};
 use serk_core::creator::SignedVaultWrap;
@@ -44,13 +46,17 @@ fn target(
     )
 }
 
+/// 記録が、預託の要求と同じサーバ・同じアカウントのものか。
+fn is_same_account(record: &KeyRecord, scope: &Scope) -> bool {
+    record.origin == scope.origin && record.account_id == scope.account_id
+}
+
 impl<P: Platform> Service<P> {
     /// 拡張に渡す鍵を選ぶときに使う記録（ADR 0020 の「偽のペアリングでできること」）。
     ///
     /// WebUI から預かった `:c:` の記録のうち、ペアリングをやり直す前のものは除く。偽のペアリングで作られた
     /// 記録が、対称ラップの Vault を止め続けないようにするため。署名の鍵の失効を反映していないかもしれない
-    /// 記録は残し、`:v:`・`:w:` を止める理由に数える。ただし、今の登録と Account Key の ID が違う記録は、一覧の版を
-    /// 照らさない。その ID の控えは、記録を作った相手だけが進められるため。記録そのものは消さない。
+    /// 記録は残し、`:v:`・`:w:` を止める理由に数える。記録そのものは消さない。
     pub(super) fn extension_records(&self, id: Option<u64>) -> Result<KeyRecords, Response> {
         let mut records = self.load_extension_records(id)?;
         records.records.retain(|_, record| {
@@ -59,7 +65,7 @@ impl<P: Platform> Service<P> {
                     .creator
                     .as_ref()
                     .is_some_and(|c| c.state == CreatorState::Verified)
-                && (self.recorded_registry(record).is_some() || self.is_other_account_key(record)))
+                && self.recorded_registry(record).is_some())
         });
         Ok(records)
     }
@@ -73,82 +79,91 @@ impl<P: Platform> Service<P> {
             && self.pairing_was_replaced(record)
     }
 
-    /// 今のペアリングで届いた受取先の登録があり、どの登録とも Account Key の ID が違う記録か。
-    ///
-    /// 登録はどの識別子のものでもよい。登録が無いか読めなければ、確かめられないので偽。
-    fn is_other_account_key(&self, record: &KeyRecord) -> bool {
-        let Some(creator) = &record.creator else {
-            return false;
+    /// 承認の画面を出す前に、預託の要求を確かめ、拡張に出せるか（`extension`）を決めて要求に入れる。
+    /// ほかの用途なら何もしない。
+    pub(super) fn prepare_created_deposit(
+        &self,
+        id: Option<u64>,
+        scope: &mut Scope,
+        account_tag: &str,
+    ) -> Result<(), Response> {
+        let Some(usable) = self.created_deposit_extension(id, scope, account_tag)? else {
+            return Ok(());
         };
-        let Ok(scope) = serk_core::local_transfer::pairing_slot(&record.origin, &record.account_id)
-        else {
-            return false;
-        };
-        let Ok(slots) = self.platform.list_web_pairing_slots(&scope) else {
-            return false;
-        };
-        let mut registered = false;
-        for tag in slots
-            .iter()
-            .filter_map(|slot| slot.strip_prefix(&scope)?.strip_prefix('-'))
-        {
-            match self.current_creator_setup(&CreatorServiceAccount {
-                origin: record.origin.clone(),
-                account_id: record.account_id.clone(),
-                account_tag: tag.to_owned(),
-            }) {
-                Ok(Some((setup, _))) if setup.scope.account_key_id == creator.account_key_id => {
-                    return false;
-                }
-                Ok(Some(_)) => registered = true,
-                Ok(None) => {}
-                Err(_) => return false,
-            }
+        if let TransferSubject::CreatedVaultKey { extension, .. } = &mut scope.subject {
+            *extension = usable;
         }
-        registered
+        Ok(())
     }
 
-    /// 承認の画面を出す前に、預託の要求を確かめる。ほかの用途なら何もしない。
-    ///
-    /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることと、拡張に出せるかの表示が
-    /// 正しいことを見る。同じ Vault の鍵を別の識別子で預かっているときも断る（2 つあると、どちらも拡張に渡らない）。
-    pub(super) fn check_created_deposit_request(
+    /// 受取先の登録が今のペアリングのもので、Account Key の ID が同じであることを見て、預けた鍵を拡張に出せるかを
+    /// 返す。同じ Vault の鍵を別の識別子で預かっていて、いま拡張に渡せるときは断る（2 つになると、どちらも渡らず、
+    /// 使えていたものが止まるため）。ほかの用途なら `None`。
+    fn created_deposit_extension(
         &self,
         id: Option<u64>,
         scope: &Scope,
         account_tag: &str,
-    ) -> Result<(), Response> {
+    ) -> Result<Option<bool>, Response> {
         let TransferSubject::CreatedVaultKey {
             vault_id,
             generation,
             key_epoch,
             signer_id,
-            extension,
             ..
         } = &scope.subject
         else {
-            return Ok(());
+            return Ok(None);
         };
         self.creator_setup_for_deposit(id, scope, account_tag)?;
         let (signer, _) = self
             .platform
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
-        if (signer.signer_id() == *signer_id) != *extension {
-            return Err(bad(id, "extension does not match the creator signer"));
-        }
         let (key_id, vault) = target(account_tag, vault_id, *generation, *key_epoch);
-        if self
-            .core()
-            .has_other_creator_key(self.now(), &key_id, &vault)
-            .map_err(|err| engine_err(id, &err))?
-        {
-            return Err(bad(
-                id,
-                "この Vault の鍵は、別の CLI の設定で預け済みです。預け直すには、先にその鍵を削除してください",
-            ));
+        if let Some(used) = self.record_in_extension_use(id, &vault)? {
+            if used.account_tag != account_tag && is_same_account(&used, scope) {
+                let tag = used.account_tag;
+                return Err(bad(
+                    id,
+                    &format!(
+                        "この Vault の鍵は、別の CLI の設定（識別子 {tag}）で預け済みで、拡張機能に渡せる状態です。この設定で預けるには、先に `serk agent forget {tag}` を実行してください（その設定で預けた鍵はすべて消えます）"
+                    ),
+                ));
+            }
         }
-        Ok(())
+        // 別の識別子の鍵が残っていれば、預けても拡張に渡らない（ADR 0014 の 9-1）
+        let others = self.other_deposit_tags(id, &key_id, &vault)?;
+        Ok(Some(signer.signer_id() == *signer_id && others.is_empty()))
+    }
+
+    /// 同じ Vault・世代の `:c:` の鍵を預かっている、ほかの識別子。
+    fn other_deposit_tags(
+        &self,
+        id: Option<u64>,
+        key_id: &str,
+        vault: &ExtensionVaultRef,
+    ) -> Result<BTreeSet<String>, Response> {
+        self.core()
+            .other_creator_tags(self.now(), key_id, vault)
+            .map_err(|err| engine_err(id, &err))
+    }
+
+    /// いま拡張に渡せる `:c:` の鍵があれば、その記録。渡すときと同じ関数で選ぶ。
+    fn record_in_extension_use(
+        &self,
+        id: Option<u64>,
+        vault: &ExtensionVaultRef,
+    ) -> Result<Option<KeyRecord>, Response> {
+        let records = self.extension_records(id)?;
+        let mut core = self.core();
+        let Some(registry) = self.creator_registry(&mut core, &records, vault) else {
+            return Ok(None);
+        };
+        core.creator_record_for_extension(self.now(), vault, &records, registry, |record| {
+            self.is_current_pairing(record)
+        })
+        .map_err(|err| engine_err(id, &err))
     }
 
     fn creator_setup_for_deposit(
@@ -192,7 +207,15 @@ impl<P: Platform> Service<P> {
         else {
             return Err(bad(id, "invalid Vault deposit"));
         };
-        self.check_created_deposit_request(id, scope, &deposit.tag)?;
+        // 承認の画面に出した値から変わっていれば、やり直してもらう
+        let approved = matches!(
+            &scope.subject,
+            TransferSubject::CreatedVaultKey { extension, .. } if Some(*extension)
+                == self.created_deposit_extension(id, scope, &deposit.tag)?
+        );
+        if !approved {
+            return Err(bad(id, "状態が変わったので、もう一度実行してください"));
+        }
         let source = self.creator_setup_for_deposit(id, scope, &deposit.tag)?;
         if source.pairing_id != deposit.pairing_id
             || source.pairing_number != deposit.pairing_number
@@ -232,8 +255,9 @@ impl<P: Platform> Service<P> {
             .platform
             .creator_signing_key(&scope.account_id)
             .map_err(|err| platform_err(id, err))?;
-        // 残っている記録と違うラップか鍵なら断る。ペアリングをやり直す前に WebUI から預かった記録だけは、
-        // 偽のものかもしれないので比べない（比べると、正しい預け直しまで断る）
+        // 残っている記録と違うラップか鍵なら断る。WebUI から預かった記録のうち、ペアリングをやり直す前のものと、
+        // 別のサーバかアカウントのもの（ここでの `--replace` では古くならない）は、偽のものかもしれないので比べない
+        // （比べると、正しい預け直しまで断る）。自分で作った記録とは必ず比べる
         let (key_id, vault) = target(&deposit.tag, vault_id, *generation, *key_epoch);
         let current = self
             .platform
@@ -250,7 +274,11 @@ impl<P: Platform> Service<P> {
                 signer_id,
                 &key,
                 current.as_ref(),
-                |record| !self.is_superseded_deposit(record),
+                |record| {
+                    !(self.is_superseded_deposit(record)
+                        || (record.route == RecordRoute::CreatorDeposited
+                            && !is_same_account(record, scope)))
+                },
             )
             .map_err(|err| engine_err(id, &err))?;
         let record = if signer.signer_id() == *signer_id {
@@ -325,7 +353,11 @@ impl<P: Platform> Service<P> {
         else {
             return bad(id, "invalid Vault deposit");
         };
-        let (key_id, _) = target(&deposit.tag, vault_id, *generation, *key_epoch);
+        let (key_id, vault) = target(&deposit.tag, vault_id, *generation, *key_epoch);
+        let others = match self.other_deposit_tags(id, &key_id, &vault) {
+            Ok(others) => others,
+            Err(response) => return response,
+        };
         let mut core = self.core();
         let now = self.now();
         if let Err(e) = core.check_same_key(now, deposit.generation, &key_id, vault_id, &key) {
@@ -355,15 +387,19 @@ impl<P: Platform> Service<P> {
             true,
             &mut save,
         ) {
-            Ok(()) => Response::ok(
-                id,
-                json!({
-                    "stored": true,
-                    "recorded": recorded,
-                    // 拡張に出せない理由（CLI が案内に使う）
-                    "reason": (!recorded).then_some("created_by_another_service"),
-                }),
-            ),
+            Ok(()) => {
+                // 拡張に出せない理由（CLI が案内に使う）
+                let reason = if !recorded {
+                    Some("created_by_another_service")
+                } else {
+                    (!others.is_empty()).then_some("other_account_tags")
+                };
+                let mut result = json!({"stored": true, "recorded": recorded, "reason": reason});
+                if !others.is_empty() {
+                    result["other_account_tags"] = json!(others);
+                }
+                Response::ok(id, result)
+            }
             Err(e) => engine_err(id, &e),
         }
     }
