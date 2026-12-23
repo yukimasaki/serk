@@ -263,7 +263,6 @@
     border-radius: 4px;
     background: var(--serk-color-sensitive-container);
     color: var(--serk-color-on-sensitive-container);
-    font-weight: 600;
     box-decoration-break: clone;
   }
 
@@ -292,6 +291,11 @@
 
   .approval-mono {
     font-family: var(--font-mono);
+  }
+
+  /* Vault の ID は、名前と書体で分ける。名前には別の Vault の ID も書けるため（#397） */
+  .approval-vault-id {
+    font-weight: 700;
   }
 
   /* 受取先の指紋は、下の帯（ボタンの列の上）に置き、高さを縮めない */

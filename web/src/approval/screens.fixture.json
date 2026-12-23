@@ -16,7 +16,7 @@
     "approve": "解錠",
     "heading": "ブラウザ拡張を解錠しますか",
     "lines": [
-      "渡す Vault（2 件）: dev、personal",
+      "渡す Vault（2 件）: dev（開発用）、​personal",
       "要求されたサーバ: https://serk.example.com",
       "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ",
       "受取先の指紋: d19b f3f0 8278 2c87",
@@ -28,7 +28,7 @@
     "approve": "承認",
     "heading": "預けた鍵の削除を承認しますか",
     "lines": [
-      "承認が要る Vault: 本番（prod）",
+      "承認が要る Vault: prod（本番）",
       "鍵: acc: で始まるもの",
       "消す鍵の数: 2",
       "操作: 書き込み（鍵の削除）",
@@ -73,7 +73,7 @@
     "approve": "今回のみ承認",
     "heading": "高機密 Vault のアイテムの読み取りを承認しますか",
     "lines": [
-      "Vault: 本番（prod）",
+      "Vault: prod（本番）",
       "アイテム: 0f8c2d1e",
       "操作: 読み取り",
       "呼び出し元（WSL 側の申告・未確認）: pid 31337 / serk read prod/db",
@@ -88,7 +88,7 @@
     "approve": "承認",
     "heading": "高機密 Vault の鍵の保存を承認しますか",
     "lines": [
-      "Vault: 本番（prod）",
+      "Vault: prod（本番）",
       "鍵: acc:v:30c1c98b",
       "操作: エージェントに Vault の鍵を保存",
       "呼び出し元（WSL 側の申告・未確認）: 不明（申告なし）",
