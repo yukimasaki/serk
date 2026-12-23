@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError, type CreatorRegistry } from "@web/api/client";
+import { SERVER_OUTDATED } from "@web/vault/accountRecords";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
 import { creatorPinPrefix } from "@web/wasm/creatorPin";
@@ -36,7 +37,6 @@ import {
   LOCKED_DEVICE,
   LOCKED_IDLE,
   NO_VAULT,
-  RELOGIN_FOR_ACCOUNT_ID,
   REVOCATION_MAX_AGE_MS,
   ROLLBACK,
   SCOPE_CHANGE_EXPIRED,
@@ -1301,13 +1301,13 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     }
   });
 
-  it("アカウントの ID を控えていなければ、どの Vault の鍵も求めず、ログインし直しを案内する（#368）", async () => {
+  it("アカウントの ID を返さない古いサーバでは、どの Vault の鍵も求めず、サーバの版が古いことを知らせる（#368）", async () => {
     server.accountApi = false;
     const agent = agentFor([loginVault().id, secretVault().id]);
     const c = new Controller(platform);
     await agentLogin(c);
     expect(stored().account.accountId ?? null).toBeNull();
-    expect(await call(c, { type: "unlockAgent" })).toMatchObject({ ok: false, error: RELOGIN_FOR_ACCOUNT_ID });
+    expect(await call(c, { type: "unlockAgent" })).toMatchObject({ ok: false, error: SERVER_OUTDATED });
     expect(agent.received.filter((m) => m.type === "unlock")).toEqual([]);
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
   });

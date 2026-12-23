@@ -1274,7 +1274,10 @@ export class Controller {
   ): Promise<AgentKeyRequest> {
     if (!supportsScopedTransfer(status)) throw new UserError(AGENT_UPDATE_REQUIRED);
     const origin = serverOrigin(account.serverUrl);
-    if (origin === null || typeof account.accountId !== "string") throw new UserError(RELOGIN_FOR_ACCOUNT_ID);
+    if (origin === null) throw new UserError(ACCOUNT_MISMATCH);
+    // `GET /account` のあるサーバなら、ここより前の `ensureMigrated` がログインし直してもらう。ID が無いまま届くのは
+    // 古いサーバのときだけで、ログインし直しても直らない
+    if (typeof account.accountId !== "string") throw new UserError(SERVER_OUTDATED);
     const peer: AgentPeer = { origin, accountId: account.accountId };
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
