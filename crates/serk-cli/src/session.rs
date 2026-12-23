@@ -2020,7 +2020,7 @@ fn deposit_keys(
     sk: Option<&SecretKey>,
     cache: &Cache,
 ) -> anyhow::Result<()> {
-    account.account_id = Some(crate::account::confirm_account_id(home)?);
+    account.account_id = Some(crate::account::confirm_account_id(home, account)?);
     let tag = account.tag.clone();
     let previous = account.agent.clone().unwrap_or_default();
     // 先に全 Vault の鍵を取り出し、サービスにある鍵も確かめる。端末鍵を置き換えてから止まると、前の
@@ -2402,10 +2402,11 @@ pub fn deposit_vault_keys(
     let before = ctx.home.account()?;
     account.agent.clone_from(&before.agent);
     let mut link = link_for(ctx, account)?;
-    deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache).context(
-        "サーバの変更は済みましたが、エージェントに鍵を預けていません。`serk unlock` を実行してください",
-    )
+    deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache)
 }
+
+/// [`deposit_vault_keys`] が、サーバを変えたあとで失敗したときの文（`serk unlock` で済む操作）。
+pub(crate) const DEPOSIT_LEFT: &str = "サーバの変更は済みましたが、エージェントに鍵を預けていません。`serk unlock` を実行してください";
 
 /// `serk unlock`。
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
@@ -2585,7 +2586,14 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         &masters,
                         Some(&sk),
                         &cache,
-                    )?;
+                    )
+                    .map_err(|e| {
+                        if e.is::<crate::account::Unconfirmed>() {
+                            e.context("解錠はしました。前に預けた鍵は使えます")
+                        } else {
+                            e
+                        }
+                    })?;
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
             } else {

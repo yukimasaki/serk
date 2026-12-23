@@ -1289,3 +1289,30 @@ fn cli_sync_and_offline_open_validate_public_vault_wraps() {
         .is_ok()
     );
 }
+
+/// 作り直しの最後の預け直しで止まったら、もう一度作り直しを実行するよう案内する。そのとおりにすると終わり、
+/// 確定の控えを残さない。
+#[test]
+fn a_rotation_stopped_at_the_deposit_is_finished_as_guided() {
+    let Some((mut f, _)) = v2_fixture() else {
+        return;
+    };
+    let old = current_account_key(&f, 1);
+    let fake = f.use_fake_agent();
+    let rotate = || account::rotate_key(&ctx(&f, &[PASSWORD, "y"], false), false);
+    fake.fail("user", "store_key", Some("denied"));
+    let error = format!("{:#}", rotate().unwrap_err());
+    fake.fail("user", "store_key", None);
+    assert!(
+        error.contains("`serk account rotate-key`") && !error.contains("`serk unlock`"),
+        "{error}"
+    );
+    let finalized = server_state(&f.home).account_key_id;
+    let kept = || f.home.account().unwrap().finalizing_account_key_id;
+    assert_eq!(kept(), finalized);
+
+    rotate().unwrap();
+    assert_eq!(kept(), None);
+    assert_eq!(server_state(&f.home).account_key_id, finalized);
+    assert_ne!(finalized, Some(old.0));
+}
