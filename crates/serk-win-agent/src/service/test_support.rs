@@ -238,6 +238,20 @@ impl Harness {
         removed
     }
 
+    /// 封印した鍵を 1 つ壊してロックする（次の解錠で復元できなくなる）。あったら真。
+    pub fn corrupt_key(&self, key_id: &str) -> bool {
+        let found = self
+            .mock
+            .st()
+            .sealed
+            .as_mut()
+            .and_then(|file| file.keys.get_mut(key_id))
+            .map(|entry| entry.ciphertext = B64.encode([0; 48]))
+            .is_some();
+        self.lock();
+        found
+    }
+
     /// 記録のファイルだけを消す（記録を作る前の版で預けた鍵と同じ状態にする）。
     pub fn remove_key_records(&self) {
         self.mock.st().key_records = None;
