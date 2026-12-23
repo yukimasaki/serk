@@ -2566,11 +2566,18 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         &cache,
                     )
                     .map_err(|e| {
-                        if e.is::<crate::account::Unconfirmed>() {
-                            e.context("解錠はしました。前に預けた鍵は使えます")
-                        } else {
-                            e
+                        if !e.is::<crate::account::Unconfirmed>() {
+                            return e;
                         }
+                        // 前の形の ID で預けた鍵（#368）などは、預け直すまで使えない
+                        let usable = before.agent.as_ref().is_some_and(|cfg| {
+                            cfg.undeposited_vaults(&cache).len() < cache.vaults.len()
+                        });
+                        e.context(if usable {
+                            "解錠はしました。前に預けた鍵は使えます"
+                        } else {
+                            "解錠はしました"
+                        })
                     })?;
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
