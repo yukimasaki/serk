@@ -2652,6 +2652,7 @@ dependencies = [
  "serde_json",
  "serk-core",
  "serk-server",
+ "serk-win-agent",
  "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",

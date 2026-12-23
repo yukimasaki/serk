@@ -1,5 +1,7 @@
 //! テスト用のモックと一時ディレクトリ。
 
+pub mod service;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -615,9 +617,11 @@ fn rand_hex() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// エージェントの代わりのブリッジ。要求の `cmd` を `log` に書き、決まった応答を返す。
+/// エージェントの代わりのブリッジ。鍵の ID・種別・モードは確かめないので、それらが関わるテストでは
+/// [`service::ServiceAgent`] を使う。要求の `cmd` を `log` に書き、決まった応答を返す。
 ///
 /// - `decrypt`：`pt-<item_id>` のファイル（base64）を平文として返す。無ければ `not_found`
+/// - `store_key`：本物と同じく、`:w:`・`:c:` の `key_id` を `bad_request` で断る
 /// - `authorize`：`deny` のファイルがあれば `denied`
 /// - `encrypt`：エンベロープの代わりに `sealed` を返す
 /// - `forget_keys`：`key_prefix` か `key_ids` をログに書き、その時点の `account.json` を `account-at-forget.json` に写し、
@@ -678,7 +682,14 @@ while IFS= read -r line; do
     printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"%s","message":"x"}}}}\n' "$id" "$(cat "{d}/err-$mode-$cmd")"
     continue
   fi
-  [ "$cmd" = store_key ] && echo "$key" >> "{d}/stored-$mode"
+  # 本物と同じく、WebUI から預けた鍵（:w:）と Windows Hello で作った鍵（:c:）は store_key で預からない
+  if [ "$cmd" = store_key ]; then
+    case "$key" in *:w:*|*:c:*)
+      printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: deposited keys cannot be stored with store_key"}}}}\n' "$id"
+      continue ;;
+    esac
+    echo "$key" >> "{d}/stored-$mode"
+  fi
   # ポリシーが未承認なら、鍵の保存と封印のたびに Windows Hello の承認が出る（エージェントの安全側の動き）。
   if [ -f '{d}/untrusted' ]; then
     case "$cmd" in store_key|encrypt) echo "$cmd $key" >> '{d}/hello' ;; esac
@@ -837,19 +848,7 @@ done
     /// 子に一瞬残り、実行が ETXTBSY（Text file busy）になることがある。1 回実行できれば残りは無いので、
     /// 実行できるまで試す（`agent.rs` のテストのブリッジと同じ手当て）。
     pub fn wait_executable(&self) {
-        for _ in 0..200 {
-            match std::process::Command::new(&self.script)
-                .env("FAKE_BRIDGE_PROBE", "1")
-                .status()
-            {
-                Ok(_) => return,
-                Err(e) if e.raw_os_error() == Some(26) => {
-                    std::thread::sleep(std::time::Duration::from_millis(5))
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-        panic!("偽のエージェントのスクリプトを実行できません（ETXTBSY が続いた）");
+        wait_executable(&self.script);
     }
 
     pub fn set_plaintext(&self, item_id: &str, plaintext: &[u8]) {
@@ -932,4 +931,20 @@ done
     pub fn clear_log(&self) {
         let _ = std::fs::remove_file(self.dir.join("log"));
     }
+}
+
+fn wait_executable(script: &Path) {
+    for _ in 0..200 {
+        match std::process::Command::new(script)
+            .env("FAKE_BRIDGE_PROBE", "1")
+            .status()
+        {
+            Ok(_) => return,
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("偽のエージェントのスクリプトを実行できません（ETXTBSY が続いた）");
 }
