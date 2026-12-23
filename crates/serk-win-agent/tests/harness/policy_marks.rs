@@ -402,7 +402,10 @@ fn refusals_name_the_vault_and_the_reason() {
     for (agent, reason) in [
         (&missing, "今の世代の鍵を預かっていません"),
         (&mixed, "鍵の値が食い違っています"),
-        (&other_account, "別のアカウントにもあります"),
+        (
+            &other_account,
+            "別のアカウントか、別の SERK_HOME にもあります",
+        ),
         (&broken, "復元できない鍵があります"),
     ] {
         let message = agent.assert_refused(1);
@@ -414,4 +417,31 @@ fn refusals_name_the_vault_and_the_reason() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// 1 つでも設定できない Vault があれば、全部を適用しない。理由は 2 件までと、残りの件数を伝える。
+#[test]
+fn one_refused_vault_leaves_the_whole_policy_unchanged() {
+    let agent = Agent::new();
+    let key_id = agent.deposit(1, VALUE);
+    let mut request = Agent::marks(1);
+    for id in ["lost-1", "lost-2", "lost-3"] {
+        let vault = json!({"vault_id": id, "generation": 1, "key_epoch": 1});
+        request["vaults"].as_array_mut().unwrap().push(vault);
+    }
+    agent.harness.take_approvals();
+    let reply = agent.send(request);
+    let message = reply["error"]["message"].as_str().unwrap();
+    for part in [
+        "Vault lost-1: ",
+        "Vault lost-2: ",
+        "ほか 1 件",
+        "ポリシーは変えていません",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains(&format!("Vault {VAULT}: ")), "{message}");
+    assert!(agent.harness.take_approvals().is_empty());
+    assert_eq!(agent.policy_version(), 0);
+    assert_eq!(agent.approvals_to_use(&key_id), 0);
 }

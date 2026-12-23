@@ -57,8 +57,8 @@ use crate::approver::MAX_REQUEST_LEN;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
-    PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, extension_line, is_deposited_key_id,
-    is_device_key_id, is_device_vault, sanitize_for_prompt,
+    MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, extension_line,
+    is_deposited_key_id, is_device_key_id, is_device_vault, sanitize_for_prompt,
 };
 use crate::key_records::{KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -379,6 +379,36 @@ fn denied(id: Option<u64>, what: &str, reason: DenyReason, message: String) -> R
 
 fn bad(id: Option<u64>, m: &str) -> Response {
     Response::err(id, ErrorCode::BadRequest, format!("invalid request: {m}"))
+}
+
+/// 高機密の印を反映できない Vault と理由。CLI が文を切り詰めるので、2 件までにする。
+fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
+    let mut lines: Vec<String> = refused
+        .iter()
+        .take(2)
+        .map(|(vault, reason)| {
+            let reason = match reason {
+                MarkRefusal::Missing => format!(
+                    "今の世代の鍵を預かっていません。`serk agent deposit-vault {vault}` で預けてください"
+                ),
+                MarkRefusal::DifferentKeys => {
+                    "預かっている鍵の値が食い違っています。鍵を消して預け直してください".into()
+                }
+                MarkRefusal::OtherAccount => {
+                    "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります".into()
+                }
+                MarkRefusal::NotRestored => {
+                    "復元できない鍵があります。鍵を消して預け直してください".into()
+                }
+            };
+            format!("Vault {vault}: {reason}")
+        })
+        .collect();
+    if refused.len() > 2 {
+        lines.push(format!("ほか {} 件", refused.len() - 2));
+    }
+    lines.push("ポリシーは変えていません".into());
+    lines.join("。")
 }
 
 fn allowed_fields(a: &Allowed) -> (Value, Value) {
@@ -1615,13 +1645,11 @@ impl<P: Platform> Service<P> {
         let mut current = lock_ignoring_poison(&s.policy_version);
         let mut core = self.core();
         let (generation, targets) = match core.policy_mark_keys(self.now(), account_tag, vaults) {
-            Ok(verified) => verified,
-            Err(EngineError::KeyConflict) => {
-                return bad(
-                    id,
-                    "同じ ID の Vault の鍵が別のアカウントにもあるため、変更できません",
-                );
-            }
+            Ok(MarkKeys::Ready {
+                generation,
+                key_ids,
+            }) => (generation, key_ids),
+            Ok(MarkKeys::Refused(refused)) => return bad(id, &mark_refusal_message(&refused)),
             Err(e) => return engine_err(id, &e),
         };
         let base = *current;
@@ -5716,15 +5744,15 @@ mod tests {
         let f = signed_with_mark_policy();
         f.unlock();
         let line = mark_policy_line(&[("prod", 1, 1)]);
-        assert_eq!(code(&f.send(&line)), "not_found");
+        assert_eq!(code(&f.send(&line)), "bad_request");
         store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 1);
         assert_eq!(
             code(&f.send(&mark_policy_line(&[("prod", 1, 2)]))),
-            "not_found"
+            "bad_request"
         );
         assert_eq!(
             code(&f.send(&mark_policy_line(&[("prod", 2, 1)]))),
-            "not_found"
+            "bad_request"
         );
         let c = f.challenge(&line);
         store_mark_key(&f, MARK_ACCOUNT, "prod", 1, 2);
