@@ -92,7 +92,9 @@ import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import {
   AgentError,
   AgentLink,
+  supportsScopedTransfer,
   supportsTransferV2,
+  type AgentPeer,
   type AgentStatus,
   type AgentUnlockResult,
   type AgentV2Meta,
@@ -302,7 +304,7 @@ export const SCOPE_CHANGE_SIGNED_OUT = "拡張に出す Vault の変更が完了
 export const SHRINK_RETRY_FAILED = "再試行に失敗しました。";
 export const AGENT_SLOW = "常駐エージェントの応答を待てませんでした。もう一度ログインしてください。";
 export const AGENT_NO_VAULT = "常駐エージェントのポリシーで拡張に出す Vault が、このアカウントにありません。";
-/** 形 2 に対応しない常駐サービスと `:c:` の Vault がある（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
+/** 常駐サービスが形 3（`:c:` の Vault では形 2）に対応していない（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
 export const AGENT_UPDATE_REQUIRED = "常駐エージェントを更新してください。";
 /** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
 export const CREATOR_PIN_REREGISTER = "署名鍵の確認値を登録し直してください。";
@@ -477,8 +479,8 @@ type AgentKeyRequest = {
   notFound: string[];
   /** 求められない・照合に外れたときの利用者への案内（ADR 0014 の 9-2）。同じ案内は 1 回だけ積む。 */
   guidance: string[];
-  origin: string | null;
-  accountId: string | null;
+  /** 鍵を使う相手（ログイン中のアカウントの値）。応答の値は使わない。 */
+  peer: AgentPeer;
   checkpoint: CreatorRegistryPin | null;
 };
 
@@ -1259,6 +1261,7 @@ export class Controller {
   /**
    * 常駐エージェントに鍵を求める Vault の、サーバの行を読む。求められない Vault は、理由を `states` と `guidance` に
    * 入れて外す。解錠（`unlockAgent`）、切り替えの前の試し（`tryAgentKeys`）、復元の確認（`confirmAgentState`）で使う。
+   * 常駐サービスが形 3 に対応していないか、アカウントの ID を控えていなければ、行を読む前に投げる（#368）。
    * `known` が `null` なら、鍵の世代が控えより古くても外さない（復元の確認でだけ使う）。
    */
   private async readAgentVaults(
@@ -1269,16 +1272,17 @@ export class Controller {
     ids: string[],
     epoch: number,
   ): Promise<AgentKeyRequest> {
+    if (!supportsScopedTransfer(status)) throw new UserError(AGENT_UPDATE_REQUIRED);
+    const origin = serverOrigin(account.serverUrl);
+    if (origin === null) throw new UserError(ACCOUNT_MISMATCH);
+    // `GET /account` のあるサーバなら、ここより前の `ensureMigrated` がログインし直してもらう。ID が無いまま届くのは
+    // 古いサーバのときだけで、ログインし直しても直らない
+    if (typeof account.accountId !== "string") throw new UserError(SERVER_OUTDATED);
+    const peer: AgentPeer = { origin, accountId: account.accountId };
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
     const guidance: string[] = [];
     const refs: AgentVaultRef[] = [];
-    // 形 2（ADR 0014 の 9-2）は、常駐サービスが対応していて、アカウントの ID を控えているときだけ求める。
-    // ID が無ければ照合ができないので、`:c:` の鍵は求めない。
-    const origin = serverOrigin(account.serverUrl);
-    const accountId = typeof account.accountId === "string" ? account.accountId : null;
-    const v2Supported = supportsTransferV2(status);
-    const allowV2 = v2Supported && origin !== null && accountId !== null;
     const v2VaultIds: string[] = [];
     const notFound: string[] = [];
     for (const id of ids) {
@@ -1296,10 +1300,9 @@ export class Controller {
       this.check(epoch);
       // 公開鍵ラップの Vault は形 2 でだけ求める。対応していない常駐サービスには指定を送らない（9-5 #10）
       const publicWrap = !isSymmetricVaultWrap(v);
-      if (publicWrap && !allowV2) {
+      if (publicWrap && !supportsTransferV2(status)) {
         states.set(id, "needsUnlock");
-        // 形 2 に対応しない常駐サービスなら更新を、対応していても origin かアカウントの ID が無ければ登録の確認を案内する
-        addOnce(guidance, v2Supported ? ACCOUNT_MISMATCH : AGENT_UPDATE_REQUIRED);
+        addOnce(guidance, AGENT_UPDATE_REQUIRED);
         continue;
       }
       if (known !== null && isKeyRollback(known, v)) {
@@ -1310,7 +1313,7 @@ export class Controller {
       servers.set(id, v);
       refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
     }
-    return { states, servers, refs, v2VaultIds, notFound, guidance, origin, accountId, checkpoint: null };
+    return { states, servers, refs, v2VaultIds, notFound, guidance, peer, checkpoint: null };
   }
 
   /**
@@ -1329,7 +1332,7 @@ export class Controller {
       if (err instanceof RefreshUnavailableError) throw err;
     }
     this.check(epoch);
-    if (checkpoint && checkpoint.account_id !== req.accountId) checkpoint = null;
+    if (checkpoint && checkpoint.account_id !== req.peer.accountId) checkpoint = null;
     if (checkpoint === null) {
       // 確認値が取れない・別のアカウントのもの：登録し直してもらう（ADR 0014 の 9-2）
       addOnce(req.guidance, CREATOR_PIN_REREGISTER);
@@ -1350,7 +1353,8 @@ export class Controller {
    */
   private async receiveAgentKeys(link: AgentLink, req: AgentKeyRequest, epoch: number): Promise<ReceivedAgentKeys> {
     const pair = new TransferKeypair();
-    const { states, servers, v2VaultIds, origin, accountId, checkpoint } = req;
+    const { states, servers, v2VaultIds, peer, checkpoint } = req;
+    const { origin, accountId } = peer;
     const temp = Keyring.vault_only();
     let done = false;
     try {
@@ -1360,7 +1364,7 @@ export class Controller {
       const recipient = pair.public_key();
       let result;
       try {
-        result = await link.unlock(recipient, nonce, req.refs, v2VaultIds.length > 0 ? v2VaultIds : undefined);
+        result = await link.unlock(recipient, nonce, peer, req.refs, v2VaultIds.length > 0 ? v2VaultIds : undefined);
       } catch (err) {
         throw err instanceof AgentError ? new UserError(describeAgentError(err)) : err;
       } finally {
@@ -1381,8 +1385,8 @@ export class Controller {
         }
         let name: VaultLabel | null = null;
         if (r.transferFormat === 2) {
-          // 形 2 で求めた Vault だけを、9-2 の照合がすべて合うときだけ開く（形 1 では開かない。9-5 #18）。
-          if (!r.v2 || !v2VaultIds.includes(r.vaultId) || checkpoint === null || origin === null || accountId === null) {
+          // 形 2 で求めた Vault だけを、9-2 の照合がすべて合うときだけ開く（形 3 では開かない。9-5 #18）。
+          if (!r.v2 || !v2VaultIds.includes(r.vaultId) || checkpoint === null) {
             states.set(r.vaultId, "needsUnlock");
             continue;
           }
@@ -1443,7 +1447,8 @@ export class Controller {
           }
         } else {
           try {
-            temp.import_transferred(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, r.wrapped);
+            // 形 3：origin とアカウント ID には、応答の値ではなく、ログイン中のアカウントの値を渡す（#368）
+            temp.import_transferred_v3(pair, r.vaultId, BigInt(r.generation), BigInt(r.keyEpoch), nonce, origin, accountId, r.wrapped);
             name = decryptLabel(temp, v);
           } catch {
             name = null;
@@ -2102,8 +2107,8 @@ export class Controller {
     const api = this.api;
     if (signOuts !== this.signOuts || !api || !this.account?.refreshToken) throw new Cancelled();
     if (status.extensionVaults.length === 0) throw new UserError(AGENT_NO_VAULT);
-    // 公開鍵ラップの Vault があるのに常駐サービスが形 2 に対応していなければ、切り替えると、その Vault を開けなくなる
-    if (this.account.accountEncryption && !supportsTransferV2(status)) throw new UserError(AGENT_UPDATE_REQUIRED);
+    // 常駐サービスが形 3 に対応していなければ、切り替えると、どの Vault も開けなくなる
+    if (!supportsScopedTransfer(status)) throw new UserError(AGENT_UPDATE_REQUIRED);
     await this.resumeTokens(api, this.account.refreshToken);
     await this.ensureMigrated(this.account, api);
     const requested = [...status.extensionVaults];

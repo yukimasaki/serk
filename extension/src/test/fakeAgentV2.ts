@@ -17,7 +17,7 @@ export type FakeAgentV2 = FakeAgent & { tamper: keyof AgentV2Meta | null };
 //
 // `serk-core` の `transfer::wrap_for_recipient_v2` と同じ手順（X25519 + HKDF-SHA256 + XChaCha20-Poly1305）。
 // Node には XChaCha20 が無いので、HChaCha20 で鍵を導いてから ChaCha20-Poly1305（IETF）で暗号化する
-// （`fakeAgent.ts` の形 1 と同じ）。
+// （`fakeAgent.ts` の形 3 と同じ）。
 
 const PREFIX_V2 = "v2:x25519-xchacha20poly1305:";
 const AAD_DOMAIN_V2 = new TextEncoder().encode("serk/v2/extension-key-transfer\0");
@@ -211,7 +211,7 @@ export function makePublicWrap(server: FakeServer, email: string, vaultId: strin
  * `agent` を形 2 に対応させ、`platform` につなぐ。`FakeAgent` の応答を、要求された Vault だけ形 2 に組み直す。
  * `tamper` に項目を渡すと、応答の値だけを 1 つ変える。
  */
-export function serveV2(agent: FakeAgent, platform: Pick<Platform, "connectNative">, source: V2Source, formats = [1, 2]): FakeAgentV2 {
+export function serveV2(agent: FakeAgent, platform: Pick<Platform, "connectNative">, source: V2Source, formats = [2, 3]): FakeAgentV2 {
   const requests = new Map<number, Record<string, unknown>>();
   let tamper: keyof AgentV2Meta | null = null;
   platform.connectNative = () => {

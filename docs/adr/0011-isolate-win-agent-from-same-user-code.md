@@ -302,7 +302,7 @@ ADR 0002 の「決定」の 4 で、承認と解錠の画面を、WebView2 で W
 
 ADR 0014 の 6 のつなぐ形を作るときに、サービスモードのプロトコル v2 に `extension_status` と `extension_unlock` を足した。決定の 1〜8 は変えていない。
 
-- `extension_unlock` の承認の要求は、形の名前（`serk-extension-unlock-request/v1`）と署名の区切り（`serk-extension-unlock/v1\n`）を、3 の承認の要求と分けた。承認ヘルパーは形の名前で区切りを選ぶ。鍵をサービスの外（拡張）へ渡す承認なので、ほかの承認の署名を流用させないため
+- `extension_unlock` の承認の要求は、形の名前（`serk-extension-unlock-request/v2`）と署名の区切り（`serk-extension-unlock/v1\n`）を、3 の承認の要求と分けた。承認ヘルパーは形の名前で区切りを選ぶ。鍵をサービスの外（拡張）へ渡す承認なので、ほかの承認の署名を流用させないため
 - ロック中の `extension_unlock` は、同じ署名で解錠もする（5 の解錠と同じく、新しいノンスへの署名を確かめてからアンロック鍵を取り出す）
 - ポリシーの Vault ごとの `expose_to_extension` を足した。4 のポリシーの承認の画面に、拡張に出す Vault を全件出す
 - ブラウザ拡張のホスト（`serk-native-host.exe`）を 1 の配置（`Program Files\serk\`）に足した。2 のブリッジと同じく、置き場所とパイプの所有者を確かめてから中継する

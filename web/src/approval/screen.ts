@@ -39,6 +39,8 @@ export type Screen =
       sentence: Segment[];
       /** 拡張の解錠の受取先の指紋（畳まない）。 */
       fingerprint: string | null;
+      /** 拡張の解錠で、拡張が申告したサーバとアカウントの行（畳まない。#368）。 */
+      peer: DetailRow[] | null;
       details: DetailRow[];
       /** 時間付きの承認の範囲の 1 行。 */
       scope: string | null;
@@ -54,6 +56,7 @@ const CALLER = "呼び出し元（WSL 側の申告・未確認）";
 const INTENT = "理由（申告）";
 const PEER = "接続元（Windows 側で確認）";
 const FINGERPRINT = "受取先の指紋";
+const PEER_LABELS = ["要求されたサーバ", "要求されたアカウント ID"];
 const UNLOCK_AGENT_TOO = "常駐エージェントも解錠します";
 
 type Field = { label: string; value: string };
@@ -154,6 +157,7 @@ export function screenOf(view: ShowView): Screen {
             : [{ text: ` の${what}を要求しています` }]),
       ],
       fingerprint: null,
+      peer: null,
       // アイテムと鍵の ID は、1 文に出したうえで［詳細］にも残す
       details: details(fields, [...skip, ...(policy !== undefined ? ["ポリシー"] : [])], ["アイテム", "鍵"]),
       scope,
@@ -186,6 +190,7 @@ export function screenOf(view: ShowView): Screen {
         { text: id !== undefined && target === undefined && key === undefined ? " を要求しています" : "を要求しています" },
       ],
       fingerprint: null,
+      peer: null,
       details: details(
         fields,
         [...(op !== undefined && what.endsWith(op) ? ["操作"] : [])],
@@ -217,6 +222,7 @@ export function screenOf(view: ShowView): Screen {
         { text: "の削除を要求しています" },
       ],
       fingerprint: null,
+      peer: null,
       details: details(fields, ["消す鍵の数"], ["鍵"]),
       scope,
       notice: guarded !== undefined ? `承認が要る Vault: ${guarded}` : null,
@@ -232,6 +238,7 @@ export function screenOf(view: ShowView): Screen {
       flow: { target: "vault" },
       sentence: [{ text: `${SUBJECT}が ` }, { text: "常駐エージェント", strong: true }, { text: "の解錠を要求しています" }],
       fingerprint: null,
+      peer: null,
       details: [],
       scope,
       notice: null,
@@ -241,10 +248,12 @@ export function screenOf(view: ShowView): Screen {
   // ブラウザ拡張への鍵の受け渡し（ConfirmText::extension_unlock）
   const passing = fields.find((f) => /^渡す Vault（\d+ 件）$/.test(f.label));
   const fingerprint = value(fields, FINGERPRINT);
+  const peer = PEER_LABELS.flatMap((label) => fields.filter((f) => f.label === label)).map((f) => ({ ...f, code: true }));
   if (
     view.heading === "ブラウザ拡張を解錠しますか" &&
     passing !== undefined &&
     fingerprint !== undefined &&
+    peer.length === PEER_LABELS.length &&
     texts.every((t) => t === UNLOCK_AGENT_TOO)
   ) {
     const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
@@ -257,7 +266,7 @@ export function screenOf(view: ShowView): Screen {
     ];
     const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
     for (const f of fields) {
-      if (f !== passing && f.label !== FINGERPRINT) {
+      if (f !== passing && f.label !== FINGERPRINT && !PEER_LABELS.includes(f.label)) {
         rows.push({ label: f.label, value: f.value });
       }
     }
@@ -269,6 +278,7 @@ export function screenOf(view: ShowView): Screen {
       flow: { target: "vault" },
       sentence: [{ text: `${SUBJECT}が ` }, ...target, { text: " の鍵を要求しています" }],
       fingerprint,
+      peer,
       details: rows,
       scope,
       notice: texts.length > 0 ? UNLOCK_AGENT_TOO : null,

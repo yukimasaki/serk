@@ -29,8 +29,8 @@ use crate::key_records::{
 };
 use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
-    DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind, is_hidden_char,
-    is_valid_id,
+    DeclaredCaller, ExtensionPeer, ExtensionVaultRef, KeySelector, Operation, RecordKind,
+    is_hidden_char, is_valid_id,
 };
 use crate::sealed::{
     POLICY_MAC_LEN, SealError, SealedEntry, SealedFile, UnlockKey, policy_mac, seal,
@@ -412,13 +412,24 @@ impl ConfirmText {
     /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault（ポリシーの
     /// `display_name` と ID）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
     ///
-    /// `fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
+    /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID）。確かめた値ではないので、
+    /// 「要求された」と書く（#368）。`fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
     /// 拡張のポップアップにも同じ値を出し、利用者が見比べる（#135）。
-    pub fn extension_unlock(names: &[String], unlock_agent: bool, fingerprint: &str) -> Self {
+    pub fn extension_unlock(
+        names: &[String],
+        peer: ExtensionPeer<'_>,
+        unlock_agent: bool,
+        fingerprint: &str,
+    ) -> Self {
         let mut body = format!(
-            "渡す Vault（{} 件）: {}\n{EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
+            "渡す Vault（{} 件）: {}\n\
+             {EXTENSION_ORIGIN_LABEL}: {}\n\
+             {EXTENSION_ACCOUNT_LABEL}: {}\n\
+             {EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
             names.len(),
-            names.join("、")
+            names.join("、"),
+            peer.origin,
+            peer.account_id,
         );
         if unlock_agent {
             body.push_str("\n常駐エージェントも解錠します");
@@ -434,6 +445,10 @@ impl ConfirmText {
 
 /// 拡張の解錠の承認の画面で、受取先の指紋の行の名前。拡張のポップアップも同じ名前で出す。
 pub const EXTENSION_FINGERPRINT_LABEL: &str = "受取先の指紋";
+/// 拡張の解錠の承認の画面で、拡張が申告したサーバの origin とアカウント ID の行の名前。
+/// 承認の画面（`web/src/approval/screen.ts`）も同じ名前で読む。
+pub const EXTENSION_ORIGIN_LABEL: &str = "要求されたサーバ";
+pub const EXTENSION_ACCOUNT_LABEL: &str = "要求されたアカウント ID";
 
 /// 承認ダイアログを出す必要があるときの中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1206,54 +1221,10 @@ impl AgentCore {
         Ok(k)
     }
 
-    /// ブラウザ拡張に渡す Vault の鍵を、受取先の公開鍵で包む（ADR 0014 の 6。承認は済んでいること）。
+    /// ブラウザ拡張に渡す Vault の鍵を、種別の記録を使って選び、受取先の公開鍵で形 3 で包む
+    /// （ADR 0014 の 9-1・9-2。承認は済んでいること）。
     ///
-    /// 鍵は、CLI が預けた鍵のうち、Vault の ID と、`key_id` に入った作成世代・鍵の世代
-    /// （[`extension_key_suffix`]）が求めたものと一致するものを使う。見つからなければ、その Vault は
-    /// `None`（鍵の世代が古い・まだ預けていない。CLI で預け直しが要る）。端末鍵（`<識別子>:local`）は
-    /// 末尾の形が違うので渡らない。
-    /// 解錠の世代が `generation` と違えば `SessionChanged`。
-    pub fn wrap_for_extension(
-        &mut self,
-        now: Instant,
-        generation: u64,
-        recipient: &[u8; 32],
-        request_nonce: &str,
-        vaults: &[crate::protocol::ExtensionVaultRef],
-    ) -> Result<Vec<Option<String>>, EngineError> {
-        let session = self.session_for(now, generation)?;
-        vaults
-            .iter()
-            .map(|v| {
-                let suffix = extension_key_suffix(&v.vault_id, v.generation, v.key_epoch);
-                // 同じ末尾の鍵が 2 つ以上あれば（別のアカウントの識別子で預けた偽の鍵かもしれない）、渡さない
-                let mut found = session
-                    .keys
-                    .iter()
-                    .filter(|(id, k)| k.vault_id == v.vault_id && id.ends_with(&suffix))
-                    .map(|(_, k)| k);
-                let (Some(k), None) = (found.next(), found.next()) else {
-                    return Ok(None);
-                };
-                serk_core::transfer::wrap_for_recipient(
-                    recipient,
-                    &k.key,
-                    &serk_core::transfer::TransferBinding {
-                        vault_id: &v.vault_id,
-                        generation: v.generation,
-                        key_epoch: v.key_epoch,
-                        request_nonce,
-                    },
-                )
-                .map(Some)
-                .map_err(|_| EngineError::Crypto)
-            })
-            .collect()
-    }
-
-    /// ブラウザ拡張に渡す Vault の鍵を、種別の記録を使って選び、受取先の公開鍵で包む
-    /// （ADR 0014 の 9-1。承認は済んでいること）。
-    ///
+    /// `peer` は承認の署名の対象に入った相手で、AAD に入れるだけで、鍵を選ぶ条件には使わない（#368）。
     /// 鍵の選び方は [`select_extension_key`]。選ばれなかった Vault は `None`。
     /// 解錠の世代が `generation` と違えば `SessionChanged`。
     #[allow(clippy::too_many_arguments)]
@@ -1263,6 +1234,7 @@ impl AgentCore {
         generation: u64,
         recipient: &[u8; 32],
         request_nonce: &str,
+        peer: ExtensionPeer<'_>,
         vaults: &[ExtensionVaultRef],
         records: &KeyRecords,
         is_current_pairing: impl Fn(&KeyRecord) -> bool,
@@ -1281,14 +1253,16 @@ impl AgentCore {
                 ) else {
                     return Ok(None);
                 };
-                serk_core::transfer::wrap_for_recipient(
+                serk_core::transfer::wrap_for_recipient_v3(
                     recipient,
                     &k.key,
-                    &serk_core::transfer::TransferBinding {
+                    &serk_core::transfer::TransferBindingV3 {
                         vault_id: &v.vault_id,
                         generation: v.generation,
                         key_epoch: v.key_epoch,
                         request_nonce,
+                        origin: peer.origin,
+                        account_id: peer.account_id,
                     },
                 )
                 .map(Some)
@@ -3394,16 +3368,25 @@ mod tests {
             key_epoch: 2,
         }];
         let wraps = core
-            .wrap_for_extension(
+            .wrap_for_extension_with_records(
                 now,
                 generation,
                 &recipient.public_key(),
                 "fixture-nonce",
+                PEER,
                 &refs,
+                &KeyRecords::default(),
+                |_| false,
             )
             .unwrap();
         assert_eq!(wraps, vec![None]);
     }
+
+    /// 拡張が申告する相手。
+    const PEER: ExtensionPeer<'static> = ExtensionPeer {
+        origin: "https://serk.example.com",
+        account_id: "AQEBAQEBAQEBAQEBAQEBAQ",
+    };
 
     fn ext_target(vault: &str, generation: u64, key_epoch: u64) -> ExtensionVaultRef {
         ExtensionVaultRef {
@@ -3775,19 +3758,23 @@ mod tests {
                 generation,
                 &recipient.public_key(),
                 "fixture-nonce",
+                PEER,
                 &refs,
                 &KeyRecords::default(),
                 |_| false,
             )
             .unwrap();
-        let binding = serk_core::transfer::TransferBinding {
+        let binding = serk_core::transfer::TransferBindingV3 {
             vault_id: "dev",
             generation: 1,
             key_epoch: 2,
             request_nonce: "fixture-nonce",
+            origin: PEER.origin,
+            account_id: PEER.account_id,
         };
-        let opened =
-            serk_core::transfer::unwrap(&recipient, wraps[0].as_ref().unwrap(), &binding).unwrap();
+        let opened = recipient
+            .unwrap_v3(wraps[0].as_ref().unwrap(), &binding)
+            .unwrap();
         assert_eq!(opened.as_bytes(), vkey(7).as_bytes());
     }
 
@@ -4468,6 +4455,7 @@ mod tests {
                 "extension",
                 ConfirmText::extension_unlock(
                     &["dev".to_string(), "personal".to_string()],
+                    PEER,
                     true,
                     "d19b f3f0 8278 2c87",
                 ),
@@ -4545,6 +4533,7 @@ mod tests {
                 "拡張の解錠",
                 ConfirmText::extension_unlock(
                     &["web（ウェブ）".to_string(), "dev".to_string()],
+                    PEER,
                     true,
                     "d19b f3f0 8278 2c87",
                 ),

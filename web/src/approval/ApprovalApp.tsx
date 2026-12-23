@@ -225,6 +225,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       ? [
           "approval-sentence",
           ...(shape.notice !== null ? ["approval-notice"] : []),
+          ...(shape.peer !== null ? ["approval-peer"] : []),
           ...(shape.fingerprint !== null ? ["approval-fingerprint-label", "approval-fingerprint"] : []),
           ...(shape.scope !== null ? ["approval-scope"] : []),
         ].join(" ")
@@ -302,6 +303,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
               </span>
             </p>
           )}
+          {/* 似た名前のサーバを見分けられるよう、省略せずに折り返す */}
+          {shape.peer !== null && <Details id="approval-peer" className="approval-peer" rows={shape.peer} />}
           <div className="approval-mid">
             {shape.details.length > 0 && (
               <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
@@ -371,10 +374,10 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 }
 
-/** ［詳細］の中身。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
-function Details({ id, rows }: { id: string; rows: DetailRow[] }) {
+/** 名前と値の行（［詳細］の中身と、拡張の解錠の相手）。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
+function Details({ id, className, rows }: { id: string; className?: string; rows: DetailRow[] }) {
   return (
-    <dl id={id}>
+    <dl id={id} className={className}>
       {rows.map((r, i) => (
         <div key={i} className="contents">
           {/* 出どころの印は項目名に付ける（値が長く折り返しても、読み始めで申告か確かめた値かが分かる） */}
