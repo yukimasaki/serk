@@ -289,11 +289,15 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 | `この操作（書き込む前の鍵の確認）に対応していません` | Windows のサービス（serk-win-agent.exe）が古い。値は送られていない。利用者に、CLI と同じ版の `serk-setup-<版>.exe` で入れ直してもらう（預けた鍵は残る） |
 | `この Vault の鍵は WebUI から預けられません` | 利用者に WebUI で鍵をローテーションしてもらい、`serk agent deposit-vault <Vault ID>` を流し直す |
 | `先に serk agent migrate で…` | エージェントが `serk agent migrate` を流す（パスワードを聞かれたら、利用者の端末で流してもらう） |
+| `Vault … はサーバに作成済みです。ログアウトしていれば…` | Vault の作成の途中で止まった。Vault はサーバにできているので、別の名前で作り直さない。作成のあいだに `serk logout` か `serk purge` をしていたら、預けかけた鍵は CLI が消している（消せなかったときは、下の `ログアウトのあとに…` も出る）。ログインし直し（[6-b](#6-b-ログインと解錠)）、表示の `serk agent deposit-vault <Vault ID>` を流して、利用者が WebUI と Windows Hello で承認する。ログインしたままなら、同じ名前と説明で `serk vault create <名前> --require-windows-hello` を流し直す |
+| `Vault … は作成後に編集されました` | 作成が終わる前に、WebUI などで Vault が編集された。表示の `serk agent deposit-vault <Vault ID>` をエージェントが流し、利用者が WebUI と Windows Hello で承認する |
+| `ログアウトのあとに預けた鍵が残っている可能性があります` | 鍵を預けている途中にログアウトしたが、預けた鍵を消せなかった。利用者に伝え、表示のコマンド（`serk logout` か `serk agent forget <識別子>`）を流してよいかを確かめてから流す |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
 | `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。鍵のローテーション（`serk vault rotate-key`）なら、利用者に WebUI で行ってもらい、終わったら `serk agent deposit-vault <Vault ID>` で鍵を預け直す。Vault の作成なら、`--require-windows-hello` を付けずに流している。ふつうの Vault は [7](#7-vault-を作る) の準備を済ませて `serk vault create <名前> --require-windows-hello` を流し、高機密の Vault と、作成に対応していないサーバでは、利用者に WebUI で作ってもらう |
 | `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
 | `Vault … を作った署名鍵を、今の署名鍵一覧で確かめられません` | 別の端末が署名鍵を登録したか、失効させた。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認する。それでも同じ文が出たら、その Vault の署名鍵が失効している（[creator-key-revocation.md](creator-key-revocation.md)） |
 | `鍵を預けるあいだに、ほかの serk が端末の設定を変えた` | 鍵の預け直しと、ほかの `serk` の操作が重なった。前の状態は残っているので、ほかの操作が終わってから、同じコマンドを流し直す |
+| `このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）` | 同じメールアドレスでも、サーバの側が別のアカウントになっている。エージェントの判断でログインし直さず、まず利用者に、アカウントを作り直したかを聞く。作り直したのなら、もう一度 `serk login` する（流し方は [6-b](#6-b-ログインと解錠)）。預けた前のアカウントの鍵は引き継がないので、使う Vault の鍵を預け直す。心当たりが無ければ、ログインし直す前に、サーバの管理者に確かめてもらう |
 | `ロックされています。serk unlock を実行してください` | 解錠が切れた。WSL の常駐エージェントはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者の端末で `serk unlock` を流してもらう |
 | `カーネルの鍵束を使えません（この OS には対応していません）` | macOS か、WSL の無い Windows で CLI を流した。CLI はまだ使えない |
 | `このサーバはアカウントの登録を受け付けていません` | サーバが登録を閉じている。サーバの管理者に頼む |
@@ -305,7 +309,10 @@ serk vault list --json    # "vaults" に "name":"dev" があること
 | `WebUI のペアリングは登録済みです` | もう登録済み。本当に更新が必要かを確かめ、利用者の了承を得てから `serk agent pair-web --replace` で更新する（6-c の確認） |
 | `登録をやり直しました。続けて、次を行ってください。`（`serk agent pair-web --replace` のあと） | 案内の順に、公開鍵の登録と、挙がった Vault の鍵の預け直しを行う。利用者に心当たりのない登録を解除したのなら、預け直す前に、Vault ごとに `serk agent forget --vault <Vault ID>` で鍵を削除する |
 | `別の端末で作った Vault なので、拡張機能では使えません` | CLI ではそのまま使える。拡張機能でも使いたいときは、利用者に WebUI で鍵をローテーションしてもらい、`serk agent deposit-vault <Vault ID>` で預け直す |
-| `別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません` | 同じ PC の別の状態のフォルダか、偽のペアリングで預けられた鍵が残っている。CLI ではそのまま使える。利用者にその設定を使っていないか確かめてから、案内の `serk agent forget <識別子>` を流す（その設定で預けた鍵はすべて消える） |
+| `別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません` | 同じ PC の別の状態のフォルダか、偽のペアリングで預けられた鍵が残っている。CLI ではそのまま使える。利用者にその設定を使っていないか確かめてから、案内の `serk agent forget <識別子>` を流す（その設定で預けた鍵はすべて消える）。それでも拡張機能で使えなければ、`serk agent deposit-vault <Vault ID>` をもう一度流し、出た理由に従う |
+| `毎回の承認を設定している Vault なので、拡張機能では使えません` | 設定どおりの動きで、直すものは無い。CLI では、読むたびに Windows Hello で承認して使う。このために毎回の承認を外さない |
+| `この Vault の復元できない鍵が残っているので、拡張機能では使えません` | CLI ではそのまま使える。拡張機能でも使いたいときは、利用者に伝えてから、エージェントが `serk agent forget --vault <Vault ID>` でその Vault の鍵を消し、`serk agent deposit-vault <Vault ID>` で預け直す |
+| WebUI の預託の画面に `ブラウザ拡張：使用できません` | CLI で使うだけなら、そのまま預けてよい。理由は画面に出ないので、預けたあとに CLI が出す文で、上の行から選ぶ |
 | `この Vault の鍵は、別の CLI の設定（識別子 …）で預け済みで、拡張機能に渡せる状態です` | 別の状態のフォルダが同じ Vault を使っている。その設定を使い続けるなら預けない。この設定に移すときだけ、案内の `serk agent forget <識別子>` を流す |
 | `サーバの serk を更新してください` | サーバが、Windows Hello で作った Vault の預託に対応していない版。サーバの管理者に更新を頼む |
 | `ペアリングの試行が多すぎます` | `pair_commit` の回数の上限（10 分に 5 回）。10 分ほど待ってからやり直す |
