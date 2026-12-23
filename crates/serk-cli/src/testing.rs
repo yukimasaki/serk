@@ -217,6 +217,15 @@ pub struct ServerDb {
 }
 
 impl ServerDb {
+    pub fn scalar(&self, sql: &str) -> i64 {
+        self.handle.block_on(async {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.to_owned()))
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        })
+    }
+
     pub fn exec(&self, sql: &str) {
         self.handle.block_on(async {
             // テストが渡す固定の SQL だけを流す。
@@ -697,11 +706,12 @@ while IFS= read -r line; do
   case "$cmd" in
     ping)
       if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true}}}}\n' "$id"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true}}}}\n' "$id"
       elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id"
+        checks=true; [ ! -f '{d}/old' ] || checks=false
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s}}}}\n' "$id" "$checks"
       fi ;;
     status)
       n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")

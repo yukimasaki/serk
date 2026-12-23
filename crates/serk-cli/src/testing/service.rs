@@ -17,7 +17,11 @@ use crate::agent::{AgentMode, test_mode};
 type Refusals = Arc<Mutex<Option<(String, &'static str)>>>;
 
 /// 決めた要求を受けたときに、処理する前に 1 回だけ呼ぶ（ほかのプロセスの割り込みの代わり）。
-type Hook = (String, Box<dyn FnOnce() + Send>);
+type Hook = (
+    String,
+    Box<dyn Fn() -> bool + Send>,
+    Box<dyn FnOnce() + Send>,
+);
 
 #[derive(Clone)]
 struct Endpoint {
@@ -145,7 +149,17 @@ rm -f "{d}/$$.in" "{d}/$$.out"
 
     /// `prefix`（[`Self::log`] の形）で始まる次の要求を処理する前に、`run` を呼ぶ。
     pub fn before(&self, prefix: String, run: impl FnOnce() + Send + 'static) {
-        *self.endpoint.hook.lock().unwrap() = Some((prefix, Box::new(run)));
+        self.before_when(prefix, || true, run);
+    }
+
+    /// [`Self::before`] の、`ready` が真になってからの最初の要求で呼ぶ版。
+    pub fn before_when(
+        &self,
+        prefix: String,
+        ready: impl Fn() -> bool + Send + 'static,
+        run: impl FnOnce() + Send + 'static,
+    ) {
+        *self.endpoint.hook.lock().unwrap() = Some((prefix, Box::new(ready), Box::new(run)));
     }
 
     /// [`Self::before`] で決めた処理を、もう呼んだか。
@@ -218,8 +232,8 @@ impl Endpoint {
             .hook
             .lock()
             .unwrap()
-            .take_if(|(prefix, _)| entry.starts_with(prefix.as_str()));
-        if let Some((_, run)) = hook {
+            .take_if(|(prefix, ready, _)| entry.starts_with(prefix.as_str()) && ready());
+        if let Some((_, _, run)) = hook {
             run();
         }
         let refused = self

@@ -4,12 +4,6 @@ use super::*;
 use crate::import::DefaultMatch;
 use crate::import::onepassword::{Source, VaultMap, fake, import};
 
-impl World {
-    fn items(&self, id: &str) -> usize {
-        self.f.server_state().items_in(id, false).count()
-    }
-}
-
 impl Device<'_> {
     /// `serk agent set-policy --from-marks --vault <id>`。
     fn apply_marks(&self, id: &str) -> anyhow::Result<()> {

@@ -209,6 +209,7 @@ export class World {
       item_id: id,
       revision: 1,
       plaintext: Buffer.from(jsonBytes(loginPayload(title, "alice", "site-password-1"))).toString("base64"),
+      current_metadata: vault.encrypted_metadata,
     });
     await this.api.createItem(vault.id, {
       id,
