@@ -1865,9 +1865,9 @@ impl<P: Platform> Service<P> {
     /// 必ず並べる）。1 回目は承認の要求を返し、署名つきの送り直しで、署名した本文・元の版・次の版・
     /// 増える Vault の鍵と同じ条件のときだけ保存する。
     ///
-    /// 渡せる鍵は `account`（CLI の設定のサーバとアカウント。#368）のものから選ぶ。ポリシーは Vault の ID だけで
-    /// 持つので、同じ ID の Vault の、値の違う鍵がほかにあれば、別のアカウントのものでも断る。偽の鍵で
-    /// 暗号化した名前を画面に出させ、本物の Vault を出す承認を取らせないため。
+    /// 増える Vault の許可は、`account`（CLI の設定のサーバとアカウント。#368）にだけ付ける。渡せる鍵も、その相手の
+    /// ものから選ぶ。別の相手を名乗って本物の Vault の ID を出す承認を取っても、本物の拡張への許可にはならない。
+    /// 減らす Vault の許可は、どの相手からも外す。
     ///
     /// 増える Vault があるときは解錠を求める（名前の復号にも記録の照合にも要る。9-5 #20）。減らすだけ
     /// ならロック中でも受ける（9-5 #33）。
@@ -1960,19 +1960,6 @@ impl<P: Platform> Service<P> {
                         );
                     }
                 };
-                match core.has_conflicting_key(now, generation, target, &key) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return bad(
-                            id,
-                            &format!(
-                                "同じ ID の Vault の、値の違う鍵が残っています。`serk agent forget --vault {}` で消し、鍵を預け直してから実行してください",
-                                v.vault_id
-                            ),
-                        );
-                    }
-                    Err(e) => return engine_err(id, &e),
-                }
                 let envelope: Envelope = match v.metadata_ciphertext.parse() {
                     Ok(envelope) => envelope,
                     Err(_) => {

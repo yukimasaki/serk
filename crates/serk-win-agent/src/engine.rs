@@ -1127,44 +1127,6 @@ impl AgentCore {
         }))
     }
 
-    /// `target` に渡すと決めた `key` と値の違う鍵が、同じ ID の Vault の鍵としてほかに残っているか
-    /// （ADR 0014 の 9-3）。値を比べられない、復元できていない鍵も含む。
-    ///
-    /// 拡張に出す設定は Vault の ID だけで持つので、別のサーバやアカウントの鍵、前の形の ID の鍵も見る。
-    /// 同じサーバ・アカウントの前の世代の鍵は数えない。ローテーションのあとも残り、値が必ず違うため。
-    /// 識別子は申告なので、同じ識別子というだけでは除かない。
-    pub fn has_conflicting_key(
-        &mut self,
-        now: Instant,
-        generation: u64,
-        target: KeyTarget<'_>,
-        key: &SymmetricKey,
-    ) -> Result<bool, EngineError> {
-        let session = self.session_for(now, generation)?;
-        let vault_id = &target.vault.vault_id;
-        let mut others = session
-            .keys
-            .iter()
-            .filter(|(_, k)| {
-                k.vault_id == *vault_id && !ct_eq_bytes(k.key.as_bytes(), key.as_bytes())
-            })
-            .map(|(id, _)| id)
-            .chain(
-                session
-                    .unrestored
-                    .iter()
-                    .filter(|(_, e)| e.vault_id == *vault_id)
-                    .map(|(id, _)| id),
-            )
-            .peekable();
-        if others.peek().is_none() {
-            return Ok(false);
-        }
-        let previous = target.previous_digests();
-        Ok(others
-            .any(|id| extension_key_digest(id).is_none_or(|digest| !previous.contains(digest))))
-    }
-
     /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
     pub fn creator_record_for_extension(
         &mut self,
@@ -1973,21 +1935,14 @@ pub struct KeyTarget<'a> {
     pub vault: &'a ExtensionVaultRef,
 }
 
-/// 前の世代の鍵とみなすのに、鍵の世代を遡る数。
-const MAX_PREVIOUS_EPOCHS: u64 = 1024;
-
 impl KeyTarget<'_> {
     /// `key_id` の末尾。
     fn digest(&self) -> String {
-        self.digest_at(self.vault.key_epoch)
-    }
-
-    fn digest_at(&self, key_epoch: u64) -> String {
         vault_key_digest(
             self.account,
             &self.vault.vault_id,
             self.vault.generation as i64,
-            key_epoch as i64,
+            self.vault.key_epoch as i64,
         )
     }
 
@@ -1998,14 +1953,6 @@ impl KeyTarget<'_> {
             self.vault.generation as i64,
             self.vault.key_epoch as i64,
         )
-    }
-
-    /// 同じサーバ・アカウントの、前の世代の鍵の末尾。
-    fn previous_digests(&self) -> BTreeSet<String> {
-        let current = self.vault.key_epoch;
-        (current.saturating_sub(MAX_PREVIOUS_EPOCHS)..current)
-            .map(|epoch| self.digest_at(epoch))
-            .collect()
     }
 
     /// 記録が、同じサーバ・同じアカウントのものか。
