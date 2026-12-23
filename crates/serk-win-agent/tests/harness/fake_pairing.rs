@@ -259,6 +259,8 @@ impl World {
             "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
             "request_nonce": "00112233445566778899aabbccddeeff",
             "vaults": [{"vault_id": vault, "generation": GENERATION, "key_epoch": 1}],
+            "transfer_origin": self.setup.scope.origin,
+            "transfer_account_id": self.setup.scope.account_id,
         });
         if v2 {
             line["v2_vault_ids"] = json!([vault]);

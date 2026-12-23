@@ -748,25 +748,29 @@ fn totp_golden_vectors() {
 #[wasm_bindgen_test]
 fn key_transfer_golden_vector() {
     use serk_core::test_vectors::key_transfer as tv;
-    use serk_core::transfer::{TransferBinding, TransferSecret, unwrap, wrap_with};
-    let b = TransferBinding {
+    use serk_core::transfer::{
+        TransferBindingV3, TransferSecret, wrap_for_recipient_v3_with_ephemeral,
+    };
+    let b = TransferBindingV3 {
         vault_id: tv::VAULT_ID,
         generation: tv::GENERATION,
         key_epoch: tv::KEY_EPOCH,
         request_nonce: tv::REQUEST_NONCE,
+        origin: tv::ORIGIN,
+        account_id: tv::ACCOUNT_ID,
     };
     let r = TransferSecret::from_bytes(tv::RECIPIENT_SECRET);
-    let wrapped = wrap_with(
-        &tv::SENDER_SECRET,
-        &tv::NONCE,
+    let wrapped = wrap_for_recipient_v3_with_ephemeral(
+        &TransferSecret::from_bytes(tv::SENDER_SECRET),
         &r.public_key(),
         &SymmetricKey::from_bytes(tv::VAULT_KEY),
+        &tv::NONCE,
         &b,
     )
     .unwrap();
-    assert_eq!(wrapped, tv::WRAPPED);
+    assert_eq!(wrapped, tv::WRAPPED_V3);
     assert_eq!(
-        unwrap(&r, tv::WRAPPED, &b).unwrap().as_bytes(),
+        r.unwrap_v3(tv::WRAPPED_V3, &b).unwrap().as_bytes(),
         &tv::VAULT_KEY
     );
     assert_eq!(
@@ -981,7 +985,9 @@ fn webui_pairing_round_trip_through_wasm() {
 
 #[wasm_bindgen_test]
 fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
-    use serk_core::transfer::{TransferBinding, wrap_for_recipient};
+    use serk_core::transfer::{TransferBindingV3, wrap_for_recipient_v3};
+    const ORIGIN: &str = "https://serk.example.com";
+    const ACCOUNT: &str = "account";
     let vk = serk_core::generate_vault_key().unwrap();
     let payload: serk_core::ItemPayload = serde_json::from_slice(
         br#"{"schema_version":1,"kind":"login","title":"t","tags":[],"notes":"","sections":[]}"#,
@@ -996,34 +1002,53 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
         pair.fingerprint().unwrap(),
         serk_core::transfer::recipient_fingerprint(&public)
     );
-    let b = TransferBinding {
+    let b = TransferBindingV3 {
         vault_id: "vault",
         generation: 1,
         key_epoch: 4,
         request_nonce: "n1",
+        origin: ORIGIN,
+        account_id: ACCOUNT,
     };
-    let wrapped = wrap_for_recipient(&public, &vk, &b).unwrap();
+    let wrapped = wrap_for_recipient_v3(&public, &vk, &b).unwrap();
 
     let mut kr = serk_wasm::Keyring::vault_only();
     // 包んだときと違う値では開かない
     assert!(
-        kr.import_transferred(&pair, "vault", 1, 3, "n1", &wrapped)
+        kr.import_transferred_v3(&pair, "vault", 1, 3, "n1", ORIGIN, ACCOUNT, &wrapped)
             .is_err()
     );
     assert!(
-        kr.import_transferred(&pair, "vault", 2, 4, "n1", &wrapped)
+        kr.import_transferred_v3(&pair, "vault", 2, 4, "n1", ORIGIN, ACCOUNT, &wrapped)
             .is_err()
     );
     assert!(
-        kr.import_transferred(&pair, "vault", 1, 4, "n2", &wrapped)
+        kr.import_transferred_v3(&pair, "vault", 1, 4, "n2", ORIGIN, ACCOUNT, &wrapped)
             .is_err()
     );
     assert!(
-        kr.import_transferred(&pair, "other", 1, 4, "n1", &wrapped)
+        kr.import_transferred_v3(&pair, "other", 1, 4, "n1", ORIGIN, ACCOUNT, &wrapped)
+            .is_err()
+    );
+    for (origin, account) in [
+        ("https://other.example.com", ACCOUNT),
+        (ORIGIN, "other"),
+        ("https://serk.example.coma", "ccount"),
+        ("", ACCOUNT),
+        (ORIGIN, ""),
+    ] {
+        assert!(
+            kr.import_transferred_v3(&pair, "vault", 1, 4, "n1", origin, account, &wrapped)
+                .is_err()
+        );
+    }
+    let v1 = wrapped.replacen("v3:", "v1:", 1);
+    assert!(
+        kr.import_transferred_v3(&pair, "vault", 1, 4, "n1", ORIGIN, ACCOUNT, &v1)
             .is_err()
     );
     assert!(!kr.has_vault("vault"));
-    kr.import_transferred(&pair, "vault", 1, 4, "n1", &wrapped)
+    kr.import_transferred_v3(&pair, "vault", 1, 4, "n1", ORIGIN, ACCOUNT, &wrapped)
         .unwrap();
     assert!(kr.decrypt_item("vault", "item", 2, &item_env).is_ok());
 
@@ -1031,7 +1056,7 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
     let other = serk_wasm::TransferKeypair::new().unwrap();
     let mut kr2 = serk_wasm::Keyring::vault_only();
     assert!(
-        kr2.import_transferred(&other, "vault", 1, 4, "n1", &wrapped)
+        kr2.import_transferred_v3(&other, "vault", 1, 4, "n1", ORIGIN, ACCOUNT, &wrapped)
             .is_err()
     );
 
@@ -1039,7 +1064,7 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
     pair.clear();
     assert!(pair.public_key().is_err());
     assert!(
-        kr2.import_transferred(&pair, "vault", 1, 4, "n1", &wrapped)
+        kr2.import_transferred_v3(&pair, "vault", 1, 4, "n1", ORIGIN, ACCOUNT, &wrapped)
             .is_err()
     );
 
@@ -1057,9 +1082,9 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
     .unwrap();
     let pair2 = serk_wasm::TransferKeypair::new().unwrap();
     let public2: [u8; 32] = pair2.public_key().unwrap().to_vec().try_into().unwrap();
-    let wrapped2 = wrap_for_recipient(&public2, &vk, &b).unwrap();
+    let wrapped2 = wrap_for_recipient_v3(&public2, &vk, &b).unwrap();
     assert!(
-        full.import_transferred(&pair2, "vault", 1, 4, "n1", &wrapped2)
+        full.import_transferred_v3(&pair2, "vault", 1, 4, "n1", ORIGIN, ACCOUNT, &wrapped2)
             .is_err()
     );
 }

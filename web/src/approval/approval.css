@@ -356,20 +356,34 @@
     transform: rotate(90deg);
   }
 
+  /* 拡張の解錠の相手（サーバとアカウント ID）。畳まず、長くても省略しない */
+  .approval-peer {
+    flex-shrink: 0;
+    align-self: center;
+    padding: 0;
+    margin: 12px 0 0;
+  }
+
   .approval-more dl {
+    padding: 0 14px 9px 40px;
+    margin: 0;
+  }
+
+  .approval-more dl,
+  .approval-peer {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
     gap: 5px 16px;
-    margin: 0;
-    padding: 0 14px 9px 40px;
     font-size: 13px;
   }
 
-  .approval-more dt {
+  .approval-more dt,
+  .approval-peer dt {
     color: var(--md-sys-color-on-surface-variant);
   }
 
-  .approval-more dd {
+  .approval-more dd,
+  .approval-peer dd {
     margin: 0;
     color: var(--md-sys-color-on-surface);
     overflow-wrap: anywhere;

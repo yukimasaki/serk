@@ -639,34 +639,41 @@ impl Keyring {
         Ok(())
     }
 
-    /// 常駐エージェントが `recipient` の公開鍵で包んだ Vault Key を開き、鍵束に入れる（ADR 0014 の 6）。
+    /// 常駐エージェントが `recipient` の公開鍵で形 3 で包んだ Vault Key を開き、鍵束に入れる
+    /// （ADR 0014 の 6・9-2）。
     ///
-    /// Master Key を持たない鍵束でだけ使える。`generation`・`key_epoch`・`request_nonce` は、包んだときの
-    /// 値と 1 つでも違えば開けない（別の Vault・世代・要求の鍵を取り違えない）。開いた鍵は JavaScript に
-    /// 渡さない。
-    pub fn import_transferred(
+    /// Master Key を持たない鍵束でだけ使える。`generation`・`key_epoch`・`request_nonce`・`origin`・
+    /// `account_id` は、包んだときの値と 1 つでも違えば開けない。`origin` と `account_id` には、応答の値では
+    /// なく、ログイン中のアカウントの値を渡すこと。開いた鍵は JavaScript に渡さない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_transferred_v3(
         &mut self,
         recipient: &crate::TransferKeypair,
         vault_id: &str,
         generation: u64,
         key_epoch: u64,
         request_nonce: &str,
+        origin: &str,
+        account_id: &str,
         wrapped: &str,
     ) -> Result<(), JsError> {
         if !self.vault_only {
             return Err(JsError::new("この鍵束には Vault Key を戻せません"));
         }
-        let key = serk_core::transfer::unwrap(
-            recipient.secret()?,
-            wrapped,
-            &serk_core::transfer::TransferBinding {
-                vault_id,
-                generation,
-                key_epoch,
-                request_nonce,
-            },
-        )
-        .map_err(to_js_error)?;
+        let key = recipient
+            .secret()?
+            .unwrap_v3(
+                wrapped,
+                &serk_core::transfer::TransferBindingV3 {
+                    vault_id,
+                    generation,
+                    key_epoch,
+                    request_nonce,
+                    origin,
+                    account_id,
+                },
+            )
+            .map_err(to_js_error)?;
         self.hold_vault(vault_id, key, false);
         Ok(())
     }
@@ -674,8 +681,8 @@ impl Keyring {
     /// 形 2（`:c:` の公開鍵でラップした Vault Key）の受け渡しを開き、鍵束に入れる
     /// （ADR 0014 の 9-2）。
     ///
-    /// Master Key を持たない鍵束でだけ使える。形 1 の項目（`vault_id`・`generation`・`key_epoch`・
-    /// `request_nonce`）に加えて、サーバの origin・アカウントと各鍵の ID・ラップと署名の鍵の一覧の
+    /// Master Key を持たない鍵束でだけ使える。形 3 の項目（`vault_id`・`generation`・`key_epoch`・
+    /// `request_nonce`・`origin`・`account_id`）に加えて、各鍵の ID・ラップと署名の鍵の一覧の
     /// ダイジェストも照合する。1 つでも包んだときと違えば開けない。開いた鍵は JavaScript に渡さない。
     #[allow(clippy::too_many_arguments)]
     pub fn import_transferred_v2(

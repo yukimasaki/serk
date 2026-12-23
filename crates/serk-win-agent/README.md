@@ -263,8 +263,10 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
   拡張用のセッションの範囲と同じ 100 件）
 - `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_vaults`（承認なし）
 - `extension_unlock`：`recipient`（拡張の使い捨ての X25519 の公開鍵、base64）・`request_nonce`（小文字の 16 進 32 桁）・`vaults`
-  （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）。拡張に出さない Vault を含めば `denied`。承認の要求の形は
-  `serk-extension-unlock-request/v1`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
+  （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）・`transfer_origin` と `transfer_account_id`（拡張のログイン中の
+  サーバの origin とアカウント ID。無いか正規の形でなければ `bad_request`）。相手の 2 つは承認の画面と署名の対象に入り、包んだ鍵の
+  AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。拡張に出さない Vault を含めば `denied`。承認の要求の形は
+  `serk-extension-unlock-request/v2`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
   `vaults[].wrapped` に返す（鍵が無い世代は `null`）。ロック中なら、同じ承認で常駐エージェントも解錠する（`agent_unlocked`）
 - ホストは `serk-native-host.exe`。MSI が `%ProgramFiles%\serk\serk-native-host.json` を置き、
   `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\serk.agent` に登録する。user モード（`HKCU`）の登録は作らない

@@ -315,6 +315,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
         "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
         "request_nonce": "00112233445566778899aabbccddeeff",
         "vaults": [{"vault_id": agent.vault(), "generation": GENERATION, "key_epoch": 1}],
+        "transfer_origin": ORIGIN, "transfer_account_id": account_id(),
     });
 
     // 拡張に公開している Vault。
