@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "harness/policy_marks.rs"]
+mod policy_marks;
+
 use serde_json::{Value, json};
 use serk_win_agent::native_host::resend_with_proof;
 use serk_win_agent::service::test_support::{Harness, Store};

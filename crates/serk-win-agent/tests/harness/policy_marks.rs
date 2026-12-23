@@ -1,0 +1,417 @@
+//! 高機密の印の反映（`set_policy_from_marks`）が、鍵の預け方によらず使え、鍵を取り違えないこと（#364）。
+//!
+//! 鍵は、製品と同じ要求で預ける。`:v:` は `store_key`、`:w:` は WebUI からの預託、`:c:` は Vault の作成。
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use serk_core::account_encryption::AccountEncryptionSecret;
+use serk_core::creator::{CreatorRegistry, CreatorSigner};
+use serk_core::local_transfer::{
+    Offer, PairingKey, Scope, Subject, created_vault_key_id, vault_key_id, web_vault_key_id,
+};
+use serk_core::vault_creation::{CreatedVault, CreatorSetup, VaultReceiptKey, VaultRecipient};
+use serk_win_agent::native_host::resend_with_proof;
+use serk_win_agent::service::test_support::{Harness, SERVICE_ID};
+
+const ORIGIN: &str = "https://example.com";
+const TAG: &str = "aabbccddeeff";
+const OTHER_TAG: &str = "112233445566";
+const VAULT: &str = "prod";
+const GENERATION: i64 = 42;
+const VALUE: [u8; 32] = [1; 32];
+const OTHER_VALUE: [u8; 32] = [2; 32];
+const CLI: u32 = 7;
+
+struct Agent {
+    harness: Harness,
+    pairing: PairingKey,
+}
+
+fn account_id() -> String {
+    URL_SAFE_NO_PAD.encode([2; 16])
+}
+
+fn scope(subject: Subject) -> Scope {
+    Scope {
+        origin: ORIGIN.into(),
+        account_id: account_id(),
+        account_key_id: "11".repeat(16),
+        subject,
+    }
+}
+
+impl Agent {
+    fn new() -> Self {
+        let agent = Self {
+            harness: Harness::service().unwrap(),
+            pairing: PairingKey::generate().unwrap(),
+        };
+        agent.unlock();
+        agent.ok(json!({
+            "cmd": "local_pair", "transfer_origin": ORIGIN, "transfer_account_id": account_id(),
+            "transfer_account_tag": TAG, "material": B64.encode(agent.pairing.as_bytes()),
+        }));
+        agent
+    }
+
+    fn unlock(&self) {
+        self.ok(json!({"cmd": "unlock"}));
+    }
+
+    fn send(&self, mut request: Value) -> Value {
+        request["v"] = json!(2);
+        self.harness.cli(&request)
+    }
+
+    fn ok(&self, request: Value) -> Value {
+        let reply = self.send(request);
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    }
+
+    /// パスワードで開いた鍵を CLI が預ける（`:v:`）。
+    fn store(&self, tag: &str, epoch: i64, value: [u8; 32]) -> String {
+        let key_id = vault_key_id(tag, VAULT, GENERATION, epoch);
+        self.ok(json!({
+            "cmd": "store_key", "key_id": key_id, "vault_id": VAULT,
+            "material": B64.encode(value), "persist": true,
+        }));
+        key_id
+    }
+
+    /// WebUI から預ける（`:w:`）。
+    fn deposit(&self, epoch: i64, value: [u8; 32]) -> String {
+        let scope = scope(Subject::VaultKey {
+            vault_id: VAULT.into(),
+            generation: GENERATION as u64,
+            key_epoch: epoch as u64,
+        });
+        let begun = self.ok(json!({
+            "cmd": "local_vault_deposit_begin", "transfer_scope": scope, "transfer_account_tag": TAG,
+        }));
+        let offer: Offer = serde_json::from_value(begun["offer"].clone()).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let reply = offer.respond(&self.pairing, &scope, now, &value).unwrap();
+        self.ok(json!({"cmd": "local_transfer_finish", "transfer_reply": reply}));
+        self.ok(json!({"cmd": "local_transfer_commit", "request_nonce": reply.request_id}));
+        let key_id = web_vault_key_id(TAG, VAULT, GENERATION, epoch);
+        assert!(self.harness.key_ids().contains(&key_id));
+        key_id
+    }
+
+    /// Windows Hello で作る（`:c:`。鍵の世代は 1）。
+    fn create(&self) -> String {
+        let (signer_id, public_key) = self.harness.creator_signer(&account_id()).unwrap();
+        let scope = scope(Subject::CreatorCheckpoint);
+        let checkpoint = CreatorRegistry {
+            account_id: account_id(),
+            account_key_id: scope.account_key_id.clone(),
+            version: 1,
+            signers: vec![CreatorSigner {
+                service_id: SERVICE_ID.into(),
+                signer_id: signer_id.clone(),
+                public_key,
+                revoked: false,
+            }],
+            mac: String::new(),
+        }
+        .authenticate(&serk_core::AccountKey::from_bytes([3; 32]))
+        .unwrap();
+        let server = VaultReceiptKey::derive(&[9; 32]).unwrap();
+        let recipient = AccountEncryptionSecret::generate().unwrap();
+        let setup = CreatorSetup {
+            scope,
+            account_tag: TAG.into(),
+            recipient: VaultRecipient {
+                key_id: "22".repeat(16),
+                generation: 1,
+                public_key: URL_SAFE_NO_PAD.encode(recipient.public_key()),
+            },
+            checkpoint,
+            signer_id,
+            receipt_public_key: server.public_key(),
+        };
+        self.harness.install_creator_setup(&setup).unwrap();
+        let draft: CreatedVault = serde_json::from_value(self.ok(json!({
+            "cmd": "begin_vault_creation",
+            "vault_creation": {"setup": setup, "id": VAULT, "name": "本番", "description": ""},
+        })))
+        .unwrap();
+        let receipt = server.issue(&account_id(), GENERATION, &draft).unwrap();
+        self.ok(json!({
+            "cmd": "commit_vault_creation", "creator_account": setup.service_account(),
+            "created_vault": draft, "server_generation": GENERATION, "vault_receipt": receipt,
+        }));
+        let key_id = created_vault_key_id(TAG, VAULT, GENERATION, 1);
+        assert!(self.harness.key_ids().contains(&key_id));
+        key_id
+    }
+
+    fn marks(epoch: i64) -> Value {
+        json!({
+            "v": 2, "cmd": "set_policy_from_marks", "account_tag": TAG,
+            "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": epoch}],
+        })
+    }
+
+    fn apply(&self, epoch: i64) -> Value {
+        self.harness.take_approvals();
+        self.send(Self::marks(epoch))
+    }
+
+    /// 預けた鍵を使う（アイテムの暗号化）。承認を求められた回数を返す。
+    fn approvals_to_use(&self, key_id: &str) -> usize {
+        self.harness.take_approvals();
+        self.ok(json!({
+            "cmd": "encrypt", "key_id": key_id, "item_id": "item", "revision": 1,
+            "plaintext": B64.encode(b"value"),
+        }));
+        self.harness.take_approvals().len()
+    }
+
+    fn policy_version(&self) -> Value {
+        self.ok(json!({"cmd": "status"}))["policy_version"].clone()
+    }
+
+    /// 承認 1 回で設定でき、そのあとは `key_id` を使うたびに承認が要る。
+    #[track_caller]
+    fn assert_applies(&self, epoch: i64, key_id: &str) {
+        assert_eq!(self.approvals_to_use(key_id), 0, "印だけでは承認を求めない");
+        let reply = self.apply(epoch);
+        assert_eq!(reply["result"]["applied"], true, "{reply}");
+        let approvals = self.harness.take_approvals();
+        assert_eq!(approvals.len(), 1, "{approvals:?}");
+        let body = approvals[0]["body"].as_str().unwrap();
+        assert!(
+            body.contains(VAULT) && body.contains("毎回の承認を必須にする"),
+            "{body}"
+        );
+        assert_eq!(self.approvals_to_use(key_id), 1);
+        assert_eq!(self.approvals_to_use(key_id), 1);
+    }
+
+    /// 承認の画面を出さずに断り、ポリシーを変えない。断りの文を返す。
+    #[track_caller]
+    fn assert_refused(&self, epoch: i64) -> String {
+        let version = self.policy_version();
+        let reply = self.apply(epoch);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(self.harness.take_approvals().is_empty());
+        assert_eq!(self.policy_version(), version);
+        reply["error"]["message"].as_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn marks_apply_to_a_password_deposited_vault() {
+    let agent = Agent::new();
+    let key_id = agent.store(TAG, 1, VALUE);
+    agent.assert_applies(1, &key_id);
+}
+
+#[test]
+fn marks_apply_to_a_webui_deposited_vault() {
+    let agent = Agent::new();
+    let key_id = agent.deposit(1, VALUE);
+    agent.assert_applies(1, &key_id);
+}
+
+/// 記録の無い `:c:`（記録を作る前の版で作った Vault）にも設定できる。
+#[test]
+fn marks_apply_to_a_created_vault_with_or_without_a_record() {
+    for keep_records in [true, false] {
+        let agent = Agent::new();
+        let key_id = agent.create();
+        if !keep_records {
+            agent.harness.remove_key_records();
+        }
+        agent.assert_applies(1, &key_id);
+    }
+}
+
+#[test]
+fn marks_apply_when_the_same_key_is_deposited_in_two_ways() {
+    let agent = Agent::new();
+    let password = agent.store(TAG, 1, VALUE);
+    let webui = agent.deposit(1, VALUE);
+    agent.assert_applies(1, &webui);
+    assert_eq!(agent.approvals_to_use(&password), 1);
+}
+
+/// 同じアカウントの別の状態フォルダは、同じ鍵を持っていれば同じ Vault とみなす。
+#[test]
+fn marks_apply_when_another_profile_holds_the_same_key() {
+    let agent = Agent::new();
+    agent.store(OTHER_TAG, 1, VALUE);
+    let key_id = agent.deposit(1, VALUE);
+    agent.assert_applies(1, &key_id);
+}
+
+/// Windows Hello で作った Vault を WebUI でローテーションし、預け直した状態。
+#[test]
+fn marks_apply_after_a_created_vault_is_rotated() {
+    let agent = Agent::new();
+    let created = agent.create();
+    let rotated = agent.deposit(2, VALUE);
+    agent.assert_applies(2, &rotated);
+    assert_eq!(agent.approvals_to_use(&created), 1);
+}
+
+/// 前に出した時間付きの許可・待っている承認・拡張への公開が、WebUI から預けた Vault でも外れる。
+#[test]
+fn marks_revoke_grants_pending_approvals_and_extension_access() {
+    let agent = Agent::new();
+    let key_id = agent.deposit(1, VALUE);
+    let install = |version, prompt: bool| {
+        let policy = json!({"vaults": {VAULT: {
+            "require_prompt_every_time": prompt, "allow_timed_grant": true, "expose_to_extension": true,
+        }}});
+        agent
+            .harness
+            .install_policy(version, policy.to_string().as_bytes())
+            .unwrap();
+    };
+    let recipient = serk_core::transfer::TransferSecret::generate()
+        .unwrap()
+        .public_key();
+    let hand_over = json!({
+        "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
+        "request_nonce": "00112233445566778899aabbccddeeff",
+        "vaults": [{"vault_id": VAULT, "generation": GENERATION, "key_epoch": 1}],
+    });
+
+    // 拡張に公開している Vault。
+    install(1, false);
+    let before = agent.harness.connect_host();
+    assert_eq!(before[0]["extension_vaults"], json!([VAULT]));
+    let line = hand_over.to_string();
+    let pending = agent.harness.bridge(line.as_bytes(), CLI);
+    let pending = resend_with_proof(line.as_bytes(), &pending).unwrap();
+    let handed = agent.ok(hand_over.clone());
+    assert!(handed["vaults"][0]["wrapped"].is_string(), "{handed}");
+
+    let reply = agent.apply(1);
+    assert_eq!(reply["result"]["applied"], true, "{reply}");
+    let shown = agent.harness.take_approvals();
+    let body = shown[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("時間付きの許可を無効にする")
+            && body.contains("ブラウザ拡張への公開を無効にする"),
+        "{body}"
+    );
+    let after = agent.harness.poll_host();
+    assert_eq!(after[0]["extension_vaults"], json!([]));
+    assert_ne!(after[0]["policy_version"], before[0]["policy_version"]);
+    let late: Value = serde_json::from_slice(&agent.harness.bridge(&pending, CLI)).unwrap();
+    assert_eq!(late["ok"], false, "{late}");
+    let refused = agent.send(hand_over);
+    assert!(
+        refused["result"]["vaults"][0]["wrapped"].is_null(),
+        "{refused}"
+    );
+
+    // 時間付きの許可を認めていた高機密の Vault。
+    install(3, true);
+    let timed = json!({"v": 2, "cmd": "authorize", "vault_id": VAULT, "operation": "write", "grant_secs": 60});
+    let line = timed.to_string();
+    let old = agent.harness.bridge(line.as_bytes(), CLI);
+    let old = resend_with_proof(line.as_bytes(), &old).unwrap();
+    let reply = agent.apply(1);
+    assert_eq!(reply["result"]["applied"], true, "{reply}");
+    let late: Value = serde_json::from_slice(&agent.harness.bridge(&old, CLI)).unwrap();
+    assert_eq!(late["ok"], false, "{late}");
+    let allowed = agent.ok(timed);
+    assert!(allowed["grant_expires_in_secs"].is_null(), "{allowed}");
+    assert_eq!(agent.approvals_to_use(&key_id), 1);
+}
+
+/// 承認を待つあいだに預かる鍵が変わったら、前の承認では適用しない。
+#[test]
+fn marks_are_bound_to_the_deposited_keys() {
+    let agent = Agent::new();
+    agent.deposit(1, VALUE);
+    let line = Agent::marks(1).to_string();
+    let asked = agent.harness.bridge(line.as_bytes(), CLI);
+    let signed =
+        resend_with_proof(line.as_bytes(), &asked).expect("WebUI から預けた鍵でも承認を求める");
+    agent.store(TAG, 1, VALUE);
+    let late: Value = serde_json::from_slice(&agent.harness.bridge(&signed, CLI)).unwrap();
+    assert_eq!(late["ok"], false, "{late}");
+    assert_eq!(agent.policy_version(), 0);
+}
+
+/// 鍵を取り違えるおそれがあるときは、これまでどおり断る。
+#[test]
+fn marks_stay_refused_when_the_vault_is_ambiguous() {
+    // 同じアカウントの、値の違う鍵。
+    let agent = Agent::new();
+    agent.store(TAG, 1, OTHER_VALUE);
+    agent.deposit(1, VALUE);
+    agent.assert_refused(1);
+
+    // 別のアカウントの、同じ ID の Vault。世代が同じでも違っても断る。
+    for epoch in [1, 5] {
+        let agent = Agent::new();
+        agent.deposit(1, VALUE);
+        agent.store(OTHER_TAG, epoch, OTHER_VALUE);
+        agent.assert_refused(1);
+    }
+
+    // 別のアカウントの鍵だけ、前の世代の鍵だけ。
+    let agent = Agent::new();
+    agent.store(OTHER_TAG, 1, VALUE);
+    agent.assert_refused(1);
+    let agent = Agent::new();
+    agent.deposit(1, VALUE);
+    agent.assert_refused(2);
+}
+
+/// 値を比べられない鍵が残っていれば断る。
+#[test]
+fn marks_stay_refused_when_a_current_key_is_not_restored() {
+    let agent = Agent::new();
+    agent.store(TAG, 1, VALUE);
+    let webui = agent.deposit(1, VALUE);
+    assert!(agent.harness.corrupt_key(&webui));
+    agent.unlock();
+    agent.assert_refused(1);
+}
+
+/// 断りの文は、どの Vault を、なぜ設定できないかを伝え、直らない `--rekey` を勧めない。
+#[test]
+fn refusals_name_the_vault_and_the_reason() {
+    let missing = Agent::new();
+    let mixed = Agent::new();
+    mixed.store(TAG, 1, OTHER_VALUE);
+    mixed.deposit(1, VALUE);
+    let other_account = Agent::new();
+    other_account.deposit(1, VALUE);
+    other_account.store(OTHER_TAG, 1, OTHER_VALUE);
+    let broken = Agent::new();
+    let webui = broken.deposit(1, VALUE);
+    broken.harness.corrupt_key(&webui);
+    broken.unlock();
+
+    let mut wrong = Vec::new();
+    for (agent, reason) in [
+        (&missing, "今の世代の鍵を預かっていません"),
+        (&mixed, "鍵の値が食い違っています"),
+        (&other_account, "別のアカウントにもあります"),
+        (&broken, "復元できない鍵があります"),
+    ] {
+        let message = agent.assert_refused(1);
+        if !message.contains(&format!("Vault {VAULT}: "))
+            || !message.contains(reason)
+            || message.contains("--rekey")
+        {
+            wrong.push(format!("{reason} → {message}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
