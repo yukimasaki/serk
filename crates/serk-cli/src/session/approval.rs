@@ -256,6 +256,9 @@ pub(super) fn open_deposited_keys(
 }
 
 #[cfg(test)]
+mod stored_vault_tests;
+
+#[cfg(test)]
 mod tests {
     use std::rc::Rc;
 

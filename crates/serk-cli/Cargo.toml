@@ -36,6 +36,10 @@ linux-keyutils = { version = "0.2.6", features = ["std"] }
 keyutils-raw = "0.4.0"
 
 [dev-dependencies]
+# テストのブリッジの先で、本物の常駐サービスの要求の処理（OS に依存しない層）を動かす。
+serk-win-agent = { path = "../serk-win-agent" }
+# 承認ヘルパーの代わりに、承認の要求へ署名する。
+rsa.workspace = true
 # テストの中で実際のサーバ（インメモリ DB）を起動する。
 serk-server = { path = "../serk-server" }
 tokio.workspace = true
