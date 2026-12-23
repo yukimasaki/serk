@@ -298,6 +298,14 @@ export class RemoteKeyring {
     return this.call("seal_local_vault", [offer, expected, sealed, wrapped, Date.now()]);
   }
 
+  /** 公開鍵ラップの Vault の鍵を封じる。一覧の MAC と作成者の署名は、Worker の中で確かめる。 */
+  sealLocalCreatedVault(
+    offer: string, expected: string, sealed: string, wrapped: string, key: AccountEncryptionKey,
+    registry: CreatorRegistry, pin: CreatorRegistryPin,
+  ): Promise<string> {
+    return this.call("seal_local_created_vault", [offer, expected, sealed, wrapped, key, registry, pin, Date.now()]);
+  }
+
   prepareLocalCreatorRegistry(offer: string, scope: string, pairing: string, registry?: string, pin?: string): Promise<string> {
     return this.call("prepare_local_creator_registry", [offer, scope, pairing, registry, pin, Date.now()]);
   }

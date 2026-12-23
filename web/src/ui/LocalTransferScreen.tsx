@@ -4,7 +4,7 @@ import type { VaultSession } from "../vault/session";
 import type { LocalTransferOffer } from "../vault/localTransfer";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
-type Received = { offer: LocalTransferOffer; vaultName: string };
+type Received = { offer: LocalTransferOffer; vaultName: string; extension: boolean | null };
 
 export function LocalTransferScreen({ session, requestId, onClose }: { session: VaultSession; requestId: string; onClose: () => void }) {
   const [request, setRequest] = useState<Received | null>(null);
@@ -46,6 +46,9 @@ export function LocalTransferScreen({ session, requestId, onClose }: { session: 
         ) : request ? (
           <>
             <p><strong>{request.vaultName}</strong></p>
+            {request.extension !== null && (
+              <p>ブラウザ拡張：{request.extension ? "使用できます" : "使用できません"}</p>
+            )}
             <Button type="button" disabled={busy} onClick={() => void finish()}>鍵を預ける</Button>
           </>
         ) : (

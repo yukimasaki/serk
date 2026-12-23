@@ -1517,6 +1517,46 @@ async fn local_transfer_relay_limits_access_to_the_account_and_initiating_sessio
             .status,
         StatusCode::ACCEPTED
     );
+    // 公開鍵ラップの Vault の鍵の預託も中継する。確認値の登録と、知らない用途は断る
+    let mut created = scope.clone();
+    created.subject = Subject::CreatedVaultKey {
+        vault_id: "created".into(),
+        generation: 1,
+        key_epoch: 1,
+        recipient_key_id: "12".repeat(16),
+        recipient_generation: 1,
+        signer_id: "56".repeat(16),
+        wrapped_key_sha256: "A".repeat(43),
+        extension: true,
+    };
+    let mut checkpoint = scope.clone();
+    checkpoint.subject = Subject::CreatorCheckpoint;
+    for (scope, status) in [
+        (created, StatusCode::CREATED),
+        (checkpoint, StatusCode::FORBIDDEN),
+    ] {
+        let offer = json!(Pending::begin(scope, &pairing, now).unwrap().offer());
+        let sent = app
+            .call(
+                Method::POST,
+                "/api/v1/local-transfer",
+                Some(&cli),
+                Some(offer),
+            )
+            .await;
+        assert_eq!(sent.status, status);
+    }
+    let mut unknown = json!(offer);
+    unknown["request"]["scope"]["subject"] = json!({"purpose": "future_key"});
+    let sent = app
+        .call(
+            Method::POST,
+            "/api/v1/local-transfer",
+            Some(&cli),
+            Some(unknown),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
     let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
     assert_eq!(
         app.call(Method::POST, &reply_url, Some(&web), Some(json!(reply)))

@@ -1931,6 +1931,156 @@ fn only_verified_account_keys_make_v2_wraps() {
     assert!(makes_v2(&recovered));
 }
 
+/// 公開鍵ラップの Vault の鍵を、常駐サービスの預託の要求に封じる（ADR 0020）。
+#[wasm_bindgen_test]
+fn created_vault_key_is_sealed_only_for_the_verified_wrap() {
+    use serk_core::account_encryption::{
+        AccountEncryptionBinding as CoreBinding, PublicVaultKeyBinding,
+    };
+    use serk_core::creator::{CreatorRegistry, CreatorSigner, CreatorSigningKey};
+    use serk_core::local_transfer::{
+        CreatedVaultDeposit, PairingKey, Pending, Scope, Subject, pairing_slot, test_vector as t,
+        wrapped_key_digest,
+    };
+    use serk_core::test_vectors::{account_key_vectors as a, creator as cv};
+    use serk_wasm::AccountEncryptionBinding;
+
+    const KEY_ID: &str = "0123456789abcdef0123456789abcdef";
+    let mut ring = account_ring();
+    let binding = || AccountEncryptionBinding::new(t::ACCOUNT_ID.into(), KEY_ID.into(), 3);
+    let recipient = ring.create_account_encryption_key(&binding()).unwrap();
+    let account = serk_core::AccountKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+
+    // 常駐サービスが作ったラップと、WebUI が検証する一覧
+    let signer = CreatorSigningKey::generate().unwrap();
+    let vault_key = serk_core::generate_vault_key().unwrap();
+    let core_binding = PublicVaultKeyBinding {
+        recipient: CoreBinding {
+            account_id: t::ACCOUNT_ID,
+            key_id: KEY_ID,
+            generation: 3,
+        },
+        vault_id: "vault-1",
+        key_epoch: 2,
+    };
+    let public: [u8; 32] = recipient.public_key().to_vec().try_into().unwrap();
+    let wrap = |key: &SymmetricKey| {
+        let inner =
+            serk_core::account_encryption::wrap_vault_key(&public, key, &core_binding).unwrap();
+        let signed = signer
+            .sign_vault_wrap(
+                &signer.signer_id(),
+                a::ACCOUNT_KEY_ID,
+                &core_binding,
+                &inner,
+            )
+            .unwrap();
+        (inner, signed)
+    };
+    let (unsigned, wrapped) = wrap(&vault_key);
+    let mut registry = CreatorRegistry {
+        account_id: t::ACCOUNT_ID.into(),
+        account_key_id: a::ACCOUNT_KEY_ID.into(),
+        version: 1,
+        signers: vec![CreatorSigner {
+            signer_id: signer.signer_id(),
+            service_id: cv::SERVICE_ID.into(),
+            public_key: signer.public_key(),
+            revoked: false,
+        }],
+        mac: String::new(),
+    };
+    let pin = registry.authenticate(&account).unwrap();
+    let pin_json = serde_json::to_string(&pin).unwrap();
+    let json = |registry: &CreatorRegistry| serde_json::to_string(registry).unwrap();
+
+    let origin = "https://example.com";
+    let aad = serk_core::Aad::new(
+        pairing_slot(origin, t::ACCOUNT_ID).unwrap(),
+        a::ACCOUNT_KEY_ID,
+        serk_core::RecordKind::WebPairing,
+    );
+    let sealing = SymmetricKey::from_slice(&decode_hex(a::ACCOUNT_KEY_HEX)).unwrap();
+    let sealed = serk_core::encrypt(&sealing, &t::PAIRING, &aad)
+        .unwrap()
+        .to_string();
+    let pairing = PairingKey::from_slice(&t::PAIRING).unwrap();
+    let scope_for = |wrapped: &str| Scope {
+        origin: origin.into(),
+        account_id: t::ACCOUNT_ID.into(),
+        account_key_id: a::ACCOUNT_KEY_ID.into(),
+        subject: Subject::CreatedVaultKey {
+            vault_id: "vault-1".into(),
+            generation: 7,
+            key_epoch: 2,
+            recipient_key_id: KEY_ID.into(),
+            recipient_generation: 3,
+            signer_id: signer.signer_id(),
+            wrapped_key_sha256: wrapped_key_digest(wrapped),
+            extension: true,
+        },
+    };
+    let seal = |ring: &serk_wasm::Keyring, scope: &Scope, wrapped: &str, registry: &str| {
+        let pending = Pending::begin(scope.clone(), &pairing, t::NOW).unwrap();
+        let reply = ring.seal_local_created_vault(
+            &serde_json::to_string(pending.offer()).unwrap(),
+            &serde_json::to_string(scope).unwrap(),
+            &sealed,
+            wrapped,
+            &recipient.public_key(),
+            &recipient.public_key_mac(),
+            &recipient.wrapped_private_key(),
+            registry,
+            &pin_json,
+            t::NOW,
+        );
+        reply.ok().map(|reply| {
+            pending
+                .receive(&pairing, &serde_json::from_str(&reply).unwrap(), t::NOW)
+                .unwrap()
+        })
+    };
+    let scope = scope_for(&wrapped);
+    // 開いていない Vault の鍵は預けない
+    assert!(seal(&ring, &scope, &wrapped, &json(&registry)).is_none());
+    ring.unlock_vault_with_account_encryption_key(
+        &binding(),
+        "vault-1",
+        2,
+        &recipient.public_key(),
+        &recipient.public_key_mac(),
+        &recipient.wrapped_private_key(),
+        &wrapped,
+        &json(&registry),
+        &pin_json,
+    )
+    .unwrap();
+    let received = seal(&ring, &scope, &wrapped, &json(&registry)).unwrap();
+    let deposit = CreatedVaultDeposit::from_slice(&received).unwrap();
+    assert!(deposit.key().unwrap() == vault_key);
+    assert_eq!(deposit.wrapped_key, wrapped);
+    assert_eq!(deposit.registry, pin);
+
+    // 要求のラップと違う・署名が無い・署名が合わない
+    let (_, other) = wrap(&serk_core::generate_vault_key().unwrap());
+    assert!(seal(&ring, &scope, &other, &json(&registry)).is_none());
+    // 署名は正しいが、開いてある鍵と違う
+    assert!(seal(&ring, &scope_for(&other), &other, &json(&registry)).is_none());
+    assert!(seal(&ring, &scope_for(&unsigned), &unsigned, &json(&registry)).is_none());
+    let signature = wrapped.splitn(6, ':').nth(4).unwrap();
+    let forged = wrapped.replacen(signature, &"A".repeat(86), 1);
+    assert!(seal(&ring, &scope_for(&forged), &forged, &json(&registry)).is_none());
+    // 一覧の MAC が合わない・署名の鍵が失効している
+    let mut bad = registry.clone();
+    bad.mac = "A".repeat(43);
+    assert!(seal(&ring, &scope, &wrapped, &json(&bad)).is_none());
+    let mut revoked = registry.clone();
+    revoked.signers[0].revoked = true;
+    revoked.version += 1;
+    revoked.authenticate(&account).unwrap();
+    assert!(seal(&ring, &scope, &wrapped, &json(&revoked)).is_none());
+}
+
 #[wasm_bindgen_test]
 fn public_vault_wrap_golden_vectors_in_keyring() {
     use serk_core::test_vectors::{

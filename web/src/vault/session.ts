@@ -124,7 +124,7 @@ import { searchableText } from "./search";
 import {
   browserCreatorPin, clearBrowserCreatorPins, parseCreatorPin, resetBrowserCreatorPin, sameCreatorPin, saveBrowserCreatorPin,
 } from "../wasm/creatorPin";
-import { isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
+import { createdVaultSubject, isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "./types";
 
 export type VaultEntry = {
@@ -2247,47 +2247,75 @@ export class VaultSession {
     expected: LocalTransferScope;
     sealed: string;
     vaultName: string;
-    wrapped: string;
+    vault: ServerVault;
+    extension: boolean | null;
   }> {
     const requested = offer.request.scope.subject;
-    if (requested.purpose !== "vault_key") throw new UserError("Vault の預託要求が必要です。");
+    if (requested.purpose !== "vault_key" && requested.purpose !== "created_vault_key") {
+      throw new UserError("Vault の預託要求が必要です。");
+    }
     const entry = this.vaults.get(requested.vault_id);
     if (!entry?.meta) throw new UserError("指定した Vault を解錠してください。");
     const vault = entry.server;
-    const subject = { purpose: "vault_key" as const, vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
+    // 要求の値ではなく、手元の Vault の行から組み立てて照らす。拡張に出せるかだけは、サービスの答えを使う
+    // （要求の全体は、ペアリング鍵で認証してから画面に出す）。
+    const subject = requested.purpose === "created_vault_key"
+      ? await createdVaultSubject(vault, requested.extension)
+      : { purpose: "vault_key" as const, vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch };
+    if (subject === null) throw new UserError("この Vault の鍵は WebUI から預けられません。");
     const { keyring, expected, sealed } = await this.localTransferContext(subject);
-    if (vault.key_wrap_kind === "hpke" || vault.account_key_id !== expected.account_key_id || !vault.wrapped_key.startsWith("v1:xchacha20poly1305:")) {
+    if (vault.account_key_id !== expected.account_key_id
+        || (subject.purpose === "vault_key"
+          && (vault.key_wrap_kind === "hpke" || !vault.wrapped_key.startsWith("v1:xchacha20poly1305:")))) {
       throw new UserError("この Vault の鍵は WebUI から預けられません。");
     }
     if ((await this.useVault(vault.id)) !== keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
     await keyring.verifyLocalOffer(JSON.stringify(offer), JSON.stringify(expected), sealed);
     if (keyring !== this.keyring || this.vaults.get(vault.id)?.server !== vault) throw new UserError("登録中に解錠状態か Vault が変更されました。");
-    return { keyring, expected, sealed, vaultName: entry.meta.name, wrapped: vault.wrapped_key };
+    const extension = subject.purpose === "created_vault_key" ? subject.extension : null;
+    return { keyring, expected, sealed, vaultName: entry.meta.name, vault, extension };
   }
 
-  async localVaultOffer(id: string): Promise<{ offer: LocalTransferOffer; vaultName: string }> {
+  /** `extension` は、預けた鍵をブラウザ拡張に出せるか（対称ラップの Vault では `null`）。 */
+  async localVaultOffer(id: string): Promise<{ offer: LocalTransferOffer; vaultName: string; extension: boolean | null }> {
     if (!/^[A-Za-z0-9_-]{22}$/.test(id)) throw new UserError("預託要求が不正です。");
     await this.sync();
     if (this.getSnapshot().syncFailed) throw new UserError("同期に失敗しました。");
     const offer = await this.api.request<LocalTransferOffer>("GET", `/local-transfer/${id}`);
     if (offer.request.request_id !== id) throw new UserError("預託要求が一致しません。");
-    const { vaultName } = await this.inspectLocalVaultTransfer(offer);
-    return { offer, vaultName };
+    const { vaultName, extension } = await this.inspectLocalVaultTransfer(offer);
+    return { offer, vaultName, extension };
   }
 
   async submitLocalVault(offer: LocalTransferOffer): Promise<void> {
     await this.sync();
     if (this.getSnapshot().syncFailed) throw new UserError("同期に失敗しました。");
-    const { keyring, expected, sealed, wrapped } = await this.inspectLocalVaultTransfer(offer);
-    const reply = await keyring.sealLocalVault(JSON.stringify(offer), JSON.stringify(expected), sealed, wrapped);
+    const { keyring, expected, sealed, vault: inspected } = await this.inspectLocalVaultTransfer(offer);
+    const reply = expected.subject.purpose === "created_vault_key"
+      ? await this.sealCreatedVault(keyring, offer, expected, sealed, inspected)
+      : await keyring.sealLocalVault(JSON.stringify(offer), JSON.stringify(expected), sealed, inspected.wrapped_key);
     if (keyring !== this.keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
-    if (expected.subject.purpose !== "vault_key") throw new UserError("登録中に解錠状態か Vault が変更されました。");
-    const vault = this.vaults.get(expected.subject.vault_id)?.server;
-    if (!vault || vault.generation !== expected.subject.generation || vault.key_epoch !== expected.subject.key_epoch) {
+    const vault = this.vaults.get(inspected.id)?.server;
+    if (!vault || vault.generation !== inspected.generation || vault.key_epoch !== inspected.key_epoch
+        || vault.wrapped_key !== inspected.wrapped_key) {
       throw new UserError("預託中に Vault の鍵が変更されました。");
     }
     const id = encodeURIComponent(offer.request.request_id);
     await this.api.request<void>("POST", `/local-transfer/${id}/reply`, { body: JSON.parse(reply) as unknown });
+  }
+
+  /** サーバの今の署名鍵一覧を確かめてから、公開鍵ラップの Vault の鍵を封じる。 */
+  private async sealCreatedVault(
+    keyring: RemoteKeyring, offer: LocalTransferOffer, expected: LocalTransferScope, sealed: string, vault: ServerVault,
+  ): Promise<string> {
+    const pin = await this.verifiedCreatorCheckpoint();
+    const registry = await this.api.creatorRegistry();
+    const recipient = publicVaultRecipient(vault, this.accountId, this.accountEncryption);
+    if (!registry || !recipient) throw new UserError("この Vault の鍵は WebUI から預けられません。");
+    if (keyring !== this.keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
+    return keyring.sealLocalCreatedVault(
+      JSON.stringify(offer), JSON.stringify(expected), sealed, vault.wrapped_key, recipient.key, registry, pin,
+    );
   }
 
   /** アカウントの操作を始めてよいかを確かめる。 */

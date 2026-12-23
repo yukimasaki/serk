@@ -1,5 +1,6 @@
 import type { AccountEncryptionKey, AccountEncryptionState, CreatorRegistry, CreatorRegistryPin, ServerVault } from "../api/client";
-import { fromBase64Url } from "../lib/encoding";
+import { fromBase64Url, toBase64Url, utf8 } from "../lib/encoding";
+import type { CreatedVaultKeySubject } from "../vault/localTransfer";
 import { AccountEncryptionBinding, type Keyring } from "./index";
 
 export type PublicVaultRecipient = {
@@ -18,6 +19,18 @@ export function publicVaultWrapMarker(vault: ServerVault): string | null {
     vault.generation, vault.key_wrap_kind, vault.account_key_id, vault.recipient_key_id,
     vault.recipient_key_generation, vault.wrapped_key,
   ]);
+}
+
+/** 作成者の署名つきのラップ（`v1:creator-signed:ed25519:<署名鍵の ID>:<署名>:<HPKE>`）から、預託の用途を組み立てる。 */
+export async function createdVaultSubject(vault: ServerVault, extension: boolean): Promise<CreatedVaultKeySubject | null> {
+  const signer = /^v1:creator-signed:ed25519:([0-9a-f]{32}):/.exec(vault.wrapped_key)?.[1];
+  if (vault.key_wrap_kind !== "hpke" || !signer || !vault.recipient_key_id || !vault.recipient_key_generation) return null;
+  const digest = await crypto.subtle.digest("SHA-256", utf8(vault.wrapped_key) as Uint8Array<ArrayBuffer>);
+  return {
+    purpose: "created_vault_key", vault_id: vault.id, generation: vault.generation, key_epoch: vault.key_epoch,
+    recipient_key_id: vault.recipient_key_id, recipient_generation: vault.recipient_key_generation,
+    signer_id: signer, wrapped_key_sha256: toBase64Url(new Uint8Array(digest)), extension,
+  };
 }
 
 export function publicVaultRecipient(

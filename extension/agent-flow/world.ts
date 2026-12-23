@@ -6,7 +6,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { ApiClient, type ServerVault } from "@web/api/client";
 import { jsonBytes, randomId } from "@web/lib/encoding";
 import { localCheckpointTransport } from "@web/lib/creatorCheckpointTransfer";
+import type { LocalTransferOffer } from "@web/vault/localTransfer";
 import { VaultSession } from "@web/vault/session";
+import { createdVaultSubject } from "@web/wasm/publicVaultWrap";
 import { startSerkServer, tempDir, type ServerHandle } from "../e2e/harness";
 import { externalRequest } from "../src/core/checkpointTransfer";
 import { Controller } from "../src/core/controller";
@@ -136,6 +138,30 @@ export class World {
       vault_receipt: signature,
     });
     return vault;
+  }
+
+  /** `serk agent deposit-vault` の前半：常駐サービスで要求を始め、サーバに中継を頼む。 */
+  async beginDeposit(vault: ServerVault): Promise<LocalTransferOffer> {
+    const setup = await this.agent.cli<{ signer_id: string } | null>("creator_setup", { creator_account: this.account });
+    const signer = vault.wrapped_key.split(":")[3]!;
+    const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_vault_deposit_begin", {
+      transfer_account_tag: TAG,
+      transfer_scope: {
+        origin: this.server.url,
+        account_id: this.account.account_id,
+        account_key_id: vault.account_key_id,
+        subject: await createdVaultSubject(vault, setup?.signer_id === signer),
+      },
+    });
+    await this.api.request("POST", "/local-transfer", { body: offer });
+    return offer;
+  }
+
+  /** `serk agent deposit-vault` の後半：WebUI の応答を受け取り、承認して保存する。 */
+  async finishDeposit(id: string): Promise<{ recorded: boolean; reason: string | null }> {
+    const reply = await this.api.request("GET", `/local-transfer/${id}/reply`);
+    await this.agent.cli("local_transfer_finish", { transfer_reply: reply });
+    return this.agent.cli("local_transfer_commit", { request_nonce: id });
   }
 
   /** ログイン情報を 1 件取り込む（常駐サービスが預かっている鍵で暗号化する）。 */
