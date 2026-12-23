@@ -888,14 +888,139 @@ fn migration_works_with_a_vault_created_on_another_device() {
     world.agent.use_service();
     world.approval_device("other").create_vault("made").unwrap();
 
-    let (ctx, _) = device.ctx(&[PASSWORD]);
-    session::agent_migrate_from(&ctx, PolicySource::None).unwrap();
-    let config = device.agent_config();
-    assert!(config.sealed_by_service && !config.user_mode_keys);
-    // ロックしてから消すので、端末鍵だけは user モードのエージェントに残る（#366）。Vault の鍵は残さない。
-    let left = world.agent.user.key_ids();
-    assert!(left.iter().all(|id| id.ends_with(":local")), "{left:?}");
+    device.migrate(&[PASSWORD]).unwrap();
+    device.assert_migrated();
     device.write(&dev, "api").unwrap();
+}
+
+impl Device<'_> {
+    fn migrate(&self, answers: &[&str]) -> anyhow::Result<()> {
+        session::agent_migrate_from(&self.ctx(answers).0, PolicySource::None)
+    }
+
+    /// user モードのエージェントに、鍵が 1 つも残っていない。
+    fn assert_migrated(&self) {
+        let config = self.agent_config();
+        assert!(config.sealed_by_service && !config.user_mode_keys);
+        assert_eq!(self.world.agent.user.key_ids(), [""; 0]);
+        assert!(self.user_agent_is_locked());
+    }
+
+    fn user_agent_is_locked(&self) -> bool {
+        self.link().user_mode_twin().status().unwrap().locked
+    }
+}
+
+/// ロック中の user モードのエージェントから移行しても、端末鍵まで消える。解錠の承認は 1 回のまま（#366）。
+#[test]
+fn migration_removes_the_device_key_with_one_unlock() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    world.agent.user.lock();
+    world.agent.use_service();
+    let before = world.agent.log().len();
+    device.migrate(&[PASSWORD]).unwrap();
+    device.assert_migrated();
+    let log = world.agent.log().split_off(before);
+    let unlocks = log.iter().filter(|line| *line == "user unlock").count();
+    assert_eq!(unlocks, 1, "{log:?}");
+    device.write(&dev, "api").unwrap();
+}
+
+/// 移行が途中で止まったら、user モードの鍵を 1 つも失わず、ロックに戻す。やり直せば終わる。
+#[test]
+fn a_stopped_migration_keeps_and_locks_the_user_mode_keys() {
+    let world = World::new();
+    let dev = world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    let keys = world.agent.user.key_ids();
+    let tag = device.home.account().unwrap().tag;
+    world.agent.use_service();
+    for refused in [
+        "svc unlock".to_owned(),
+        format!("svc store_key {tag}:v:"),
+        format!("svc decrypt {tag}:local"),
+    ] {
+        world.agent.user.lock();
+        world.agent.refuse(Some(refused.clone()));
+        device.migrate(&[PASSWORD]).unwrap_err();
+        world.agent.refuse(None);
+        assert_eq!(world.agent.user.key_ids(), keys, "{refused}");
+        assert!(device.user_agent_is_locked(), "{refused}");
+        assert!(device.agent_config().user_mode_keys, "{refused}");
+    }
+    device.migrate(&[PASSWORD]).unwrap();
+    device.assert_migrated();
+    device.write(&dev, "api").unwrap();
+}
+
+/// 鍵の削除に失敗した直後にロックされても、残った鍵を「消えた」と記録しない。
+#[test]
+fn a_failed_removal_followed_by_a_lock_is_not_a_success() {
+    let world = World::new();
+    world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    let keys = world.agent.user.key_ids();
+    world.agent.use_service();
+    world.agent.refuse_once("user forget_keys".into());
+    let user = world.agent.user.clone();
+    world
+        .agent
+        .before("user forget_keys".into(), move || user.lock());
+    let error = format!("{:#}", device.migrate(&[PASSWORD]).unwrap_err());
+    assert!(world.agent.interrupted());
+    assert!(error.contains("`serk agent forget --user-mode`"), "{error}");
+    assert!(device.agent_config().user_mode_keys);
+    assert_eq!(world.agent.user.key_ids(), keys);
+}
+
+/// 鍵の削除を断られたら、同じ要求（と承認の画面）を繰り返さない。
+#[test]
+fn a_refused_removal_is_not_asked_again() {
+    let world = World::new();
+    world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    world.agent.use_service();
+    world.agent.refuse(Some("user forget_keys".into()));
+    let before = world.agent.log().len();
+    device.migrate(&[PASSWORD]).unwrap_err();
+    let log = world.agent.log().split_off(before);
+    let asked = log
+        .iter()
+        .filter(|line| line.starts_with("user forget_keys"))
+        .count();
+    assert_eq!(asked, 1, "{log:?}");
+}
+
+/// 鍵を消せなければ、残っていると記録して消し方を案内する。案内のコマンドで、端末鍵まで消える。
+#[test]
+fn keys_left_in_user_mode_are_recorded_and_can_be_removed() {
+    for resume in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        world.agent.use_service();
+        world.agent.refuse(Some("user forget_keys".into()));
+        let error = format!("{:#}", device.migrate(&[PASSWORD]).unwrap_err());
+        world.agent.refuse(None);
+        assert!(error.contains("`serk agent forget --user-mode`"), "{error}");
+        assert!(device.agent_config().user_mode_keys);
+        assert!(device.user_agent_is_locked());
+        if resume {
+            device.migrate(&[]).unwrap();
+        } else {
+            device
+                .without_password(|ctx| session::agent_forget(ctx, None, true))
+                .unwrap();
+        }
+        device.assert_migrated();
+    }
 }
 
 // ---------------------------------------------------------------------------

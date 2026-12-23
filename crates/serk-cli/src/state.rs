@@ -438,6 +438,15 @@ impl Home {
     pub fn purge(&self) -> (Vec<&'static str>, Vec<String>) {
         let mut removed = Vec::new();
         let mut failed = Vec::new();
+        // `account.json` を使っているプロセスを待ち、消し終えるまで新しいログインを保存させない。鍵束の
+        // ロックは、持ったままほかのロックを取る処理が無いので、このあとに取ってよい。
+        let account_guard = if self.path(ACCOUNT_LOCK).exists() {
+            self.lock(ACCOUNT_LOCK)
+                .map_err(|e| failed.push(format!("{e:#}")))
+                .ok()
+        } else {
+            None
+        };
         let keyring_guard = if self.path(KEYRING_LOCK).exists() {
             match self.lock_keyring() {
                 Ok(guard) => Some(guard),
@@ -456,12 +465,12 @@ impl Home {
             ACCOUNT,
             SESSION_LOCK,
             CACHE_LOCK,
-            ACCOUNT_LOCK,
             CREATOR_PIN,
             CREATOR_PENDING,
             CREATOR_PIN_LOCK,
             VAULT_CREATE,
             VAULT_CREATE_LOCK,
+            ACCOUNT_LOCK,
         ] {
             match self.remove(name) {
                 Ok(true) => removed.push(name),
@@ -478,13 +487,14 @@ impl Home {
         }
         // 空になったフォルダは消す（ほかのファイルを利用者が置いていれば残す）。
         let _ = std::fs::remove_dir(&self.0);
+        drop(account_guard);
         (removed, failed)
     }
 
     /// ファイル出力のディレクトリロックと独立に、鍵束の操作を直列化する。
     #[cfg(target_os = "linux")]
     pub(crate) fn lock_keyring(&self) -> anyhow::Result<DirLock> {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::OpenOptionsExt as _;
 
         let path = self.path(KEYRING_LOCK);
         loop {
@@ -504,20 +514,23 @@ impl Home {
                 }
                 Err(e) => return Err(e).context("鍵束のロックファイルを開けません"),
             };
-            let locked = guard
-                .0
-                .as_ref()
-                .context("鍵束のロックがありません")?
-                .metadata()?;
-            match std::fs::symlink_metadata(&path) {
-                Ok(current) if current.ino() == locked.ino() && current.dev() == locked.dev() => {
-                    return Ok(guard);
-                }
-                // 消去中に古いファイルを開いて待っていた場合は、現在のファイルを開き直す。
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("鍵束のロックファイルを確認できません"),
+            // 消去中に古いファイルを開いて待っていた場合は、現在のファイルを開き直す。
+            if self.is_current_lock(KEYRING_LOCK, &guard)? {
+                return Ok(guard);
             }
+        }
+    }
+
+    /// 取ったロックが、今のパスにあるファイルのものか。待つあいだに [`Home::purge`] が消していれば偽。
+    #[cfg(target_os = "linux")]
+    fn is_current_lock(&self, name: &str, guard: &DirLock) -> anyhow::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = self.path(name);
+        let locked = guard.0.as_ref().context("ロックがありません")?.metadata()?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(current) => Ok(current.ino() == locked.ino() && current.dev() == locked.dev()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("{} を確認できません", path.display())),
         }
     }
 
@@ -535,8 +548,13 @@ impl Home {
     /// いつも `cache.lock` を先に取る（逆の順で取る処理は無い）。
     #[cfg(target_os = "linux")]
     fn lock(&self, name: &str) -> anyhow::Result<DirLock> {
-        self.ensure_dir()?;
-        self.lock_file(name)
+        loop {
+            self.ensure_dir()?;
+            let guard = self.lock_file(name)?;
+            if self.is_current_lock(name, &guard)? {
+                return Ok(guard);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1671,6 +1689,49 @@ mod tests {
 
         assert_eq!(home.purge(), (vec!["cache.json"], vec![]));
         assert!(!home.dir().exists());
+    }
+
+    /// `serk purge` は、ほかのプロセスが `account.json` のロックを持つあいだは、それを消さない（#383）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn purge_waits_for_the_account_lock() {
+        let dir = crate::testing::TempDir::new();
+        let home = Home::new(dir.path().join("home"));
+        home.ensure_dir().unwrap();
+        let guard = home.lock(ACCOUNT_LOCK).unwrap();
+        home.write(ACCOUNT, &"kept").unwrap();
+        std::thread::scope(|scope| {
+            let purge = scope.spawn(|| home.purge());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let kept = home.path(ACCOUNT).exists() && home.path(ACCOUNT_LOCK).exists();
+            drop(guard);
+            let (_, failed) = purge.join().unwrap();
+            assert!(kept, "ロックを待たずに消した");
+            assert_eq!(failed, [""; 0]);
+        });
+        assert!(!home.path(ACCOUNT).exists());
+    }
+
+    /// ロックを待つあいだにファイルが消されて作り直されたら、今のファイルのロックを取り直す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_taken_after_a_purge_is_the_current_one() {
+        let dir = crate::testing::TempDir::new();
+        let home = Home::new(dir.path().join("home"));
+        let guard = home.lock(ACCOUNT_LOCK).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _guard = home.lock(ACCOUNT_LOCK).unwrap();
+                // 今のファイルのロックを持っていれば、別に開いても取れない
+                home.lock_within(ACCOUNT_LOCK, std::time::Duration::ZERO)
+                    .unwrap()
+                    .is_none()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            home.remove(ACCOUNT_LOCK).unwrap();
+            drop(guard);
+            assert!(waiter.join().unwrap());
+        });
     }
 
     #[test]

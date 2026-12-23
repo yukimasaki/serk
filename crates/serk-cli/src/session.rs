@@ -3156,9 +3156,14 @@ fn lock_agents(ctx: &Ctx, account: &Account) -> Vec<String> {
 }
 
 /// アカウントの識別子（`tag`）で始まる鍵を、エージェントに消させる。消せなかったら理由の文を返す
-/// （末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
+/// （[`forget_error`]）。
 pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
-    link.forget_keys(&format!("{tag}:")).map_err(|e| match e {
+    link.forget_keys(&format!("{tag}:")).map_err(forget_error)
+}
+
+/// 鍵を消せなかった理由の文（末尾に句点を付けない。呼び出し側が、次にすることを続けて書く）。
+fn forget_error(e: AgentError) -> String {
+    match e {
         AgentError::NotRunning | AgentError::ServiceNotRunning => {
             "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
                 .to_owned()
@@ -3168,7 +3173,7 @@ pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgo
             detail.map(|d| format!("（{d}）")).unwrap_or_default()
         ),
         e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
-    })
+    }
 }
 
 /// アカウントの識別子として受け付ける形か（`Account::tag_for` が作る 16 進の文字列）。
@@ -3224,7 +3229,12 @@ pub fn agent_forget(ctx: &Ctx, tag: Option<&str>, user_mode: bool) -> anyhow::Re
     } else {
         link
     };
-    let f = forget_tag_keys(&mut link, &tag).map_err(anyhow::Error::msg)?;
+    let f = if user_mode {
+        forget_user_mode_keys(&mut link, &tag)
+    } else {
+        forget_tag_keys(&mut link, &tag)
+    }
+    .map_err(anyhow::Error::msg)?;
     println!("{}", forgotten_message(&f));
     if from_service {
         // 消しているあいだにログアウト・消去・別のアカウントへのログインがあれば、書き戻さない
@@ -3292,12 +3302,12 @@ fn read_policy_file(path: &std::path::Path, missing_ok: bool) -> anyhow::Result<
 /// |---|---|---|
 /// | 1 | サービスの登録から接続を作り、`ping`（ブリッジがパイプの所有者を確かめる。登録されていなければ止める） | 何も送っていない |
 /// | 2 | ポリシーのファイルを読んで形を確かめる（既定の user モードのものは、サービスが `policy_present: false` のときだけ、そのときの版 + 1 で送る） | 何も送っていない |
-/// | 3 | マスターパスワードと Secret Key で鍵を作り直して確かめる（Secret Key は user モードのエージェントの端末鍵で戻し、戻せなければ聞く。解錠した user モードのエージェントは、すぐロックに戻す） | サービスには何も送っていない |
+/// | 3 | マスターパスワードと Secret Key で鍵を作り直して確かめる（Secret Key は user モードのエージェントの端末鍵で戻し、戻せなければ聞く。解錠した user モードのエージェントは、終わるか止まるときにロックへ戻す） | サービスには何も送っていない |
 /// | 4 | ポリシーをサービスに送る（承認） | サービスのポリシーは前のまま。user モードはそのまま |
 /// | 5 | サービスを解錠し、端末鍵と Vault Key を預け、Secret Key と名前の一覧を封印し直す | サービスに一部の鍵が残る（あいだにログアウトか `serk purge` をしていれば消す）。`account.json` と user モードはそのまま |
 /// | 6 | サービスで封印した Secret Key を戻して一致を確かめ、鍵の数を確かめる | 5 と同じ |
 /// | 7 | `account.json` に、サービスで封印した控えを書く（`sealed_by_service`。`account.json` のロックの中で読み直し、同じアカウントでログイン中のときだけ書く） | user モードはそのまま |
-/// | 8 | user モードのエージェントをロックし、このアカウントの鍵を消す | `user_mode_keys` は `true` のまま。`serk agent forget --user-mode` で消せる |
+/// | 8 | user モードのエージェントから、このアカウントの鍵をすべて消し、ロックする（端末鍵は解錠中にしか消せないので、3 の解錠のまま消す。ロックされていれば解錠し直す） | `user_mode_keys` は `true` のまま。`serk agent forget --user-mode` で消せる |
 /// | 9 | `user_mode_keys` を `false` にする（7 と同じ確かめ） | — |
 ///
 /// サービスが途中で `not_enrolled` を返しても、user モードには切り替えない（[`Link::pin_service_mode`]）。
@@ -3344,7 +3354,10 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
 
     // 2. ポリシー（送るのは 4）
     let policy = migrate_policy(&mut link, &source)?;
-    let mut old = link.user_mode_twin();
+    let mut old = MigrationSource {
+        link: link.user_mode_twin(),
+        relock: false,
+    };
 
     // 前に鍵を預け終えていれば、預け直さずに削除から続ける（預け直すと、サービスの端末鍵を作り直してしまう）
     if cfg.sealed_by_service {
@@ -3514,16 +3527,66 @@ fn update_same_account(ctx: &Ctx, tag: &str, f: impl FnOnce(&mut Account)) -> an
     written.context("移行のあいだに account.json が消されたので、移行の結果を書き戻しません")
 }
 
-/// 移行の 8・9：user モードのエージェントをロックし、このアカウントの鍵を消し、消せたら
+/// 移行元の user モードのエージェントへの接続。`relock` なら、移行が終わるときにロックする（途中で
+/// 止まっても、この移行で解錠したまま残さない）。
+struct MigrationSource {
+    link: Link,
+    relock: bool,
+}
+
+impl Drop for MigrationSource {
+    fn drop(&mut self) {
+        if self.relock {
+            match self.link.lock() {
+                Ok(()) | Err(AgentError::NotRunning) => {}
+                Err(e) => {
+                    eprintln!("警告: user モードのエージェントをロックできませんでした（{e}）")
+                }
+            }
+        }
+    }
+}
+
+/// user モードのエージェントから、このアカウントの鍵をすべて消す。
+///
+/// ロック中のエージェントは、承認の要る鍵（端末鍵など）を残して成功を返し、残りだけを選ぶと断る。
+/// 残っているときだけ解錠して消し、ロックに戻す。
+fn forget_user_mode_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten, String> {
+    let unlocked_first = match link.forget_keys(&format!("{tag}:")) {
+        Ok(f) if !f.was_locked => return Ok(f),
+        Ok(f) => match link.forget_keys(&format!("{tag}:")) {
+            Ok(_) => return Ok(f),
+            Err(AgentError::Locked) => f.forgotten,
+            Err(e) => return Err(forget_error(e)),
+        },
+        Err(AgentError::Locked) => 0,
+        Err(e) => return Err(forget_error(e)),
+    };
+    link.unlock().map_err(|e| {
+        format!("user モードのエージェントを解錠できないので、端末鍵などが残っています（{e}）")
+    })?;
+    let forgotten = forget_tag_keys(link, tag);
+    if let Err(e) = link.lock() {
+        eprintln!("警告: user モードのエージェントをロックに戻せませんでした（{e}）");
+    }
+    forgotten.map(|mut f| {
+        f.forgotten += unlocked_first;
+        f.forgotten_from_disk += unlocked_first;
+        f
+    })
+}
+
+/// 移行の 8・9：user モードのエージェントからこのアカウントの鍵を消し、ロックし、消せたら
 /// `user_mode_keys` を `false` にする。
-fn forget_user_mode_after_migrate(ctx: &Ctx, old: &mut Link, tag: &str) -> anyhow::Result<()> {
+fn forget_user_mode_after_migrate(
+    ctx: &Ctx,
+    old: &mut MigrationSource,
+    tag: &str,
+) -> anyhow::Result<()> {
     // 消す前に、同じアカウントでログイン中かを確かめる（別のアカウントの鍵を消さない）
     same_account(ctx, tag)?;
-    match old.lock() {
-        Ok(()) | Err(AgentError::NotRunning) => {}
-        Err(e) => eprintln!("警告: user モードのエージェントをロックできませんでした（{e}）"),
-    }
-    match forget_tag_keys(old, tag) {
+    old.relock = true;
+    match forget_user_mode_keys(&mut old.link, tag) {
         Ok(f) => {
             println!("user モードのエージェントから、{}", forgotten_message(&f));
             update_same_account(ctx, tag, |a| {
@@ -3542,22 +3605,22 @@ fn forget_user_mode_after_migrate(ctx: &Ctx, old: &mut Link, tag: &str) -> anyho
 }
 
 /// user モードのエージェントの端末鍵で、`account.json` の Secret Key の控えを戻す（今までの `decrypt` を
-/// 使う。鍵を取り出す API は使わない）。ロック中なら解錠し、戻せたかどうかにかかわらず、ロックに戻す
-/// （移行がこのあと失敗しても、user モードのエージェントを解錠したまま残さないため）。
-fn user_mode_secret_key(old: &mut Link, account: &Account) -> anyhow::Result<SecretKey> {
+/// 使う。鍵を取り出す API は使わない）。ロック中なら解錠し、移行の最後に端末鍵を消すまで保つ（承認を
+/// 増やさないため。[`MigrationSource`] がロックに戻す）。
+fn user_mode_secret_key(old: &mut MigrationSource, account: &Account) -> anyhow::Result<SecretKey> {
     let sealed = account
         .agent
         .as_ref()
         .and_then(|a| a.sealed_secret_key.clone())
         .context("Secret Key の控えがありません")?;
-    let un = old.unlock()?;
-    let pt = keys::unseal(old, &account.tag, keys::SEALED_SECRET_KEY, &sealed);
-    if !un.already_unlocked {
-        if let Err(e) = old.lock() {
-            eprintln!("警告: user モードのエージェントをロックに戻せませんでした（{e}）");
-        }
-    }
-    SecretKey::from_slice(pt?.as_bytes())
+    old.relock = !old.link.unlock()?.already_unlocked;
+    let pt = keys::unseal(
+        &mut old.link,
+        &account.tag,
+        keys::SEALED_SECRET_KEY,
+        &sealed,
+    )?;
+    SecretKey::from_slice(pt.as_bytes())
         .map_err(|_| anyhow::anyhow!("保存した Secret Key の形式が不正です"))
 }
 
