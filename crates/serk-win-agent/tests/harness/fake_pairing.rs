@@ -21,6 +21,7 @@ use serk_core::{SymmetricKey, generate_vault_key};
 use serk_win_agent::service::test_support::{Harness, SERVICE_ID};
 
 const TAG: &str = "001122334455";
+const TAG2: &str = "aabbccddeeff";
 const GENERATION: u64 = 42;
 
 /// 利用者の端末と、受取先の秘密鍵・サーバの証跡の鍵。
@@ -199,7 +200,7 @@ impl World {
     fn begin(&self, vault: &str) -> Value {
         self.agent.cli(
             &json!({"v": 2, "cmd": "begin_vault_creation", "vault_creation": {
-                "setup": self.setup, "id": vault, "name": "Development", "description": "",
+                "setup": self.setup, "request_id": vault, "name": "Development", "description": "",
             }}),
         )
     }
@@ -226,12 +227,6 @@ impl World {
             "v": 2, "cmd": "store_key", "key_id": vault_key_id(TAG, vault, GENERATION as i64, 1),
             "vault_id": vault, "material": B64.encode([1; 32]), "persist": true,
         })));
-    }
-
-    /// 確定した下書きの控え（5 分で消える）を、ロックで捨てて解錠し直す。
-    fn forget_draft(&self) {
-        self.agent.lock();
-        ok(self.agent.cli(&json!({"v": 2, "cmd": "unlock"})));
     }
 
     fn forget(&self, key_id: String) {
@@ -303,87 +298,119 @@ fn a_foreign_wrap_cannot_keep_a_symmetric_vault_from_the_extension() {
 fn a_foreign_wrap_cannot_replace_a_vault_created_here() {
     let w = World::new();
     w.pair(TAG, false);
-    w.create("mine");
-    w.expose("mine");
-    assert!(w.passes("mine", true));
+    let mine = w.create("mine").id;
+    w.expose(&mine);
+    assert!(w.passes(&mine, true));
 
     let fake = w.pair(TAG, true);
-    w.forget(creator_key(TAG, "mine"));
+    w.forget(creator_key(TAG, &mine));
     let key = generate_vault_key().unwrap();
-    let reply = w.deposit(&fake, TAG, "mine", &w.foreign_wrap("mine", &key), &key);
-    assert!(!w.passes("mine", true), "攻撃者の鍵が拡張に渡った: {reply}");
+    let reply = w.deposit(&fake, TAG, &mine, &w.foreign_wrap(&mine, &key), &key);
+    assert!(!w.passes(&mine, true), "攻撃者の鍵が拡張に渡った: {reply}");
     assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
 }
 
-/// 妨害 2：対称ラップの Vault と同じ ID で作成を始めさせ、サービスが署名したラップを預託に使う。
+/// 妨害 2：既にある Vault の ID で作成を始めさせても、その Vault のラップには署名しない。
 #[test]
-fn a_wrap_signed_for_an_existing_vault_cannot_keep_it_from_the_extension() {
+fn the_service_does_not_sign_a_wrap_for_an_existing_vault() {
     let w = World::new();
     w.pair(TAG, false);
     w.store_symmetric("shared");
     w.expose("shared");
 
     let fake = w.pair(TAG, true);
-    // 鍵か記録があれば署名しないので（次のテスト）、先に鍵を消す
     w.forget(vault_key_id(TAG, "shared", GENERATION as i64, 1));
     let draft: CreatedVault = serde_json::from_value(w.begin("shared")["result"].clone()).unwrap();
+    assert_ne!(draft.id, "shared");
     let key = generate_vault_key().unwrap();
-    let reply = ok(w.deposit(&fake, TAG, "shared", &draft.wrapped_key, &key));
-    assert_eq!(reply["result"]["recorded"], true);
+    let reply = w.deposit(&fake, TAG, "shared", &draft.wrapped_key, &key);
+    assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
     w.store_symmetric("shared");
-    assert!(!w.passes("shared", false));
+    assert!(w.passes("shared", false));
+}
 
+/// 攻撃者が決めた受取先と証跡の鍵の登録（別の識別子）。
+fn fake_registration(w: &mut World) -> impl FnOnce(&mut World) + use<> {
+    let recipient = AccountEncryptionSecret::generate().unwrap();
+    let server = VaultReceiptKey::derive(&[7; 32]).unwrap();
+    let genuine = w.setup.clone();
+    w.setup.account_tag = TAG2.into();
+    w.setup.recipient.public_key = URL_SAFE_NO_PAD.encode(recipient.public_key());
+    w.setup.receipt_public_key = server.public_key();
+    let recipient = std::mem::replace(&mut w.recipient, recipient);
+    let server = std::mem::replace(&mut w.server, server);
+    move |w| {
+        w.setup = genuine;
+        w.recipient = recipient;
+        w.server = server;
+    }
+}
+
+/// 妨害 3：偽の証跡で作成を確定しても、対称ラップの Vault に「自分で作った」記録は残らない。
+#[test]
+fn a_creation_with_a_forged_receipt_cannot_keep_a_symmetric_vault_from_the_extension() {
+    let mut w = World::new();
+    w.pair(TAG, false);
+    w.store_symmetric("shared");
+    w.expose("shared");
+    assert!(w.passes("shared", false));
+
+    let restore = fake_registration(&mut w);
+    w.pair(TAG2, false);
+    w.forget(vault_key_id(TAG, "shared", GENERATION as i64, 1));
+    assert_ne!(w.create("shared").id, "shared");
+    restore(&mut w);
+    w.store_symmetric("shared");
+    assert!(w.passes("shared", false));
     w.pair(TAG, true);
-    w.forget(creator_key(TAG, "shared"));
-    assert!(
-        w.passes("shared", false),
-        "妨害が、ペアリングのやり直しと鍵の削除のあとも残っている"
-    );
+    assert!(w.passes("shared", false));
+}
+
+/// 妨害 4：偽の証跡で作成を確定しても、別の端末で作った Vault の正しい預託は断られない。
+#[test]
+fn a_creation_with_a_forged_receipt_cannot_block_a_genuine_deposit() {
+    let mut w = World::new();
+    w.pair(TAG, false);
+    let restore = fake_registration(&mut w);
+    w.pair(TAG2, false);
+    assert_ne!(w.create("elsewhere").id, "elsewhere");
+    restore(&mut w);
+    let web = w.pair(TAG, true);
+    let key = generate_vault_key().unwrap();
+    ok(w.deposit(
+        &web,
+        TAG,
+        "elsewhere",
+        &w.foreign_wrap("elsewhere", &key),
+        &key,
+    ));
 }
 
 /// 差し替え 2：本物の鍵を消してから、サービスが署名した本物のラップと、攻撃者の鍵を預ける。
 /// ペアリングをやり直す形と、別の識別子で足す形の両方で試す。
 #[test]
 fn a_genuine_wrap_cannot_carry_another_key() {
-    for (tag, replace) in [(TAG, true), ("aabbccddeeff", false)] {
+    for (tag, replace) in [(TAG, true), (TAG2, false)] {
         let w = World::new();
         w.pair(TAG, false);
         let draft = w.create("mine");
-        w.expose("mine");
+        let mine = draft.id.as_str();
+        w.expose(mine);
 
         let fake = w.pair(tag, replace);
-        w.forget(creator_key(TAG, "mine"));
+        w.forget(creator_key(TAG, mine));
         let key = generate_vault_key().unwrap();
-        let reply = w.deposit(&fake, tag, "mine", &draft.wrapped_key, &key);
+        let reply = w.deposit(&fake, tag, mine, &draft.wrapped_key, &key);
         assert!(
-            !w.passes("mine", true),
+            !w.passes(mine, true),
             "攻撃者の鍵が拡張に渡った（識別子 {tag}）: {reply}"
         );
         assert_eq!(reply["error"]["code"], "bad_request", "{reply}");
 
         // 正しい鍵なら、ペアリングをやり直したあとに預け直せる
         let web = w.pair(TAG, true);
-        let reply = ok(w.deposit(&web, TAG, "mine", &draft.wrapped_key, &w.open(&draft)));
+        let reply = ok(w.deposit(&web, TAG, mine, &draft.wrapped_key, &w.open(&draft)));
         assert_eq!(reply["result"]["recorded"], true);
-        assert!(w.passes("mine", true));
+        assert!(w.passes(mine, true));
     }
-}
-
-/// 鍵か記録がある Vault の ID では、作成を始めさせない（サービスに署名させない）。
-#[test]
-fn creation_is_refused_for_a_vault_the_service_already_knows() {
-    let w = World::new();
-    w.pair(TAG, false);
-    w.store_symmetric("shared");
-    w.create("mine");
-    w.agent.take_approvals();
-    for vault in ["shared", "mine"] {
-        w.forget_draft();
-        let begun = w.begin(vault);
-        assert_eq!(begun["error"]["code"], "bad_request", "{begun}");
-    }
-    // 鍵を消しても、記録が残っていれば断る
-    w.forget(creator_key(TAG, "mine"));
-    let begun = w.begin("mine");
-    assert_eq!(begun["error"]["code"], "bad_request", "{begun}");
 }

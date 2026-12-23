@@ -9,7 +9,7 @@ use serk_core::account_encryption::{
 use serk_core::local_transfer::{Subject as TransferSubject, created_vault_key_id, pairing_slot};
 use serk_core::transfer::is_usable_recipient;
 use serk_core::vault_creation::{
-    CreatedVault, CreatorServiceAccount, CreatorSetup, VaultCreationRequest, VaultReceiptVerifier,
+    CreatedVault, CreatorServiceAccount, CreatorSetup, NewVaultRequest, VaultReceiptVerifier,
     valid_vault_text,
 };
 use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
@@ -23,6 +23,7 @@ const DRAFT_TTL: Duration = Duration::from_secs(300);
 const MAX_DRAFTS: usize = 16;
 const KEY_EPOCH: i64 = 1;
 
+/// キーは、呼び出し側の要求の ID（[`NewVaultRequest::request_id`]）。
 pub(super) type Drafts = BTreeMap<String, PendingVault>;
 
 pub(super) struct PendingVault {
@@ -153,7 +154,7 @@ impl<P: Platform> Service<P> {
     pub(super) fn begin_vault_creation(
         &self,
         id: Option<u64>,
-        req: &VaultCreationRequest,
+        req: &NewVaultRequest,
         resume_existing: bool,
         conn: &ConnectionInfo,
         proof: Option<&ApprovalProof>,
@@ -165,7 +166,7 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid creator setup");
         };
         if conn.pipe_client_pid == 0
-            || !valid_vault_id(&req.id)
+            || !valid_vault_id(&req.request_id)
             || !valid_vault_text(&req.name, &req.description)
         {
             return bad(id, "invalid new Vault");
@@ -187,10 +188,10 @@ impl<P: Platform> Service<P> {
         };
         drafts.retain(|_, entry| entry.until > now && entry.generation == generation);
         let at_capacity = drafts.values().filter(|entry| entry.key.is_some()).count() >= MAX_DRAFTS;
-        let existing = drafts.get_mut(&req.id);
+        let existing = drafts.get_mut(&req.request_id);
         if let Some(old) = existing.as_ref() {
             if old.request_digest != digest {
-                return bad(id, "Vault ID は別の作成要求に使用されています");
+                return bad(id, "要求 ID は別の作成要求に使用されています");
             }
             if old.peer_pid == conn.pipe_client_pid {
                 return Response::ok(id, json!(old.draft));
@@ -202,23 +203,15 @@ impl<P: Platform> Service<P> {
             if at_capacity {
                 return bad(id, "保留中の Vault の作成が上限に達しました");
             }
-            // 既に知っている Vault のラップには署名しない（署名したラップを、WebUI からの預託に使わせない。ADR 0020 の
-            // 「偽のペアリングでできること」）。新しい Vault の ID は毎回新しいので、正しい作成は止まらない
-            let known = self
-                .platform
-                .load_key_records()
-                .map_err(|err| platform_err(id, err))
-                .and_then(|records| {
-                    self.core()
-                        .knows_vault(now, generation, &req.id, records.as_ref())
-                        .map_err(|err| engine_err(id, &err))
-                });
-            match known {
-                Ok(false) => {}
-                Ok(true) => {
-                    return bad(id, "この Vault ID の鍵か記録が、この端末に既にあります");
-                }
-                Err(response) => return response,
+        }
+        // 呼び出し側に Vault の ID を選ばせない。既にある Vault のラップに署名させられないようにするため
+        let vault_id = match new_vault_id() {
+            Ok(vault_id) => vault_id,
+            Err(err) => return platform_err(id, err),
+        };
+        if existing.is_none() {
+            if let Err(response) = self.check_unknown_vault(id, now, generation, &vault_id) {
+                return response;
             }
         }
 
@@ -230,11 +223,10 @@ impl<P: Platform> Service<P> {
             }
             .into(),
             body: format!(
-                "サーバ\n{}\n\nアカウント ID\n{}\n\nVault\n{}\n\nVault ID\n{}\n\n公開鍵 ID\n{}",
+                "サーバ\n{}\n\nアカウント ID\n{}\n\nVault\n{}\n\n公開鍵 ID\n{}",
                 req.setup.scope.origin,
                 req.setup.scope.account_id,
                 req.name,
-                req.id,
                 req.setup.recipient.key_id
             ),
             approve_label: "作成".into(),
@@ -261,19 +253,54 @@ impl<P: Platform> Service<P> {
             old.peer_pid = conn.pipe_client_pid;
             return Response::ok(id, json!(old.draft));
         }
-        let pending =
-            match self.build_vault_draft(req, &public, digest, generation, conn.pipe_client_pid) {
-                Ok(pending) => pending,
-                Err(err) => return platform_err(id, err),
-            };
+        let pending = match self.build_vault_draft(
+            req,
+            vault_id,
+            &public,
+            digest,
+            generation,
+            conn.pipe_client_pid,
+        ) {
+            Ok(pending) => pending,
+            Err(err) => return platform_err(id, err),
+        };
         let response = Response::ok(id, json!(pending.draft));
-        drafts.insert(req.id.clone(), pending);
+        drafts.insert(req.request_id.clone(), pending);
         response
+    }
+
+    /// 常駐サービスが既に知っている Vault の ID なら断る。
+    ///
+    /// Vault の ID は常駐サービスが作るので、既にある Vault と重なることは無い。それでも、既にある Vault のラップに
+    /// 署名しないことを、作り方に頼らずに守る（ADR 0020 の「偽のペアリングでできること」）。
+    pub(super) fn check_unknown_vault(
+        &self,
+        id: Option<u64>,
+        now: Instant,
+        generation: u64,
+        vault_id: &str,
+    ) -> Result<(), Response> {
+        let records = self
+            .platform
+            .load_key_records()
+            .map_err(|err| platform_err(id, err))?;
+        if self
+            .core()
+            .knows_vault(now, generation, vault_id, records.as_ref())
+            .map_err(|err| engine_err(id, &err))?
+        {
+            return Err(bad(
+                id,
+                "この Vault ID の鍵か記録が、この端末に既にあります",
+            ));
+        }
+        Ok(())
     }
 
     fn build_vault_draft(
         &self,
-        req: &VaultCreationRequest,
+        req: &NewVaultRequest,
+        vault_id: String,
         public: &[u8; 32],
         request_digest: String,
         generation: u64,
@@ -293,7 +320,7 @@ impl<P: Platform> Service<P> {
                 key_id: &setup.recipient.key_id,
                 generation: setup.recipient.generation,
             },
-            vault_id: &req.id,
+            vault_id: &vault_id,
             key_epoch: KEY_EPOCH as u64,
         };
         let key = generate_vault_key().map_err(crypto_err)?;
@@ -312,14 +339,14 @@ impl<P: Platform> Service<P> {
             sensitive: false,
             extra: Default::default(),
         };
-        let encrypted_metadata = encrypt_vault_metadata(&key, &req.id, &meta)
+        let encrypted_metadata = encrypt_vault_metadata(&key, &vault_id, &meta)
             .map_err(crypto_err)?
             .to_string();
         Ok(PendingVault {
             setup: setup.clone(),
             request_digest,
             draft: CreatedVault {
-                id: req.id.clone(),
+                id: vault_id,
                 account_key_id: setup.scope.account_key_id.clone(),
                 key_id: setup.recipient.key_id.clone(),
                 recipient_generation: setup.recipient.generation,
@@ -347,7 +374,10 @@ impl<P: Platform> Service<P> {
         let _serial = lock_ignoring_poison(&self.creator_lock);
         let mut drafts = lock_ignoring_poison(&self.vault_drafts);
         let now = self.now();
-        let Some(pending) = drafts.get_mut(&draft.id).filter(|entry| entry.until > now) else {
+        let Some(pending) = drafts
+            .values_mut()
+            .find(|entry| entry.draft.id == draft.id && entry.until > now)
+        else {
             return Response::err(id, ErrorCode::NotFound, "保留中の Vault の鍵がありません");
         };
         if conn.pipe_client_pid == 0
@@ -589,6 +619,14 @@ fn crypto_err(_: serk_core::Error) -> PlatformError {
 fn valid_account(account: &CreatorServiceAccount) -> bool {
     canonical_hex(&account.account_tag, 12)
         && pairing_slot(&account.origin, &account.account_id).is_ok()
+}
+
+/// 新しい Vault の ID（128 bit の乱数）。CLI と WebUI が作る ID と同じ形。
+fn new_vault_id() -> Result<String, PlatformError> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|_| PlatformError::new(ErrorCode::Internal, "乱数を取れません"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 fn valid_vault_id(id: &str) -> bool {

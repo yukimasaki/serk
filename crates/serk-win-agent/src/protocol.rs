@@ -245,7 +245,7 @@ pub enum Command {
         account: serk_core::vault_creation::CreatorServiceAccount,
     },
     BeginVaultCreation {
-        request: Box<serk_core::vault_creation::VaultCreationRequest>,
+        request: Box<serk_core::vault_creation::NewVaultRequest>,
         resume_existing: bool,
     },
     CommitVaultCreation {
@@ -1182,7 +1182,9 @@ impl Command {
             },
             "begin_vault_creation" => Command::BeginVaultCreation {
                 request: serde_json::from_str(required(r.vault_creation, "vault_creation")?.get())
-                    .map_err(|_| "invalid vault_creation")?,
+                    .map_err(
+                        |_| "Vault の作成の要求の形が違います。serk の CLI を更新してください",
+                    )?,
                 resume_existing: r.resume_existing,
             },
             "commit_vault_creation" => Command::CommitVaultCreation {

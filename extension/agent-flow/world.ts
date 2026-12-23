@@ -24,8 +24,8 @@ const TAG = "001122334455";
 /** 受け付ける範囲でいちばん軽いコスト（テストを速くする）。 */
 const KDF_TARGET = "65536,3,1";
 
-/** サーバの Vault の行のうち、鍵を決める値。 */
-export type VaultKeyRow = Pick<ServerVault, "encrypted_metadata" | "wrapped_key">;
+/** サーバの Vault の行のうち、どの Vault のどの鍵かを決める値。 */
+export type VaultKeyRow = Pick<ServerVault, "id" | "encrypted_metadata" | "wrapped_key">;
 
 export type Draft = Record<string, unknown> & {
   id: string;
@@ -123,11 +123,11 @@ export class World {
     await this.web.registerLocalCreator(await localCheckpointTransport(true).offer(offer.request.request_id));
   }
 
-  /** Vault の作成の前半：常駐サービスが、鍵と署名つきのラップを作る。 */
-  async beginVault(id: string, name: string): Promise<Draft> {
+  /** Vault の作成の前半：常駐サービスが、Vault の ID と鍵と署名つきのラップを作る。 */
+  async beginVault(name: string): Promise<Draft> {
     const setup = await this.agent.cli("creator_setup", { creator_account: this.account });
     if (setup === null) throw new Error("Vault 作成用の公開鍵が登録されていません");
-    return this.agent.cli<Draft>("begin_vault_creation", { vault_creation: { setup, id, name, description: "" } });
+    return this.agent.cli<Draft>("begin_vault_creation", { vault_creation: { setup, request_id: randomId(), name, description: "" } });
   }
 
   /** サーバが、Vault の行を差し替える（サーバも攻撃に加わった状態）。 */
@@ -135,8 +135,8 @@ export class World {
     const db = new DatabaseSync(join(this.dir.path, "e2e.db"));
     try {
       const { changes } = db
-        .prepare("UPDATE vaults SET encrypted_metadata = ?, wrapped_key = ? WHERE id = ?")
-        .run(row.encrypted_metadata, row.wrapped_key, id);
+        .prepare("UPDATE vaults SET id = ?, encrypted_metadata = ?, wrapped_key = ? WHERE id = ?")
+        .run(row.id, row.encrypted_metadata, row.wrapped_key, id);
       if (changes !== 1) throw new Error("Vault の行がありません");
     } finally {
       db.close();
@@ -154,7 +154,7 @@ export class World {
 
   /** `serk vault create --require-windows-hello`。 */
   async createVault(name: string): Promise<ServerVault> {
-    const draft = await this.beginVault(randomId(), name);
+    const draft = await this.beginVault(name);
     const vault = await this.api.request<ServerVault>("POST", "/vaults", {
       body: {
         id: draft.id,

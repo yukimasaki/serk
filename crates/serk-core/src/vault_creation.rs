@@ -41,6 +41,33 @@ pub struct VaultCreationRequest {
     pub description: String,
 }
 
+/// Vault の作成を常駐サービスに頼む要求。Vault の ID は、常駐サービスが作って応答で返す（ADR 0020）。
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewVaultRequest {
+    pub setup: CreatorSetup,
+    /// 呼び出し側の乱数。中断した作成を再開するときの目印だけに使う。
+    pub request_id: String,
+    pub name: String,
+    pub description: String,
+}
+
+impl Drop for NewVaultRequest {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.name.zeroize();
+        self.description.zeroize();
+    }
+}
+
+impl core::fmt::Debug for NewVaultRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NewVaultRequest")
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
 pub fn valid_vault_text(name: &str, description: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= 128
