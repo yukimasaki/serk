@@ -307,7 +307,7 @@ impl Harness {
             .ok_or("署名する範囲を作れません")?;
         self.state()
             .approvals
-            .push(json!({"heading": checked.text.heading, "body": checked.text.body}));
+            .push(json!({"heading": checked.text.heading, "body": checked.text.body().as_str()}));
         Ok(HelperOutcome::Approved {
             choice,
             signature: B64.encode(key().sign(&message)),

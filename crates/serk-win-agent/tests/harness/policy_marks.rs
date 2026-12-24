@@ -343,8 +343,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     let shown = agent.harness.take_approvals();
     let body = shown[0]["body"].as_str().unwrap();
     assert!(
-        body.contains("時間付きの許可を無効にする")
-            && body.contains("ブラウザ拡張への公開を無効にする"),
+        body.contains("時間付きの許可を無効にする") && body.contains("拡張機能での使用を解除する"),
         "{body}"
     );
     let after = agent.harness.poll_host();
@@ -516,8 +515,8 @@ fn refusals_name_the_vault_and_the_reason() {
 
     let mut wrong = Vec::new();
     for (agent, reason) in [
-        (&missing, "今の世代の鍵を預かっていません"),
-        (&mixed, "鍵の値が食い違っています"),
+        (&missing, "今の世代の鍵が保存されていません"),
+        (&mixed, "保存されている鍵の値が一致しません"),
         (
             &other_account,
             "別のアカウントか、別の SERK_HOME にもあります",
@@ -610,7 +609,7 @@ fn a_refusal_fits_in_the_message_the_cli_shows() {
     let cut: String = refusal(128).chars().take(300).collect();
     assert!(
         cut.contains("ポリシーは変えていません。Vault ")
-            && cut.contains("今の世代の鍵を預かっていません"),
+            && cut.contains("今の世代の鍵が保存されていません"),
         "{cut}"
     );
 }

@@ -78,8 +78,8 @@ describe.each(["v", "w"] as const)("`:%s:` の鍵", (kind) => {
     expect((await w.call({ type: "unlockAgent" })).ok).toBe(true);
     expect((await w.call({ type: "sync" })).view.items.map((i) => i.title)).toEqual(["Example"]);
     const { body } = w.agent.approvals.at(-1)!;
-    expect(body).toContain(`要求されたサーバ: ${own.origin}`);
-    expect(body).toContain(`要求されたアカウント ID: ${own.account_id}`);
+    expect(body).toContain(`サーバ（未確認）: ${own.origin}`);
+    expect(body).toContain(`アカウント ID（未確認）: ${own.account_id}`);
   });
 
   it("応答の相手が違うか無ければ、包みが正しくても捨てる", async () => {

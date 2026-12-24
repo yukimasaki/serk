@@ -27,7 +27,7 @@ const SERVICE_USAGE: &str = "使い方:
   serk-win-agent.exe service run         サービスの本体（SCM が起動します）
   serk-win-agent.exe enroll [--recreate] [--setup] [--policy <path>]
                                          承認の鍵を作って登録する（自分のアカウントで、管理者として）
-  serk-win-agent.exe installer prepare   インストーラー（MSI）がファイルを置く前に、フォルダを用意して確かめる";
+  serk-win-agent.exe installer prepare   インストーラー（MSI）がファイルを置く前に、フォルダを用意して確認する";
 
 #[cfg(feature = "dev-tools")]
 const DEV_SERVICE_USAGE: &str = "開発用（dev-tools）:
@@ -91,14 +91,14 @@ fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--pipe" => args.pipe = Some(it.next().ok_or("--pipe には値が要ります")?),
+            "--pipe" => args.pipe = Some(it.next().ok_or("--pipe には値が必要です")?),
             "--data-dir" => {
                 args.data_dir = Some(PathBuf::from(
-                    it.next().ok_or("--data-dir には値が要ります")?,
+                    it.next().ok_or("--data-dir には値が必要です")?,
                 ))
             }
             "--hello-key-name" => {
-                let name = it.next().ok_or("--hello-key-name には値が要ります")?;
+                let name = it.next().ok_or("--hello-key-name には値が必要です")?;
                 if !crate::pipe::is_hello_key_name(&name) {
                     return Err(
                         "--hello-key-name は serk-win-agent- で始まり、英数字と - _ . だけの 64 文字以内にしてください"
@@ -177,7 +177,7 @@ fn run() -> Result<(), String> {
             loop {
                 thread::sleep(Duration::from_secs(1));
                 if service.tick() {
-                    eprintln!("serk-win-agent: 解錠の期限を過ぎたのでロックしました");
+                    eprintln!("serk-win-agent: ロック解除の期限を過ぎたのでロックしました");
                 }
             }
         });
@@ -187,7 +187,7 @@ fn run() -> Result<(), String> {
     // 作るまでのあいだに名前が空き、別のプロセスに取られないため）。同名のパイプが既にあれば、ここで止まる
     // 押さえるまでに先につながったクライアント（再起動を待っていたブリッジなど）は、そのまま処理する
     let (_holder, early) = hold_name(&name, &sd).map_err(|e| {
-        format!("{e}（同名のパイプが既にあるなら、別のエージェントが動いている可能性があります）")
+        format!("{e}（同名のパイプが既にあるなら、別の user モードのエージェントが動いている可能性があります）")
     })?;
     let mut early = early.into_iter();
     let mut failures = 0u32;
@@ -249,14 +249,14 @@ fn serve(
                 Ok(true) => verified = true,
                 Ok(false) => {
                     eprintln!(
-                        "serk-win-agent: 別のユーザーからの接続（pid {client_pid}）を断りました"
+                        "serk-win-agent: 別のユーザーからの接続（pid {client_pid}）を拒否しました"
                     );
                     zero_and_clear(&mut line);
                     return Ok(());
                 }
                 Err(e) => {
                     eprintln!(
-                        "serk-win-agent: 接続（pid {client_pid}）の相手を確かめられません: {e}"
+                        "serk-win-agent: 接続（pid {client_pid}）の相手を確認できません: {e}"
                     );
                     zero_and_clear(&mut line);
                     return Ok(());

@@ -96,12 +96,6 @@ const WM_END: u32 = WM_APP + 0x61;
 const WM_VERIFIED: u32 = WM_APP + 0x62;
 const WM_FOCUS: u32 = WM_APP + 0x63;
 
-/// 窓の大きさ（96 dpi のとき。枠とタイトルバーを含む）。高さは、高機密の Vault の時間付きの承認（本文の
-/// 6 行と、時間付きを選んだときの範囲の行）が、スクロールせずに収まる見込みの大きさ（#67 の見た目の
-/// 仕上げ。Linux の Chromium で 544×441 の表示域で確かめた。収まらないときは本文だけがスクロールする）。
-const WIDTH: i32 = 560;
-const HEIGHT: i32 = 480;
-
 /// 窓のクラス名とタイトル（TaskDialog の確認のウィンドウと同じタイトル）。
 const CLASS: PCWSTR = w!("serk-confirm-webview");
 const TITLE: &str = "serk の承認";
@@ -195,7 +189,7 @@ fn run(text: ConfirmText, verify: Verify, deadline: Instant) -> WebOutcome {
         Ok(a) => a,
         Err(reason) => return WebOutcome::Fallback { verify, reason },
     };
-    let hwnd = match create_window() {
+    let hwnd = match create_window(approval_chrome::window_size(&text)) {
         Ok(h) => h,
         Err(reason) => return WebOutcome::Fallback { verify, reason },
     };
@@ -286,8 +280,8 @@ fn join(worker: Option<JoinHandle<Box<dyn Any + Send>>>) -> WebOutcome {
     }
 }
 
-/// 確認の窓（0.101 で作る、親の無いトップレベルの窓。タスクバーにボタンが出る）。
-fn create_window() -> Result<HWND, String> {
+/// 確認の窓。`width` と `height` は 96 dpi のときの大きさ（0.101 で作る、親の無いトップレベルの窓。タスクバーにボタンが出る）。
+fn create_window((width, height): (i32, i32)) -> Result<HWND, String> {
     // SAFETY: 自分の実行ファイルのモジュール
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| super::sys::win_err("GetModuleHandleW", &e))?;
@@ -317,8 +311,8 @@ fn create_window() -> Result<HWND, String> {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            WIDTH,
-            HEIGHT,
+            width,
+            height,
             None,
             None,
             Some(instance.into()),
@@ -340,8 +334,8 @@ fn create_window() -> Result<HWND, String> {
         RECT {
             left: now.left,
             top: now.top,
-            right: now.left + WIDTH * dpi / 96,
-            bottom: now.top + HEIGHT * dpi / 96,
+            right: now.left + width * dpi / 96,
+            bottom: now.top + height * dpi / 96,
         },
     );
     Ok(hwnd)
@@ -597,33 +591,40 @@ fn post_plain(webview: &ICoreWebView2, json: &str) -> bool {
     unsafe { webview.PostWebMessageAsJson(&windows_wv::core::HSTRING::from(json)) }.is_ok()
 }
 
-/// 画面に送る文面（6-2 の `show`）。`ConfirmText` の行を借りて組み立て、写しを作らない。
+/// 画面に送る中身（6-2 の `show`）。`ConfirmText` を借りて組み立て、写しを作らない。
 #[derive(Serialize)]
 struct ShowMessage<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    heading: &'a str,
-    lines: Vec<&'a str>,
-    approve: &'a str,
-    timed: Option<&'a str>,
+    prompt: &'a ConfirmText,
 }
 
-/// 文面（`show`）を送る。JSON と UTF-16 のバッファは先に容量を取ってから書き、取り直しが起きていない
+/// 書き込んだバイト数だけを数える。
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 中身（`show`）を送る。JSON と UTF-16 のバッファは先に容量を取ってから書き、取り直しが起きていない
 /// ことを確かめ、送ったら消す（設計書の 6-1）。送れなければ `false`。
 fn post_show(webview: &ICoreWebView2, text: &ConfirmText) -> bool {
     let message = ShowMessage {
         kind: "show",
-        heading: &text.heading,
-        lines: text.body.split('\n').collect(),
-        approve: &text.approve_label,
-        timed: text.timed_label.as_deref(),
+        prompt: text,
     };
-    // JSON のエスケープで 1 バイトは最大 6 バイトになる（`\u001f`）。行の区切りと固定の部分の余裕を足す
-    let text_len = text.heading.len()
-        + text.body.len()
-        + text.approve_label.len()
-        + text.timed_label.as_ref().map_or(0, String::len);
-    let cap = text_len * 6 + message.lines.len() * 4 + 256;
+    let mut size = Counter(0);
+    if serde_json::to_writer(&mut size, &message).is_err() {
+        return false;
+    }
+    let cap = size.0;
     let mut json = Zeroizing::new(Vec::<u8>::with_capacity(cap));
     if serde_json::to_writer(&mut *json, &message).is_err() || json.capacity() != cap {
         return false;
@@ -696,7 +697,7 @@ fn on_ready(raw: isize) {
     };
     if !post_show(&webview, &text) || !post_plain(&webview, &guard) {
         // 戻すのは Shown から（decide は Loading・Shown で決められる）
-        fall_back(raw, "承認の画面に文面を送れません");
+        fall_back(raw, "承認ウィンドウに文面を送れません");
         return;
     }
     post(raw, WM_FOCUS, 0);
@@ -728,7 +729,7 @@ fn on_choose(raw: isize, message: &serde_json::Value) {
             Some("approve") | Some("timed") => {
                 let timed = button == Some("timed");
                 // 出していない［時間付き］は捨てる
-                if timed && st.text.timed_label.is_none() {
+                if timed && st.text.timed.is_none() {
                     return Next::Ignore;
                 }
                 // 本人確認に進む直前に、時間切れを確かめる（K3）
@@ -840,7 +841,7 @@ fn rearm(raw: isize) {
     .flatten();
     if let Some((guard, Some(webview))) = r {
         if !post_plain(&webview, &guard) {
-            fall_back(raw, "承認の画面にガードを送れません");
+            fall_back(raw, "承認ウィンドウにガードを送れません");
         }
     }
 }
@@ -870,11 +871,11 @@ fn tick(raw: isize) {
     .unwrap_or(Next::None);
     match next {
         Next::None => {}
-        Next::Fallback => fall_back(raw, "承認の画面の準備が 5 秒で終わりません"),
+        Next::Fallback => fall_back(raw, "承認ウィンドウの準備が 5 秒で終わりません"),
         Next::Timeout => decide(raw, End::Denied("timeout")),
         Next::Arm(json, Some(webview)) => {
             if !post_plain(&webview, &json) {
-                fall_back(raw, "承認の画面に armed を送れません");
+                fall_back(raw, "承認ウィンドウに armed を送れません");
             }
         }
         Next::Arm(_, None) => {}

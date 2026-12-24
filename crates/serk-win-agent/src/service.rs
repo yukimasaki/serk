@@ -55,12 +55,13 @@ use crate::approval::{
     choices_for, new_instance_id, payload_digest,
 };
 use crate::approver::MAX_REQUEST_LEN;
+use crate::confirm_text::ConfirmVault;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
     KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
-    account_lines, extension_lines, is_deposited_key_id, is_device_key_id, is_device_vault,
-    vault_label,
+    extension_changes, extension_groups, is_deposited_key_id, is_device_key_id, is_device_vault,
+    policy_version_item,
 };
 use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -189,7 +190,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
     fn save_creator_checkpoint(
@@ -199,7 +200,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
 
@@ -414,8 +415,8 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     let mut text = String::from("ポリシーは変えていません");
     for (vault, reason) in refused.iter().take(MAX_REFUSALS_SHOWN) {
         let reason = match reason {
-            MarkRefusal::Missing => "今の世代の鍵を預かっていません",
-            MarkRefusal::DifferentKeys => "預かっている鍵の値が食い違っています",
+            MarkRefusal::Missing => "今の世代の鍵が保存されていません",
+            MarkRefusal::DifferentKeys => "保存されている鍵の値が一致しません",
             MarkRefusal::OtherAccount => {
                 "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります"
             }
@@ -432,10 +433,10 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     // 次の操作は、Vault ごとに繰り返さない。
     let any = |reasons: &[MarkRefusal]| refused.iter().any(|(_, r)| reasons.contains(r));
     if any(&[MarkRefusal::Missing]) {
-        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で預けられます");
+        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で保存できます");
     }
     if any(&[MarkRefusal::DifferentKeys, MarkRefusal::NotRestored]) {
-        text.push_str("。食い違う鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で消して預け直してください");
+        text.push_str("。一致しない鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で削除して保存し直してください");
     }
     text
 }
@@ -863,7 +864,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::ExtensionUnlock {
@@ -886,7 +887,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::SetPolicyFromMarks {
@@ -900,7 +901,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "高機密の印の反映にはサービスモードが必要です",
+                    "高機密の設定の反映にはサービスモードが必要です",
                 ),
             },
             Command::SetExtensionVaults {
@@ -912,7 +913,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "拡張に出す Vault の変更にはサービスモードが必要です",
+                    "拡張機能で使う Vault の変更にはサービスモードが必要です",
                 ),
             },
             Command::SetPolicy { policy, version } => match self.signed() {
@@ -1099,7 +1100,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
@@ -1153,13 +1154,13 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let unlock_key = self
             .platform
             .obtain_unlock_key()
-            .map_err(|e| platform_err_as(id, "解錠", e))?;
+            .map_err(|e| platform_err_as(id, "ロック解除", e))?;
         // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
         let _sealed = lock_ignoring_poison(&self.sealed_lock);
         let sealed = self
@@ -1238,7 +1239,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Internal,
-                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+                "保存した鍵の記録を読めません。CLI と WebUI で保存し直してください",
             )
         };
         match self.platform.load_key_records() {
@@ -1374,7 +1375,7 @@ impl<P: Platform> Service<P> {
                     Response::err(
                         id,
                         ErrorCode::Denied,
-                        "このサーバとアカウントのブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
+                        "このサーバとアカウントの拡張機能での使用を許可していない Vault が含まれているため、鍵を渡しません",
                     )
                 })
         };
@@ -1382,7 +1383,7 @@ impl<P: Platform> Service<P> {
         if !serk_core::transfer::is_usable_recipient(recipient) {
             return bad(id, "recipient is not a usable X25519 public key");
         }
-        let names: Vec<String> = {
+        let shown: Vec<ConfirmVault> = {
             let core = self.core();
             if let Some(r) = refuse(&core) {
                 return r;
@@ -1391,7 +1392,7 @@ impl<P: Platform> Service<P> {
                 .iter()
                 .map(|v| {
                     let policy = core.config().vault(&v.vault_id);
-                    vault_label(&v.vault_id, policy.display_name.as_deref(), 32)
+                    ConfirmVault::new(&v.vault_id, policy.display_name.as_deref(), 32)
                 })
                 .collect()
         };
@@ -1403,7 +1404,7 @@ impl<P: Platform> Service<P> {
         };
         let unlock_agent = generation.is_none();
         let text = ConfirmText::extension_unlock(
-            &names,
+            shown,
             peer,
             unlock_agent,
             &serk_core::transfer::recipient_fingerprint(recipient),
@@ -1686,13 +1687,13 @@ impl<P: Platform> Service<P> {
         // 版番号を確かめてから適用し終えるまで、ほかの set_policy を待たせる
         let mut current = lock_ignoring_poison(&s.policy_version);
         let Some(new_version) = version.or_else(|| current.checked_add(1)) else {
-            return Response::err(id, ErrorCode::Internal, "版番号を上げられません");
+            return Response::err(id, ErrorCode::Internal, "バージョン番号を上げられません");
         };
         if new_version > MAX_POLICY_VERSION {
             return Response::err(
                 id,
                 ErrorCode::BadRequest,
-                format!("版番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
+                format!("バージョン番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
             );
         }
         if new_version <= *current {
@@ -1700,7 +1701,7 @@ impl<P: Platform> Service<P> {
                 id,
                 ErrorCode::BadRequest,
                 format!(
-                    "版番号 {new_version} は今のポリシーの版（{}）以下なので、適用しません",
+                    "バージョン番号 {new_version} は今のポリシーのバージョン（{}）以下なので、適用しません",
                     *current
                 ),
             );
@@ -1720,7 +1721,7 @@ impl<P: Platform> Service<P> {
             s,
             id,
             Subject::policy(bytes, new_version),
-            &PromptText::policy(summary).confirm_text(),
+            &summary,
             None,
             epoch,
             None,
@@ -1765,7 +1766,7 @@ impl<P: Platform> Service<P> {
             };
         let base = *current;
         let mut config = core.config().clone();
-        let mut summary = String::from("serk: 高機密の印を承認ポリシーに反映しますか");
+        let mut shown: Vec<ConfirmVault> = Vec::new();
         let mut changed = false;
         for vault in vaults {
             let before = config.vault(&vault.vault_id);
@@ -1773,23 +1774,18 @@ impl<P: Platform> Service<P> {
                 continue;
             }
             changed = true;
-            let label = vault_label(&vault.vault_id, before.display_name.as_deref(), 64);
-            let timed = if before.allow_timed_grant {
-                "、時間付きの許可を無効にする"
-            } else {
-                ""
-            };
-            let extension =
-                if !before.extension_accounts.is_empty() && !before.require_prompt_every_time {
-                    "、ブラウザ拡張への公開を無効にする"
-                } else {
-                    ""
-                };
-            use std::fmt::Write as _;
-            let _ = write!(
-                summary,
-                "\nVault: {label} — 毎回の承認を必須にする{timed}{extension}"
-            );
+            let mut row = ConfirmVault::new(&vault.vault_id, before.display_name.as_deref(), 64)
+                .sensitive(true);
+            if !before.require_prompt_every_time {
+                row.effects.push("毎回の承認を必須にする".into());
+            }
+            if before.allow_timed_grant {
+                row.effects.push("時間付きの許可を無効にする".into());
+            }
+            if !before.extension_accounts.is_empty() && !before.require_prompt_every_time {
+                row.effects.push("拡張機能での使用を解除する".into());
+            }
+            shown.push(row);
             let mut after = before.clone();
             after.require_prompt_every_time = true;
             after.allow_timed_grant = false;
@@ -1820,14 +1816,12 @@ impl<P: Platform> Service<P> {
             }
             return result(false, base);
         }
-        let extension = match extension_lines(&config) {
-            Ok(line) => line,
+        let extension = match extension_groups(&config) {
+            Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
-        summary.push('\n');
-        summary.push_str(&extension);
         let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = config.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -1835,12 +1829,18 @@ impl<P: Platform> Service<P> {
         if bytes.len() > MAX_POLICY_LEN {
             return bad(id, "変更後のポリシーがサイズの上限を超えます");
         }
+        let text = ConfirmText::policy_marks(
+            shown,
+            extension,
+            policy_version_item(base, next),
+            account.into(),
+        );
         // 署名つきの送り直しでも、元の版と預託済みの鍵を照合して同じ変更だけを保存する。
         if let Err(resp) = self.signed_gate(
             s,
             id,
             Subject::policy_from_marks(&bytes, base, next, &targets),
-            &PromptText::policy(summary).confirm_text(),
+            &text,
             None,
             core.lock_epoch(),
             Some(generation),
@@ -1889,10 +1889,10 @@ impl<P: Platform> Service<P> {
 
         let config = core.config().clone();
         let mut next = config.clone();
-        // 画面に出す行と、署名の対象に入れる鍵の ID。
-        let mut added: Vec<String> = Vec::new();
+        // 画面に出す名前と、署名の対象に入れる鍵の ID。
+        let mut names: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
         let mut added_key_ids: Vec<String> = Vec::new();
-        let mut removed: Vec<String> = Vec::new();
+        let mut changed = false;
 
         if !add.is_empty() {
             let Some(account) = account else {
@@ -1902,7 +1902,7 @@ impl<P: Platform> Service<P> {
                 return Response::err(
                     id,
                     ErrorCode::Locked,
-                    "ロックされています。解錠してからやり直してください",
+                    "ロックされています。ロックを解除してからやり直してください",
                 );
             };
             // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。読めなければ断る
@@ -1915,7 +1915,7 @@ impl<P: Platform> Service<P> {
                 if before.require_prompt_every_time {
                     return bad(
                         id,
-                        "高機密の Vault はブラウザ拡張に出せません（高機密の印を外してから実行してください）",
+                        "高機密の Vault はブラウザ拡張機能では使えません（高機密の設定を解除してから実行してください）",
                     );
                 }
                 if before.extension_accounts.contains(account) {
@@ -1950,13 +1950,13 @@ impl<P: Platform> Service<P> {
                     ExtensionMetadataKey::Missing => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。CLI で鍵を預けてから実行してください",
+                            "拡張機能に渡せる鍵がありません。CLI で鍵を保存してから実行してください",
                         );
                     }
                     ExtensionMetadataKey::Redeposit => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。WebUI から預け直してから実行してください",
+                            "拡張機能に渡せる鍵がありません。WebUI から保存し直してから実行してください",
                         );
                     }
                 };
@@ -1975,11 +1975,15 @@ impl<P: Platform> Service<P> {
                     Err(_) => {
                         return bad(
                             id,
-                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確かめてください",
+                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確認してください",
                         );
                     }
                 };
-                added.push(vault_label(&v.vault_id, Some(&metadata.name), 32));
+                changed = true;
+                names.insert(
+                    v.vault_id.clone(),
+                    Zeroizing::new(metadata.name.to_string()),
+                );
                 let mut after = before.clone();
                 after.extension_accounts.push(account.clone());
                 after.expose_to_extension = false;
@@ -1995,11 +1999,10 @@ impl<P: Platform> Service<P> {
             }
             entry.extension_accounts.clear();
             entry.expose_to_extension = false;
-            let policy = config.vault(vault_id);
-            removed.push(vault_label(vault_id, policy.display_name.as_deref(), 32));
+            changed = true;
         }
 
-        if added.is_empty() && removed.is_empty() {
+        if !changed {
             if proof.is_some() {
                 return bad(id, "承認の対象が変わりました。もう一度実行してください");
             }
@@ -2008,12 +2011,12 @@ impl<P: Platform> Service<P> {
                 json!({"applied": false, "previous_policy_version": base, "policy_version": base}),
             );
         }
-        let extension = match extension_lines(&next) {
-            Ok(line) => line,
+        let groups = match extension_changes(&config, &next, &names, account) {
+            Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
         let Some(next_version) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = next.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -2025,30 +2028,7 @@ impl<P: Platform> Service<P> {
             return bad(id, "変更後のポリシーがサイズの上限を超えます");
         }
 
-        let mut summary = String::from("serk: 拡張に出す Vault を変更しますか");
-        {
-            use std::fmt::Write as _;
-            if !added.is_empty() {
-                // 名前は「サーバ: …」のように見せかけられるので、足す相手を先に出す
-                if let Some(account) = account {
-                    let _ = write!(summary, "\n{}", account_lines(account));
-                }
-                let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
-                for label in &added {
-                    let _ = write!(summary, "\n- {label}");
-                }
-            }
-            if !removed.is_empty() {
-                let _ = write!(summary, "\n外れる Vault（{} 件）:", removed.len());
-                for label in &removed {
-                    let _ = write!(summary, "\n- {label}");
-                }
-            }
-            let _ = write!(
-                summary,
-                "\n\n{extension}\n\nポリシーの版: {base} → {next_version}"
-            );
-        }
+        let text = ConfirmText::extension_vaults(groups, policy_version_item(base, next_version));
 
         let body_sha256: [u8; 32] = {
             use sha2::Digest as _;
@@ -2061,7 +2041,7 @@ impl<P: Platform> Service<P> {
             s,
             id,
             Subject::set_extension_vaults(base, next_version, body_sha256, &added_key_ids),
-            &PromptText::policy(summary).confirm_text(),
+            &text,
             None,
             core.lock_epoch(),
             approval_generation,
@@ -2073,7 +2053,7 @@ impl<P: Platform> Service<P> {
         if *current != base {
             return bad(
                 id,
-                "ポリシーの版が変わったので適用しません。もう一度実行してください",
+                "ポリシーのバージョンが変わったので適用しません。もう一度実行してください",
             );
         }
         match self.commit_policy(s, &mut current, &mut core, next_version, &bytes, next) {
@@ -2382,7 +2362,7 @@ impl<P: Platform> Service<P> {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
-                "ロック中は高機密 Vault・端末鍵・預託鍵を削除できません。解錠してから削除してください",
+                "ロック中は高機密の Vault の鍵、デバイスの鍵、WebUI から保存した鍵、Windows Hello で作った Vault の鍵を削除できません。ロックを解除してから削除してください",
             )));
         }
         let before = file.keys.len();
@@ -2417,7 +2397,7 @@ impl<P: Platform> Service<P> {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
-                "サービスモードで確認値を取得してください",
+                "サービスモードでチェックポイントを取得してください",
             );
         }
         if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
@@ -2438,7 +2418,12 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         payload: &[u8],
     ) -> Result<(), PlatformError> {
-        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        let invalid = || {
+            PlatformError::new(
+                ErrorCode::BadRequest,
+                "署名鍵一覧のチェックポイントが不正です",
+            )
+        };
         if self.signed().is_none()
             || scope.subject != TransferSubject::CreatorCheckpoint
             || scope.validate().is_err()
@@ -2476,7 +2461,7 @@ impl<P: Platform> Service<P> {
             if old.version >= pin.version {
                 return Err(PlatformError::new(
                     ErrorCode::BadRequest,
-                    "署名鍵一覧の確認値が巻き戻されています",
+                    "署名鍵一覧のチェックポイントが巻き戻されています",
                 ));
             }
         }
@@ -2507,12 +2492,7 @@ impl<P: Platform> Service<P> {
         };
         let result = match self.platform.creator_enrollment(account_id, nonce, false) {
             Err(err) if err.code == ErrorCode::NotFound => {
-                let prompt = ConfirmText {
-                    heading: "署名鍵の登録".into(),
-                    body: format!("アカウント ID {account_id}"),
-                    approve_label: "登録".into(),
-                    timed_label: None,
-                };
+                let prompt = ConfirmText::creator_enrollment(account_id);
                 if let Err(response) = self.signed_gate(
                     signed,
                     id,
@@ -2897,8 +2877,8 @@ fn declared_vault_names(
     let read = |core: &mut AgentCore| -> Result<BTreeMap<String, String>, &'static str> {
         let vault_id = match core.key_lookup(now, &names.key_id) {
             Ok((Some(v), _)) if is_device_vault(&v) => v,
-            Ok(_) => return Err("端末鍵ではない鍵か、預かっていない鍵が指定されました"),
-            Err(_) => return Err("鍵を確かめられません"),
+            Ok(_) => return Err("デバイスの鍵ではない鍵か、保存されていない鍵が指定されました"),
+            Err(_) => return Err("鍵を確認できません"),
         };
         let env = Envelope::from_str(&names.envelope).map_err(|_| "暗号文の形式が不正です")?;
         let pt = core
@@ -2950,6 +2930,14 @@ fn access(
 
 #[cfg(test)]
 mod tests {
+    /// 承認の要求の中身を、標準のダイアログに出す文にしたもの。
+    fn prompt_body(request: &Value) -> String {
+        serde_json::from_value::<ConfirmText>(request["prompt"].clone())
+            .unwrap()
+            .body()
+            .to_string()
+    }
+
     use super::mock::Mock;
     use super::*;
     use crate::framing::{LineRead, ZeroizingReader, read_bounded_line};
@@ -3138,8 +3126,8 @@ mod tests {
             assert_eq!(v["result"]["policy_trusted"], true);
             assert!(
                 f.prompts()[1]
-                    .base
-                    .contains("都度承認の Vault（全 1 件）: prod（本番）")
+                    .message_body()
+                    .contains("毎回の承認（全 1 件）: prod（本番）")
             );
             let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
             assert_eq!(v["result"]["via"], "session");
@@ -3162,12 +3150,15 @@ mod tests {
         let v = f
             .call(r#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"}]}"#);
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
-        let p = f.prompts().last().unwrap().base.clone();
+        let p = f.prompts().last().unwrap().message_body();
         assert!(
-            p.contains("解錠中は承認なしの Vault（全 1 件）: v1（申告: dev）"),
+            p.contains("ロック解除中は承認なし（全 1 件）: v1（未確認: dev）"),
             "{p}"
         );
-        assert!(p.contains("うちこのあと預ける Vault（申告）: 1 件"), "{p}");
+        assert!(
+            p.contains("うちこのあと保存する Vault（未確認）: 1 件"),
+            "{p}"
+        );
     }
 
     #[test]
@@ -3344,23 +3335,17 @@ mod tests {
         // 取り消されたら denied
         assert_eq!(code(&f.call(&line)), "denied");
         let p = f.prompts();
-        assert!(
-            p[0].message(false)
-                .starts_with("serk: 高機密 Vault の鍵の保存を承認しますか")
-        );
-        assert!(
-            p[0].message(false)
-                .contains("操作: エージェントに Vault の鍵を保存")
-        );
-        assert!(p[0].message(false).contains("不明（申告なし）"));
+        assert!(p[0].message(false).starts_with("serk: Vault の鍵の保存"));
+        assert!(p[0].message(false).contains("鍵の ID: prod-key"));
+        assert!(p[0].message(false).contains("コマンド（未確認）: 不明"));
         let m = p[1].message(false).to_string();
-        assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
+        assert!(m.starts_with("serk: アイテムの読み取り"));
         assert!(m.contains("Vault: prod（本番）"));
-        assert!(m.contains("アイテム: db"));
-        assert!(m.contains("鍵: prod-key"));
-        assert!(m.contains("pid 31 / serk read"));
-        assert!(m.contains("理由（申告）: deploy"));
-        assert!(m.contains("接続元（Windows 側で確認）: pid 555"));
+        assert!(m.contains("アイテム ID: db"));
+        assert!(m.contains("鍵の ID: prod-key"));
+        assert!(m.contains("serk read"));
+        assert!(m.contains("理由（未確認）: deploy"));
+        assert!(m.contains("接続元プロセス（確認済み）: 555"));
         // 承認されたら復号できるが、今回のみなので次はまた聞く
         f.approve(APPROVE_ONCE);
         assert_eq!(f.call(&line)["ok"], true);
@@ -3380,7 +3365,10 @@ mod tests {
         assert_eq!(v["result"]["grant_expires_in_secs"], Value::Null);
         let offer = f.prompts()[0].timed.clone().unwrap();
         assert_eq!(offer.duration, Duration::from_secs(120));
-        assert_eq!(f.prompts()[0].confirm_text().approve_label, "今回のみ承認");
+        assert_eq!(
+            f.prompts()[0].confirm_text().approve_button(),
+            "今回のみ許可"
+        );
         assert_eq!(
             code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#)),
             "denied"
@@ -3754,11 +3742,14 @@ mod tests {
         assert_eq!(sealed_ids(&f).len(), 2);
         let p = f.prompts().last().unwrap().clone();
         let m = p.message(false).to_string();
-        assert!(m.contains("預けた鍵の削除"), "{m}");
-        assert!(m.contains("承認が要る Vault: prod（本番）"), "{m}");
-        assert!(m.contains("消す鍵の数: 2"), "{m}");
-        assert!(m.contains("pid 9 / serk logout"), "{m}");
-        assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
+        assert!(m.contains("保存した鍵の削除"), "{m}");
+        assert!(
+            m.contains("承認が必要な Vault（1 件）: prod（本番）"),
+            "{m}"
+        );
+        assert!(m.contains("削除する鍵の数: 2"), "{m}");
+        assert!(m.contains("serk logout"), "{m}");
+        assert!(m.contains("接続元プロセス（確認済み）: 555"), "{m}");
         assert!(p.timed.is_none());
         // 承認されたら消す
         f.approve(APPROVE_ONCE);
@@ -3787,8 +3778,8 @@ mod tests {
             f.prompts()
                 .last()
                 .unwrap()
-                .base
-                .contains("ポリシー: 未承認")
+                .message_body()
+                .contains("承認ポリシー: 未承認")
         );
         assert_eq!(sealed_ids(&f).len(), 1);
     }
@@ -3864,7 +3855,13 @@ mod tests {
         f.approve(APPROVE_ONCE);
         let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
         assert_eq!(v["result"]["forgotten"], 1, "{v}");
-        assert!(f.prompts().last().unwrap().base.contains("消す鍵の数: 1"));
+        assert!(
+            f.prompts()
+                .last()
+                .unwrap()
+                .message_body()
+                .contains("削除する鍵の数: 1")
+        );
         // 画面に出ていなかった鍵は、メモリにもファイルにも残る
         assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
         assert_eq!(f.call(&decrypt_line(&f, "acc:v:9", "dev"))["ok"], true);
@@ -4027,17 +4024,17 @@ mod tests {
             (
                 DenyReason::Rejected,
                 "rejected",
-                "承認の画面で［拒否］が選ばれたか、画面が閉じられました",
+                "承認ウィンドウで［拒否］が選ばれたか、画面が閉じられました",
             ),
             (
                 DenyReason::Timeout,
                 "timeout",
-                "承認の画面が 2 分で時間切れになりました",
+                "承認ウィンドウが 2 分で時間切れになりました",
             ),
             (
                 DenyReason::NoWindow,
                 "no_window",
-                "承認の画面を表示できませんでした",
+                "承認ウィンドウを表示できませんでした",
             ),
             (
                 DenyReason::HelloCanceled,
@@ -4089,13 +4086,13 @@ mod tests {
         // 端末鍵の操作は、Vault の操作として出さない
         let p = f.prompts();
         let m = p[0].message(false).to_string();
-        assert!(m.starts_with("serk: 端末鍵の保存を承認しますか"), "{m}");
+        assert!(m.starts_with("serk: デバイスの鍵の保存"), "{m}");
         assert!(!m.contains("Vault: serk:"), "{m}");
         assert!(!m.contains("高機密"), "{m}");
         let env = sealed_names(&f, r#"{"dev":"開発","prod":"偽の名前"}"#);
         let m = f.prompts().last().unwrap().message(false).to_string();
-        assert!(m.starts_with("serk: 端末鍵での暗号化を承認しますか"), "{m}");
-        assert!(m.contains("対象: Vault の名前の一覧（vault-names）"), "{m}");
+        assert!(m.starts_with("serk: Vault 名の一覧の暗号化"), "{m}");
+        assert!(m.contains("対象: vault-names"), "{m}");
 
         f.approve(APPROVE_ONCE);
         let v = f.call(&format!(
@@ -4104,25 +4101,23 @@ mod tests {
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
         // 復号した名前は応答に出さない
         assert!(!v.to_string().contains("開発"));
-        let m = f.prompts().last().unwrap().base.clone();
+        let m = f.prompts().last().unwrap().message_body();
         assert!(
-            m.contains("解錠中は承認なしの Vault（全 1 件）: dev（申告: 開発）"),
+            m.contains("ロック解除中は承認なし（全 1 件）: dev（未確認: 開発）"),
             "{m}"
         );
         // ポリシーの一覧にある Vault は、ポリシーの名前を使う（申告で上書きしない）
-        assert!(
-            m.contains("都度承認の Vault（全 1 件）: prod（本番）"),
-            "{m}"
-        );
+        assert!(m.contains("毎回の承認（全 1 件）: prod（本番）"), "{m}");
         assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
         assert!(
             m.contains(
-                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 1 件）: serk:acc\n"
+                "ロック解除中は承認なしのデバイスの鍵（Secret Key と Vault 名の一覧の暗号化。全 1 件）: serk:acc\n"
             ),
             "{m}"
         );
-        assert!(m.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし"));
-        assert!(m.contains("「申告」の名前は未確認"), "{m}");
+        assert!(m.contains(
+            "一覧に無いデバイスの鍵（あとから保存する鍵を含む）: ロック解除中は承認なし"
+        ));
     }
 
     #[test]
@@ -4141,9 +4136,9 @@ mod tests {
             r#"{{"v":1,"cmd":"approve_policy","key_id":"acc:v:1","envelope":"{env}"}}"#
         ));
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
-        let m = f.prompts().last().unwrap().base.clone();
+        let m = f.prompts().last().unwrap().message_body();
         assert!(
-            m.contains("解錠中は承認なしの Vault（全 1 件）: dev\n"),
+            m.contains("ロック解除中は承認なし（全 1 件）: dev\n"),
             "{m}"
         );
         assert!(!m.contains("申告"), "{m}");
@@ -6189,8 +6184,8 @@ mod tests {
     fn web_deposit_shows_whether_the_extension_can_use_the_key() {
         let c = Creator::new();
         for (draft, text) in [
-            (c.old_vault("old"), "ブラウザ拡張\n使用できます"),
-            (c.foreign_vault("elsewhere"), "ブラウザ拡張\n使用できません"),
+            (c.old_vault("old"), "拡張機能での使用: 可\n"),
+            (c.foreign_vault("elsewhere"), "拡張機能での使用: 不可\n"),
         ] {
             let d = c.deposit_of(&draft);
             let begun = c.begin_deposit(&d.scope);
@@ -6201,8 +6196,8 @@ mod tests {
                 .unwrap();
             let line = json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply});
             let request = request_of(&c.signed.challenge(&line.to_string()));
-            let body = request["prompt"]["body"].as_str().unwrap();
-            assert!(body.ends_with(text), "{body}");
+            let body = prompt_body(&request);
+            assert!(body.contains(text), "{body}");
         }
     }
 
@@ -6899,8 +6894,8 @@ mod tests {
             .begin_line("hidden")
             .replace("Development", "a\u{202E}b\u{200B}c\u{2028}d\u{061C}");
         let request = request_of(&c.signed.challenge(&line));
-        let body = request["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("\n\nVault\na b c d\n\n"), "{body:?}");
+        let body = prompt_body(&request);
+        assert!(body.contains("\nVault の名前: a b c d\n"), "{body:?}");
     }
 
     /// Vault の ID はサービスが作る。呼び出し側が ID を渡す前の形は、CLI の更新を案内して断る。
@@ -7129,7 +7124,7 @@ mod tests {
         let r = request_of(&c);
         assert_eq!(r["user_sid"], SID);
         assert_eq!(r["subject"]["kind"], "unlock");
-        assert_eq!(r["prompt"]["approve_label"], "解錠");
+        assert_eq!(r["prompt"]["approve_label"], "ロックを解除");
         assert!(r["generation"].is_null());
         let v = f.send(&with_proof(
             r#"{"v":2,"cmd":"unlock"}"#,
@@ -7175,8 +7170,8 @@ mod tests {
             v["result"]["grant_expires_in_secs"].as_u64().is_some(),
             "{v}"
         );
-        let scope = f.prompts().last().unwrap().timed.clone().unwrap().scope;
-        assert!(scope.contains("ほかの接続からの要求にも適用"), "{scope}");
+        let caution = f.prompts().last().unwrap().timed.clone().unwrap().caution;
+        assert_eq!(caution, "ほかのプログラムも書き込み可");
         // 許可の期限内でも、鍵の削除は毎回承認を求める（承認しなければ消さない）
         let n = f.prompts().len();
         let line = r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#;
@@ -7247,7 +7242,7 @@ mod tests {
         assert_eq!(r["subject"]["persist"], true);
         assert_eq!(r["subject"]["grant_secs"], 300);
         assert_eq!(r["subject"]["payload_sha256"].as_str().unwrap().len(), 64);
-        assert!(r["prompt"]["timed_label"].is_null());
+        assert!(r["prompt"]["timed"].is_null());
         assert_eq!(r["lock_epoch"], 0);
         assert!(r["generation"].is_u64());
         // 提示していない時間付きの選択は断る
@@ -7594,18 +7589,13 @@ mod tests {
         let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
         let c = f.challenge(&line);
         let req = request_of(&c);
-        let summary = req["prompt"]["body"].as_str().unwrap();
-        assert!(
-            summary.contains("prod（本番） — 毎回の承認を必須にする、時間付きの許可を無効にする")
-        );
-        assert!(
-            summary.contains("fresh（既定） — 毎回の承認を必須にする、時間付きの許可を無効にする")
-        );
+        let summary = prompt_body(&req);
+        assert!(summary.contains("prod（本番） — 時間付きの許可を無効にする"));
+        assert!(summary.contains("fresh（既定） — 時間付きの許可を無効にする"));
         assert!(summary.contains(
-            "browser（ブラウザ用） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+            "browser（ブラウザ用） — 毎回の承認を必須にする — 拡張機能での使用を解除する"
         ));
-        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）:"));
-        assert!(summary.contains("Vault（1 件）: other（別アカウント）"));
+        assert!(summary.contains("拡張機能で使う Vault（全 1 件中 1 件）: other（別アカウント）"));
         assert_eq!(req["subject"]["policy_base_version"], 0);
         assert_eq!(c.choices, [CHOICE_ONCE]);
         // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
@@ -7812,14 +7802,14 @@ mod tests {
             crate::approval::sha256_hex(OPEN_PROD.as_bytes())
         );
         assert!(r["generation"].is_null());
-        let body = r["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("ポリシーの版: 0 → 1"), "{body}");
+        let body = prompt_body(&r);
+        assert!(body.contains("ポリシー: バージョン 0 から 1"), "{body}");
         assert!(
-            body.contains("解錠中は承認なしの Vault（全 1 件）: prod"),
+            body.contains("ロック解除中は承認なし（全 1 件）: prod"),
             "{body}"
         );
         assert!(
-            body.contains("時間付きの許可を許した高機密の Vault（全 0 件）: なし"),
+            body.contains("高機密の Vault の時間付きの許可（全 0 件）: なし"),
             "{body}"
         );
         // 署名するまでは何も変わらない
@@ -7981,12 +7971,9 @@ mod tests {
             vec![CHOICE_ONCE.to_string()]
         );
         let c = f.challenge(&set_policy_line(TIMED_PROD, None));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
-            body.contains("時間付きの許可を許した高機密の Vault（全 1 件）: prod（本番）"),
+            body.contains("高機密の Vault の時間付きの許可（全 1 件）: prod（本番）"),
             "{body}"
         );
         f.set_policy(TIMED_PROD);
@@ -7997,7 +7984,7 @@ mod tests {
             c.choices,
             vec![CHOICE_ONCE.to_string(), "grant:300".to_string()]
         );
-        assert_eq!(request_of(&c)["prompt"]["timed_label"], "5 分間承認");
+        assert_eq!(request_of(&c)["prompt"]["timed"]["label"], "5 分間");
         let v = f.send(&with_proof(STORE_PROD, &c, key(), "grant:300"));
         assert_eq!(v["result"]["stored"], true, "{v}");
         assert_eq!(v["result"]["grant_expires_in_secs"], 300);
@@ -8114,12 +8101,9 @@ mod tests {
             r#"{"default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true}}"#,
             None,
         ));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
-            body.contains("一覧に無い高機密の Vault の時間付きの許可: 許す"),
+            body.contains("一覧に無い高機密の Vault の時間付きの許可: あり"),
             "{body}"
         );
     }
@@ -8273,12 +8257,18 @@ mod tests {
         assert_eq!(req["subject"]["policy_version"], version + 1);
         assert_eq!(req["subject"]["policy_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(req["subject"]["targets_sha256"].as_str().unwrap().len(), 64);
-        let body = req["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("増える Vault（1 件）"), "{body}");
+        let body = prompt_body(&req);
+        assert!(body.contains("追加（1 件）: dev（開発用）"), "{body}");
         assert!(body.contains("dev（開発用）"), "{body}");
-        assert!(body.contains("ブラウザ拡張に出す Vault（全"), "{body}");
         assert!(
-            body.contains(&format!("ポリシーの版: {version} → {}", version + 1)),
+            body.contains("変更なし（2 件）: web（ウェブ）、\u{200B}web2"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "ポリシー: バージョン {version} から {}",
+                version + 1
+            )),
             "{body}"
         );
         // 承認で版と、拡張に出す Vault が更新される
@@ -8313,15 +8303,18 @@ mod tests {
             &[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))],
             &[],
         ));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&c)).to_owned();
         let lines: Vec<&str> = body.lines().collect();
         let at = |line: &str| lines.iter().position(|l| *l == line).expect(line);
-        let first = at(&format!("サーバ: {PAIR_ORIGIN}"));
-        assert_eq!(lines[first + 1], format!("アカウント ID: {PAIR_ACCOUNT}"));
-        assert!(first < at(&format!("- dev（{name}）")), "{body}");
+        let first = at(&format!("サーバ（未確認）: {PAIR_ORIGIN}"));
+        assert_eq!(
+            lines[first + 1],
+            format!("アカウント ID（未確認）: {PAIR_ACCOUNT}")
+        );
+        assert!(
+            first < at(&format!("追加（1 件）: dev（{name}）")),
+            "{body}"
+        );
     }
 
     /// 名前に別の Vault の ID を書かれても、本当の ID を先に出す（#397）。
@@ -8339,18 +8332,22 @@ mod tests {
             json!({"vaults": {"dev": {"display_name": name, "extension_accounts": accounts}}})
                 .to_string()
         };
-        let body = |c: &crate::approval::ApprovalChallenge| {
-            request_of(c)["prompt"]["body"].as_str().unwrap().to_owned()
-        };
+        let body = |c: &crate::approval::ApprovalChallenge| prompt_body(&request_of(c)).to_owned();
         f.set_policy(&policy(false));
         store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
         let metadata = vault_metadata("dev", name, &[1; 32]);
         let add = body(&f.challenge(&extension_change_line(&[("dev", 1, 1, metadata)], &[])));
-        assert!(add.contains(&format!("\n- dev（{name}）")), "{add}");
+        assert!(
+            add.contains(&format!("\n追加（1 件）: dev（{name}）\n")),
+            "{add}"
+        );
 
         f.set_policy(&policy(true));
         let remove = body(&f.challenge(&extension_change_line(&[], &["dev"])));
-        assert!(remove.contains(&format!("\n- dev（{name}）")), "{remove}");
+        assert!(
+            remove.contains(&format!("\n解除（1 件）: dev（{name}）\n")),
+            "{remove}"
+        );
     }
 
     #[test]
@@ -8404,7 +8401,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("解錠してから"),
+                .contains("ロックを解除してから"),
             "{v}"
         );
         f.unlock();
@@ -8434,7 +8431,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("WebUI から預け直して"),
+                .contains("WebUI から保存し直して"),
             "{v}"
         );
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
@@ -8452,8 +8449,8 @@ mod tests {
         let line = extension_change_line(&[], &["web"]);
         let c = f.challenge(&line);
         let req = request_of(&c);
-        let body = req["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("外れる Vault（1 件）"), "{body}");
+        let body = prompt_body(&req);
+        assert!(body.contains("解除（1 件）: web（ウェブ）"), "{body}");
         assert!(body.contains("web（ウェブ）"), "{body}");
         assert_eq!(req["subject"]["policy_base_version"], version);
         assert_eq!(req["subject"]["policy_version"], version + 1);
@@ -8545,17 +8542,17 @@ mod tests {
         assert_eq!(req["subject"]["kind"], "extension_unlock");
         assert_eq!(req["subject"]["recipient"], b64(&r.public_key()));
         assert_eq!(req["subject"]["unlock_agent"], false);
-        let body = req["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&req);
         assert!(body.contains("web（ウェブ）"), "{body}");
         // 受取先の指紋を出す（拡張のポップアップと見比べる。#135）
         assert!(
             body.contains(&format!(
-                "受取先の指紋: {}",
+                "確認コード: {}",
                 serk_core::transfer::recipient_fingerprint(&r.public_key())
             )),
             "{body}"
         );
-        assert!(!body.contains("常駐エージェントも解錠"), "{body}");
+        assert_eq!(req["prompt"]["heading"], "拡張機能のロック解除");
 
         // 署名のあとに受取先を差し替えた送り直しは断る
         let other = serk_core::transfer::TransferSecret::generate().unwrap();
@@ -8646,14 +8643,14 @@ mod tests {
             let req = request_of(&f.challenge(&ext_line_for(&line, origin, account_id)));
             assert_eq!(req["subject"]["extension_origin"], origin);
             assert_eq!(req["subject"]["extension_account_id"], account_id);
-            let body = req["prompt"]["body"].as_str().unwrap().to_string();
+            let body = prompt_body(&req).to_string();
             let lines: Vec<&str> = body.split('\n').collect();
             assert!(
-                lines.contains(&format!("要求されたサーバ: {origin}").as_str()),
+                lines.contains(&format!("サーバ（未確認）: {origin}").as_str()),
                 "{body}"
             );
             assert!(
-                lines.contains(&format!("要求されたアカウント ID: {account_id}").as_str()),
+                lines.contains(&format!("アカウント ID（未確認）: {account_id}").as_str()),
                 "{body}"
             );
             body
@@ -8788,12 +8785,7 @@ mod tests {
         let c = f.challenge(&line);
         let req = request_of(&c);
         assert_eq!(req["subject"]["unlock_agent"], true);
-        assert!(
-            req["prompt"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("常駐エージェントも解錠")
-        );
+        assert_eq!(req["prompt"]["heading"], "拡張機能と CLI のロック解除");
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(v["result"]["agent_unlocked"], true, "{v}");
         // 封印して預けた鍵が戻り、包まれている
@@ -8940,7 +8932,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("預けた鍵の記録を読めません"),
+                .contains("保存した鍵の記録を読めません"),
             "{v}"
         );
     }
@@ -9143,13 +9135,10 @@ mod tests {
     fn policy_summary_lists_every_extension_vault() {
         let f = Signed::new();
         let c = f.challenge(&set_policy_line(EXT_POLICY, None));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
             body.contains(&format!(
-                "ブラウザ拡張に出す Vault（全 2 件）:\nサーバ: {PAIR_ORIGIN}\nアカウント ID: {PAIR_ACCOUNT}\nVault（2 件）: web（ウェブ）、\u{200B}web2"
+                "サーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}\n拡張機能で使う Vault（全 2 件中 2 件）: web（ウェブ）、\u{200B}web2"
             )),
             "{body}"
         );
@@ -9579,16 +9568,13 @@ mod tests {
         let challenge = challenge_of(&v);
         let request = request_of(&challenge);
         assert_eq!(request["subject"]["kind"], "local_transfer");
-        assert_eq!(
-            request["prompt"]["heading"],
-            "WebUI をこの端末に登録しますか"
-        );
+        assert_eq!(request["prompt"]["heading"], "WebUI の登録");
         assert_eq!(request["prompt"]["approve_label"], "登録");
         let shown = p.response.code();
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.starts_with(&format!(
-                "確認コード\n{} {}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{PAIR_ORIGIN}\n\nアカウント ID\n{PAIR_ACCOUNT}",
+                "確認コード: {} {}\n一致しない場合は拒否\n\n要求元（未確認）: CLI（WSL）\nサーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}",
                 &shown[..3],
                 &shown[3..]
             )),
@@ -9632,14 +9618,9 @@ mod tests {
         let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
         let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
         let request = request_of(&challenge);
-        assert_eq!(request["prompt"]["heading"], "WebUI の登録を更新しますか");
+        assert_eq!(request["prompt"]["heading"], "WebUI の登録の更新");
         assert_eq!(request["prompt"]["approve_label"], "更新");
-        assert!(
-            request["prompt"]["body"]
-                .as_str()
-                .unwrap()
-                .ends_with("登録済みのブラウザとの接続を解除します")
-        );
+        assert!(prompt_body(&request).ends_with("登録済みのブラウザとの接続を解除します"));
     }
 
     #[test]
@@ -9940,7 +9921,7 @@ mod tests {
         let line = p.reveal_line(PAIR_ORIGIN);
         let challenge = f.challenge(&line);
         let request = request_of(&challenge);
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
             "{body}"
@@ -10075,7 +10056,7 @@ mod tests {
         let replacement = PairingKey::generate().unwrap();
         let challenge = f.challenge(&local_pair_line(PAIR_TAG, &replacement, true));
         let request = request_of(&challenge);
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
             "{body}"
@@ -10181,18 +10162,12 @@ mod tests {
         // コードを打つ形の承認画面
         let second = PairingKey::generate().unwrap();
         let challenge = f.challenge(&local_pair_line(OTHER_TAG, &second, false));
-        let body = request_of(&challenge)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&challenge)).to_owned();
         assert!(body.ends_with(notice), "{body}");
         // ブラウザの要求（pair_reveal）の承認画面
         let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
         let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
-        let body = request_of(&challenge)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&challenge)).to_owned();
         assert!(body.ends_with(notice), "{body}");
     }
 }

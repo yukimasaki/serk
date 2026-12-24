@@ -16,5 +16,5 @@ it("記録の無い鍵しか預かっていない Vault は、拡張に出せな
   const vault = await w.createVault("移行先");
   await w.importLogin(vault, "Example");
   await w.agent.removeKeyRecords();
-  await expect(w.exposeToExtension(vault)).rejects.toThrow("WebUI から預け直してから");
+  await expect(w.exposeToExtension(vault)).rejects.toThrow("WebUI から保存し直してから");
 });

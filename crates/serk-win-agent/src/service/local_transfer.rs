@@ -14,6 +14,7 @@ use super::{
     AgentCore, ApprovalProof, ConfirmText, ErrorCode, Platform, PlatformError, Response, Service,
     Subject, SymmetricKey, bad, decode_secret, engine_err, lock_ignoring_poison, platform_err,
 };
+use crate::confirm_text::Peer;
 use crate::key_records::{KeyRecord, RecordRoute};
 use crate::protocol::SecretString;
 use crate::sealed::SealedFile;
@@ -233,33 +234,20 @@ fn other_pairings_notice(replace: bool, other_pairings: usize) -> Option<String>
     }
 }
 
-/// 承認の画面の文面（#277）。コードは 3 桁ずつに分け、拒否のボタンの語は承認ヘルパーと同じ［拒否］。
+/// WebUI の登録の承認（#277）。`code` は、ブラウザと見比べる 6 桁の確認コード。
 fn pair_prompt(
-    code: &str,
+    code: Option<&str>,
     origin: &str,
     account_id: &str,
     replace: bool,
     other_pairings: usize,
 ) -> ConfirmText {
-    let mut body = format!(
-        "確認コード\n{}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{origin}\n\nアカウント ID\n{account_id}",
-        formatted_code(code)
-    );
-    if let Some(notice) = other_pairings_notice(replace, other_pairings) {
-        body.push_str("\n\n");
-        body.push_str(&notice);
-    }
-    ConfirmText {
-        heading: if replace {
-            "WebUI の登録を更新しますか"
-        } else {
-            "WebUI をこの端末に登録しますか"
-        }
-        .into(),
-        body,
-        approve_label: if replace { "更新" } else { "登録" }.into(),
-        timed_label: None,
-    }
+    ConfirmText::webui_pairing(
+        code.map(formatted_code),
+        replace,
+        other_pairings_notice(replace, other_pairings),
+        Peer::new(origin, account_id),
+    )
 }
 
 /// 承認の対象。T・保存先・replace・承認時点のやり直しの番号を結び付け、今の `local_pair`
@@ -423,22 +411,7 @@ impl<P: Platform> Service<P> {
             Err(err) => return platform_err(id, err),
         };
         let other_pairings = self.other_pairings(origin, account_id, &slot);
-        let mut body = format!("サーバ\n{origin}\n\nアカウント ID\n{account_id}");
-        if let Some(notice) = other_pairings_notice(replace, other_pairings) {
-            body.push_str("\n\n");
-            body.push_str(&notice);
-        }
-        let prompt = ConfirmText {
-            heading: if replace {
-                "WebUI の登録を更新しますか"
-            } else {
-                "WebUI をこの端末に登録しますか"
-            }
-            .into(),
-            body,
-            approve_label: if replace { "更新" } else { "登録" }.into(),
-            timed_label: None,
-        };
+        let prompt = pair_prompt(None, origin, account_id, replace, other_pairings);
         let epoch = self.core().lock_epoch();
         if let Err(response) = self.signed_gate(
             signed,
@@ -720,12 +693,12 @@ impl<P: Platform> Service<P> {
                     };
                     let Ok(verified) = pairing.reveal(&public, &random, request_now_ms) else {
                         // C と合わない・期限切れ。秘密は捨てる（ドロップでゼロ化される）
-                        return bad(id, "ペアリングの確認値が合いません");
+                        return bad(id, "ペアリングの確認値が一致しません");
                     };
                     let other =
                         self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
                     let prompt = pair_prompt(
-                        verified.code(),
+                        Some(verified.code()),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
@@ -759,12 +732,12 @@ impl<P: Platform> Service<P> {
                         return bad(id, "先に確認コードの承認を求めてください");
                     };
                     if *browser_public != public || **browser_random != *random {
-                        return bad(id, "ペアリングの確認値が合いません");
+                        return bad(id, "ペアリングの確認値が一致しません");
                     }
                     let other =
                         self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
                     let prompt = pair_prompt(
-                        verified.code(),
+                        Some(verified.code()),
                         &pending.origin,
                         &pending.account_id,
                         pending.replace,
@@ -1059,7 +1032,11 @@ impl<P: Platform> Service<P> {
         };
         let transfers = lock_ignoring_poison(&signed.local_transfers);
         let Some(transfer) = transfers.pending.get(request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+            return Response::err(
+                id,
+                ErrorCode::NotFound,
+                "署名鍵のチェックポイントの要求がありません",
+            );
         };
         let offer = transfer.pending.offer();
         if offer.request.scope.origin != origin
@@ -1067,7 +1044,11 @@ impl<P: Platform> Service<P> {
             || offer.request.expires_at_ms <= now_ms()
             || transfer.lock_epoch != self.core().lock_epoch()
         {
-            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+            return Response::err(
+                id,
+                ErrorCode::NotFound,
+                "署名鍵のチェックポイントの要求がありません",
+            );
         }
         Response::ok(id, serde_json::json!({"offer": offer}))
     }
@@ -1099,7 +1080,7 @@ impl<P: Platform> Service<P> {
             v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
         });
         let Some(transfer) = transfers.pending.get(&reply.request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "預託の要求がありません");
+            return Response::err(id, ErrorCode::NotFound, "保存の要求がありません");
         };
         let request = &transfer.pending.offer().request;
         if let Some(origin) = checkpoint_origin {
@@ -1129,58 +1110,22 @@ impl<P: Platform> Service<P> {
         let Ok(binding) = serde_json::to_vec(&(request, reply, &transfer.account_tag)) else {
             return bad(id, "invalid transfer");
         };
+        let peer = Peer::new(&request.scope.origin, &request.scope.account_id);
         let prompt = match &request.scope.subject {
             TransferSubject::VaultKey {
                 vault_id,
                 key_epoch,
                 ..
-            } => ConfirmText {
-                heading: "Vault の鍵をこの端末に預けますか".to_owned(),
-                body: format!(
-                    "サーバ\n{}\n\nアカウント ID\n{}\n\nVault ID\n{vault_id}\n\n鍵の世代\n{key_epoch}",
-                    request.scope.origin, request.scope.account_id
-                ),
-                approve_label: "鍵を預ける".to_owned(),
-                timed_label: None,
-            },
+            } => ConfirmText::vault_key_deposit(vault_id, *key_epoch, None, peer),
             TransferSubject::CreatedVaultKey {
                 vault_id,
                 key_epoch,
                 extension,
                 ..
-            } => ConfirmText {
-                heading: "Vault の鍵をこの端末に預けますか".to_owned(),
-                body: format!(
-                    "サーバ\n{}\n\nアカウント ID\n{}\n\nVault ID\n{vault_id}\n\n鍵の世代\n{key_epoch}\n\nブラウザ拡張\n{}",
-                    request.scope.origin,
-                    request.scope.account_id,
-                    if *extension {
-                        "使用できます"
-                    } else {
-                        "使用できません"
-                    }
-                ),
-                approve_label: "鍵を預ける".to_owned(),
-                timed_label: None,
-            },
-            TransferSubject::CreatorCheckpoint | TransferSubject::CreatorRegistration { .. } => {
-                ConfirmText {
-                    heading: if matches!(
-                        request.scope.subject,
-                        TransferSubject::CreatorRegistration { .. }
-                    ) {
-                        "Vault 作成用の公開鍵を登録しますか"
-                    } else {
-                        "署名鍵の確認値をこの端末に登録しますか"
-                    }
-                    .into(),
-                    body: format!(
-                        "サーバ\n{}\n\nアカウント ID\n{}",
-                        request.scope.origin, request.scope.account_id
-                    ),
-                    approve_label: "登録".into(),
-                    timed_label: None,
-                }
+            } => ConfirmText::vault_key_deposit(vault_id, *key_epoch, Some(*extension), peer),
+            TransferSubject::CreatorCheckpoint => ConfirmText::creator_transfer(false, peer),
+            TransferSubject::CreatorRegistration { .. } => {
+                ConfirmText::creator_transfer(true, peer)
             }
         };
         if let Err(response) = self.signed_gate(
@@ -1298,13 +1243,13 @@ impl<P: Platform> Service<P> {
         };
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         let Some(transfer) = transfers.approved_vaults.remove(request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "承認済みの預託要求がありません");
+            return Response::err(id, ErrorCode::NotFound, "承認済みの保存要求がありません");
         };
         if transfer.expires_at_ms <= now_ms() || self.core().lock_epoch() != transfer.lock_epoch {
             return Response::err(
                 id,
                 ErrorCode::Denied,
-                "預託の承認が期限切れか、常駐エージェントがロックされました",
+                "保存の承認が期限切れか、Windows サービスがロックされました",
             );
         }
         if let TransferSubject::CreatedVaultKey { .. } = &transfer.scope.subject {

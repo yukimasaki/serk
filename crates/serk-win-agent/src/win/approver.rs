@@ -37,7 +37,7 @@ use crate::approver::{
     CheckedRequest, HelperOutcome, HelperReply, HelperRequest, MAX_HELPER_LINE, challenge_in_reply,
     check_request,
 };
-use crate::engine::ConfirmText;
+use crate::confirm_text::{ConfirmOperation, ConfirmText, TimedText};
 use crate::protocol::{DenyReason, ErrorCode, Response, SERVICE_PROTOCOL_VERSION};
 use crate::service::PlatformError;
 
@@ -159,7 +159,7 @@ fn approve(req: &HelperRequest, key_name: &str, create: bool) -> HelperOutcome {
         Ok(Outcome::Denied(_)) => denied(DenyReason::Rejected),
         Err(m) => failed(
             ErrorCode::Internal,
-            format!("確認のウィンドウを出せません: {m}"),
+            format!("承認ウィンドウを出せません: {m}"),
         ),
     }
 }
@@ -210,12 +210,16 @@ fn print_public_key() -> Result<(), (u8, String)> {
 /// 検証で確かめる。ブリッジとの受け渡し（応答の書き換え）も同じ関数を通す。
 fn self_check() -> Result<(), (u8, String)> {
     let sid = current_user_sid_string().map_err(|e| (1, e))?;
-    let text = ConfirmText {
-        heading: "承認ヘルパーの動作確認".into(),
-        body: "［今回のみ承認］か［1 分間承認］を押してください".into(),
-        approve_label: "今回のみ承認".into(),
-        timed_label: Some("1 分間承認".into()),
-    };
+    let mut text = ConfirmText::new(
+        ConfirmOperation::SelfCheck,
+        "承認ヘルパーの動作確認",
+        "許可",
+    );
+    text.timed = Some(TimedText {
+        label: "1 分間".into(),
+        scope: "動作確認".into(),
+        caution: "動作確認のみ".into(),
+    });
     let mut table = PendingTable::default();
     let now = Instant::now();
     let challenge = table

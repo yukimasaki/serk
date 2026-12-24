@@ -25,7 +25,7 @@ command -v serk && serk status --json
 ```
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
-- `origin` と `account_id` は、Windows の承認ウィンドウに出る「サーバ」と「アカウント ID」。アカウントの ID をまだ控えていなければ、2 つとも出ない（`serk sync` で控える）
+- `origin` と `account_id` は、Windows の承認ウィンドウに出るサーバの URL とアカウント ID。アカウントの ID をまだ控えていなければ、2 つとも出ない（`serk sync` で控える）
 - `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから再実行する（[setup.md](setup.md)）
 - `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、WSL の Windows サービスの方式なら、エージェントが `serk login --approval --server <URL> --email <メール>` を流し、利用者が WebUI の承認ページでパスキーにより承認する。Linux と `--no-agent` の WSL なら、利用者が自分のターミナルで同じサーバとメールアドレスの `serk login` を流す
 - `unlocked` が `false` → WSL の Windows サービスの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。`undeposited_vaults` に ID があれば、使う Vault の鍵を `serk agent deposit-vault <Vault ID>` で 1 つずつ保存してもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分のターミナルで `serk unlock` を流してもらう。`unlocked` が `null` なら Windows サービスに接続していないので、`agent_error` を利用者に見せる
@@ -62,7 +62,7 @@ Windows サービスを使って高機密の Vault に取り込むときは、�
 
 | 表示 | エージェントがすること | 利用者がすること |
 |---|---|---|
-| `今の世代の鍵を預かっていません` | `serk agent deposit-vault <Vault ID>` を流し、`set-policy` を再実行する | WebUI と Windows Hello で承認する |
+| `今の世代の鍵が保存されていません` | `serk agent deposit-vault <Vault ID>` を流し、`set-policy` を再実行する | WebUI と Windows Hello で承認する |
 | `鍵の値が食い違っています`・`復元できない鍵があります` | 利用者に伝えてから、`serk agent forget --vault <Vault ID>` でその Vault の鍵を削除する。続けて、上の行と同じ | 鍵を削除してよいかを答える。WebUI と Windows Hello で承認する |
 | `別のアカウントか、別の SERK_HOME` を含む | 止める。ほかの設定で保存した鍵なので、エージェントの判断で削除しない | その設定を使っているかを確認する |
 
