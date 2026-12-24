@@ -1024,6 +1024,128 @@ fn keys_left_in_user_mode_are_recorded_and_can_be_removed() {
     }
 }
 
+/// `serk logout`（`purge` なら `serk purge`）を流し、利用者に見せた、鍵の残りについての文を返す。
+fn leave(device: &Device<'_>, purge: bool) -> String {
+    let mut shown = Vec::new();
+    let told = notices(|| {
+        device
+            .without_password(|ctx| {
+                if purge {
+                    let (_, failed, problems) = session::purge_steps(ctx, true)?;
+                    assert!(failed.is_empty(), "{failed:?}");
+                    shown = problems;
+                    Ok(())
+                } else {
+                    session::logout(ctx)
+                }
+            })
+            .unwrap();
+    });
+    shown.extend(told);
+    shown.retain(|text| text.contains("serk agent forget"));
+    shown.join("\n")
+}
+
+/// ロック中の user モードのエージェントに端末鍵が残ったら、承認を求めずに、残っていることと消し方を
+/// 知らせる。案内のコマンドで消える。サービスに移る前の端末でも、移ったあとの端末でも同じ（#385）。
+#[test]
+fn a_device_key_left_by_a_logout_or_a_purge_is_told() {
+    for (purge, service) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let tag = device.home.account().unwrap().tag;
+        if service {
+            world.agent.use_service();
+        }
+        world.agent.user.lock();
+        world.agent.take_approvals();
+        let before = world.agent.log().len();
+        let mut link = device.link();
+        let told = leave(&device, purge);
+        let case = format!("purge={purge} service={service}: {told}");
+        assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
+        assert!(told.contains("端末鍵などが残っています"), "{case}");
+        let log = world.agent.log().split_off(before);
+        assert!(!log.iter().any(|line| line.contains("unlock")), "{log:?}");
+        assert!(world.agent.take_approvals().is_empty());
+
+        let command = format!("`serk agent forget {tag} --user-mode`");
+        assert!(told.contains(&command), "{case}");
+        if !purge {
+            assert!(device.agent_config().user_mode_keys, "{case}");
+        }
+        if purge && !service {
+            // account.json が無いと、コマンドは実物のブリッジを探すので、つなぎ先だけを代わりのものにする
+            session::forget_user_mode_keys(&mut link, &tag).unwrap();
+        } else {
+            device
+                .without_password(|ctx| session::agent_forget(ctx, Some(&tag), true))
+                .unwrap();
+        }
+        assert_eq!(world.agent.user.key_ids(), [""; 0], "{case}");
+    }
+}
+
+/// 解錠中なら端末鍵まで消えるので、何も足さない。
+#[test]
+fn a_logout_or_a_purge_that_removes_every_key_says_nothing() {
+    for purge in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        assert_eq!(leave(&device, purge), "");
+        assert_eq!(world.agent.user.key_ids(), [""; 0]);
+        if !purge {
+            assert!(!device.agent_config().user_mode_keys);
+        }
+    }
+}
+
+/// 鍵が残ったかを確かめられなければ、消えたと記録せず、残っている可能性を知らせる。
+#[test]
+fn keys_that_cannot_be_checked_after_a_logout_or_a_purge_are_told() {
+    for purge in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let tag = device.home.account().unwrap().tag;
+        world.agent.refuse(Some("user forget_keys".into()));
+        let told = leave(&device, purge);
+        assert!(told.contains("鍵が残っている可能性があります"), "{told}");
+        let command = format!("`serk agent forget {tag} --user-mode`");
+        assert!(told.contains(&command), "{told}");
+        if !purge {
+            assert!(device.agent_config().user_mode_keys);
+        }
+    }
+}
+
+/// `--user-mode` を付けない `serk agent forget` と、ログアウトのあとの後始末も、残った端末鍵を知らせる。
+#[test]
+fn a_device_key_left_by_other_removals_is_told() {
+    let world = World::new();
+    world.create_vault("dev");
+    world.agent.use_user_mode();
+    let device = world.password_device("user");
+    let tag = device.home.account().unwrap().tag;
+    let command = format!("`serk agent forget {tag} --user-mode`");
+    world.agent.user.lock();
+    let error = device
+        .without_password(|ctx| session::agent_forget(ctx, Some(&tag), false))
+        .unwrap_err();
+    assert!(error.to_string().contains(&command), "{error:#}");
+
+    leave(&device, false);
+    let told = notices(|| session::forget_after_logout(&device.home, &mut device.link(), &tag));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&command), "{told:?}");
+    assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
+}
+
 // ---------------------------------------------------------------------------
 // 6. 署名鍵の一覧の版が進んだあとの `:c:`
 // ---------------------------------------------------------------------------
