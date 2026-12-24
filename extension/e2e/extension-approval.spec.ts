@@ -179,9 +179,8 @@ test("拡張機能のログインを承認すると、要求した側が Vault �
     const issued = await api.extensionApprovalPoll(started.pending_login_id, started.poll_secret);
     expect("access_token" in issued).toBe(true);
     expect((issued as { access_token: string }).access_token).toBeTruthy();
-    expect((issued as { vault_ids: string[] }).vault_ids).toEqual(
-      expect.arrayContaining([seeded.vaults[0]!.id, seeded.vaults[1]!.id]),
-    );
+    // サーバは Vault の ID の順に並べて返す
+    expect((issued as { vault_ids: string[] }).vault_ids).toEqual([seeded.vaults[0]!.id, seeded.vaults[1]!.id].sort());
   } finally {
     await browser?.context.close();
     await server.stop();
@@ -222,7 +221,10 @@ test("拒否すると、要求した側が受け取れない", async () => {
     await expect(approval.getByRole("heading", { name: "拒否しました" })).toBeVisible();
     await shot(approval, "approval-login-denied");
 
-    await expect(api.extensionApprovalPoll(started.pending_login_id, started.poll_secret)).rejects.toThrow();
+    await expect(api.extensionApprovalPoll(started.pending_login_id, started.poll_secret)).rejects.toMatchObject({
+      status: 410,
+      code: "login_expired",
+    });
   } finally {
     await browser?.context.close();
     await server.stop();
@@ -292,7 +294,7 @@ test("使う Vault の変更の承認で、追加・解除・変更なしが分�
     // 変更を取り込んだ要求側は、追加した Vault だけを含むトークンを受け取る
     const reissued = await extApi.extensionApprovalPoll(sc.pending_login_id, sc.poll_secret);
     expect("access_token" in reissued).toBe(true);
-    expect((reissued as { vault_ids: string[] }).vault_ids).toEqual([seeded.vaults[1]!.id, seeded.vaults[2]!.id]);
+    expect((reissued as { vault_ids: string[] }).vault_ids).toEqual([seeded.vaults[1]!.id, seeded.vaults[2]!.id].sort());
   } finally {
     await browser?.context.close();
     await server.stop();
