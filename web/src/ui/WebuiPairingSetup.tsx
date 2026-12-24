@@ -200,7 +200,7 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
   return (
     <AuthLayout>
       <section aria-labelledby={title} className="flex flex-col gap-4">
-        <FormTitle id={title}>
+        <FormTitle id={title} source="CLI">
           {replace ? "Windows サービスの登録を更新" : "Windows サービスの登録"}
         </FormTitle>
         {phase === "done" ? (

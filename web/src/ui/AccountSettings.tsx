@@ -8,6 +8,7 @@
  * - `GET /account` の無い古いサーバ（`session.accountId === null`）では出さない（ADR 0016 の 3-3）
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import { withStepUp } from "../api/stepUp";
@@ -26,7 +27,7 @@ import { ErrorMessage, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput } from
 import { CopyButton } from "./CopyButton";
 import { KIT_OUTDATED, printAccountKit } from "./accountKit";
 import { PrintCancelledError } from "./EmergencyKit";
-import { ExtensionApproval } from "./ExtensionApproval";
+import { ExtensionApproval, accountVaults, type AccountVaults } from "./ExtensionApproval";
 import { SettingsRow } from "./SettingsPanel";
 
 /**
@@ -148,7 +149,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
    * 開いている拡張の承認の画面に渡す、復号済みの Vault の名前（閉じているときは `null`）。
    * 開くときに今の同期の内容から組み立てる。
    */
-  const [extensionVaultNames, setExtensionVaultNames] = useState<Record<string, string> | null>(null);
+  const [approvalVaults, setApprovalVaults] = useState<AccountVaults | null>(null);
   const emailLabelId = useId();
   const passwordLabelId = useId();
   const extensionLabelId = useId();
@@ -159,7 +160,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
         if (session.locked) {
           setForm(null);
           setChanged(null);
-          setExtensionVaultNames(null);
+          setApprovalVaults(null);
         }
       }),
     [session],
@@ -168,31 +169,25 @@ export function AccountRows({ session }: { session: VaultSession }) {
   if (changed) {
     return <ChangedNotice session={session} {...changed} onDone={() => setChanged(null)} />;
   }
-  // 承認の画面に渡すのは復号済みの Vault の名前だけ。復号できない Vault は入れず、承認の側で止める。
-  const openExtensionApproval = () => {
-    const names: Record<string, string> = {};
-    for (const vault of session.getSnapshot().vaults) {
-      if (vault.meta) names[vault.id] = vault.meta.name;
-    }
-    setExtensionVaultNames(names);
-  };
   return (
     <>
-      {extensionVaultNames && (
+      {approvalVaults &&
+        // 詳細の板は中をスクロールさせるので、画面全体に出すときは body に置く
+        createPortal(
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="拡張を承認"
-          className="fixed inset-0 z-50 overflow-y-auto bg-surface-container"
+          aria-label="拡張機能の承認"
+          className="fixed inset-0 z-50 overflow-y-auto"
         >
           <ExtensionApproval
             api={session.api}
-            vaultNames={extensionVaultNames}
-            requireVaultNames
-            onClose={() => setExtensionVaultNames(null)}
+            vaults={approvalVaults}
+            onClose={() => setApprovalVaults(null)}
           />
-        </div>
-      )}
+        </div>,
+          document.body,
+        )}
       {form === "email" ? (
         <EmailForm
           session={session}
@@ -229,9 +224,9 @@ export function AccountRows({ session }: { session: VaultSession }) {
           </Button>
         </SettingsRow>
       )}
-      <SettingsRow label="ブラウザの拡張" labelId={extensionLabelId}>
-        <Button size="sm" variant="outlined" aria-describedby={extensionLabelId} onClick={openExtensionApproval}>
-          拡張を承認
+      <SettingsRow label="Chrome 拡張機能" labelId={extensionLabelId}>
+        <Button size="sm" variant="outlined" aria-describedby={extensionLabelId} onClick={() => setApprovalVaults(accountVaults(session.getSnapshot().vaults))}>
+          承認
         </Button>
       </SettingsRow>
     </>

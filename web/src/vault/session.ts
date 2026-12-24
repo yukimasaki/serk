@@ -2310,14 +2310,16 @@ export class VaultSession {
   }
 
   /** `extension` は、預けた鍵をブラウザ拡張に出せるか（対称ラップの Vault では `null`）。 */
-  async localVaultOffer(id: string): Promise<{ offer: LocalTransferOffer; vaultName: string; extension: boolean | null }> {
+  async localVaultOffer(
+    id: string,
+  ): Promise<{ offer: LocalTransferOffer; vaultId: string; vaultName: string; extension: boolean | null }> {
     if (!/^[A-Za-z0-9_-]{22}$/.test(id)) throw new UserError("預託要求が不正です。");
     await this.sync();
     if (this.getSnapshot().syncFailed) throw new UserError("同期に失敗しました。");
     const offer = await this.api.request<LocalTransferOffer>("GET", `/local-transfer/${id}`);
     if (offer.request.request_id !== id) throw new UserError("預託要求が一致しません。");
-    const { vaultName, extension } = await this.inspectLocalVaultTransfer(offer);
-    return { offer, vaultName, extension };
+    const { vault, vaultName, extension } = await this.inspectLocalVaultTransfer(offer);
+    return { offer, vaultId: vault.id, vaultName, extension };
   }
 
   async submitLocalVault(offer: LocalTransferOffer): Promise<void> {

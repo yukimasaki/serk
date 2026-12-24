@@ -1,44 +1,48 @@
-import { useId, useMemo, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
-import { ApiClient, ApiError, type ExtensionApprovalLookup } from "../api/client";
+import { ApiError, type ApiClient, type ExtensionApprovalLookup } from "../api/client";
+import { VaultDock, VaultId, VerificationCodeBand, type VaultMarkState } from "../brand";
 import { normalizeDeviceName } from "../lib/deviceName";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
-import { describeAuthError } from "../vault/session";
+import { describeAuthError, type VaultEntry } from "../vault/session";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
+
+/** アカウントの Vault の ID から名前へ。復号できない Vault は `null`、アカウントに無い Vault は入れない。 */
+export type AccountVaults = ReadonlyMap<string, string | null>;
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function accountVaults(vaults: readonly VaultEntry[]): AccountVaults {
+  return new Map(vaults.map((v) => [v.id, v.meta?.name ?? null]));
+}
 
 type Step =
   | { kind: "code" }
   | { kind: "confirm"; lookup: ExtensionApprovalLookup; options: ServerRequestOptions | null }
-  | { kind: "approved" }
+  | { kind: "approved"; lookup: ExtensionApprovalLookup }
   | { kind: "denied" };
 
+const SOURCE = "Chrome 拡張機能";
+
 /**
- * 拡張のログインと範囲の変更を、パスキーで承認する画面（ADR 0014 の 9-4）。ログインしていなくても開ける。
- * コードで照会し、要求の内容を出してから、パスキーで承認するか拒否する。
+ * 拡張機能のログインと、拡張機能で使う Vault の変更を、パスキーで承認するページ（ADR 0014 の 9-4）。
+ * ロックを解除したセッションの `api` と、復号した Vault の名前を渡す（ログインしていなければ、`App` が先に
+ * ログインさせる）。確認コードは、URL からも読まず、利用者に入力させる。
  *
- * 解錠済みの WebUI から開くときは、そのセッションの `api` と復号済みの Vault の名前を渡し、
- * `requireVaultNames` で名前の揃っていない Vault の承認を止める（ADR 0014 の 9-4）。
+ * 名前を復号できない Vault が 1 つでもあれば、承認させない。
  */
 export function ExtensionApproval({
-  api: given,
-  initialCode = "",
-  vaultNames,
-  requireVaultNames = false,
+  api,
+  vaults,
   onClose,
 }: {
-  api?: ApiClient;
-  initialCode?: string;
-  /** Vault の ID から名前への対応。分かる Vault だけ「名前（ID）」で出す。 */
-  vaultNames?: Readonly<Record<string, string>>;
-  /** 範囲に入る Vault の名前を 1 つでも復号できなければ承認させない（解錠済みの WebUI から開いたとき）。 */
-  requireVaultNames?: boolean;
-  /** 渡されたら［戻る］を出して、承認の画面を閉じられるようにする。 */
-  onClose?: () => void;
+  api: ApiClient;
+  vaults: AccountVaults;
+  /** 承認ページを閉じて、Vault の画面に戻る。 */
+  onClose: () => void;
 }) {
-  const api = useMemo(() => given ?? new ApiClient(), [given]);
-  const [code, setCode] = useState(initialCode);
+  const [code, setCode] = useState("");
   const [step, setStep] = useState<Step>({ kind: "code" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,16 +62,20 @@ export function ExtensionApproval({
     }
   };
 
-  if (step.kind === "approved" || step.kind === "denied") {
+  const close = (label: string) => (
+    <Button type="button" variant="text" className="self-center" disabled={busy} onClick={onClose}>
+      {label}
+    </Button>
+  );
+
+  if (step.kind === "denied") {
     return (
       <AuthLayout>
         <div className="flex flex-col gap-4" role="status" aria-labelledby={titleId}>
-          <FormTitle id={titleId}>{step.kind === "approved" ? "承認しました" : "拒否しました"}</FormTitle>
-          {onClose && (
-            <Button type="button" variant="text" className="w-full" onClick={onClose}>
-              戻る
-            </Button>
-          )}
+          <FormTitle id={titleId} source={SOURCE}>
+            拒否しました
+          </FormTitle>
+          {close("Vault に戻る")}
         </div>
       </AuthLayout>
     );
@@ -77,55 +85,55 @@ export function ExtensionApproval({
     return (
       <AuthLayout>
         <form className="flex flex-col gap-4" onSubmit={lookup} aria-labelledby={titleId}>
-          <FormTitle id={titleId}>拡張の承認</FormTitle>
+          <FormTitle id={titleId}>拡張機能の承認</FormTitle>
           <TextField
-            label="コード"
+            label="確認コード"
             required
+            autoFocus
             autoComplete="off"
             spellCheck={false}
             placeholder="XXXX-XXXX"
-            className="font-mono"
-            supportingText="自分の手元の拡張に出ているコードだけを入力する。人から送られたコードを入力しない。"
+            className="font-mono text-[20px]"
+            supportingText="自分の拡張機能に表示されたコードだけを入力してください。ほかの人から送られたコードは入力しないでください。"
             value={code}
             onChange={(e) => setCode(e.target.value)}
           />
           {error && <ErrorMessage>{error}</ErrorMessage>}
           <Button type="submit" className="mt-2 w-full" disabled={busy}>
-            {busy ? "確認中…" : "確認"}
+            {busy ? "確認中…" : "次へ"}
           </Button>
-          {onClose && (
-            <Button type="button" variant="text" className="w-full" onClick={onClose}>
-              戻る
-            </Button>
-          )}
+          {close("キャンセル")}
         </form>
       </AuthLayout>
     );
   }
 
   const found = step.lookup;
+  const approved = step.kind === "approved";
   const scopeChange = found.kind === "scope_change";
-  /** 解錠済みの WebUI から開いたとき、範囲に入る Vault の名前を引けない ID（ADR 0014 の 9-4）。 */
-  const namesMissing =
-    requireVaultNames && found.vault_ids.some((id) => vaultNameOf(vaultNames, id) === undefined);
+  const changes = vaultChanges(found, vaults);
+  /** 渡す Vault は名前を必ず確かめる。解除する Vault は、アカウントから削除済みなら名前が無くてよい（何も渡さないため）。 */
+  const namesMissing = changes.some((c) => c.name === null || (c.name === undefined && c.change !== "removed"));
   /** 要求が切れた・消えた・承認済みになった。コードの入力に戻す。 */
   const expired = (err: unknown) =>
     err instanceof ApiError && (err.status === 404 || err.status === 410 || err.code === "login_not_pending");
   const restart = () => {
+    setCode("");
     setStep({ kind: "code" });
-    setError("承認の有効期限が切れました。拡張でもう一度やり直してください。");
+    setError("承認の有効期限が切れました。拡張機能でもう一度やり直してください。");
   };
   const approve = async () => {
+    if (step.kind !== "confirm" || namesMissing) return;
     setBusy(true);
     setError(null);
     try {
-      // 前の確かめに失敗していたら、同じ操作用のトークンで challenge を取り直す。
+      // 前の確認に失敗していたら、同じ操作用のトークンで challenge を再取得する。
       const options = step.options ?? (await api.extensionApprovalOptions(found.approval_token));
       setStep({ ...step, options });
       const credential = await getPasskey(options);
       setStep({ ...step, options: null });
       await api.extensionApprovalApprove(found.approval_token, credential);
-      setStep({ kind: "approved" });
+      setStep({ kind: "approved", lookup: found });
     } catch (err) {
       if (expired(err)) restart();
       else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
@@ -147,77 +155,143 @@ export function ExtensionApproval({
     }
   };
 
+  const title = scopeChange ? "拡張機能で使う Vault の変更" : "新しい拡張機能のログイン";
   return (
     <AuthLayout>
       <div className="flex flex-col gap-4" role="group" aria-labelledby={titleId}>
-        <FormTitle id={titleId}>{scopeChange ? "拡張の範囲を変更" : "拡張のログインを承認"}</FormTitle>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
-          <dt className="text-on-surface-variant">{scopeChange ? "端末名" : "端末名（申告）"}</dt>
-          <dd className="min-w-0 break-words">{normalizeDeviceName(found.device_name)}</dd>
-          {scopeChange && found.session_created_at !== undefined && <>
-            <dt className="text-on-surface-variant">ログイン日時</dt>
-            <dd>{formatTime(found.session_created_at)}</dd>
-          </>}
-          <dt className="text-on-surface-variant">拡張 ID（申告）</dt>
-          <dd className="min-w-0 break-all font-mono">{found.extension_id}</dd>
-          <dt className="text-on-surface-variant">要求日時</dt>
-          <dd>{formatTime(found.created_at)}</dd>
-          <dt className="text-on-surface-variant">対象 Vault</dt>
-          <dd className="min-w-0"><VaultIds ids={found.vault_ids} names={vaultNames} /></dd>
-          {scopeChange && found.current_vault_ids && <>
-            <dt className="text-on-surface-variant">現在の範囲</dt>
-            <dd className="min-w-0"><VaultIds ids={found.current_vault_ids} names={vaultNames} /></dd>
-          </>}
-          {found.missing_vault_ids && found.missing_vault_ids.length > 0 && <>
-            <dt className="text-on-surface-variant">アカウントに無い Vault</dt>
-            <dd className="flex min-w-0 flex-col gap-1">
-              <span>{found.missing_vault_ids.length} 件</span>
-              <VaultIds ids={found.missing_vault_ids} names={vaultNames} />
-            </dd>
-          </>}
-        </dl>
-        {error && <ErrorMessage>{error}</ErrorMessage>}
-        <div className="mt-2 flex flex-col gap-3">
-          <p className="text-body-medium text-on-surface-variant">この拡張は、上の Vault の暗号文を取得できます。</p>
-          {namesMissing && <ErrorMessage>名前を復号できない Vault があるため承認できません。</ErrorMessage>}
-          <Button className="w-full" disabled={busy || namesMissing} onClick={approve}>
-            {busy ? "承認中…" : "承認"}
-          </Button>
-          <Button variant="outlined" className="w-full" disabled={busy} onClick={deny}>
-            拒否
-          </Button>
-          {onClose && (
-            <Button type="button" variant="text" className="w-full" onClick={onClose}>
-              戻る
-            </Button>
-          )}
-        </div>
+        <FormTitle id={titleId} source={SOURCE}>
+          {approved ? (scopeChange ? "変更しました" : "承認しました") : title}
+        </FormTitle>
+        <VaultChanges changes={changes} scopeChange={scopeChange} approved={approved} />
+        {approved ? (
+          <>
+            <p role="status" className="sr-only">
+              {scopeChange ? "変更しました" : "承認しました"}
+            </p>
+            {close("Vault に戻る")}
+          </>
+        ) : (
+          <>
+            {found.missing_vault_ids && found.missing_vault_ids.length > 0 && (
+              <div className="text-[13px] text-on-surface-variant">
+                <h2>アカウントに無い Vault（{found.missing_vault_ids.length} 件）</h2>
+                <ul className="mt-1.5 flex flex-col items-start gap-1.5">
+                  {found.missing_vault_ids.map((id) => (
+                    <li key={id} className="max-w-full">
+                      <VaultId vaultId={id} size="small" />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <VerificationCodeBand code={code.trim().toUpperCase()} className="-mx-8 max-[480px]:-mx-5 max-[480px]:px-5" />
+            <p className="text-[14px] font-bold">一致しない場合は拒否</p>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 border-t border-outline-variant pt-4 text-[13px] [&_dt]:text-on-surface-variant">
+              <dt>デバイス名</dt>
+              <dd className="flex flex-wrap items-center gap-x-2 [overflow-wrap:anywhere]">
+                {normalizeDeviceName(found.device_name)}
+                {!scopeChange && <Unverified />}
+              </dd>
+              {scopeChange && found.session_created_at !== undefined && (
+                <>
+                  <dt>ログイン日時</dt>
+                  <dd>{formatTime(found.session_created_at)}</dd>
+                </>
+              )}
+              <dt>要求日時</dt>
+              <dd>{formatTime(found.created_at)}</dd>
+              <dt>拡張機能の ID</dt>
+              <dd className="flex flex-wrap items-center gap-x-2">
+                <span className="font-mono text-[12px] break-all">{found.extension_id}</span>
+                <Unverified />
+              </dd>
+            </dl>
+            <p className="text-[13px] text-on-surface-variant">
+              承認すると、拡張機能が{scopeChange ? "「追加」と「変更なし」の" : "これらの"} Vault の暗号文を取得できます。
+            </p>
+            {namesMissing && <ErrorMessage>名前を復号できない Vault があるため、承認できません。</ErrorMessage>}
+            {error && <ErrorMessage>{error}</ErrorMessage>}
+            <div className="mt-1 grid grid-cols-2 gap-3">
+              <Button className="w-full" disabled={busy || namesMissing} onClick={approve}>
+                {busy ? "処理中…" : scopeChange ? "変更" : "承認"}
+              </Button>
+              <Button variant="outlined" className="w-full" autoFocus data-first-focus disabled={busy} onClick={deny}>
+                拒否
+              </Button>
+            </div>
+            {close("キャンセル")}
+          </>
+        )}
       </div>
     </AuthLayout>
   );
 }
 
-/** Vault の ID の一覧。名前が分かる Vault は「名前（ID）」で、ID だけを等幅で出す。空なら「なし」。 */
-function VaultIds({ ids, names }: { ids: readonly string[]; names?: Readonly<Record<string, string>> }) {
-  if (ids.length === 0) return <span className="text-on-surface-variant">なし</span>;
+/** 要求する側の申告で、確認していない値に付ける。 */
+export function Unverified(): ReactNode {
   return (
-    <ul className="flex flex-col gap-1">
-      {ids.map((id) => {
-        const name = vaultNameOf(names, id);
-        return name ? (
-          <li key={id} className="break-all">{name}（<span className="font-mono">{id}</span>）</li>
-        ) : (
-          <li key={id} className="break-all font-mono">{id}</li>
-        );
-      })}
-    </ul>
+    <em className="inline-block rounded-xs px-[7px] py-1 align-middle text-[12px] leading-none text-on-surface-variant not-italic shadow-[inset_0_0_0_1px_var(--brand-well)]">
+      未確認
+    </em>
   );
 }
 
-/**
- * Vault の ID から名前を引く。`Record` の prototype のキー（`constructor` や `__proto__` も
- * Vault の ID になりうる）を名前として拾わないよう、自分が持つキーだけを読む。
- */
-function vaultNameOf(names: Readonly<Record<string, string>> | undefined, id: string): string | undefined {
-  return names && Object.hasOwn(names, id) ? names[id] : undefined;
+type Change = {
+  id: string;
+  change: "added" | "removed" | "kept";
+  /** `null` は復号できない Vault、`undefined` はアカウントに無い Vault */
+  name: string | null | undefined;
+};
+
+/** 追加・解除・変更なしの順に、全件を並べる。ログインでは、使えるようになる Vault を「追加」にする。 */
+function vaultChanges(found: ExtensionApprovalLookup, vaults: AccountVaults): Change[] {
+  const next = new Set(found.vault_ids);
+  const current = new Set(found.current_vault_ids ?? []);
+  const list = (ids: Iterable<string>, change: Change["change"]): Change[] =>
+    [...ids].map((id) => ({ id, change, name: vaults.get(id) }));
+  return [
+    ...list([...next].filter((id) => !current.has(id)), "added"),
+    ...list([...current].filter((id) => !next.has(id)), "removed"),
+    ...list([...next].filter((id) => current.has(id)), "kept"),
+  ];
+}
+
+const CHANGE_LABEL = { added: "追加", removed: "解除", kept: "変更なし" } as const;
+
+/** 図形の高さ：追加は溝の上、解除は溝から外れた所、変更なしは溝の中。承認すると、変更後の位置に動く。 */
+function markState(change: Change["change"], approved: boolean): VaultMarkState {
+  if (change === "added") return approved ? "seated" : "adding";
+  if (change === "removed") return approved ? "removed" : "removing";
+  return "seated";
+}
+
+function VaultChanges({
+  changes,
+  scopeChange,
+  approved,
+}: {
+  changes: Change[];
+  scopeChange: boolean;
+  approved: boolean;
+}) {
+  return (
+    <ul aria-label="Vault" className="flex flex-col">
+      {changes.map(({ id, change, name }) => (
+        <li key={id} className="grid min-h-[72px] grid-cols-[62px_minmax(0,1fr)_auto] items-center gap-3 py-1.5">
+          <VaultDock vaultId={id} size={52} state={markState(change, approved)} />
+          <div className="min-w-0">
+            <p className="text-[15px] leading-[1.3] font-bold [overflow-wrap:anywhere]">
+              {name ?? (name === null || change !== "removed" ? "（名前を確認できません）" : "（削除済みの Vault）")}
+            </p>
+            <VaultId vaultId={id} size="small" className="mt-1.5" />
+          </div>
+          {scopeChange && (
+            <span className={change === "kept" ? "text-[14px] text-on-surface-variant" : "text-[15px] font-bold"}>
+              {CHANGE_LABEL[change]}
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
 }

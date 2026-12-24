@@ -6,7 +6,9 @@ import { normalizeDeviceName } from "../lib/deviceName";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, PasskeyUnsupportedError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
 import { describeAuthError } from "../vault/session";
+import { VerificationCodeBand } from "../brand";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
+import { Unverified } from "./ExtensionApproval";
 
 type Step =
   | { kind: "code" }
@@ -15,8 +17,8 @@ type Step =
   | { kind: "denied" };
 
 /**
- * CLI と拡張のログインを、パスキーで承認する画面（ADR 0015 の 3-2）。ログインしていなくても開ける。
- * コードで照会し、端末の名前と時刻を出してから、パスキーで承認するか拒否する。
+ * CLI と拡張機能のログインを、パスキーで承認するページ（ADR 0015 の 3-2）。ログインしていなくても開ける。
+ * コードで照会し、デバイスの名前と時刻を出してから、パスキーで承認するか拒否する。
  */
 export function LoginApproval({
   api: given, initialCode = "", cli = false,
@@ -29,6 +31,7 @@ export function LoginApproval({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
+  const source = cli ? "CLI" : undefined;
 
   const lookup = async (e: FormEvent) => {
     e.preventDefault();
@@ -50,7 +53,7 @@ export function LoginApproval({
     return (
       <AuthLayout>
         <div className="flex flex-col gap-4" role="status" aria-labelledby={titleId}>
-          <FormTitle id={titleId}>{step.kind === "approved" ? "承認しました" : "拒否しました"}</FormTitle>
+          <FormTitle id={titleId} source={source}>{step.kind === "approved" ? "承認しました" : "拒否しました"}</FormTitle>
         </div>
       </AuthLayout>
     );
@@ -60,7 +63,7 @@ export function LoginApproval({
     return (
       <AuthLayout>
         <form className="flex flex-col gap-4" onSubmit={lookup} aria-labelledby={titleId}>
-          <FormTitle id={titleId}>ログインの承認</FormTitle>
+          <FormTitle id={titleId} source={source}>ログインの承認</FormTitle>
           <TextField
             label="コード"
             required
@@ -90,7 +93,7 @@ export function LoginApproval({
     setBusy(true);
     setError(null);
     try {
-      // 前の確かめに失敗していたら、同じ操作用のトークンで challenge を取り直す。
+      // 前の確認に失敗していたら、同じ操作用のトークンで challenge を再取得する。
       const options = step.options ?? (await (cli
         ? api.cliApprovalOptions(found.approval_token)
         : api.approvalOptions(found.approval_token)));
@@ -109,7 +112,7 @@ export function LoginApproval({
     } catch (err) {
       if (expired(err)) restart();
       else if (err instanceof ApiError && err.code === "cli_approval_confirmation_mismatch") {
-        setError("端末名とコードが一致するか確認してください。");
+        setError("デバイス名とコードが一致するか確認してください。");
       } else if (cli && (err instanceof PasskeyCancelledError || err instanceof PasskeyUnsupportedError)) {
         setError("パスキーが表示されない場合は、CLI でパスワードを使ってログインしてください。");
       } else if (cli && err instanceof ApiError && err.status === 401) {
@@ -124,7 +127,7 @@ export function LoginApproval({
     err instanceof ApiError && (err.status === 404 || err.status === 410 || err.code === "login_not_pending");
   const restart = () => {
     setStep({ kind: "code" });
-    setError("ログインの有効期限が切れました。端末でもう一度ログインしてください。");
+    setError("ログインの有効期限が切れました。デバイスでもう一度ログインしてください。");
   };
   const deny = async () => {
     setBusy(true);
@@ -144,20 +147,25 @@ export function LoginApproval({
   return (
     <AuthLayout>
       <div className="flex flex-col gap-4" role="group" aria-labelledby={titleId}>
-        <FormTitle id={titleId}>ログインの承認</FormTitle>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-body-large">
-          <dt className="text-on-surface-variant">{cli ? "要求元の端末名（申告）" : "端末"}</dt>
-          <dd className="min-w-0 break-words">{normalizeDeviceName(found.device_name)}</dd>
-          <dt className="text-on-surface-variant">開始</dt>
+        <FormTitle id={titleId} source={source}>ログインの承認</FormTitle>
+        {!cli && (
+          <>
+            <VerificationCodeBand code={code.trim().toUpperCase()} className="-mx-8 -mt-8 max-[480px]:-mx-5 max-[480px]:px-5 max-[480px]:-mt-6" />
+            <p className="text-[14px] font-bold">一致しない場合は拒否</p>
+          </>
+        )}
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[14px] [&_dt]:text-on-surface-variant">
+          <dt>デバイス名</dt>
+          <dd className="flex flex-wrap items-center gap-x-2 [overflow-wrap:anywhere]">
+            {normalizeDeviceName(found.device_name)}
+            <Unverified />
+          </dd>
+          <dt>要求日時</dt>
           <dd>{formatTime(found.created_at)}</dd>
-          {!cli && <>
-            <dt className="col-span-2 text-on-surface-variant">端末に表示されたコード</dt>
-            <dd className="col-span-2 font-mono text-headline-small">{code.trim().toUpperCase()}</dd>
-          </>}
         </dl>
         {cli && <>
           <TextField
-            label="CLI に表示された端末名"
+            label="CLI に表示されたデバイス名"
             autoComplete="off"
             spellCheck={false}
             value={confirmedName}
@@ -175,8 +183,8 @@ export function LoginApproval({
           />
         </>}
         {error && <ErrorMessage>{error}</ErrorMessage>}
-        <div className="mt-2 flex flex-col gap-3">
-          <Button className="w-full" disabled={busy || !canApprove} onClick={approve}>
+        <div className="mt-2 grid grid-cols-2 gap-3">
+          <Button className="w-full px-2" disabled={busy || !canApprove} onClick={approve}>
             {busy ? "確認中…" : "パスキーで承認"}
           </Button>
           <Button variant="outlined" className="w-full" disabled={busy} onClick={deny}>

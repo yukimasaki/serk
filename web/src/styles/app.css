@@ -139,17 +139,28 @@
   translate: 0.4px 1.6px;
 }
 
+/* 承認ページで最初にフォーカスする［拒否］。マウスで進んできたときも枠を出す */
+[data-slot="button"][data-first-focus]:focus {
+  outline: 2.5px solid var(--brand-ink);
+  outline-offset: 3px;
+}
+
 /* Vault の色の面に載るボタンは、その面の文字の色にする */
 .detail-tools [data-slot="button"]:is([data-variant="ghost"], [data-variant="text"]) {
   color: inherit;
 }
 
-.auth-card [data-slot="button"].w-full {
+.auth-card [data-slot="button"].w-full,
+.deposit-actions [data-slot="button"] {
   --btn-r: 8px;
   --btn-r-pressed: 8px;
 
   height: 52px;
   font-size: 16px;
+}
+
+.deposit-actions [data-slot="button"] {
+  min-width: 180px;
 }
 
 @media (prefers-reduced-motion: reduce) {

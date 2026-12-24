@@ -95,6 +95,7 @@
     border-radius: 18px;
     background: var(--brand-plate);
     color: var(--brand-ink);
+    overflow: hidden;
   }
 
   @media (max-width: 1430px) {
@@ -179,6 +180,43 @@
 
     .auth-card {
       padding: 24px 20px;
+    }
+  }
+
+  /* 鍵の保存の画面。蓋の奥にある、台の上の Vault */
+  .deposit-page {
+    display: grid;
+    grid-template-columns: auto minmax(0, max-content);
+    gap: 84px;
+    align-items: center;
+    justify-content: center;
+    min-height: 100dvh;
+    padding: 84px 52px;
+  }
+
+  .deposit-dock {
+    width: 300px;
+    height: 300px;
+  }
+
+  .deposit-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 32px;
+  }
+
+  @media (max-width: 940px) {
+    .deposit-page {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+      align-content: start;
+      padding: 72px 32px 52px;
+    }
+
+    .deposit-dock {
+      zoom: 0.6;
+      margin-bottom: 52px;
     }
   }
 }

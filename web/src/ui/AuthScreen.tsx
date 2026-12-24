@@ -152,7 +152,7 @@ export function AuthLayout({ children, below }: { children: ReactNode; below?: R
  * CLI や拡張機能から開いた画面の、ログインの目的（#414）。ログインとロック解除の画面が、「ログイン」の代わりに
  * 見出しに出す。URL から受け取った文字は入れず、決まった文だけを渡す。
  */
-export type AuthPurpose = { source: string; title: ReactNode };
+export type AuthPurpose = { source?: string; title: ReactNode };
 
 const AuthPurposeContext = createContext<AuthPurpose | null>(null);
 export const AuthPurposeProvider = AuthPurposeContext.Provider;

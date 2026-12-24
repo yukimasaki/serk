@@ -64,8 +64,15 @@ describe("takeCodeFromFragment", () => {
   });
 });
 
+describe("URL のコード", () => {
+  it("コードの形をしていない文字は捨てる", () => {
+    const location = { hash: "#code=管理者に電話してください", pathname: "/login/approve", search: "" } as Location;
+    expect(takeCodeFromFragment(location, { replaceState: vi.fn() } as unknown as History)).toBe("");
+  });
+});
+
 describe("LoginApproval", () => {
-  it("コードで照会し、端末を見せてからパスキーで承認する", async () => {
+  it("コードで照会し、デバイスを見せてからパスキーで承認する", async () => {
     const api = fakeApi();
     open(api);
     expect(screen.getByLabelText("コード")).toHaveValue("ABCD-EFGH");
@@ -117,11 +124,11 @@ describe("LoginApproval", () => {
     open(api);
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     fireEvent.click(await screen.findByRole("button", { name: "パスキーで承認" }));
-    expect(await screen.findByText("ログインの有効期限が切れました。端末でもう一度ログインしてください。")).toBeInTheDocument();
+    expect(await screen.findByText("ログインの有効期限が切れました。デバイスでもう一度ログインしてください。")).toBeInTheDocument();
     expect(screen.getByLabelText("コード")).toBeInTheDocument();
   });
 
-  it("CLI の端末名とコードを入力するまでパスキーの承認を開始しない", async () => {
+  it("CLI のデバイス名とコードを入力するまでパスキーの承認を開始しない", async () => {
     const api = {
       cliApprovalLookup: vi.fn(async () => lookup),
       approveCli: vi.fn(async () => undefined),
@@ -129,7 +136,7 @@ describe("LoginApproval", () => {
     render(<LoginApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" cli />);
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     const approve = await screen.findByRole("button", { name: "パスキーで承認" });
-    const name = screen.getByLabelText("CLI に表示された端末名");
+    const name = screen.getByLabelText("CLI に表示されたデバイス名");
     const code = screen.getByLabelText("CLI に表示されたコード");
     expect(name).toHaveValue("");
     expect(code).toHaveValue("");
@@ -159,7 +166,7 @@ describe("LoginApproval", () => {
     render(<LoginApproval api={api as unknown as ApiClient} initialCode="ABCD-EFGH" cli />);
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
     const approve = await screen.findByRole("button", { name: "パスキーで承認" });
-    fireEvent.change(screen.getByLabelText("CLI に表示された端末名"), { target: { value: lookup.device_name } });
+    fireEvent.change(screen.getByLabelText("CLI に表示されたデバイス名"), { target: { value: lookup.device_name } });
     fireEvent.change(screen.getByLabelText("CLI に表示されたコード"), { target: { value: "ABCD-EFGH" } });
     fireEvent.click(approve);
     expect(await screen.findByText(/CLI でパスワードを使ってログイン/)).toBeInTheDocument();

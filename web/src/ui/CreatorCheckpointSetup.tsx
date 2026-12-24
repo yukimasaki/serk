@@ -4,7 +4,7 @@ import { ApiClient } from "../api/client";
 import { localCheckpointTransport } from "../lib/creatorCheckpointTransfer";
 import { PasskeyCancelledError } from "../lib/webauthn";
 import { UserError, VaultSession } from "../vault/session";
-import { AuthLayout, AuthScreen, ErrorMessage, FormTitle } from "./AuthScreen";
+import { AuthLayout, AuthPurposeProvider, AuthScreen, ErrorMessage, FormTitle } from "./AuthScreen";
 
 export function CreatorCheckpointSetup({
   requestId, registration = false,
@@ -51,16 +51,20 @@ export function CreatorCheckpointSetup({
   }, [validRequest, register]);
 
   if (passwordLogin && validRequest) {
-    return <AuthScreen api={api} notice={null} creatorRegistration onLogin={(session) => {
-      setPasswordLogin(false);
-      void register(validRequest, session);
-    }} />;
+    return (
+      <AuthPurposeProvider value={{ source: "CLI", title: "Vault 作成用の公開鍵を登録" }}>
+        <AuthScreen api={api} notice={null} creatorRegistration onLogin={(session) => {
+          setPasswordLogin(false);
+          void register(validRequest, session);
+        }} />
+      </AuthPurposeProvider>
+    );
   }
 
   return (
     <AuthLayout>
       <section aria-labelledby={title} className="flex flex-col gap-4">
-        <FormTitle id={title}>{registration ? "Vault 作成用の公開鍵を登録" : "署名鍵の確認値を登録"}</FormTitle>
+        <FormTitle id={title} source="CLI">{registration ? "Vault 作成用の公開鍵を登録" : "署名鍵の確認値を登録"}</FormTitle>
         {done ? <p role="status">登録しました。</p> :
           validRequest ? (
             <>

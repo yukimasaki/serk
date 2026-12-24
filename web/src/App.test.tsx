@@ -6,7 +6,7 @@ import { ApiClient } from "./api/client";
 import { resetSettingsForTest } from "./lib/settings";
 import { FakeServer } from "./test/fakeServer";
 import { printer } from "./ui/EmergencyKit";
-import { VaultSession } from "./vault/session";
+import { VaultSession, newSecretKey, registerAccount } from "./vault/session";
 import { emptyPayload } from "./vault/types";
 
 let server: FakeServer;
@@ -75,7 +75,7 @@ async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promi
   return secretKey;
 }
 
-describe("CLI から開いたログイン", () => {
+describe("CLI や拡張機能から開いたログイン", () => {
   afterEach(() => window.history.replaceState(null, "", "/"));
 
   it("ログインとロック解除の見出しに目的を出し、URL の文字は出さない", async () => {
@@ -84,6 +84,32 @@ describe("CLI から開いたログイン", () => {
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Vault の鍵をこの PC に保存");
     expect(screen.getByText("CLI")).toBeInTheDocument();
     expect(container.textContent).not.toContain("injected-text");
+  });
+
+  it("拡張機能の承認ページは、ログインするまで確認コードの入力を出さず、URL のコードも使わない", async () => {
+    window.history.replaceState(null, "", "/login/approve?flow=extension#code=ABCD-EFGH");
+    render(<App extensionApproval />);
+    expect(screen.getByRole("heading", { name: "拡張機能の承認" })).toBeInTheDocument();
+    expect(screen.getByLabelText("メールアドレス")).toHaveValue("");
+    expect(screen.queryByLabelText("確認コード")).toBeNull();
+    cleanup();
+
+    // ログインすると承認ページが開く
+    const api = new ApiClient();
+    const secretKey = newSecretKey();
+    await registerAccount(api, "user@example.com", "correct horse battery", secretKey);
+    render(<App extensionApproval />);
+    enterEmail("user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByLabelText("確認コード")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(await screen.findByRole("button", { name: "新規 Vault" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    // 閉じたあとは、目的を出さない
+    expect(await screen.findByRole("heading", { name: "ロック中" })).toBeInTheDocument();
   });
 });
 
