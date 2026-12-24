@@ -389,6 +389,9 @@ pub struct AgentStatus {
     pub locked: bool,
     pub lock_epoch: u64,
     pub unlock_generation: Option<u64>,
+    /// 解錠セッションの番号。古いサービスは省く。
+    #[serde(default)]
+    pub unlock_session: Option<String>,
     pub policy_version: u64,
     /// 拡張に出す Vault と相手の組。省かれたら省いたまま伝え、拡張が止める（ADR 0014 の 9-3、#368）。
     #[serde(default)]
@@ -396,6 +399,9 @@ pub struct AgentStatus {
     /// 常駐サービスが対応している受け渡しの形（`2` / `3`）。古いサービスが省いたときは空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfer_formats: Vec<u32>,
+    /// 解錠してからロックするまでの時間（秒）。古いサービスは省く。
+    #[serde(default)]
+    pub unlock_timeout_secs: Option<u64>,
 }
 
 impl AgentStatus {
@@ -423,6 +429,12 @@ impl AgentStatus {
         // 対応している受け渡しの形は、あるときだけ伝える（古いサービスとの組み合わせで拡張が判断する）
         if !self.transfer_formats.is_empty() {
             event["transfer_formats"] = json!(self.transfer_formats);
+        }
+        if let Some(session) = &self.unlock_session {
+            event["unlock_session"] = json!(session);
+        }
+        if let Some(secs) = self.unlock_timeout_secs {
+            event["unlock_timeout_secs"] = json!(secs);
         }
         event
     }
@@ -819,11 +831,14 @@ mod tests {
         let with_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
             "policy_version": 3, "transfer_formats": [2, 3],
+            "unlock_session": "boot-1", "unlock_timeout_secs": 900,
             "extension_permissions": [{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}],
         }));
         assert_eq!(with_formats.transfer_formats, vec![2, 3]);
         // 拡張への知らせにも載せる
         assert_eq!(with_formats.event()["transfer_formats"], json!([2, 3]));
+        assert_eq!(with_formats.event()["unlock_session"], "boot-1");
+        assert_eq!(with_formats.event()["unlock_timeout_secs"], 900);
         assert_eq!(
             with_formats.event()["extension_permissions"],
             json!([{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}])
@@ -836,6 +851,8 @@ mod tests {
         assert!(without_formats.transfer_formats.is_empty());
         // 空なら知らせに載せない
         assert!(without_formats.event().get("transfer_formats").is_none());
+        assert!(without_formats.event().get("unlock_session").is_none());
+        assert!(without_formats.event().get("unlock_timeout_secs").is_none());
         assert!(
             without_formats
                 .event()

@@ -94,6 +94,7 @@ import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import {
   AgentError,
   AgentLink,
+  DEFAULT_UNLOCK_TIMEOUT_SECS,
   supportsScopedTransfer,
   supportsTransferV2,
   type AgentPeer,
@@ -114,6 +115,8 @@ import { agentScopeOf, hasDropped, sameIds, scopeChangeNeeded, scopeMissing } fr
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
   AUTO_LOCK_CHOICES,
+  autoLockChoices,
+  effectiveAutoLock,
   LOCAL_ACCOUNT,
   LOCAL_ITEM_OPTIONS,
   LOCAL_REVOCATIONS,
@@ -693,8 +696,8 @@ export class Controller {
   private lastAgentCheck = Number.NEGATIVE_INFINITY;
   /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋（表示だけ）。 */
   private agentFingerprint: string | null = null;
-  /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったらロックする。 */
-  private agentSession: { lockEpoch: number; unlockGeneration: number; policyVersion: number } | null = null;
+  /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったら `lockOnAgentChange` で確かめる。 */
+  private agentSession: AgentSession | null = null;
   private readonly autofill: Autofill;
   private readonly itemSource: ItemSource = {
     fillable: () => this.fillable(),
@@ -947,7 +950,7 @@ export class Controller {
           break;
         case "sync":
           if (!this.keyring) throw new UserError("ロックされています。");
-          await this.enqueue(() => this.syncNow(this.epoch));
+          await this.enqueue(() => this.syncUnlocked());
           break;
         case "logout":
           this.accountChanged = null;
@@ -1092,27 +1095,53 @@ export class Controller {
   }
 
   /**
-   * 常駐エージェントの状態が変わった。鍵を受け取ったあとに、ロックされた・ロックか解錠の世代が変わった・
-   * ポリシーの版が変わった、のどれかなら、確かめずにロックする（ロックは安全側の操作）。ポリシーから Vault が
-   * 外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
+   * 常駐エージェントの状態が変わった。鍵を持っていれば、ロックするか、続けてよい Vault だけを残すかを決める
+   * （`lockOnAgentChange`）。ポリシーから Vault が外れていれば、ロック中でも、サーバにあるセッションの範囲から外す。
    */
   private async onAgentStatus(received: AgentStatus): Promise<void> {
     const status = this.scopedStatus(received);
     if (this.agentSwitchTrial?.policyVersion !== status.policyVersion) this.discardSwitchTrial(AGENT_POLICY_CHANGED);
-    await this.lockOnAgentChange(status);
+    const dropped = await this.lockOnAgentChange(status);
     this.requestShrink();
+    // 取り消した同期をやり直す（範囲を縮めたあとに、残りの Vault で）
+    if (dropped) this.requestSync();
     this.reviewAgentSwitch();
   }
 
-  private async lockOnAgentChange(status: AccountAgentStatus): Promise<void> {
+  /**
+   * 鍵を受け取ったときの解錠が続いていて、変わったのがポリシーだけなら、許可が残る Vault の鍵を持ち続ける
+   * （ADR 0014 の 6、#420）。確かめられなければロックする。鍵を一部だけ捨てたら `true`。
+   */
+  private async lockOnAgentChange(status: AccountAgentStatus): Promise<boolean> {
     const s = this.agentSession;
-    if (!this.account?.agent || !this.keyring || !s) return;
-    // ロックしていれば解錠の世代は null なので（`parseStatus` が確かめる）、世代の照合でロックも分かる
-    if (status.lockEpoch !== s.lockEpoch || status.unlockGeneration !== s.unlockGeneration) {
-      await this.lock(LOCKED_AGENT);
-    } else if (status.policyVersion !== s.policyVersion) {
-      await this.lock(sameIds(status.extensionVaults, agentScopeOf(this.account)) ? LOCKED_AGENT : AGENT_POLICY_CHANGED);
+    if (!this.account?.agent || !this.keyring || !s) return false;
+    if (!continuesSession(s, status) || typeof this.account.accountId !== "string") {
+      const policyOnly = status.lockEpoch === s.lockEpoch && status.policyVersion !== s.policyVersion && !status.locked;
+      await this.lock(policyOnly && !sameIds(status.extensionVaults, agentScopeOf(this.account)) ? AGENT_POLICY_CHANGED : LOCKED_AGENT);
+      return false;
     }
+    this.agentSession = { ...s, unlockGeneration: status.unlockGeneration!, policyVersion: status.policyVersion };
+    return this.dropDisallowed(status.extensionVaults);
+  }
+
+  /**
+   * 許可の一覧に無い Vault の鍵・平文・入力の候補を捨てる。1 つも残らなければロックする。一部だけ捨てたら `true`。
+   * 最初の待ちより前に捨て終える。
+   */
+  private async dropDisallowed(allowed: string[]): Promise<boolean> {
+    const held = [...this.keyEpochs.keys()];
+    const dropped = held.filter((id) => !allowed.includes(id));
+    if (dropped.length === 0) return false;
+    if (dropped.length === held.length) {
+      await this.lock(AGENT_POLICY_CHANGED);
+      return false;
+    }
+    // 進行中の同期と入力を取り消す（同期の途中の結果に、捨てた Vault の平文が残らないように）
+    this.epoch += 1;
+    this.autofill.clear();
+    for (const id of dropped) this.dropVault(id, "needsUnlock", this.items);
+    this.addNotice(AGENT_POLICY_CHANGED);
+    return true;
   }
 
   /** つなぎが切れた。つなぐ形で解錠していたらロックする。つなぎ直しただけでは解錠しない。 */
@@ -1287,12 +1316,12 @@ export class Controller {
       temp?.clear();
       temp?.free();
     }
-    await this.syncNow(this.epoch);
+    await this.syncUnlocked();
   }
 
   /** 受け取った鍵束に替え、解錠した状態にする（待ちを挟まない）。前の鍵と平文は捨てる。 */
   private adoptAgentKeys(req: AgentKeyRequest, received: ReceivedAgentKeys): void {
-    const { lockEpoch, unlockGeneration, policyVersion } = received.result;
+    const { lockEpoch, unlockGeneration, unlockSession, policyVersion } = received.result;
     this.resetUnlocked();
     this.epoch += 1;
     this.keyring = received.keyring;
@@ -1300,7 +1329,7 @@ export class Controller {
     this.vaultStates = req.states;
     this.vaultNames = received.names;
     this.agentV2Vaults = received.v2Vaults;
-    this.agentSession = { lockEpoch, unlockGeneration, policyVersion };
+    this.agentSession = { lockEpoch, unlockGeneration, unlockSession, policyVersion };
   }
 
   /** `adoptAgentKeys` の続き。待っていたあいだに常駐エージェントの状態が変わっていたら、受け取った鍵を残さない。 */
@@ -1682,7 +1711,7 @@ export class Controller {
     }
     if ((await plan()) === null) return false;
     if (this.keyring) {
-      await this.lock(AGENT_POLICY_CHANGED);
+      if (await this.dropDisallowed(policy.ids)) this.requestSync();
       current();
     }
     try {
@@ -1886,11 +1915,19 @@ export class Controller {
     });
   }
 
-  /** ポップアップに出す、範囲の変更の状態（ロック中だけ）。 */
+  /** 外れた Vault を範囲から除いても、承認の要る変更が残るか。取りやめた版では偽。 */
+  private addsVaults(account: StoredAccount, status: AccountAgentStatus): boolean {
+    const allowed = (ids: string[]) => ids.filter((id) => status.extensionVaults.includes(id));
+    const kept = { ...account, vaultIds: allowed(account.vaultIds), agentScope: allowed(agentScopeOf(account)) };
+    return account.scopeDeclined !== status.policyVersion && this.scopeStillNeeded(kept, status);
+  }
+
+  /** ポップアップに出す、範囲の変更の状態。解錠中は、増やす変更の案内（`needed`）だけを出す。 */
   private scopeChangeView(): View["scopeChange"] {
     const account = this.account;
-    if (!account?.agent || account.refreshToken === null || this.keyring) return undefined;
+    if (!account?.agent || account.refreshToken === null) return undefined;
     const status = this.agentStatus();
+    if (this.keyring && !(status && this.addsVaults(account, status))) return undefined;
     const signsOut = this.endingSignsOut(account, status) && !standaloneHeld(account)?.refreshToken;
     if (this.agentPasskeyPending()?.scopeChange) return { state: "pending", signsOut };
     if (!status) return undefined;
@@ -2754,9 +2791,12 @@ export class Controller {
       });
     }
     items.sort((a, b) => a.title.localeCompare(b.title, "ja"));
+    // ポリシーから外れ、サーバの範囲からはまだ外れていない Vault は出さない
+    const agentStatus = account?.agent ? this.agentStatus() : null;
+    const hidden = agentStatus ? account!.vaultIds.filter((id) => !agentStatus.extensionVaults.includes(id)) : [];
     const vaults: VaultView[] =
       this.keyring && account
-        ? account.vaultIds.map((id) => ({
+        ? account.vaultIds.filter((id) => !hidden.includes(id)).map((id) => ({
             id,
             name: this.vaultNames.get(id)?.name ?? null,
             sensitive: this.vaultNames.get(id)?.sensitive ?? false,
@@ -2781,7 +2821,8 @@ export class Controller {
       serverUrl: account?.serverUrl ?? null,
       email: account?.email ?? null,
       secretKeyStored: account?.secretKey != null,
-      autoLockMinutes: this.settings.autoLockMinutes,
+      autoLockMinutes: this.autoLockMinutes(),
+      autoLockChoices: autoLockChoices(this.unlockTimeoutSecs()),
       candidates,
       vaults,
       items,
@@ -3458,7 +3499,7 @@ export class Controller {
       received?.keyring.clear();
       received?.keyring.free();
     }
-    await this.syncNow(this.epoch);
+    await this.syncUnlocked();
   }
 
   /**
@@ -4064,6 +4105,22 @@ export class Controller {
   // ---- 同期 ----
 
   /**
+   * 今の状態で同期する。途中で一部の Vault がポリシーから外れて取り消されたら（`dropDisallowed`）、残りの Vault で
+   * やり直す。ロックで取り消されたときは投げる。
+   */
+  private async syncUnlocked(): Promise<void> {
+    for (;;) {
+      const epoch = this.epoch;
+      try {
+        await this.syncNow(epoch);
+        return;
+      } catch (err) {
+        if (!(err instanceof Cancelled) || !this.keyring || this.epoch === epoch) throw err;
+      }
+    }
+  }
+
+  /**
    * 範囲の Vault に絞った差分同期。カーソルが 0 なら全件を取り、手元のアイテムを置き換える。
    * 410 なら全件を取り直す。各ページは `deleted` → `vaults` → `items` の順に当てる。
    */
@@ -4339,16 +4396,28 @@ export class Controller {
   }
 
   private async setAutoLock(minutes: number): Promise<void> {
-    if (!(AUTO_LOCK_CHOICES as readonly number[]).includes(minutes)) throw new UserError("選べない値です。");
-    this.settings = { autoLockMinutes: minutes };
+    // 常駐エージェントの時間を選んだときは、それになる最も短い選択肢を保存する
+    const saved = AUTO_LOCK_CHOICES.find((m) => effectiveAutoLock(m, this.unlockTimeoutSecs()) === minutes);
+    if (saved === undefined) throw new UserError("選べない値です。");
+    this.settings = { autoLockMinutes: saved };
     await this.platform.local.set({ [LOCAL_SETTINGS]: this.settings });
     if (this.keyring) await this.touch();
   }
 
   // ---- 補助 ----
 
+  /** 常駐エージェントが解錠からロックするまでの時間（秒）。拡張だけで解錠する形では `null`。 */
+  private unlockTimeoutSecs(): number | null {
+    if (!this.account?.agent) return null;
+    return this.link?.status?.unlockTimeoutSecs ?? DEFAULT_UNLOCK_TIMEOUT_SECS;
+  }
+
+  private autoLockMinutes(): number {
+    return effectiveAutoLock(this.settings.autoLockMinutes, this.unlockTimeoutSecs());
+  }
+
   private lockAfterMs(): number {
-    return this.settings.autoLockMinutes * 60 * 1000;
+    return Math.round(this.autoLockMinutes() * 60 * 1000);
   }
 
   private isDue(lastActiveAt: number): boolean {
@@ -5041,6 +5110,26 @@ function agentKeyNotices(req: AgentKeyRequest, stale: boolean): string[] {
   return [...noticesFor(req.states), ...req.guidance, ...(stale ? [AGENT_KEY_STALE] : [])];
 }
 
+type AgentSession = Pick<AgentUnlockResult, "lockEpoch" | "unlockGeneration" | "unlockSession" | "policyVersion">;
+
+/** 解錠セッションの番号が、両方にあって違うか。 */
+function sessionReplaced(a: string | null, b: string | null): boolean {
+  return a !== null && b !== null && a !== b;
+}
+
+/**
+ * 鍵を受け取ったときの解錠が続いているか（ADR 0014 の 6、#420）。
+ *
+ * ポリシーが変わったときは、解錠の世代も変わる。解錠セッションの番号が同じで、版がちょうど 1 つ進んだときだけ、
+ * 変わったのはポリシーだけだとみなす。2 つ以上進んでいれば、途中の版で許可が外れていても分からないので、偽にする。
+ * 番号を伝えない常駐サービスかホストでは、ポリシーが変わったら偽になる。
+ */
+function continuesSession(s: AgentSession, status: AgentStatus): boolean {
+  if (status.locked || status.lockEpoch !== s.lockEpoch || sessionReplaced(s.unlockSession, status.unlockSession)) return false;
+  if (status.policyVersion === s.policyVersion) return status.unlockGeneration === s.unlockGeneration;
+  return s.unlockSession !== null && status.unlockSession === s.unlockSession && status.policyVersion === s.policyVersion + 1;
+}
+
 /**
  * 鍵を求める前（`before`）から今（`current`）までに、常駐エージェントがロックされたか、ポリシーが変わったか。
  * 常駐ホストは「解錠の結果」のあとに「解錠後の状態」を送るため、`agentUnlocked` で要求前の状態のまま（未着）の
@@ -5055,6 +5144,7 @@ function agentChange(before: AccountAgentStatus, result: AgentUnlockResult, curr
     && current.policyVersion === before.policyVersion;
   if (notYetUpdated) return null;
   if (current.locked || current.lockEpoch !== result.lockEpoch || current.unlockGeneration !== result.unlockGeneration) return "locked";
+  if (sessionReplaced(result.unlockSession, current.unlockSession)) return "locked";
   return current.policyVersion !== result.policyVersion ? "policy" : null;
 }
 

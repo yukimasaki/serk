@@ -50,10 +50,18 @@ describe("状態と応答の形", () => {
   };
 
   it("状態の形が合わなければ読まない", () => {
-    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, permissions: [{ vaultId: "w", ...PEER }], transferFormats: [1] });
+    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, permissions: [{ vaultId: "w", ...PEER }], transferFormats: [1], unlockSession: null, unlockTimeoutSecs: 900 });
     expect(parseStatus({ ...STATUS, locked: true })).toBeNull(); // ロック中なのに解錠の世代がある
     expect(parseStatus({ ...STATUS, lock_epoch: -1 })).toBeNull();
     expect(parseStatus({ ...STATUS, locked: true, unlock_generation: null })).not.toBeNull();
+  });
+
+  it("解錠セッションの番号と解錠の時間を読む。番号の形が違えば、無いとみなす", () => {
+    expect(parseStatus({ ...STATUS, unlock_session: "boot-1", unlock_timeout_secs: 60 })).toMatchObject({ unlockSession: "boot-1", unlockTimeoutSecs: 60 });
+    for (const bad of [null, 1, "", "x".repeat(129), {}]) {
+      expect(parseStatus({ ...STATUS, unlock_session: bad })).toMatchObject({ unlockSession: null });
+    }
+    for (const bad of [0, -1, 1.5, "60"]) expect(parseStatus({ ...STATUS, unlock_timeout_secs: bad })).toBeNull();
   });
 
   it("許可の一覧が無いか、相手の分からないものがあれば、更新が要るとみなす", () => {
@@ -66,7 +74,7 @@ describe("状態と応答の形", () => {
   it("許可の一覧を、サーバとアカウントの組で絞る", () => {
     const at = (vaultId: string, over: Partial<typeof PEER> = {}) => ({ vaultId, ...PEER, ...over });
     const status = {
-      locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, transferFormats: [2, 3],
+      locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, transferFormats: [2, 3], unlockSession: null, unlockTimeoutSecs: 900,
       permissions: [at("a"), at("b", { accountId: "other" }), at("c", { origin: "https://other.example.com" }), at("a", { accountId: "other" })],
     };
     expect(statusFor(status, PEER.origin, PEER.accountId).extensionVaults).toEqual(["a"]);

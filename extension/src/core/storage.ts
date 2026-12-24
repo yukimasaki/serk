@@ -509,6 +509,22 @@ export function parseUnlock(value: unknown): StoredUnlock | null {
 export const AUTO_LOCK_CHOICES = [1, 5, 15, 30, 60, 240] as const;
 export const DEFAULT_AUTO_LOCK_MINUTES = 15;
 
+/**
+ * 選べる自動ロックの時間（分）。`unlockTimeoutSecs` は、常駐エージェントが解錠からロックするまでの時間（つなぐ形だけ）。
+ * それより長い時間を選んでも先にロックされるので、代わりに `unlockTimeoutSecs` を最も長い選択肢にする。
+ */
+export function autoLockChoices(unlockTimeoutSecs: number | null): number[] {
+  return [...new Set(AUTO_LOCK_CHOICES.map((m) => effectiveAutoLock(m, unlockTimeoutSecs)))];
+}
+
+/**
+ * 実際に使う自動ロックの時間（分）。設定と常駐エージェントの時間の短いほう。保存した値は書き換えない
+ * （拡張だけで解錠する形に戻したときに、元の設定を使うため）。
+ */
+export function effectiveAutoLock(minutes: number, unlockTimeoutSecs: number | null): number {
+  return unlockTimeoutSecs === null ? minutes : Math.min(minutes, unlockTimeoutSecs / 60);
+}
+
 export function parseSettings(value: unknown): StoredSettings {
   const minutes = isObject(value) ? value.autoLockMinutes : undefined;
   return {

@@ -31,15 +31,22 @@ export type NativePort = {
 /** 拡張に出す許可の 1 件（ADR 0014 の 9-3、#368）。 */
 export type AgentPermission = AgentPeer & { vaultId: string };
 
+/** 解錠からロックするまでの時間を伝えない、古い常駐サービスの既定（秒）。 */
+export const DEFAULT_UNLOCK_TIMEOUT_SECS = 15 * 60;
+
 export type AgentStatus = {
   locked: boolean;
   lockEpoch: number;
   unlockGeneration: number | null;
+  /** 解錠セッションの番号。ポリシーの変更では変わらない。ロック中と、古い常駐サービスかホストでは `null`。 */
+  unlockSession: string | null;
   policyVersion: number;
   /** 拡張に出す Vault と、その相手（サーバとアカウント）。別の相手の分も入る。 */
   permissions: AgentPermission[];
   /** 常駐サービスが対応している受け渡しの形（ADR 0014 の 9-2）。古いサービスは省くので、無ければ形 1 だけ（鍵を求めない）。 */
   transferFormats: number[];
+  /** 解錠からロックするまでの時間（秒）。 */
+  unlockTimeoutSecs: number;
 };
 
 /** 1 つのサーバとアカウントから見た状態。`extensionVaults` は、その相手に許可した Vault の ID。 */
@@ -78,6 +85,7 @@ export type AgentUnlockResult = {
   agentUnlocked: boolean;
   lockEpoch: number;
   unlockGeneration: number;
+  unlockSession: string | null;
   policyVersion: number;
   vaults: AgentVaultResult[];
 };
@@ -104,6 +112,11 @@ function isCount(v: unknown): v is number {
   return Number.isSafeInteger(v) && (v as number) >= 0;
 }
 
+/** 解錠セッションの番号を読む。無いか、形が違えば `null`（ポリシーが変わったときにロックする）。 */
+function parseSession(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 && v.length <= 128 ? v : null;
+}
+
 function parsePermission(v: unknown): AgentPermission | null {
   if (!isObject(v)) return null;
   const { vault_id: vaultId, origin, account_id: accountId } = v;
@@ -112,10 +125,11 @@ function parsePermission(v: unknown): AgentPermission | null {
 }
 
 /**
- * 状態の知らせを読む。拡張に出す Vault と相手の組の一覧が無いか、形が違えば `"outdated"`（相手の分からない一覧は使わない）。
+ * 状態の知らせを読む。項目が無いだけの古いサービスは既定の値で読み、あるのに形が違えば `null`。
+ * 拡張に出す Vault と相手の組の一覧が無いか、形が違えば `"outdated"`（相手の分からない一覧は使わない）。
  */
 export function parseStatus(m: Record<string, unknown>): AgentStatus | "outdated" | null {
-  const { locked, lock_epoch, unlock_generation, policy_version, extension_permissions, transfer_formats } = m;
+  const { locked, lock_epoch, unlock_generation, policy_version, extension_permissions, transfer_formats, unlock_timeout_secs, unlock_session } = m;
   if (typeof locked !== "boolean" || !isCount(lock_epoch) || !isCount(policy_version)) return null;
   if (unlock_generation !== null && !isCount(unlock_generation)) return null;
   if (locked !== (unlock_generation === null)) return null;
@@ -127,13 +141,16 @@ export function parseStatus(m: Record<string, unknown>): AgentStatus | "outdated
     if (!Array.isArray(transfer_formats) || !transfer_formats.every((v) => isCount(v) && v >= 1)) return null;
     transferFormats = [...transfer_formats];
   }
+  if (unlock_timeout_secs !== undefined && (!isCount(unlock_timeout_secs) || unlock_timeout_secs === 0)) return null;
   return {
     locked,
     lockEpoch: lock_epoch,
     unlockGeneration: unlock_generation,
+    unlockSession: parseSession(unlock_session),
     policyVersion: policy_version,
     permissions,
     transferFormats,
+    unlockTimeoutSecs: unlock_timeout_secs ?? DEFAULT_UNLOCK_TIMEOUT_SECS,
   };
 }
 
@@ -197,7 +214,7 @@ export function parseUnlockResult(r: unknown, asked: AgentVaultRef[], peer: Agen
     }
     out.push({ ...a, wrapped: v.wrapped, transferFormat, ...(v2 ? { v2 } : {}) });
   }
-  return { agentUnlocked: agent_unlocked, lockEpoch: lock_epoch, unlockGeneration: unlock_generation, policyVersion: policy_version, vaults: out };
+  return { agentUnlocked: agent_unlocked, lockEpoch: lock_epoch, unlockGeneration: unlock_generation, unlockSession: parseSession(r.unlock_session), policyVersion: policy_version, vaults: out };
 }
 
 export type AgentLinkHandlers = {
@@ -218,7 +235,7 @@ export class AgentLink {
   status: AgentStatus | null = null;
   /** 最後の `open` が、切れたのではなく時間切れで終わった（ホストはあるが応答が遅い）。 */
   timedOut = false;
-  /** 最後の `open` が、許可の相手を伝えない常駐エージェントかホストだったので終わった。更新が要る。 */
+  /** 最後につないだ常駐エージェントかホストの状態を読めない（許可の相手を伝えない、形が違う）ので切った。更新が要る。 */
   outdated = false;
 
   constructor(connect: () => NativePort, handlers: AgentLinkHandlers) {
@@ -340,8 +357,8 @@ export class AgentLink {
     if (!isObject(m)) return;
     if (m.type === "status") {
       const status = parseStatus(m);
-      if (!status) return;
-      if (status === "outdated") {
+      // 読めない通知はロックの知らせかもしれない。無視せず、つなぎを切ってロックさせる（#420）
+      if (status === null || status === "outdated") {
         this.outdated = true;
         this.close(true);
         return;

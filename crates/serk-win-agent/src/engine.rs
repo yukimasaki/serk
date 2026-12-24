@@ -98,6 +98,8 @@ struct Grant {
 
 struct Session {
     generation: u64,
+    /// 解錠セッションの連番（[`AgentCore::unlock_session`]）。
+    number: u64,
     unlock_key: UnlockKey,
     keys: BTreeMap<String, StoredKey>,
     unrestored: BTreeMap<String, SealedEntry>,
@@ -574,12 +576,21 @@ pub struct StatusInfo {
     pub grants: Vec<(String, Operation, Duration)>,
 }
 
+fn random_id() -> Option<u128> {
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id).ok()?;
+    Some(u128::from_be_bytes(id))
+}
+
 /// エージェントの状態。
 pub struct AgentCore {
     config: PolicyConfig,
     safe_config: PolicyConfig,
     session: Option<Session>,
     next_generation: u64,
+    /// サービスの起動ごとの乱数（[`AgentCore::unlock_session`]）。取れなければ `None`。
+    boot_id: Option<u128>,
+    next_session: u64,
     /// `lock` のたびに増やす。解錠の途中で `lock` されたら、その解錠を捨てるのに使う。
     lock_epoch: u64,
 }
@@ -591,6 +602,8 @@ impl AgentCore {
             config,
             session: None,
             next_generation: 1,
+            boot_id: random_id(),
+            next_session: 1,
             lock_epoch: 0,
         }
     }
@@ -665,8 +678,10 @@ impl AgentCore {
         let generation = self.next_generation;
         self.next_generation += 1;
         let timeout = self.effective(material.policy_trusted).unlock_timeout;
+        let number = self.take_session_number();
         self.session = Some(Session {
             generation,
+            number,
             unlock_key: material.unlock_key,
             keys: material.keys,
             unrestored: material.unrestored,
@@ -678,12 +693,33 @@ impl AgentCore {
     }
 
     /// 解錠中なら、解錠の世代を進める（世代を結んだ承認と、拡張に渡した鍵を無効にする）。
+    ///
+    /// 解錠セッションの番号（[`AgentCore::unlock_session`]）も変え、鍵を受け取った拡張をロックさせる。
     pub fn advance_generation(&mut self) {
         let next = self.next_generation;
+        let number = self.take_session_number();
         if let Some(s) = self.session.as_mut() {
             s.generation = next;
+            s.number = number;
             self.next_generation += 1;
         }
+    }
+
+    fn take_session_number(&mut self) -> u64 {
+        let number = self.next_session;
+        self.next_session += 1;
+        number
+    }
+
+    /// 拡張に渡した鍵が、いまの解錠のものかを確かめる番号（ADR 0014 の 6）。ログに出さない。
+    ///
+    /// 解錠と [`AgentCore::advance_generation`] で変わり、ポリシーの差し替えでは変わらない。起動ごとの乱数と
+    /// 連番を組にするので、サービスを再起動しても前の値に戻らない。ロック中と、乱数を取れなかったときは
+    /// `None`（拡張は、ポリシーが変わるとロックする）。
+    pub fn unlock_session(&mut self, now: Instant) -> Option<String> {
+        let boot_id = self.boot_id?;
+        let number = self.active(now)?.number;
+        Some(format!("{boot_id:032x}-{number}"))
     }
 
     fn discard(&mut self) -> bool {
@@ -728,6 +764,12 @@ impl AgentCore {
                     .collect(),
             },
         }
+    }
+
+    /// 解錠してからロックするまでの時間。解錠中なら、その解錠で使っているポリシーの値。
+    pub fn unlock_timeout(&self) -> Duration {
+        let trusted = self.session.as_ref().is_none_or(|s| s.policy_trusted);
+        self.effective(trusted).unlock_timeout
     }
 
     /// いまの解錠の世代。
@@ -1718,7 +1760,8 @@ impl AgentCore {
     ///
     /// あわせて解錠の世代を進める。前のポリシーで判定した承認と許可（保留中の承認の要求、判定してから
     /// 実行するまでの復号・暗号化・鍵の保存・削除）は、解錠の世代を照合するところで `SessionChanged` に
-    /// なる。前のポリシーの判定を新しいポリシーのもとで使わせない照合を、ここ 1 か所に集める。解錠の承認は
+    /// なる。解錠セッションの番号（[`AgentCore::unlock_session`]）は変えない。拡張は、許可が残る Vault の鍵を
+    /// 持ち続ける（ADR 0014 の 6）。前のポリシーの判定を新しいポリシーのもとで使わせない照合を、ここ 1 か所に集める。解錠の承認は
     /// 世代を持たないので、影響を受けない。
     pub fn replace_config(&mut self, now: Instant, config: PolicyConfig) {
         let cap = now + config.unlock_timeout;

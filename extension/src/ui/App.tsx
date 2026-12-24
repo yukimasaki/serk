@@ -3,7 +3,6 @@ import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/rollbackText";
 import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
-import { AUTO_LOCK_CHOICES } from "../core/storage";
 import { RestoreEntry, RestoreForm, RestoredNotices } from "./ServerRestore";
 import type { Bridge } from "./bridge";
 import { Field, Fingerprint, button, input, subtle } from "./parts";
@@ -180,8 +179,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   };
   const restore = view.accountChanged ? undefined : view.restore;
 
-  // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
+  // 拡張に出す Vault の変更（ADR 0014 の 9-4）。解錠中は、今の画面に並べて出す。
   const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
+  const addition = view.status === "unlocked" && !(restoring && restore) && view.scopeChange?.state === "needed" ? view.scopeChange : undefined;
   const startScopeChange = () => void send({ type: "scopeChangeStart" });
   // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
   const agentSwitch = reselect || (restoring && restore) ? undefined : view.agentSwitch;
@@ -339,6 +339,19 @@ export function App({ bridge }: { bridge: Bridge }) {
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount", previousId: view.accountChanged!.previousId })}>
             この端末から削除
           </button>
+        </div>
+      )}
+      {addition && (
+        <div className="mb-3">
+          <ScopeChange
+            bridge={bridge}
+            busy={busy}
+            pending={null}
+            signsOut={addition.signsOut}
+            onStart={startScopeChange}
+            onCancel={() => void send({ type: "scopeChangeCancel" })}
+            onPolled={onScopePolled}
+          />
         </div>
       )}
       {agentSwitch === "pending" && (
@@ -1122,15 +1135,22 @@ function Unlocked(props: {
           disabled={busy}
           onChange={(e) => void send({ type: "setAutoLock", minutes: Number(e.target.value) })}
         >
-          {AUTO_LOCK_CHOICES.map((m) => (
+          {view.autoLockChoices.map((m) => (
             <option key={m} value={m}>
-              {m < 60 ? `${m} 分` : `${m / 60} 時間`}
+              {duration(m)}
             </option>
           ))}
         </select>
       </label>
     </>
   );
+}
+
+/** 分で表した時間を、「1 時間 30 分」「30 秒」の形にする。 */
+function duration(minutes: number): string {
+  const secs = Math.round(minutes * 60);
+  const parts: [number, string][] = [[Math.floor(secs / 3600), "時間"], [Math.floor(secs / 60) % 60, "分"], [secs % 60, "秒"]];
+  return parts.filter(([n]) => n > 0).map(([n, unit]) => `${n} ${unit}`).join(" ");
 }
 
 /** 高機密の Vault を拡張で使うと選んだときの注意（#142。ADR 0014 の 2（選べるまま）・5（拡張の中の鍵））。 */
