@@ -293,7 +293,7 @@ fn verification_uris(state: &AppState, user_code: &str) -> ApiResult<(String, St
         .webauthn
         .as_ref()
         .and_then(|w| w.origin.join(APPROVAL_PATH).ok())
-        .ok_or(ApiError::internal("承認画面の URL を作れませんでした"))?;
+        .ok_or_else(|| ApiError::internal("承認画面の URL を作れませんでした"))?;
     let plain = url.to_string();
     url.set_fragment(Some(&format!("code={user_code}")));
     Ok((plain, url.to_string()))
