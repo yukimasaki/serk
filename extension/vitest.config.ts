@@ -6,7 +6,8 @@ export default defineConfig({
     alias: { "@web": resolve(__dirname, "../web/src") },
     // 共有のテストのコード（web/src/test）が読む vitest も、拡張の node_modules から読む
     // （web/ の依存を入れていなくても動き、vi が 2 つにならないように）。
-    dedupe: ["vitest"],
+    // 共通の部品（web/src/brand）が読む React も同じ（2 つになると、部品の hooks が動かない）。
+    dedupe: ["vitest", "react", "react-dom"],
   },
   test: {
     environment: "node",

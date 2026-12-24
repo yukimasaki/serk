@@ -18,7 +18,7 @@ it("既にある Vault を WebUI から預けると、ログイン情報が拡�
   await w.importLogin(vault, "Example");
   // 前の版で作った Vault と同じ状態：鍵はあるが、記録が無い
   await w.agent.removeKeyRecords();
-  await expect(w.exposeToExtension(vault)).rejects.toThrow("WebUI から預け直してから");
+  await expect(w.exposeToExtension(vault)).rejects.toThrow("WebUI から保存し直してから");
 
   const id = (await w.beginDeposit(vault)).request.request_id;
   const shown = await w.web.localVaultOffer(id);

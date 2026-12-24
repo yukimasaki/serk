@@ -20,7 +20,7 @@ export type Bridge = {
 export const chromeBridge: Bridge = {
   async send(req) {
     const res = (await chrome.runtime.sendMessage(req)) as Response | undefined;
-    if (!res) throw new Error("拡張と通信できません。");
+    if (!res) throw new Error("拡張機能と通信できません。");
     return res;
   },
   async hasHost(origin) {

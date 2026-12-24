@@ -414,8 +414,8 @@ fn a_fake_key_of_another_account_cannot_expose_the_genuine_vault() {
             let shown = cli.0.take_approvals();
             let body = shown[0]["body"].as_str().unwrap();
             assert!(
-                body.contains(&format!("サーバ: {}\n", fake.origin()))
-                    && body.contains(&format!("アカウント ID: {}\n", fake.account_id())),
+                body.contains(&format!("サーバ（未確認）: {}\n", fake.origin()))
+                    && body.contains(&format!("アカウント ID（未確認）: {}\n", fake.account_id())),
                 "{body}"
             );
             cli.assert_not_permitted(&real);
@@ -537,8 +537,8 @@ fn a_permission_is_only_for_the_approved_account() {
         let shown = cli.0.take_approvals();
         let body = shown[0]["body"].as_str().unwrap();
         assert!(
-            body.contains(&format!("サーバ: {}\n", real.origin()))
-                && body.contains(&format!("アカウント ID: {}\n", real.account_id())),
+            body.contains(&format!("サーバ（未確認）: {}\n", real.origin()))
+                && body.contains(&format!("アカウント ID（未確認）: {}\n", real.account_id())),
             "{body}"
         );
         assert!(cli.passes(&real, 1));

@@ -358,11 +358,11 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | `アカウントの ID を確認していません` | エージェントが `serk sync` を流してから、同じコマンドを再実行する |
 | `拡張機能に渡せる鍵がありません。…` | `serk agent extension-vaults --add` の前に、その Vault の鍵を保存し直す（[10-2](#10-2-更新のあとに-1-回だけすることwindows-hello-を使う-wsl) の 2） |
 | `高機密の Vault はブラウザ拡張機能では使えません` | 設定どおりの動き。このために毎回の承認を外さない |
-| Chrome 拡張機能に `拡張に出す Vault がありません。…` | このサーバとアカウントに許可した Vault が無い（更新の直後は必ずこうなる）。［キャンセルしてログアウト］は押さずに、10-2 の 2〜5 を行う。済むと、ログインしたまま表示が消える。ログインの画面で出たときも同じ。許可してあるのに出るなら、Chrome 拡張機能に入れた URL が CLI の `origin`（`serk status --json`）と違う |
-| Chrome 拡張機能に `常駐エージェントの鍵が古いか、CLI とサーバの URL が違う Vault があります。…` | 鍵の保存し直しが済んでいないか、CLI と Chrome 拡張機能でサーバの URL が違う。エージェントが `serk status --json` の `undeposited_vaults` と `origin` を見て、Chrome 拡張機能で使う Vault が残っていれば保存し直し、URL が違えば、CLI と同じ URL で Chrome 拡張機能にログインし直してもらう |
-| Chrome 拡張機能に `常駐エージェントを更新してください。` | Windows の serk が Chrome 拡張機能より古い。利用者に `serk-setup-<バージョン>.exe` で入れ直してもらう。Chrome 拡張機能のログインは残る |
+| Chrome 拡張機能に `拡張機能で使う Vault がありません。…` | このサーバとアカウントに許可した Vault が無い（更新の直後は必ずこうなる）。［キャンセルしてログアウト］は押さずに、10-2 の 2〜5 を行う。済むと、ログインしたまま表示が消える。ログインの画面で出たときも同じ。許可してあるのに出るなら、Chrome 拡張機能に入れた URL が CLI の `origin`（`serk status --json`）と違う |
+| Chrome 拡張機能に `Windows サービスに保存した鍵が古いか、CLI とサーバの URL が一致しません。…` | 鍵の保存し直しが済んでいないか、CLI と Chrome 拡張機能でサーバの URL が違う。エージェントが `serk status --json` の `undeposited_vaults` と `origin` を見て、Chrome 拡張機能で使う Vault が残っていれば保存し直し、URL が違えば、CLI と同じ URL で Chrome 拡張機能にログインし直してもらう |
+| Chrome 拡張機能に `Windows サービスを更新してください。` | Windows の serk が Chrome 拡張機能より古い。利用者に `serk-setup-<バージョン>.exe` で入れ直してもらう。Chrome 拡張機能のログインは残る |
 | Chrome 拡張機能に `サーバの版が古くなっています。管理者に確かめてください。` | サーバが、アカウントの ID を返さない古いバージョン。サーバの管理者に更新を頼む。ログインし直しても直らない |
-| 更新のあと、Chrome 拡張機能に `常駐エージェントの応答を待てませんでした。…` か `常駐エージェントに接続できません。…` | Chrome 拡張機能が Windows の serk より古いと、この表示になる。先に Chrome 拡張機能のバージョンを見て、古ければ更新してもらう。同じバージョンなら、`serk agent status` でサービスが動いているかを見る |
+| 更新のあと、Chrome 拡張機能に `Windows サービスの応答がタイムアウトしました。…` か `Windows サービスに接続できません。…` | Chrome 拡張機能が Windows の serk より古いと、この表示になる。先に Chrome 拡張機能のバージョンを見て、古ければ更新してもらう。同じバージョンなら、`serk agent status` でサービスが動いているかを見る |
 | `この操作（書き込む前の鍵の確認）に対応していません` | Windows サービス（serk-win-agent.exe）が古い。値は送られていない。利用者に、CLI と同じバージョンの `serk-setup-<バージョン>.exe` で入れ直してもらう（保存した鍵は残る） |
 | `この Vault の鍵は WebUI から保存できません` | 利用者に WebUI で鍵をローテーションしてもらい、`serk agent deposit-vault <Vault ID>` を再実行する |
 | `先に serk agent migrate で…` | エージェントが `serk agent migrate` を流す（パスワードを聞かれたら、利用者のターミナルで流してもらう） |
