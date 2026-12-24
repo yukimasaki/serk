@@ -104,6 +104,23 @@ export function ItemDetail({
   onClose: () => void;
 }) {
   const titleId = useId();
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const [scrolled, setScrolled] = useState(false);
+  // 詳細がスクロールされたら、操作のバーに見出しと同じ素材の背景を出す
+  useEffect(() => {
+    const scroller = (() => {
+      for (let p = toolsRef.current?.parentElement ?? null; p; p = p.parentElement) {
+        const overflow = getComputedStyle(p).overflowY;
+        if (overflow === "auto" || overflow === "scroll") return p;
+      }
+      return null;
+    })();
+    if (!scroller) return;
+    const update = () => setScrolled(scroller.scrollTop > 0);
+    update();
+    scroller.addEventListener("scroll", update, { passive: true });
+    return () => scroller.removeEventListener("scroll", update);
+  }, []);
   // 削除・復元・完全に削除を送っているあいだは、上のバーの操作を押せなくする（二度押しで同じ版を基に 2 回送らない）
   const [busy, setBusy] = useState(false);
   // disabled にするとフォーカスが落ちるので、aria-disabled にして、送っているあいだの押下は何もしない
@@ -123,8 +140,12 @@ export function ItemDetail({
   // 復号できないアイテムも、削除・復元・完全削除は ID と版で行えるので、操作は出す。
   return (
     <article className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
-      <header className="detail-head" style={vaultMaterialStyle(item.vaultId)}>
-        <VaultBackdrop vaultId={item.vaultId} />
+      <div
+        ref={toolsRef}
+        className="detail-tools-bar"
+        data-scrolled={scrolled || undefined}
+        style={vaultMaterialStyle(item.vaultId)}
+      >
         <div className="detail-tools">
           <Button
             variant="ghost"
@@ -195,6 +216,9 @@ export function ItemDetail({
             <CloseIcon />
           </Button>
         </div>
+      </div>
+      <header className="detail-head" style={vaultMaterialStyle(item.vaultId)}>
+        <VaultBackdrop vaultId={item.vaultId} />
         <h2 id={titleId} className="detail-title">
           {payload ? payload.title || "（タイトルなし）" : "（復号できません）"}
         </h2>
