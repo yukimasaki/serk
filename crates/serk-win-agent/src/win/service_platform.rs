@@ -22,6 +22,7 @@ use crate::svcdata::VAULT_NAMES_FILE;
 use crate::svcdata::{
     KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
     decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
+    unlock_key_unavailable_guide,
 };
 use crate::vault_names::VaultNames;
 use serk_core::creator::CreatorRegistryPin;
@@ -212,9 +213,7 @@ impl Platform for ServicePlatform {
         let unavailable = |m: &str| {
             PlatformError::new(
                 ErrorCode::UnlockKeyUnavailable,
-                format!(
-                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次のロック解除で作り直します（保存した鍵は保存し直す必要があります）"
-                ),
+                unlock_key_unavailable_guide(m),
             )
         };
         match self.read(UNLOCK_KEY_FILE)? {
