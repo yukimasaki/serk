@@ -117,7 +117,7 @@ impl TransferSummary {
             self.from_label, self.from_id, self.to_label, self.to_id, self.copied
         );
         if !self.skipped.is_empty() {
-            println!("飛ばしました: {} 件", self.skipped.len());
+            println!("スキップしました: {} 件", self.skipped.len());
             for n in &self.skipped {
                 match &n.title {
                     Some(t) => println!("  {}（{t}）: {}", n.id, n.reason),
@@ -141,9 +141,9 @@ impl TransferSummary {
             );
         }
         match self.verified {
-            Some(true) if !self.dry_run => println!("移行先にあることを確かめました。"),
+            Some(true) if !self.dry_run => println!("移行先にあることを確認しました。"),
             Some(false) if !self.dry_run => {
-                println!("移行先にあることを確かめられないアイテムがあります。")
+                println!("移行先にあることを確認できないアイテムがあります。")
             }
             _ => {}
         }
@@ -312,7 +312,7 @@ pub fn vault_transfer(
                 summary.skipped.push(TransferNote {
                     id: item.id.clone(),
                     title: None,
-                    reason: "移行先のゴミ箱に同じ ID のアイテムがあります（戻すか完全削除してから流してください）"
+                    reason: "移行先のゴミ箱に同じ ID のアイテムがあります（戻すか完全削除してから実行してください）"
                         .to_owned(),
                 });
                 continue;
@@ -328,7 +328,7 @@ pub fn vault_transfer(
                             summary.failed.push(TransferNote {
                                 id: item.id.clone(),
                                 title: Some(payload.title.clone()),
-                                reason: "移行先のコピーが古いか、中身を確かめられません（元の Vault に残します）"
+                                reason: "移行先のコピーが古いか、中身を確認できません（元の Vault に残します）"
                                     .to_owned(),
                             });
                             continue;
@@ -454,7 +454,7 @@ pub fn vault_transfer(
                         summary.failed.push(TransferNote {
                             id: item.id.clone(),
                             title: Some(title),
-                            reason: "移行先に同じ ID のアイテムがありますが、現行か中身を確かめられないので、元の Vault に残します"
+                            reason: "移行先に同じ ID のアイテムがありますが、現行か中身を確認できないので、元の Vault に残します"
                                 .to_owned(),
                         });
                         continue;
@@ -570,7 +570,7 @@ pub fn vault_transfer(
             }
             Err(e) => {
                 summary.failure =
-                    Some(e.context("移行先にあることを確かめるための同期に失敗しました"));
+                    Some(e.context("移行先にあることを確認するための同期に失敗しました"));
             }
         }
     }

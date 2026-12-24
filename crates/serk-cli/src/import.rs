@@ -815,7 +815,7 @@ pub(crate) fn after_file(path: &Path, clean: bool) {
         eprintln!("書き出したファイルを削除してください: {}", path.display());
     } else {
         eprintln!(
-            "取り込めなかったアイテムと注意を確かめてから、書き出したファイルを削除してください: {}",
+            "取り込めなかったアイテムと注意を確認してから、書き出したファイルを削除してください: {}",
             path.display()
         );
     }
@@ -989,7 +989,7 @@ pub(crate) fn run(
         // 持たない。復号の結果を Store に残さない）。復号できた版番号は確認済みとして残す。
         for cached in store.cache.items_in(&v.id, false) {
             let p = match u64::try_from(cached.revision)
-                .context("版の番号が不正です")
+                .context("バージョンの番号が不正です")
                 .and_then(|revision| {
                     store
                         .keys()
@@ -1151,15 +1151,15 @@ pub(crate) fn run(
     }
     let failure = failure.map(|(name, e)| {
         if name.is_empty() {
-            e.context("確認済みの版番号を保存できませんでした")
+            e.context("確認済みのバージョン番号を保存できませんでした")
         } else if quota_exceeded(&e) {
             e.context(format!(
-                "{} で止まりました。空きを作ってから流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
+                "{} で止まりました。空きを作ってから再実行すると、取り込んだアイテムはスキップして残りを取り込みます",
                 shown(&name)
             ))
         } else {
             e.context(format!(
-                "{} で止まりました。流し直すと、取り込んだアイテムは飛ばして残りを取り込みます",
+                "{} で止まりました。再実行すると、取り込んだアイテムはスキップして残りを取り込みます",
                 shown(&name)
             ))
         }

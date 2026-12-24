@@ -12,15 +12,17 @@ pub const MAX_INPUT: usize = 1024;
 /// 入力の失敗。入力した文字は含めない。
 #[derive(Debug, thiserror::Error)]
 pub enum PromptError {
-    #[error("端末（/dev/tty）を開けません。パスワードは対話できる端末から入力してください")]
+    #[error(
+        "ターミナル（/dev/tty）を開けません。パスワードは対話できるターミナルから入力してください"
+    )]
     NoTty,
-    #[error("入力を取りやめました")]
+    #[error("入力を中止しました")]
     Cancelled,
     #[error("入力が長すぎます（{MAX_INPUT} バイトまで）")]
     TooLong,
     #[error("入力が UTF-8 ではありません")]
     NotUtf8,
-    #[error("端末の入出力に失敗しました: {0}")]
+    #[error("ターミナルの入出力に失敗しました: {0}")]
     Io(#[from] std::io::Error),
 }
 

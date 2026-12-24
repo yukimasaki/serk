@@ -69,13 +69,13 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         }
         (Some(429), _) => Some("ログインの失敗が続いたため、しばらくログインできません"),
         (Some(409), Some("version_conflict")) => Some(
-            "ほかの端末で先に変更されています。`serk sync` で取り直してから、もう一度実行してください",
+            "ほかのデバイスで先に変更されています。`serk sync` で再取得してから、もう一度実行してください",
         ),
         (Some(409), Some("vault_generation_mismatch")) => Some(
-            "Vault が作り直されています。`serk sync` で取り直してから、もう一度実行してください",
+            "Vault が作り直されています。`serk sync` で再取得してから、もう一度実行してください",
         ),
         (Some(409), Some("vault_key_changed")) => Some(
-            "Vault の鍵がほかの端末でローテーションされています。`serk sync` で取り直してから、もう一度実行してください",
+            "Vault の鍵がほかのデバイスでローテーションされています。`serk sync` で再取得してから、もう一度実行してください",
         ),
         (Some(409), Some("email_taken")) => Some("このメールアドレスは登録済みです"),
         (Some(403), Some("registration_closed")) => {
@@ -84,13 +84,13 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
         (Some(403), Some("invite_invalid")) => Some("招待コードが正しくありません"),
         (Some(403), Some("invite_required")) => Some("招待コードが必要です"),
         (Some(409), Some("master_key_changed")) => Some(
-            "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してから、もう一度実行してください",
+            "ほかのデバイスで鍵導出のパラメータが切り替わりました。`serk unlock` でロックを解除し直してから、もう一度実行してください",
         ),
         (Some(409), Some("rotation_pending")) => Some(
-            "Vault の鍵のローテーションが途中です。`serk vault rotate-key` で終えるか、`--abort` で取りやめてください",
+            "Vault の鍵のローテーションが途中です。`serk vault rotate-key` で終えるか、`--abort` で中止してください",
         ),
         (Some(404), _) => Some(
-            "サーバにありません（ほかの端末で削除された可能性があります。`serk sync` で取り直してください）",
+            "サーバにありません（ほかのデバイスで削除された可能性があります。`serk sync` で再取得してください）",
         ),
         (Some(409), Some("item_limit_exceeded")) => Some(
             "アイテム数が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
@@ -99,7 +99,7 @@ pub(crate) fn api_error(e: ApiError) -> anyhow::Error {
             "保存容量が上限に達しました。不要なアイテムを `serk item delete --purge` で完全に削除してください",
         ),
         (Some(409), Some("staging_limit_exceeded")) => Some(
-            "一時保存の容量が上限に達しました。途中の鍵のローテーションを `serk vault rotate-key` で、パスワードの変更を `serk account password` で完了するか、`serk vault rotate-key --abort` でキャンセルしてください",
+            "一時保存の容量が上限に達しました。途中の鍵のローテーションを `serk vault rotate-key` で、パスワードの変更を `serk account password` で完了するか、`serk vault rotate-key --abort` で中止してください",
         ),
         (Some(413), _) => Some("アイテムが大きすぎます"),
         (Some(403), Some("step_up_required")) => Some(USE_WEBUI),
@@ -179,9 +179,12 @@ pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Re
     std::fs::File::open(file)?
         .take(4097)
         .read_to_end(&mut bytes)?;
-    anyhow::ensure!(bytes.len() <= 4096, "署名鍵一覧の確認値が大きすぎます");
+    anyhow::ensure!(
+        bytes.len() <= 4096,
+        "署名鍵一覧のチェックポイントが大きすぎます"
+    );
     let pin: serk_core::creator::CreatorRegistryPin =
-        serde_json::from_slice(&bytes).context("署名鍵一覧の確認値の形式が不正です")?;
+        serde_json::from_slice(&bytes).context("署名鍵一覧のチェックポイントの形式が不正です")?;
     pin.validate()?;
     let account = ctx.home.account()?;
     account.ensure_logged_in()?;
@@ -189,7 +192,7 @@ pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Re
         account.account_id.as_deref() == Some(pin.account_id.as_str())
             && account.newest_known().account_key_id.as_deref()
                 == Some(pin.account_key_id.as_str()),
-        "署名鍵一覧の確認値のアカウントが一致しません"
+        "署名鍵一覧のチェックポイントのアカウントが一致しません"
     );
     if !ctx.no_sync {
         ensure_pin_keeps_revocations(&ctx.home, &account, &pin)?;
@@ -244,7 +247,7 @@ fn local_creator_checkpoint(
     pin.validate()?;
     anyhow::ensure!(
         pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
-        "署名鍵一覧の確認値のアカウントが一致しません"
+        "署名鍵一覧のチェックポイントのアカウントが一致しません"
     );
     Ok(Some(pin))
 }
@@ -264,7 +267,7 @@ pub(crate) fn service_creator_checkpoint(
         // この利用者がサービスに登録されていなければ、要求のあいだに user モードへ切り替わる
         Err(_) if !link.is_service() => Ok(None),
         Err(e) if matches!(e.downcast_ref(), Some(AgentError::Unsupported(_))) => Ok(None),
-        result => result.context("Windows サービスの署名鍵一覧の確認値を読めません"),
+        result => result.context("Windows サービスの署名鍵一覧のチェックポイントを読めません"),
     }
 }
 
@@ -293,12 +296,12 @@ pub fn show_creator_checkpoint(ctx: &Ctx) -> anyhow::Result<()> {
     let pin = ctx
         .home
         .creator_pin()?
-        .context("署名鍵一覧の確認値がありません")?;
+        .context("署名鍵一覧のチェックポイントがありません")?;
     anyhow::ensure!(
         account.account_id.as_deref() == Some(pin.account_id.as_str())
             && account.newest_known().account_key_id.as_deref()
                 == Some(pin.account_key_id.as_str()),
-        "署名鍵一覧の確認値のアカウントが一致しません"
+        "署名鍵一覧のチェックポイントのアカウントが一致しません"
     );
     println!("{}", serde_json::to_string(&pin)?);
     Ok(())
@@ -398,7 +401,7 @@ fn sync_locked(
     }
     if let Err(e) = masterkdf::prune_retired(home, &cache) {
         eprintln!(
-            "警告: 使わなくなった Account Key の控えを片付けられませんでした（{}）",
+            "警告: 使わなくなったアカウントの鍵の控えを片付けられませんでした（{}）",
             e.root_cause()
         );
     }
@@ -446,7 +449,7 @@ fn take_new_generation(
         let from_keyring = keyring.as_ref().map(|m| m.verifier(&disk));
         let verify = verify.or(from_keyring.as_ref().map(|v| v as masterkdf::Verify<'_>));
         fetch_and_reconcile(home, verify).context(
-            "ほかの端末で切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
+            "ほかのデバイスで切り替わった鍵導出のパラメータを取り込めなかったので、キャッシュを更新しませんでした",
         )?;
     }
     // 同期したページの世代そのもののパラメータが手元に無ければ（取り込むあいだにさらに切り替わった
@@ -475,7 +478,7 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
             .is_some_and(|id| disk.discarded_account_key_ids.contains(id))
     }) {
         anyhow::bail!(
-            "サーバが、捨てた Account Key でラップした Vault {} を返しました。巻き戻しの疑いがあるので、キャッシュを更新しませんでした",
+            "サーバが、破棄したアカウントの鍵でラップした Vault {} を返しました。巻き戻しの疑いがあるので、キャッシュを更新しませんでした",
             v.id
         );
     }
@@ -496,11 +499,11 @@ fn take_new_account_keys(home: &Home, account: &Account, cache: &Cache) -> anyho
         return Ok(());
     }
     fetch_and_reconcile(home, None).context(
-        "ほかの端末で作り直した Account Key を取り込めなかったので、キャッシュを更新しませんでした",
+        "ほかのデバイスで再生成したアカウントの鍵を取り込めなかったので、キャッシュを更新しませんでした",
     )?;
     anyhow::ensure!(
         !missing(home),
-        "同期したキャッシュの Vault を開く Account Key が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
+        "同期したキャッシュの Vault を開くアカウントの鍵が手元に無いので、キャッシュを更新しませんでした。もう一度実行してください"
     );
     Ok(())
 }
@@ -615,7 +618,7 @@ fn prune_generations(home: &Home, account: &Account, generation: i64) {
     let newest = newest_generation(home, account);
     if generation < newest {
         eprintln!(
-            "警告: サーバの鍵導出の世代（{generation}）が、手元で確かめた世代（{newest}）より古くなっています\
+            "警告: サーバの鍵導出の世代（{generation}）が、手元で確認した世代（{newest}）より古くなっています\
              （巻き戻しの疑いがあります）"
         );
         return;
@@ -647,9 +650,11 @@ fn cache_for_unlock(
     account: &Account,
     strict_sync: bool,
 ) -> anyhow::Result<(Cache, bool)> {
-    let hint = "ほかの端末で足した Vault や変更は、まだ取り込んでいません。オンラインで `serk sync` のあと `serk unlock` してください";
+    let hint = "ほかのデバイスで足した Vault や変更は、まだ取り込んでいません。オンラインで `serk sync` のあと `serk unlock` してください";
     if ctx.no_sync {
-        eprintln!("注意: 同期せずに（--no-sync）、ローカルのキャッシュで解錠します。{hint}");
+        eprintln!(
+            "注意: 同期せずに（--no-sync）、ローカルのキャッシュでロックを解除します。{hint}"
+        );
         return Ok((ctx.home.load_cache()?, false));
     }
     // ほかのプロセスの同期を待つのは、決まった時間まで（手元のキャッシュで開ける状態で、
@@ -678,7 +683,7 @@ fn cache_for_unlock(
                 return Err(e);
             }
             eprintln!(
-                "警告: 同期できなかったので、ローカルのキャッシュで解錠します（{e}）。{hint}"
+                "警告: 同期できなかったので、ローカルのキャッシュでロックを解除します（{e}）。{hint}"
             );
             Ok((ctx.home.load_cache()?, false))
         }
@@ -708,7 +713,7 @@ pub fn cache_for_read(ctx: &Ctx, account: &Account) -> anyhow::Result<Cache> {
 
 pub(crate) fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     let cfg = account.agent.as_ref().context(
-        "account.json にエージェントの設定がありません。`serk login` をやり直してください",
+        "account.json に Windows サービスの設定がありません。`serk login` をやり直してください",
     )?;
     let pipe = agent_pipe(Some(cfg));
     // サービスが登録されていれば、account.json のブリッジは使わない（ADR 0011 の 2）。
@@ -718,7 +723,7 @@ pub(crate) fn link_for(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
         if cfg.bridge.is_file() {
             Ok(cfg.bridge.clone())
         } else {
-            agent::install_bridge().context("エージェントのブリッジを用意できません")
+            agent::install_bridge().context("Windows サービスのブリッジを用意できません")
         }
     })
 }
@@ -879,7 +884,7 @@ fn prepare_agent(
             return Ok(config.bridge.clone());
         }
         agent::install_bridge().context(
-            "エージェントのブリッジを用意できません（エージェントを使わないときは --no-agent を付けてください）",
+            "Windows サービスのブリッジを用意できません（Windows サービスを使わないときは --no-agent を付けてください）",
         )
     })?;
     link.ping()?;
@@ -906,7 +911,7 @@ fn check_other_account(home: &Home, server: &str, email: &str) -> anyhow::Result
     if let Some(a) = home.load_account()? {
         anyhow::ensure!(
             a.server == server && a.email == email,
-            "この端末は別のアカウント（{} / {}）でログインしています。`serk purge` で消してからログインしてください",
+            "このデバイスは別のアカウント（{} / {}）でログインしています。`serk purge` で削除してからログインしてください",
             a.email,
             a.server
         );
@@ -1045,7 +1050,7 @@ fn show_and_confirm_secret_key(ctx: &Ctx, sk: &SecretKey) -> anyhow::Result<()> 
     let shown = secret_key::format(sk);
     let text = Zeroizing::new(format!(
         "\n次の Secret Key を、パスワードとは別の安全な場所に控えてください。\n\
-         ほかの端末でログインするときに要ります。serk もサーバも、この値をあとから表示できません。\n\n    {}\n",
+         ほかのデバイスでログインするときに必要です。serk もサーバも、この値をあとから表示できません。\n\n    {}\n",
         shown.as_str()
     ));
     ctx.prompter
@@ -1141,7 +1146,7 @@ pub(crate) fn finish_login(
             Err(e) => {
                 let _ = api.logout();
                 return Err(api_error(e)).context(
-                    "ログインしたアカウントを確かめられないので、端末の設定を変えずに止めました",
+                    "ログインしたアカウントを確認できないので、デバイスの設定を変えずに止めました",
                 );
             }
         }
@@ -1154,7 +1159,7 @@ pub(crate) fn finish_login(
         let inherited = inherit(disk);
         anyhow::ensure!(
             inherited.is_none() || account_id.is_some(),
-            "ログインのあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+            "ログインのあいだに、ほかの serk がデバイスの設定を変えたので、上書きしていません。もう一度実行してください"
         );
         // 同じメールアドレスで作り直されたアカウントなら、前の鍵の控えは使わない。
         let inherited = inherited.filter(|(_, p)| p.account_id == account_id);
@@ -1292,8 +1297,8 @@ pub(crate) fn finish_login(
         "ログインしました（{}、{}）。Vault {} 個・アイテム {} 件を同期しました。",
         account.email,
         match account.mode {
-            Mode::Agent => "Windows のエージェントで解錠",
-            Mode::Keyring => "この端末の鍵束で解錠",
+            Mode::Agent => "Windows サービスでロック解除",
+            Mode::Keyring => "このデバイスの鍵束でロック解除",
         },
         cache.vaults.len(),
         outcome.changed_items
@@ -1664,7 +1669,7 @@ pub(crate) fn upgrade_master_kdf(
         }
     }
     eprintln!(
-        "警告: ほかの端末の変更が続いたので、鍵導出のコストを上げられませんでした。次にマスターパスワードを入力したときにやり直します"
+        "警告: ほかのデバイスの変更が続いたので、鍵導出のコストを上げられませんでした。次にマスターパスワードを入力したときにやり直します"
     );
     Ok(None)
 }
@@ -1755,7 +1760,7 @@ pub(crate) fn rewrap_for_new_master(
             Ok((rewrap_vaults(home, masters, new_master, cache)?, None))
         }
         None => Err(anyhow::anyhow!(
-            "サーバの今の世代（{expected}）の鍵がありません。`serk unlock` で解錠し直してください"
+            "サーバの今の世代（{expected}）の鍵がありません。`serk unlock` でロックを解除し直してください"
         )),
     }
 }
@@ -1897,7 +1902,7 @@ pub(crate) fn pending_rotations_error(
     };
     anyhow::anyhow!(
         "Vault の鍵のローテーションが途中{which}なので、{what}を見送りました。\
-         `serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度 `serk unlock` してください"
+         `serk vault rotate-key <vault>` で終えるか `--abort` で中止してから、もう一度 `serk unlock` してください"
     )
 }
 
@@ -1921,7 +1926,7 @@ fn verify_derived(
                 masters.wrap_key(account.newest_known().generation)?,
                 Some(WrapKey::Account { .. })
             ),
-            "サーバに接続して `serk sync` を実行してから、もう一度解錠してください"
+            "サーバに接続して `serk sync` を実行してから、もう一度ロックを解除してください"
         );
         return Ok(());
     }
@@ -1979,7 +1984,7 @@ fn approve_policy_first(
     upcoming: &[agent::UpcomingVault],
 ) -> anyhow::Result<Option<bool>> {
     eprintln!(
-        "エージェントのポリシーがまだ承認されていません。ポリシーの内容を確かめて承認すると、\
+        "user モードのエージェントのポリシーがまだ承認されていません。ポリシーの内容を確認して承認すると、\
          このあとの鍵の保存は、ポリシーどおり（高機密の Vault だけ承認）に進みます。"
     );
     // 端末鍵はまだ無いので、封印した名前の一覧は添えない。代わりに、このあと預ける Vault の ID と
@@ -1992,8 +1997,8 @@ fn approve_policy_first(
         // 承認を待つあいだにエージェントの解錠が切れた。このまま進んでも鍵の保存がロックで断られる
         // ので、鍵を預けずに止め、解錠し直すよう案内する。
         Err(AgentError::Locked) => Err(anyhow::anyhow!(
-            "ポリシーの承認を待つあいだに、エージェントの解錠が切れました。ログインは済んでいます。\
-             `serk unlock` で解錠し直すと、鍵を預けます"
+            "ポリシーの承認を待つあいだに、user モードのエージェントがロックされました。ログインは済んでいます。\
+             `serk unlock` でロックを解除し直すと、鍵を保存します"
         )),
         Err(AgentError::Denied { .. }) => {
             eprintln!("ポリシーが承認されなかったので、鍵の操作ごとに承認を求めます。");
@@ -2044,8 +2049,8 @@ pub(crate) fn truncate_name(name: &str) -> Zeroizing<String> {
 fn policy_notice(trusted: Option<bool>) {
     if trusted == Some(false) {
         eprintln!(
-            "注意: エージェントのポリシー（policy.json）がまだ承認されていないため、エージェントは安全側\
-             （すべての Vault で毎回承認、時間付きの許可なし）で動いています。ポリシーを確かめて \
+            "注意: user モードのエージェントのポリシー（policy.json）がまだ承認されていないため、エージェントは安全側\
+             （すべての Vault で毎回の承認、時間付きの許可なし）で動いています。ポリシーを確認して \
              `serk agent approve-policy` を実行すると、ポリシーどおりに動きます。"
         );
     }
@@ -2053,7 +2058,7 @@ fn policy_notice(trusted: Option<bool>) {
 
 /// 鍵の ID に入れるサーバとアカウントが分からない。
 pub(crate) const ACCOUNT_UNKNOWN: &str =
-    "アカウントの ID を確かめていません。`serk sync` を実行してから、もう一度実行してください";
+    "アカウントの ID を確認していません。`serk sync` を実行してから、もう一度実行してください";
 
 fn vault_key_for_deposit(
     home: &Home,
@@ -2064,7 +2069,7 @@ fn vault_key_for_deposit(
         Ok(key) => Ok(Some(key)),
         Err(err) if !vault.wrapping.is_symmetric() => {
             eprintln!(
-                "警告: Vault {} の署名を確認できないため、鍵を預けませんでした（{}）",
+                "警告: Vault {} の署名を確認できないため、鍵を保存しませんでした（{}）",
                 vault.id,
                 err.root_cause()
             );
@@ -2098,13 +2103,13 @@ fn ensure_records_synced(config: &AgentConfig, cache: &Cache) -> anyhow::Result<
     let ids = config.unsynced_vaults(cache);
     // サーバを古いバックアップに戻したときなどは、同期しても残る。
     let remove = if config.sealed_by_service {
-        "その Vault を使わないことを確かめて、`serk agent forget --vault <Vault ID>` で登録を解除してください"
+        "その Vault を使わないことを確認して、`serk agent forget --vault <Vault ID>` で登録を解除してください"
     } else {
         "`serk logout` のあと `serk login` でログインし直してください"
     };
     anyhow::ensure!(
         ids.is_empty(),
-        "この PC に登録した Vault のうち {} 個が、ローカルのキャッシュにありません: {}\n\
+        "このデバイスに登録した Vault のうち {} 個が、ローカルのキャッシュにありません: {}\n\
          登録は変更していません。`serk sync` を実行してから、もう一度実行してください。\
          同期しても同じエラーになる場合は、{remove}",
         ids.len(),
@@ -2152,8 +2157,8 @@ fn deposit_keys(
                 // 名前を確かめた版より古い版を、パスワードで開けただけで受け入れない。
                 anyhow::ensure!(
                     !stored.is_newer_than(v),
-                    "Vault {} の名前が、確かめた版 {} より古い版 {} です。サーバが古い名前を返した疑いがあるので、鍵を預け直していません。\
-                     サーバを復元したのであれば、`serk agent deposit-vault {}` で預け直してください",
+                    "Vault {} の名前が、確認したバージョン {} より古いバージョン {} です。サーバが古い名前を返した疑いがあるので、鍵を保存し直していません。\
+                     サーバを復元したのであれば、`serk agent deposit-vault {}` で保存し直してください",
                     v.id,
                     stored.version,
                     v.version,
@@ -2177,14 +2182,14 @@ fn deposit_keys(
             .filter(|stored| stored.key_match(v) != KeyMatch::Changed)
         else {
             notify(&format!(
-                "鍵を預けずに飛ばしました。{}",
+                "鍵を保存せずにスキップしました。{}",
                 keys::created_vault_guide(&v.id)
             ));
             continue;
         };
         if !link.check_keys(&[keys::vault_key_id(&owner, &tag, v)])? {
             notify(&format!(
-                "鍵を預けずに飛ばしました。{}",
+                "鍵を保存せずにスキップしました。{}",
                 keys::created_vault_guide(&v.id)
             ));
             continue;
@@ -2300,7 +2305,7 @@ pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
         };
         match forget_account_keys(link, tag).1 {
             Some(KeysLeft::Failed(e)) => notify(&format!(
-                "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。{}",
+                "ログアウトのあとに保存した鍵が残っている可能性があります（{e}）。{}",
                 after.retry(tag)
             )),
             Some(left) => notify(&left.message(tag, after)),
@@ -2308,7 +2313,7 @@ pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
         }
     });
     if let Err(e) = result {
-        eprintln!("警告: 預けた鍵の後始末が要るかを確かめられませんでした（{e:#}）");
+        eprintln!("警告: 保存した鍵の後始末が必要かを確認できませんでした（{e:#}）");
     }
 }
 
@@ -2329,12 +2334,12 @@ fn save_deposited_keys(home: &Home, before: &Account, deposited: &Account) -> an
                 && disk.account_id == deposited.account_id
                 && disk.mode == before.mode
                 && disk.agent == before.agent,
-            "鍵を預けるあいだに、ほかの serk が端末の設定を変えたので、上書きしていません。もう一度実行してください"
+            "鍵を保存するあいだに、ほかの serk がデバイスの設定を変えたので、上書きしていません。もう一度実行してください"
         );
         disk.agent.clone_from(&deposited.agent);
         Ok(())
     })?
-    .context("鍵を預けるあいだに端末の設定が消えました")
+    .context("鍵を保存するあいだにデバイスの設定が消えました")
 }
 
 /// 鍵を預け直す前に、サービスに預けた印を立て忘れた端末を直す（[`adopt_service_keys`]）。直せなければ、
@@ -2350,7 +2355,7 @@ fn adopt_before_deposit(ctx: &Ctx, link: &Link) -> anyhow::Result<()> {
         let adopted = link_for(ctx, &account)
             .and_then(|link| adopt_service_keys(ctx, &account, &mut link.pin_service_mode()));
         if let Err(e) = adopted {
-            eprintln!("警告: 前に預けた鍵を確かめられませんでした（{e:#}）");
+            eprintln!("警告: 前に保存した鍵を確認できませんでした（{e:#}）");
         }
     }
     Ok(())
@@ -2374,7 +2379,7 @@ fn seals_secret_key(link: &mut Link, tag: &str, previous: &AgentConfig, sk: &Sec
 pub(crate) fn print_undeposited(config: &AgentConfig, cache: &Cache) {
     let ids = config.undeposited_created_vaults(cache);
     if !ids.is_empty() {
-        eprintln!("鍵を預けていない Vault が {} 個あります。", ids.len());
+        eprintln!("鍵を保存していない Vault が {} 個あります。", ids.len());
     }
     for id in ids {
         eprintln!("{}", keys::created_vault_guide(id));
@@ -2386,7 +2391,7 @@ fn notify_unregistered(config: &AgentConfig, cache: &Cache) {
     let ids = config.unregistered_vaults(cache);
     if !ids.is_empty() {
         notify(&format!(
-            "この PC に鍵を登録していない Vault が {} 個あります: {}\n\
+            "このデバイスに鍵を登録していない Vault が {} 個あります: {}\n\
              使う Vault だけを登録するには `serk agent deposit-vault <Vault ID>`、\
              \
              すべて登録するには `serk unlock --rekey` を実行してください（マスターパスワードと Secret Key の入力が必要です）",
@@ -2496,7 +2501,7 @@ impl CurrentMaster {
     /// Account Key の作り直しの途中なら保留の Account Key。ADR 0019 の 3）。
     pub fn wrap_key(&self) -> anyhow::Result<WrapKey<'_>> {
         self.masters.write_key(self.generation)?.context(
-            "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
+            "ほかのデバイスで鍵導出のパラメータが切り替わりました。`serk unlock` でロックを解除し直してください",
         )
     }
 }
@@ -2559,7 +2564,7 @@ pub fn deposit_vault_keys(
 }
 
 /// [`deposit_vault_keys`] が、サーバを変えたあとで失敗したときの文（`serk unlock` で済む操作）。
-pub(crate) const DEPOSIT_LEFT: &str = "サーバの変更は済みましたが、エージェントに鍵を預けていません。`serk unlock` を実行してください";
+pub(crate) const DEPOSIT_LEFT: &str = "サーバの変更は済みましたが、Windows サービスに鍵を保存していません。`serk unlock` を実行してください";
 
 /// `serk unlock`。
 pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
@@ -2601,7 +2606,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     // 取り直しが通信で落ちたときは、今までどおり手元に控えた値で解錠する。
                     Err(e) if e.downcast_ref::<ApiError>().is_some() => {
                         eprintln!(
-                            "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値で解錠します（{}）",
+                            "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値でロックを解除します（{}）",
                             e.root_cause()
                         );
                         None
@@ -2619,7 +2624,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 // 同期もできなかったときは、同期の警告で足りる。
                 if synced {
                     eprintln!(
-                        "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値で解錠します（{}）",
+                        "警告: サーバの鍵導出のパラメータを取れなかったので、手元に控えた値でロックを解除します（{}）",
                         e.root_cause()
                     );
                 }
@@ -2648,7 +2653,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             drop(first);
             keyring_unlock(&ctx.home, &account, &masters, &sk, timeout)?;
             println!(
-                "解錠しました（{} 分で自動的にロックします）。",
+                "ロックを解除しました（{} 分で自動的にロックします）。",
                 timeout.max(1).div_ceil(60)
             );
         }
@@ -2693,7 +2698,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 || cfg.sealed_secret_key.is_none()
             {
                 if !only_switch && !deferred {
-                    ensure_records_synced(&cfg, &cache).context("解錠はしました")?;
+                    ensure_records_synced(&cfg, &cache).context("ロックは解除しました")?;
                 }
                 if switch && !rekey {
                     eprintln!(
@@ -2701,17 +2706,17 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     );
                 } else if needs_marks && stale.is_empty() && !rekey {
                     eprintln!(
-                        "Vault の高機密の印を控えるため、マスターパスワードを入力してください（この 1 回だけ）。"
+                        "Vault の高機密の設定を控えるため、マスターパスワードを入力してください（この 1 回だけ）。"
                     );
                 } else if !stale.is_empty() && !rekey {
                     eprintln!(
-                        "エージェントの鍵か名前が古い Vault（新しい・作り直された・鍵か名前が変わった）が {} 個あります。\
+                        "Windows サービスの鍵か名前が古い Vault（新しい・作り直された・鍵か名前が変わった）が {} 個あります。\
                          マスターパスワードを入力してください。",
                         stale.len()
                     );
                     if cfg.selects_vaults() {
                         notify(&format!(
-                            "この PC で使わない Vault は、`serk agent forget --vault <Vault ID>` で登録を解除できます: {}",
+                            "このデバイスで使わない Vault は、`serk agent forget --vault <Vault ID>` で登録を解除できます: {}",
                             stale.join("、")
                         ));
                     }
@@ -2747,7 +2752,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 {
                     print_undeposited(&cfg, &cache);
                     notify_unregistered(&cfg, &cache);
-                    println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
+                    println!(
+                        "ロックを解除しました（Windows サービスに保存した鍵は、そのまま使います）。"
+                    );
                 } else {
                     deposit_and_save(
                         &ctx.home,
@@ -2772,25 +2779,25 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                             cfg.undeposited_vaults(&cache).len() < cache.vaults.len()
                         });
                         e.context(if usable {
-                            "解錠はしました。前に預けた鍵は使えます"
+                            "ロックは解除しました。前に保存した鍵は使えます"
                         } else {
-                            "解錠はしました"
+                            "ロックは解除しました"
                         })
                     })?;
                     notify_unregistered(&account.agent.unwrap_or_default(), &cache);
-                    println!("解錠し、エージェントに Vault の鍵を預けました。");
+                    println!("ロックを解除し、Windows サービスに Vault の鍵を保存しました。");
                 }
             } else {
                 print_undeposited(&cfg, &cache);
                 notify_unregistered(&cfg, &cache);
                 println!(
-                    "解錠しました（エージェントが復元した鍵: {} 個）。",
+                    "ロックを解除しました（Windows サービスが復元した鍵: {} 個）。",
                     un.restored_keys
                 );
             }
             if un.unrestored_keys > 0 {
                 eprintln!(
-                    "注意: エージェントが復元できなかった鍵が {} 個あります。`serk unlock --rekey` で預け直せます（Windows Hello で作った Vault を除く）。",
+                    "注意: Windows サービスが復元できなかった鍵が {} 個あります。`serk unlock --rekey` で保存し直せます（Windows Hello で作った Vault を除く）。",
                     un.unrestored_keys
                 );
             }
@@ -2856,9 +2863,9 @@ fn approve_in_browser(
         normalize_server(page).is_ok()
             && !page.chars().any(|c| c.is_control() || c.is_whitespace())
             && valid_user_code(&pending.user_code),
-        "サーバが返した承認の画面の URL かコードが不正です"
+        "サーバが返した承認ページの URL かコードが不正です"
     );
-    eprintln!("承認の画面: {page}");
+    eprintln!("承認ページ: {page}");
     eprintln!("コード: {}", pending.user_code.as_str());
     if let Some(complete) = pending
         .verification_uri_complete
@@ -3185,7 +3192,7 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
         out.changed_items,
         out.deleted,
         if out.full_resync {
-            "、全件を取り直しました"
+            "、全件を再取得しました"
         } else {
             ""
         },
@@ -3203,7 +3210,7 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
             .count();
         if stale > 0 {
             notify(&format!(
-                "エージェントの鍵が古い Vault が {stale} 個あります（新しい・作り直された・鍵が変わった）。{}",
+                "Windows サービスの鍵が古い Vault が {stale} 個あります（新しい・作り直された・鍵が変わった）。{}",
                 if account.approval_login {
                     "`serk agent deposit-vault <Vault ID>` で登録してください。ID は `serk status` で確認できます"
                 } else {
@@ -3262,7 +3269,7 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
         }
         if removal.retry_after_lock() {
             eprintln!(
-                "ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
+                "ログアウトの記録を残したので、このデバイスからは `serk login` するまでロックを解除しません。"
             );
         }
         if removal.user_mode_is_empty() {
@@ -3278,7 +3285,7 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     match server {
         Ok(()) => println!("ログアウトしました。"),
         Err(e) => println!(
-            "この端末からはログアウトしました（サーバのセッションの失効には失敗しました: {}）。",
+            "このデバイスからはログアウトしました（サーバのセッションの失効には失敗しました: {}）。",
             e.root_cause()
         ),
     }
@@ -3303,8 +3310,8 @@ fn notify_removed_created_vaults(ids: &[String], keys_left: bool) {
     if !ids.is_empty() {
         let removed = if keys_left { "控え" } else { "鍵と控え" };
         notify(&format!(
-            "Windows Hello で作った Vault の{removed}も、この端末から消しました: {}\n\
-             次に使うときは、WebUI からの預け直しが要ります（パスワードでは預けられません）。",
+            "Windows Hello で作った Vault の{removed}も、このデバイスから削除しました: {}\n\
+             次に使うときは、WebUI から保存し直してください（パスワードでは保存できません）。",
             ids.join("、")
         ));
     }
@@ -3339,12 +3346,12 @@ impl After {
     fn retry(self, tag: &str) -> String {
         match self {
             Self::Logout => {
-                "エージェントを起動してから、もう一度 `serk logout` を実行してください".to_owned()
+                "Windows サービスか user モードのエージェントを起動してから、もう一度 `serk logout` を実行してください".to_owned()
             }
             Self::Purge => purge_forget_hint(tag),
             Self::Forget => {
                 format!(
-                    "エージェントを起動してから、もう一度 `serk agent forget {tag}` を実行してください"
+                    "Windows サービスか user モードのエージェントを起動してから、もう一度 `serk agent forget {tag}` を実行してください"
                 )
             }
         }
@@ -3355,17 +3362,17 @@ impl After {
     fn unlock_and_forget(self, tag: &str) -> String {
         match self {
             Self::Logout => {
-                "消すには、`serk login` でログインし直してから、`serk logout` を実行してください"
+                "削除するには、`serk login` でログインし直してから、`serk logout` を実行してください"
                     .to_owned()
             }
             // `account.json` が無いので `--server` が要る。メールアドレスを変えたことのあるアカウントは、ログイン
             // し直すと識別子が変わる。`serk account delete` のあとは、同じアカウントではログインできない
             Self::Purge => format!(
-                "消すには、`serk login --server <サーバの URL>` でログインしてから（アカウントを削除したあとは、別のアカウントで）、\
-                 `serk agent forget {tag}` を実行してください。端末の設定も消すなら、続けて `serk purge` を実行してください"
+                "削除するには、`serk login --server <サーバの URL>` でログインしてから（アカウントを削除したあとは、別のアカウントで）、\
+                 `serk agent forget {tag}` を実行してください。デバイスの設定も削除するなら、続けて `serk purge` を実行してください"
             ),
             Self::Forget => format!(
-                "消すには、`serk unlock`（ログインしていなければ `serk login`）で解錠してから、もう一度 `serk agent forget {tag}` を実行してください"
+                "削除するには、`serk unlock`（ログインしていなければ `serk login`）でロックを解除してから、もう一度 `serk agent forget {tag}` を実行してください"
             ),
         }
     }
@@ -3378,11 +3385,11 @@ impl KeysLeft {
         match self {
             Self::Failed(e) => format!("{e}。{}", after.retry(tag)),
             Self::ServiceLocked => format!(
-                "Windows のサービスに、端末鍵などが残っています。{}",
+                "Windows サービスに、デバイスの鍵などが残っています。{}",
                 after.unlock_and_forget(tag)
             ),
             Self::UserModeLocked => format!(
-                "user モードのエージェントに、端末鍵などが残っています。{command} で消せます"
+                "user モードのエージェントに、デバイスの鍵などが残っています。{command} で削除できます"
             ),
             Self::UserModeUnknown(e) => format!(
                 "user モードのエージェントに、鍵が残っている可能性があります（{e}）。\
@@ -3436,7 +3443,7 @@ pub(crate) fn forget_agent_keys(ctx: &Ctx, account: &Account) -> Removal {
     let mut link = match link_for(ctx, account) {
         Ok(link) => link,
         Err(e) => {
-            let e = format!("エージェントに預けた鍵を消せませんでした（{e:#}）");
+            let e = format!("Windows サービスに保存した鍵を削除できませんでした（{e:#}）");
             return Removal {
                 forgotten: NOTHING_FORGOTTEN,
                 left: vec![KeysLeft::Failed(e)],
@@ -3510,10 +3517,16 @@ fn lock_agents(ctx: &Ctx, account: &Account) -> Vec<String> {
     let mut problems = Vec::new();
     let mut link = match link_for(ctx, account) {
         Ok(link) => link,
-        Err(e) => return vec![format!("エージェントをロックできませんでした: {e:#}")],
+        Err(e) => {
+            return vec![format!(
+                "Windows サービスか user モードのエージェントをロックできませんでした: {e:#}"
+            )];
+        }
     };
     if let Err(e) = link.lock() {
-        problems.push(format!("エージェントをロックできませんでした: {e}"));
+        problems.push(format!(
+            "Windows サービスか user モードのエージェントをロックできませんでした: {e}"
+        ));
     }
     if let Some(mut old) = legacy_user_link(account, &link) {
         match old.lock() {
@@ -3536,14 +3549,14 @@ pub(crate) fn forget_tag_keys(link: &mut Link, tag: &str) -> Result<agent::Forgo
 fn forget_error(e: AgentError) -> String {
     match e {
         AgentError::NotRunning | AgentError::ServiceNotRunning => {
-            "Windows のエージェントが動いていないので、エージェントに預けた鍵を消せませんでした"
+            "Windows サービスか user モードのエージェントが動いていないので、保存した鍵を削除できませんでした"
                 .to_owned()
         }
         AgentError::Denied { detail } => format!(
-            "エージェントで鍵の削除が承認されなかったので、エージェントに預けた鍵は残っています{}",
+            "鍵の削除が承認されなかったので、保存した鍵は残っています{}",
             detail.map(|d| format!("（{d}）")).unwrap_or_default()
         ),
-        e => format!("エージェントに預けた鍵を消せませんでした（{e}）"),
+        e => format!("保存した鍵を削除できませんでした（{e}）"),
     }
 }
 
@@ -3556,7 +3569,7 @@ fn is_tag(tag: &str) -> bool {
 /// 識別子を指定すればそのアカウントの鍵だけを消せる（`serk agent forget`）。
 fn purge_forget_hint(tag: &str) -> String {
     format!(
-        "エージェントを起動して、`serk agent forget {tag}` を実行すると、このアカウントの鍵だけを消せます"
+        "Windows サービスか user モードのエージェントを起動して、`serk agent forget {tag}` を実行すると、このアカウントの鍵だけを削除できます"
     )
 }
 
@@ -3591,7 +3604,7 @@ pub fn agent_forget(ctx: &Ctx, tag: Option<&str>, user_mode: bool) -> anyhow::Re
                 .ok()
                 .filter(|p| !p.is_empty());
             agent::open_link(ctx.caller.clone(), pipe, || {
-                agent::install_bridge().context("エージェントのブリッジを用意できません")
+                agent::install_bridge().context("Windows サービスのブリッジを用意できません")
             })?
         }
     };
@@ -3701,14 +3714,14 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
     account.ensure_logged_in()?;
     anyhow::ensure!(
         account.mode == Mode::Agent,
-        "このアカウントはエージェントを使っていません（Linux の鍵束で解錠しています）"
+        "このアカウントは Windows サービスを使っていません（Linux の鍵束でロックを解除しています）"
     );
     let tag = account.tag.clone();
     let cfg = account.agent.clone().context(
-        "account.json にエージェントの設定がありません。`serk login` をやり直してください",
+        "account.json に Windows サービスの設定がありません。`serk login` をやり直してください",
     )?;
     if !cfg.user_mode_keys {
-        println!("user モードのエージェントに預けた鍵はありません（移すものはありません）。");
+        println!("user モードのエージェントに保存した鍵はありません（移すものはありません）。");
         return Ok(());
     }
     let pipe = std::env::var("SERK_AGENT_PIPE")
@@ -3719,7 +3732,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
     // 1. サービスにつなぐ。登録されていなければ、ブリッジを用意せずに止める
     let mut link = agent::open_link(ctx.caller.clone(), pipe, || {
         anyhow::bail!(
-            "Windows のサービス（serk-agent）が登録されていないので、移せません。サービスを登録し、\
+            "Windows サービス（serk-agent）が登録されていないので、移せません。サービスを登録し、\
              昇格したターミナルで承認の鍵を登録（enroll）してから実行してください"
         )
     })?
@@ -3731,7 +3744,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         ),
         e => e.into(),
     })?;
-    anyhow::ensure!(link.is_service(), "サービスにつながっていません");
+    anyhow::ensure!(link.is_service(), "サービスに接続していません");
 
     // 2. ポリシー（送るのは 4）
     let policy = migrate_policy(&mut link, &source)?;
@@ -3746,12 +3759,14 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
         match verify_service_keys(&mut link, &account, None) {
             Ok(()) => {
                 println!(
-                    "サービスには鍵を預けてあります。user モードのエージェントの鍵を消します。"
+                    "サービスには鍵を保存してあります。user モードのエージェントの鍵を削除します。"
                 );
                 return forget_user_mode_after_migrate(ctx, &mut old, &tag);
             }
             Err(e) => {
-                eprintln!("サービスに預けた鍵を確かめられなかったので（{e:#}）、鍵を預け直します。")
+                eprintln!(
+                    "サービスに保存した鍵を確認できなかったので（{e:#}）、鍵を保存し直します。"
+                )
             }
         }
     }
@@ -3781,12 +3796,12 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
     // 5. 鍵を預け直す
     let un = link
         .unlock()
-        .context("サービスを解錠できませんでした。鍵は移していません")?;
+        .context("サービスのロックを解除できませんでした。鍵は移していません")?;
     policy_notice(un.policy_trusted);
     migrate_keys(ctx, &mut link, &tag, &masters, sk, &cache)
         .inspect_err(|_| forget_after_logout(&ctx.home, &mut link, &tag))?;
     drop(masters);
-    println!("サービスに Vault の鍵を預けました。");
+    println!("サービスに Vault の鍵を保存しました。");
 
     // 8・9. user モードのエージェントの鍵を消す
     forget_user_mode_after_migrate(ctx, &mut old, &tag)
@@ -3812,11 +3827,13 @@ fn migrate_keys(
         cache,
         Targets::Registered { created: None },
     )
-    .context("サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません")?;
+    .context(
+        "サービスに鍵を保存できませんでした。user モードのエージェントの鍵は削除していません",
+    )?;
 
     // 6. サービスが鍵を持っていることを確かめる
     verify_service_keys(link, &account, Some(&sk)).context(
-        "サービスに預けた鍵を確かめられませんでした。user モードのエージェントの鍵は消していません",
+        "サービスに保存した鍵を確認できませんでした。user モードのエージェントの鍵は削除していません",
     )?;
     drop(sk);
 
@@ -3824,7 +3841,7 @@ fn migrate_keys(
     account
         .agent
         .as_mut()
-        .context("エージェントの設定がありません")?
+        .context("Windows サービスの設定がありません")?
         .user_mode_keys = true;
     // ログアウトやアカウントの変更は、移行の文で断る。
     same_account(ctx, tag)?;
@@ -3859,7 +3876,7 @@ fn migrate_policy(
                             if present == Some(true) {
                                 "サービスには既にポリシーがある"
                             } else {
-                                "サービスにポリシーがあるかを確かめられない（サービスが古い）"
+                                "サービスにポリシーがあるかを確認できない（サービスが古い）"
                             }
                         );
                         None
@@ -3881,7 +3898,7 @@ fn send_policy(
             "ポリシーをサービスに移せませんでした。鍵は移していません（移さずに進めるときは --no-policy）",
         )?;
         drop_outdated_marks(ctx, applied)?;
-        println!("ポリシーをサービスに移しました（版 {applied}）。");
+        println!("ポリシーをサービスに移しました（バージョン {applied}）。");
     }
     Ok(())
 }
@@ -3889,7 +3906,7 @@ fn send_policy(
 /// `account.json` を読み直し、始めたときと同じアカウントでログイン中かを確かめる。
 fn same_account(ctx: &Ctx, tag: &str) -> anyhow::Result<Account> {
     let account = ctx.home.load_account()?.filter(|a| a.tag == tag).context(
-        "移行のあいだに account.json が消されたか、別のアカウントに変わったので、止めました",
+        "移行のあいだに account.json が削除されたか、別のアカウントに変わったので、止めました",
     )?;
     anyhow::ensure!(
         !account.logged_out,
@@ -3907,13 +3924,13 @@ fn update_same_account(ctx: &Ctx, tag: &str, f: impl FnOnce(&mut Account)) -> an
         );
         anyhow::ensure!(
             !a.logged_out,
-            "移行のあいだにログアウトしたので、移行の結果を書き戻しません。サービスに預けた鍵は \
-             `serk agent forget {tag}` で消せます"
+            "移行のあいだにログアウトしたので、移行の結果を書き戻しません。サービスに保存した鍵は \
+             `serk agent forget {tag}` で削除できます"
         );
         f(a);
         Ok(())
     })?;
-    written.context("移行のあいだに account.json が消されたので、移行の結果を書き戻しません")
+    written.context("移行のあいだに account.json が削除されたので、移行の結果を書き戻しません")
 }
 
 /// 移行元の user モードのエージェントへの接続。`relock` なら、移行が終わるときにロックする（途中で
@@ -3948,7 +3965,7 @@ fn forget_user_mode_keys(link: &mut Link, tag: &str) -> Result<agent::Forgotten,
     }
     let unlocked_first = f.forgotten;
     link.unlock().map_err(|e| {
-        format!("user モードのエージェントを解錠できないので、端末鍵などが残っています（{e}）")
+        format!("user モードのエージェントのロックを解除できないので、デバイスの鍵などが残っています（{e}）")
     })?;
     let forgotten = forget_tag_keys(link, tag);
     if let Err(e) = link.lock() {
@@ -4016,11 +4033,11 @@ fn verify_service_keys(
     account: &Account,
     sk: Option<&SecretKey>,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(link.is_service(), "サービスにつながっていません");
+    anyhow::ensure!(link.is_service(), "サービスに接続していません");
     let cfg = account
         .agent
         .as_ref()
-        .context("エージェントの設定がありません")?;
+        .context("Windows サービスの設定がありません")?;
     let sealed = cfg
         .sealed_secret_key
         .as_deref()
@@ -4058,10 +4075,10 @@ fn clear_agent_state(account: &mut Account) {
 
 pub(crate) fn forgotten_message(f: &agent::Forgotten) -> String {
     format!(
-        "エージェントに預けた鍵を {} 件消しました{}。",
+        "Windows サービスに保存した鍵を {} 件削除しました{}。",
         f.forgotten,
         if f.was_locked {
-            "（エージェントはロック中だったので、保存ファイルから消しました）"
+            "（Windows サービスはロック中だったので、保存ファイルから削除しました）"
         } else {
             ""
         }
@@ -4073,7 +4090,7 @@ fn lock_all(ctx: &Ctx, account: &Account) -> Vec<String> {
     let mut problems = Vec::new();
     if let Err(e) = keyring::remove_account(&ctx.home, &account.tag) {
         if account.mode == Mode::Keyring {
-            problems.push(format!("鍵束の鍵を消せませんでした: {e}"));
+            problems.push(format!("鍵束の鍵を削除できませんでした: {e}"));
         }
     }
     if account.mode == Mode::Agent {
@@ -4089,7 +4106,7 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
     println!(
         "消去しました（{}）。",
         if removed.is_empty() {
-            "消すものはありませんでした".to_owned()
+            "削除するものはありませんでした".to_owned()
         } else {
             removed.join("、")
         }
@@ -4099,11 +4116,11 @@ pub fn purge(ctx: &Ctx, yes: bool) -> anyhow::Result<()> {
         for p in &problems {
             eprintln!("  - {p}");
         }
-        eprintln!("  サーバのセッションは、ほかの端末か WebUI から失効できます。");
+        eprintln!("  サーバのセッションは、ほかのデバイスか WebUI から失効できます。");
     }
     anyhow::ensure!(
         failed.is_empty(),
-        "消せなかったファイルがあります: {}",
+        "削除できなかったファイルがあります: {}",
         failed.join("; ")
     );
     Ok(())
@@ -4121,7 +4138,7 @@ pub(crate) fn purge_steps(
         Err(e) => {
             problems.push(format!(
                 "account.json を読めないので、サーバのセッションの失効と鍵の後始末をしていません（{e:#}）。\
-                 WSL2 で Windows のエージェントを使っていたなら、エージェントに預けた鍵も残っています"
+                 WSL2 で Windows サービスを使っていたなら、Windows サービスに保存した鍵も残っています"
             ));
             None
         }
@@ -4129,13 +4146,13 @@ pub(crate) fn purge_steps(
     if !yes {
         anyhow::ensure!(
             std::io::stdin().is_terminal(),
-            "確認できないので止めました。消してよければ --yes を付けてください"
+            "確認できないので止めました。削除してよければ --yes を付けてください"
         );
         let answer = ctx.prompter.visible(&format!(
-            "{} のキャッシュ・設定・セッションと、鍵束の鍵を消します。よろしいですか [y/N]: ",
+            "{} のキャッシュ・設定・セッションと、鍵束の鍵を削除します。よろしいですか [y/N]: ",
             ctx.home.dir().display()
         ))?;
-        anyhow::ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "取りやめました");
+        anyhow::ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "中止しました");
     }
     let mut service_keys_left = false;
     if let Some(account) = &account {
@@ -4347,18 +4364,18 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     );
     match &view.unlock {
         UnlockState::Keyring { unlocked } => {
-            println!("解錠の方式:   この端末の鍵束（Linux）");
+            println!("ロック解除:   このデバイスの鍵束（Linux）");
             println!(
                 "状態:         {}",
                 if *unlocked {
-                    "解錠中"
+                    "ロック解除済み"
                 } else {
                     "ロック中"
                 }
             );
         }
         UnlockState::Agent(status) => {
-            println!("解錠の方式:   Windows のエージェント");
+            println!("ロック解除:   Windows Hello（Windows サービスか user モードのエージェント）");
             match status {
                 Ok(s) => {
                     println!(
@@ -4366,7 +4383,7 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                         if s.locked {
                             "ロック中"
                         } else {
-                            "解錠中"
+                            "ロック解除済み"
                         }
                     );
                     println!(
@@ -4378,7 +4395,9 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                         }
                     );
                 }
-                Err(e) => println!("状態:         エージェントにつながりません（{e}）"),
+                Err(e) => println!(
+                    "状態:         Windows サービスか user モードのエージェントに接続できません（{e}）"
+                ),
             }
         }
     }
@@ -4388,7 +4407,7 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     );
     if !view.undeposited.is_empty() {
         println!(
-            "未預託の鍵:   Vault {} 個（`serk agent deposit-vault <Vault ID>`）",
+            "未保存の鍵:   Vault {} 個（`serk agent deposit-vault <Vault ID>`）",
             view.undeposited.len()
         );
         for id in &view.undeposited {
@@ -4401,7 +4420,7 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
 /// エージェントの動き方の 1 行（ADR 0011 の 7）。
 fn mode_line(link: &Link) -> &'static str {
     if link.is_service() {
-        "mode=service（Windows のサービス。同じユーザーのコードから隔離されています）"
+        "mode=service（Windows サービス。同じユーザーのコードから隔離されています）"
     } else {
         "mode=user（利用者のユーザーで動くエージェント。同じユーザーのコードからは守られていません）"
     }
@@ -4423,7 +4442,7 @@ pub fn agent_set_policy(
     let bytes = read_policy_arg(path)?;
     let body = agent::check_policy_body(&bytes)?;
     let applied = send_policy_to_service(ctx, body, version)?;
-    println!("ポリシーを適用しました（版 {applied}）。");
+    println!("ポリシーを適用しました（バージョン {applied}）。");
     Ok(())
 }
 
@@ -4476,8 +4495,8 @@ fn drop_outdated_marks(ctx: &Ctx, applied: u64) -> anyhow::Result<()> {
         })
         .with_context(|| {
             format!(
-                "ポリシーは適用しましたが（版 {applied}）、この端末にある前のポリシーの控えを消せませんでした。\
-                 `serk agent set-policy --from-marks` で、高機密の Vault が毎回の承認になっているかを確かめてください"
+                "ポリシーは適用しましたが（バージョン {applied}）、このデバイスにある前のポリシーの控えを削除できませんでした。\
+                 `serk agent set-policy --from-marks` で、高機密の Vault が毎回の承認になっているかを確認してください"
             )
         })?;
     Ok(())
@@ -4529,8 +4548,8 @@ pub fn agent_set_policy_from_marks(
         .collect();
     anyhow::ensure!(
         unknown.is_empty(),
-        "高機密の印を確認できない Vault が {} 個あります: {}。`serk unlock` か、\
-         `serk agent set-policy --from-marks --vault <Vault ID>` で印を確かめてから、もう一度実行してください",
+        "高機密の設定を確認できない Vault が {} 個あります: {}。`serk unlock` か、\
+         `serk agent set-policy --from-marks --vault <Vault ID>` で設定を確認してから、もう一度実行してください",
         unknown.len(),
         unknown.join("、")
     );
@@ -4553,7 +4572,9 @@ pub fn agent_set_policy_from_marks(
         )
     };
     if plan.changes.is_empty() {
-        eprintln!("元のファイルから変える Vault はありません（印と毎回の承認はそろっています）。");
+        eprintln!(
+            "元のファイルから変える Vault はありません（高機密の設定と毎回の承認はそろっています）。"
+        );
     }
     for c in &plan.changes {
         eprintln!(
@@ -4568,7 +4589,7 @@ pub fn agent_set_policy_from_marks(
     }
     if plan.record.default_prompt {
         eprintln!(
-            "default_vault が毎回の承認なので、印の無い Vault でも、ポリシーの vaults に無いものは毎回の承認のままです。"
+            "default_vault が毎回の承認なので、高機密に設定していない Vault でも、ポリシーの vaults に無いものは毎回の承認のままです。"
         );
     }
     if dry_run {
@@ -4580,8 +4601,8 @@ pub fn agent_set_policy_from_marks(
     // 明示したときだけ送る。印を付け直すなら `serk vault edit <vault> --sensitive`
     anyhow::ensure!(
         downgrades.is_empty() || allow_downgrade,
-        "毎回の承認をやめる Vault が {} 個あります（上の一覧）。印が意図せず外れていないかを確かめ、\
-         外れていれば `serk vault edit <vault> --sensitive` で付け直してください。外してよければ \
+        "毎回の承認をやめる Vault が {} 個あります（上の一覧）。高機密の設定が意図せず解除されていないかを確認し、\
+         解除されていれば `serk vault edit <vault> --sensitive` で設定し直してください。毎回の承認をやめてよければ \
          --allow-downgrade を付けて、もう一度実行してください。送っていません",
         downgrades.len()
     );
@@ -4594,7 +4615,7 @@ pub fn agent_set_policy_from_marks(
     });
     ctx.home.save_account(&account)?;
     println!(
-        "高機密の印からポリシーを作って適用しました（版 {applied}）。{} は書き換えていません。",
+        "高機密の設定からポリシーを作って適用しました（バージョン {applied}）。{} は書き換えていません。",
         path.display()
     );
     eprintln!(
@@ -4609,10 +4630,10 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
     let account = ctx.home.account()?;
     anyhow::ensure!(
         account.mode == Mode::Agent,
-        "高機密の印を反映するには、常駐エージェント方式でログインしてください"
+        "高機密の設定を反映するには、Windows サービス方式でログインしてください"
     );
     let mut link = agent::open_link(ctx.caller.clone(), None, || {
-        Err(AgentError::ServiceModeOnly("高機密の印の反映").into())
+        Err(AgentError::ServiceModeOnly("高機密の設定の反映").into())
     })?;
     let (cache, _) = sync_now(&ctx.home, &account)?;
     let store =
@@ -4635,7 +4656,7 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
             mark = store
                 .keys()
                 .confirm_sensitive(&vault)
-                .with_context(|| format!("Vault {}: 高機密の印を確認できません", vault.id))?;
+                .with_context(|| format!("Vault {}: 高機密の設定を確認できません", vault.id))?;
         }
         match mark {
             Some(true) => {
@@ -4654,9 +4675,9 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
             }
             mark if !selected.is_empty() => {
                 let problem = if mark.is_none() {
-                    "高機密の印を確認できません"
+                    "高機密の設定を確認できません"
                 } else {
-                    "高機密の印がありません"
+                    "高機密の設定がありません"
                 };
                 anyhow::bail!("Vault {}: {problem}", vault.id);
             }
@@ -4666,14 +4687,14 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
     }
     if !unknown.is_empty() {
         eprintln!(
-            "高機密の印を確認できない Vault が {} 件あります。反映の対象から除外しました。1 つずつ確かめられます: {}",
+            "高機密の設定を確認できない Vault が {} 件あります。反映の対象から除外しました。1 つずつ確認できます: {}",
             unknown.len(),
             crate::policy_marks::check_commands(&unknown)
         );
     }
     if targets.is_empty() {
         anyhow::ensure!(unknown.is_empty(), "反映できる Vault がありません");
-        println!("高機密の印が付いた Vault はありません。");
+        println!("高機密に設定した Vault はありません。");
         return Ok(());
     }
     let owner = account.server_account().context(ACCOUNT_UNKNOWN)?;
@@ -4684,12 +4705,14 @@ pub fn agent_apply_policy_marks(ctx: &Ctx, selected: &[String]) -> anyhow::Resul
         // 承認の画面には、名前が出ず ID だけのことがある。
         let shown: Vec<_> = batch.iter().map(|v| names[&v.vault_id].as_str()).collect();
         notify(&format!(
-            "毎回の承認を設定します: {}（承認の画面が出たら、ID が同じことを確かめてください）",
+            "毎回の承認を設定します: {}（承認ウィンドウが出たら、ID が同じことを確認してください）",
             shown.join("、")
         ));
         let applied = link
             .set_policy_from_marks(&owner, &account.tag, batch)
-            .with_context(|| format!("高機密の印を反映できませんでした（{} 回目の反映）", i + 1))?;
+            .with_context(|| {
+                format!("高機密の設定を反映できませんでした（{} 回目の反映）", i + 1)
+            })?;
         remember_policy_marks(ctx, &account, batch, &applied)?;
         anyhow::ensure!(
             confirmed_version.is_none_or(|v| v == applied.previous_policy_version),
@@ -4771,11 +4794,11 @@ pub fn agent_set_extension_vaults(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !add.is_empty() || !remove.is_empty(),
-        "--add か --remove のどちらかを指定してください（拡張に出す Vault を増やす・外す）"
+        "--add か --remove のどちらかを指定してください（拡張機能で使う Vault を追加・解除する）"
     );
     let account = ctx.home.account()?;
     let mut link = agent::open_link(ctx.caller.clone(), None, || {
-        Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更").into())
+        Err(AgentError::ServiceModeOnly("拡張機能で使う Vault の変更").into())
     })?;
     let cache = cache_for_read(ctx, &account)?;
     let store =
@@ -4818,7 +4841,7 @@ pub fn agent_set_extension_vaults(
     if json {
         println!("{}", serde_json::json!({ "policy_version": version }));
     } else {
-        println!("拡張に出す Vault を変更しました（ポリシーの版 {version}）。");
+        println!("拡張機能で使う Vault を変更しました（ポリシーのバージョン {version}）。");
     }
     Ok(())
 }
@@ -4854,7 +4877,7 @@ fn policy_drift_lines(
                 fix(&ids)
             ),
             Drift::NotApplied(ids) | Drift::Unverified(ids) => format!(
-                "{MAY_BE_OPEN}: {}。毎回の承認を確かめていません。{}",
+                "{MAY_BE_OPEN}: {}。毎回の承認を確認していません。{}",
                 names(&ids),
                 fix(&ids)
             ),
@@ -4864,7 +4887,7 @@ fn policy_drift_lines(
                 marked,
             } => {
                 let changed = format!(
-                    "印からポリシーを作った版 {recorded} のあとに、ポリシーが変わりました（今は版 {current}）"
+                    "高機密の設定からポリシーを作ったバージョン {recorded} のあとに、ポリシーが変わりました（今はバージョン {current}）"
                 );
                 if marked.is_empty() {
                     format!("注意: {changed}")
@@ -4878,19 +4901,19 @@ fn policy_drift_lines(
                 fix(&ids)
             ),
             Drift::PromptedButNotMarked(ids) => format!(
-                "注意: 高機密の印が無いのに、ポリシーで毎回の承認にしている Vault があります: {}。\
-                 印が意図せず外れていれば `serk vault edit <vault> --sensitive` で付け直してください\
+                "注意: 高機密に設定していないのに、ポリシーで毎回の承認にしている Vault があります: {}。\
+                 設定が意図せず解除されていれば `serk vault edit <vault> --sensitive` で設定し直してください\
                  （ポリシーは安全側のままです）",
                 names(&ids)
             ),
             Drift::UnknownAndUnverified(ids) => format!(
-                "警告: 高機密の印と毎回の承認を確かめられない Vault があります。守られていない可能性があります: {}。\
+                "警告: 高機密の設定と毎回の承認を確認できない Vault があります。守られていない可能性があります: {}。\
                  高機密の Vault なら、1 つずつ実行してください: {}",
                 names(&ids),
                 check_commands(&ids)
             ),
             Drift::Unknown(n) => format!(
-                "注意: 高機密の印が分からない Vault が {n} 個あります（毎回の承認にはなっています）"
+                "注意: 高機密の設定が分からない Vault が {n} 個あります（毎回の承認にはなっています）"
             ),
         })
         .collect()
@@ -4950,7 +4973,7 @@ fn print_policy_drift(ctx: &Ctx, link: &Link, status: &agent::Status) {
             }
         }
         Err(e) => println!(
-            "注意: 高機密の印を読めないので、ポリシーとのずれを確かめていません（{}）",
+            "注意: 高機密の設定を読めないので、ポリシーとのずれを確認していません（{}）",
             e.root_cause()
         ),
     }
@@ -4961,13 +4984,20 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
     let account = ctx.home.account()?;
     anyhow::ensure!(
         account.mode == Mode::Agent,
-        "このアカウントはエージェントを使っていません（Linux の鍵束で解錠しています）"
+        "このアカウントは Windows サービスを使っていません（Linux の鍵束でロックを解除しています）"
     );
     let mut link = link_for(ctx, &account)?;
     match what {
         "ping" => {
             link.ping()?;
-            println!("エージェントは動いています。");
+            println!(
+                "{}は動いています。",
+                if link.is_service() {
+                    "Windows サービス"
+                } else {
+                    "user モードのエージェント"
+                }
+            );
             println!("{}", mode_line(&link));
         }
         "status" => {
