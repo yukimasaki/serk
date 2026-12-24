@@ -373,6 +373,23 @@ impl Home {
             .then_some(copy)
     }
 
+    /// この Account Key で最後に確かめた一覧の写し。確認値だけを新しく取り込むと、確認値より古いことがある。
+    ///
+    /// MAC は確かめていない。受け入れを断る向きか、失効を足す向きにだけ使い、署名鍵を足すか版を使うなら、先に MAC を
+    /// 確かめる。
+    pub(crate) fn last_creator_registry(
+        &self,
+        account_id: &str,
+        account_key_id: &str,
+    ) -> Option<serk_core::creator::CreatorRegistry> {
+        let copy: serk_core::creator::CreatorRegistry =
+            self.read(CREATOR_REGISTRY).ok().flatten()?;
+        (copy.account_id == account_id
+            && copy.account_key_id == account_key_id
+            && copy.checkpoint().is_ok())
+        .then_some(copy)
+    }
+
     /// `registry` が確認値と同じ版・同じ内容なら、写しを残す（サーバを復元したあとに登録し直すため。#390）。
     /// 残せなくても、呼び出し元の処理は止めない。
     pub(crate) fn remember_creator_registry(&self, registry: &serk_core::creator::CreatorRegistry) {
@@ -382,7 +399,10 @@ impl Home {
             let Some(pin) = self.creator_pin()? else {
                 return Ok(());
             };
-            if registry.checkpoint()? != pin || self.creator_registry_copy(&pin).is_some() {
+            // ダイジェストは MAC を含まない。MAC だけが違う写しも、確かめた一覧で書き直す。
+            if registry.checkpoint()? != pin
+                || self.creator_registry_copy(&pin).as_ref() == Some(registry)
+            {
                 return Ok(());
             }
             self.write(CREATOR_REGISTRY, registry)
@@ -392,6 +412,23 @@ impl Home {
                 eprintln!("警告: 署名鍵一覧の写しを保存できませんでした（{e:#}）");
             });
         }
+    }
+
+    /// 登録し終えた一覧を、キャッシュにも入れる（一覧を持つときだけ）。次の同期まで、前の一覧と確認値が
+    /// 食い違って、公開鍵ラップの Vault を使えなくなるのを防ぐ。
+    pub(crate) fn cache_creator_registry(
+        &self,
+        registry: &serk_core::creator::CreatorRegistry,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock_cache()?;
+        let mut cache = self.load_cache()?;
+        if cache.creator_registry.as_ref().is_some_and(|cached| {
+            cached.account_id == registry.account_id && cached.version < registry.version
+        }) {
+            cache.creator_registry = Some(registry.clone());
+            self.save_cache(&cache)?;
+        }
+        Ok(())
     }
 
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {

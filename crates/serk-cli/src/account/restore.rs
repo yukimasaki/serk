@@ -25,16 +25,22 @@ struct Plan {
     to: u64,
 }
 
-/// 写し `copy`（確認値と同じ内容）とサーバの一覧を合わせ、`revoke` を失効させる。MAC は確かめてあること。
+/// 写し `copy` とサーバの一覧を合わせ、`revoke` を失効させる。サーバの一覧の MAC は確かめてあること。
 ///
-/// サーバの一覧が写しと同じか、写しより新しければ `None`（戻すものは無い）。
+/// `authentic` は、写しの MAC が合うか。合わなければ、写しからは失効だけを使い、サーバの版の次で終える。
+/// 写しと確認値は同じ OS ユーザーのコードが書き換えられるので、有効な署名鍵に新しい MAC を付けることも、
+/// 書かれた版まで上げて古い一覧を全端末に広げることもしない。
+///
+/// サーバの一覧が写しと同じか、写しより新しくて失効が 1 つも消えていなければ `None`（戻すものは無い）。
 fn plan(
     copy: &CreatorRegistry,
     server: Option<&CreatorRegistry>,
     revoke: &[String],
+    authentic: bool,
 ) -> anyhow::Result<Option<Plan>> {
     let from = server.map_or(0, |s| s.version);
-    if from > copy.version
+    if ((from > copy.version || !authentic)
+        && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
         || server.is_some_and(|s| s.signers == copy.signers && from == copy.version)
     {
         return Ok(None);
@@ -44,6 +50,7 @@ fn plan(
     for signer in copy
         .signers
         .iter()
+        .filter(|signer| authentic || signer.revoked)
         .chain(server.iter().flat_map(|s| &s.signers))
     {
         let known = signers
@@ -66,10 +73,15 @@ fn plan(
     }
     let signers: Vec<_> = signers.into_values().collect();
     // 復元の前と同じ内容なら、同じ版で終える。その版を控えたほかの端末は、何もしなくてよい。
-    let to = if from < copy.version && signers == copy.signers {
+    let to = if authentic && from < copy.version && signers == copy.signers {
         copy.version
     } else {
-        copy.version
+        let above = if authentic {
+            from.max(copy.version)
+        } else {
+            from
+        };
+        above
             .checked_add(1)
             .context("署名鍵一覧の版が上限に達しました")?
     };
@@ -202,7 +214,9 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     let pin = home
         .creator_pin()?
         .context("署名鍵一覧の確認値がありません。`serk trust-creator-checkpoint --local` を実行してください")?;
-    let copy = home.creator_registry_copy(&pin).context(NO_COPY)?;
+    let copy = home
+        .last_creator_registry(&pin.account_id, &pin.account_key_id)
+        .context(NO_COPY)?;
 
     let opened = open_account_key(ctx, &initial)?;
     let current = &opened.current;
@@ -216,20 +230,36 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         current.newest_known().pending_account_key()?.is_none(),
         "アカウントの鍵の作り直しが途中です。終えるか取りやめてから、もう一度実行してください"
     );
-    copy.verify(key, account_id, id, &pin)
-        .context("この端末の署名鍵一覧を確認できません")?;
+    let own = copy.checkpoint()?;
+    let authentic = copy.verify(key, account_id, id, &own).is_ok();
     let server = session::with_api(home, current, |api| api.creator_registry())?;
     if let Some(server) = &server {
         server
             .verify(key, account_id, id, &server.checkpoint()?)
             .context("サーバの署名鍵一覧を確認できません")?;
     }
-    let Some(plan) = plan(&copy, server.as_ref(), revoke)? else {
+    let served = server
+        .as_ref()
+        .map(CreatorRegistry::checkpoint)
+        .transpose()?;
+    // 端末の確認値と常駐サービスの控えのどちらについても、手元の写しかサーバの一覧が、それと同じか
+    // 新しくなければ、戻さない。MAC の合わない写しの版は信用しない。知らない失効が消えた一覧を、新しい版で広げるため。
+    let service = session::service_creator_checkpoint(ctx, current)?;
+    for known in std::iter::once(&pin).chain(&service) {
+        anyhow::ensure!(
+            (authentic && (own == *known || own.version > known.version))
+                || served
+                    .as_ref()
+                    .is_some_and(|served| served == known || served.version > known.version),
+            NO_COPY
+        );
+    }
+    let Some(plan) = plan(&copy, server.as_ref(), revoke, authentic)? else {
         anyhow::ensure!(
             revoke.is_empty(),
-            "サーバの署名鍵一覧は古くなっていません。`serk account revoke-creator-key` で失効してください"
+            "サーバの署名鍵一覧に、戻すものはありません。`serk account revoke-creator-key` で失効してください"
         );
-        println!("サーバの署名鍵一覧は古くなっていません。");
+        println!("サーバの署名鍵一覧に、戻すものはありません。");
         return Ok(());
     };
 
@@ -251,13 +281,25 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     } else {
         format!("\n開けなくなる Vault:{list}")
     };
+    let state = match plan.from.cmp(&pin.version) {
+        std::cmp::Ordering::Less => format!(
+            "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。",
+            plan.from, pin.version
+        ),
+        std::cmp::Ordering::Equal if served.as_ref() != Some(&pin) => format!(
+            "サーバの署名鍵一覧（版 {}）の内容が、この端末の確認値（版 {}）と一致しません。",
+            plan.from, pin.version
+        ),
+        _ => format!(
+            "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません。",
+            plan.from
+        ),
+    };
     let answer = ctx.prompter.visible(&format!(
-        "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。\n\
+        "{state}\n\
          サーバに戻す内容:{}{lost}\n\
          復元していない場合は、続けずにサーバの管理者に連絡してください。\n\
          サーバをバックアップから復元しましたか [y/N]: ",
-        plan.from,
-        pin.version,
         changes(server.as_ref(), &plan.signers),
     ))?;
     anyhow::ensure!(
@@ -295,8 +337,12 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     let next = restored.checkpoint()?;
     home.save_creator_pin(&next, false)?;
     home.remember_creator_registry(&restored);
-    println!("署名鍵一覧を戻しました（版 {}）。", next.version);
-    if next != pin && current.mode == Mode::Agent {
+    note_registered(home, &restored);
+    println!(
+        "署名鍵一覧を戻しました（版 {}）。失効した署名鍵は、`serk account list-vault-creators` で確認してください。",
+        next.version
+    );
+    if service.is_some_and(|service| service != next) {
         println!(
             "Windows サービスの確認値を更新するには、`serk trust-creator-checkpoint --local` を実行してください。"
         );
@@ -363,7 +409,7 @@ mod tests {
             None,
         ] {
             let from = server.as_ref().map_or(0, |s| s.version);
-            let plan = plan(&copy, server.as_ref(), &[]).unwrap().unwrap();
+            let plan = plan(&copy, server.as_ref(), &[], true).unwrap().unwrap();
             assert_eq!((plan.from, plan.to), (from, 5));
             let (seen, done) = published(plan, None);
             assert!(done);
@@ -382,7 +428,7 @@ mod tests {
         let server = registry(2, vec![signer(1, false), signer(2, false)]);
         let extra = [signer(1, false).signer_id];
         for revoke in [&[][..], &extra] {
-            let first = plan(&copy, Some(&server), revoke).unwrap().unwrap();
+            let first = plan(&copy, Some(&server), revoke, true).unwrap().unwrap();
             let (seen, done) = published(first, Some(1));
             assert!(!done);
             let stopped = seen.last().unwrap();
@@ -390,7 +436,7 @@ mod tests {
             assert!(revoked(stopped, 2));
             assert_eq!(revoked(stopped, 1), !revoke.is_empty());
             // `--revoke` を付けずに流し直しても、足した失効は残る。
-            let again = plan(&copy, Some(stopped), &[]).unwrap().unwrap();
+            let again = plan(&copy, Some(stopped), &[], true).unwrap().unwrap();
             assert_eq!(again.to, if revoke.is_empty() { 5 } else { 6 });
             let (seen, done) = published(again, None);
             assert!(done);
@@ -406,7 +452,7 @@ mod tests {
         for version in [3, 5] {
             let signers = vec![signer(1, true), signer(2, false), signer(3, false)];
             let server = registry(version, signers);
-            let plan = plan(&copy, Some(&server), &[]).unwrap().unwrap();
+            let plan = plan(&copy, Some(&server), &[], true).unwrap().unwrap();
             assert_eq!(plan.to, 6);
             let (seen, _) = published(plan, None);
             let last = seen.last().unwrap();
@@ -414,12 +460,61 @@ mod tests {
         }
     }
 
+    /// 版が新しくても、失効が消えていれば戻し、サーバの次の版で終える。
+    #[test]
+    fn lost_revocations_are_restored_above_the_server() {
+        let copy = registry(5, vec![signer(1, false), signer(2, true)]);
+        let same_key = CreatorSigner {
+            signer_id: signer(3, false).signer_id,
+            ..signer(2, false)
+        };
+        assert_eq!(
+            lost_revocations(&copy, &registry(8, vec![signer(2, true), same_key])),
+            [signer(2, true).signer_id]
+        );
+        assert_eq!(lost_revocations(&copy, &copy), [""; 0]);
+        for signers in [
+            vec![signer(2, false), signer(4, false)],
+            vec![signer(4, false)],
+        ] {
+            let server = registry(8, signers);
+            assert_eq!(
+                lost_revocations(&copy, &server),
+                [signer(2, true).signer_id]
+            );
+            let plan = plan(&copy, Some(&server), &[], true).unwrap().unwrap();
+            assert_eq!((plan.from, plan.to), (8, 9));
+            let (seen, done) = published(plan, None);
+            assert!(done && revoked(&seen[0], 2) && !revoked(&seen[0], 4));
+        }
+    }
+
+    /// MAC の合わない写しからは、失効だけを使う。書かれた版によらず、サーバの版の次で終える。
+    #[test]
+    fn only_revocations_are_taken_from_an_unauthenticated_copy() {
+        let server = registry(4, vec![signer(1, false), signer(2, false)]);
+        for version in [2, 4, 5, 9, MAX_STEPS + 50] {
+            let copy = registry(
+                version,
+                vec![signer(1, false), signer(2, true), signer(3, false)],
+            );
+            let restored = plan(&copy, Some(&server), &[], false).unwrap().unwrap();
+            assert_eq!((restored.from, restored.to), (4, 5));
+            assert_eq!(restored.signers.len(), 2);
+            let (seen, _) = published(restored, None);
+            assert!(seen.iter().all(|r| revoked(r, 2) && !revoked(r, 1)));
+            // 失効が消えていなければ、版だけを上げない。
+            let copy = registry(version, vec![signer(1, false), signer(3, false)]);
+            assert!(plan(&copy, Some(&server), &[], false).unwrap().is_none());
+        }
+    }
+
     #[test]
     fn nothing_is_restored_when_the_server_is_not_older() {
         let copy = registry(5, vec![signer(1, false), signer(2, true)]);
-        assert!(plan(&copy, Some(&copy), &[]).unwrap().is_none());
-        let newer = registry(6, vec![signer(1, false)]);
-        assert!(plan(&copy, Some(&newer), &[]).unwrap().is_none());
+        assert!(plan(&copy, Some(&copy), &[], true).unwrap().is_none());
+        let newer = registry(6, vec![signer(1, true), signer(2, true), signer(3, false)]);
+        assert!(plan(&copy, Some(&newer), &[], true).unwrap().is_none());
     }
 
     #[test]
@@ -440,10 +535,10 @@ mod tests {
             ..signer(2, false)
         };
         for conflict in [other_key, other_service, other_id] {
-            plan(&copy, Some(&registry(2, vec![conflict])), &[]).unwrap_err();
+            plan(&copy, Some(&registry(2, vec![conflict])), &[], true).unwrap_err();
         }
-        plan(&copy, None, &[id(9)]).unwrap_err();
+        plan(&copy, None, &[id(9)], true).unwrap_err();
         let far = registry(MAX_STEPS + 2, copy.signers.clone());
-        plan(&far, Some(&registry(1, vec![signer(1, false)])), &[]).unwrap_err();
+        plan(&far, Some(&registry(1, vec![signer(1, false)])), &[], true).unwrap_err();
     }
 }

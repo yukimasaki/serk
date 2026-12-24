@@ -378,6 +378,72 @@ pub(crate) fn restored_registry_error(
     ))
 }
 
+/// `copy` で失効しているのに、`next` で失効になっていない（有効か、一覧に無い）署名鍵の ID。
+///
+/// 正しい更新では起きない。サーバは失効の取り消しと署名鍵の削除を断り、Account Key を作り直すと一覧の
+/// Account Key の ID が変わる。
+pub(crate) fn lost_revocations<'a>(
+    copy: &'a serk_core::creator::CreatorRegistry,
+    next: &serk_core::creator::CreatorRegistry,
+) -> Vec<&'a str> {
+    copy.signers
+        .iter()
+        .filter(|old| old.revoked)
+        .filter(|old| {
+            let mut same = next
+                .signers
+                .iter()
+                .filter(|new| new.signer_id == old.signer_id || new.public_key == old.public_key)
+                .peekable();
+            same.peek().is_none() || same.any(|new| !new.revoked)
+        })
+        .map(|old| old.signer_id.as_str())
+        .collect()
+}
+
+/// この端末で確かめた失効が消えた一覧を、版が新しくても受け入れない（#401）。確認値と写しを進める前と、
+/// 一覧を使う前に通す。
+///
+/// 確認値より古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
+/// 写しの MAC は見ない。写しは、確認値と同じ中身のときだけ書くが、そのとき MAC を確かめられないことが
+/// ある（Account Key が無い）。サーバは MAC だけを変えて返せるので、合わない写しを外すと、検査を通り抜け
+/// られる。同じ OS ユーザーのコードが書き換えた写しとは見分けられず、そのときは止まる側に倒れる。写しの版も使わない（大きい版を書くだけで、
+/// 検査を外せるため）。
+pub(crate) fn ensure_revocations_kept(
+    home: &Home,
+    registry: &serk_core::creator::CreatorRegistry,
+) -> anyhow::Result<()> {
+    let Some(copy) = home.last_creator_registry(&registry.account_id, &registry.account_key_id)
+    else {
+        return Ok(());
+    };
+    let is_older = home.creator_pin()?.is_some_and(|pin| {
+        pin.account_id == registry.account_id
+            && pin.account_key_id == registry.account_key_id
+            && registry.version < pin.version
+    });
+    if is_older {
+        return Ok(());
+    }
+    let lost = lost_revocations(&copy, registry);
+    anyhow::ensure!(
+        lost.is_empty(),
+        "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
+        registry.version,
+        lost.join("、")
+    );
+    Ok(())
+}
+
+/// 登録し終えた一覧をキャッシュに入れる。失敗しても、登録は済んでいるので知らせるだけにする。
+fn note_registered(home: &Home, registry: &serk_core::creator::CreatorRegistry) {
+    if let Err(e) = home.cache_creator_registry(registry) {
+        eprintln!(
+            "警告: 署名鍵一覧をキャッシュに保存できませんでした（{e:#}）。`serk sync` を実行してください"
+        );
+    }
+}
+
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
@@ -420,6 +486,20 @@ fn update_creator_registry(
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
+            // 常駐サービスの控えが端末の確認値より新しければ、そちらとも照らす。
+            if let Some(service) = session::service_creator_checkpoint(ctx, current)? {
+                registry
+                    .verify(key, account_id, id, &service)
+                    .map_err(|e| {
+                        let e = restored_registry_error(&registry, key, &service)
+                            .unwrap_or_else(|| e.into());
+                        if revoke.is_some() {
+                            e.context("署名鍵を失効していません")
+                        } else {
+                            e
+                        }
+                    })?;
+            }
             // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
             let verified = registry
                 .verify(key, account_id, id, &pin)
@@ -433,6 +513,13 @@ fn update_creator_registry(
                     }
                 })?
                 .pin;
+            ensure_revocations_kept(home, &registry).map_err(|e| {
+                if revoke.is_some() {
+                    e.context("署名鍵を失効していません")
+                } else {
+                    e
+                }
+            })?;
             home.save_creator_pin(&verified, false)?;
             home.remember_creator_registry(&registry);
             registry
@@ -518,6 +605,7 @@ fn update_creator_registry(
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
     home.remember_creator_registry(&registry);
+    note_registered(home, &registry);
     if initialize == Some(true) {
         home.clear_creator_pending(&pin)?;
     }
@@ -599,6 +687,9 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
                 "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
             );
         }
+    }
+    if let Some(registry) = &registry {
+        ensure_revocations_kept(home, registry)?;
     }
     let list = session::with_api(home, &account, |api| api.creator_signers()).map_err(|e| {
         match status_code(&e) {

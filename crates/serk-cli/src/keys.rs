@@ -304,6 +304,7 @@ fn open_public_wrapped_vault(
         .creator_pin()?
         .context("署名鍵一覧の確認済みの版がありません")?;
     open_with_registry(masters, vault, &pin, |registry, verified| {
+        crate::account::ensure_revocations_kept(home, registry)?;
         // 一覧の MAC が有効なら、個々の署名が失効していても版の巻き戻しを防ぐ。
         home.save_creator_pin(verified, false)?;
         home.remember_creator_registry(registry);
@@ -400,6 +401,8 @@ fn has_current_creator_registry(home: Option<&Home>, vault: &CachedVault) -> any
     let Some(recipient) = state.recipient_for(vault) else {
         return Ok(false);
     };
+    // 一覧が確認値と違うときも、確認値を取り込み直す案内より先に、失効が消えたことを知らせる。
+    crate::account::ensure_revocations_kept(home, registry)?;
     if home.creator_pin()?.as_ref() != Some(&registry.checkpoint()?) {
         return Ok(false);
     }
