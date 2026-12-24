@@ -113,7 +113,7 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 
 - WebUI と同じ `web/` のパッケージに、別の入口（`web/approval.html` と `web/src/approval/`）を足し、Vite の設定を分けてビルドする（例：`bun run build:approval`、出力は `web/dist-approval/`）。WebUI と同じ React・Tailwind CSS・shadcn-m3e の部品を import する
 - 承認の画面は `serk-wasm` を import しない（暗号を扱わない）。ESLint の `no-restricted-imports` で、`web/src/approval/` から `wasm`・`api`・`vault` を読めないようにする
-- フォントは同梱しない。`font-family` は Windows の UI のフォント（`"Segoe UI Variable", "Segoe UI", "Yu Gothic UI", sans-serif`）にする。shadcn-m3e の部品が Web フォント（Roboto Flex など）を前提にしていても、承認の画面では読み込まない（5-3 の CSP で、外のフォントは読めない）
+- フォントは、WebUI・拡張と共通の LINE Seed JP と Spline Sans Mono を同梱する（#414。`web/src/brand/fonts.css`）。5-3 の CSP で外のフォントは読めないので、WOFF2 のファイルを HTML・JS・CSS と同じく実行ファイルに埋め込む（合わせて約 3 MB）。`build.rs` の `mime_of` に `woff2` が要る。どちらの書体にも無い文字は、Windows のフォント（`"BIZ UDPGothic"` など）で出す
 - 出力は、ハッシュの付いた JS・CSS と HTML の数ファイルにする。1 ファイルにまとめる plugin は足さない
 - 入口の HTML は、Vite の出力では `approval.html` という名前になる。埋め込むときもこの名前のまま使い、配るパス（`https://approval.serk.invalid/approval.html`）と、WebView2 で最初に開く URL を、`build.rs` が書く同じ定数から取る。`index.html` に名前を変えるなどの読み替えはしない
 
