@@ -520,6 +520,16 @@ describe("App", () => {
       }
     });
 
+    it("設定を開いているあいだも、承認の問い合わせを続ける", async () => {
+      const waiting = view({ ...base, status: "unlocked", agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } });
+      const b = bridge(() => ({ ok: true, view: waiting }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "設定" }));
+      const before = b.sent.filter((r) => r.type === "agentPasskeyPoll").length;
+      await waitFor(() => expect(b.sent.filter((r) => r.type === "agentPasskeyPoll").length).toBeGreaterThan(before), { timeout: 3000 });
+      expect(screen.getByRole("heading", { name: "設定" })).toBeInTheDocument();
+    });
+
     it("Secret Key を保存していなければ、削除の文を出さない", async () => {
       const b = bridge(() => ({ ok: true, view: view({ ...base, secretKeyStored: false, status: "locked", agentSwitch: "available" }) }));
       render(<App bridge={b} />);
@@ -701,7 +711,7 @@ describe("App", () => {
         req.type === "candidates" ? { ok: true, view: unlocked({ matches: [match] }) } : req.type === "fill" ? { ok: true, done: true, view: unlocked() } : { ok: true, view: unlocked() },
       );
       render(<App bridge={b} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Example を自動入力して送信" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ }));
       await waitFor(() => expect(b.close).toHaveBeenCalled());
       expect(b.sent.filter((r) => r.type === "candidates")).toEqual([{ type: "candidates", tabId: 7 }]);
       expect(b.sent.at(-1)).toEqual({ type: "fill", candidateId: "c1" });
@@ -737,7 +747,7 @@ describe("App", () => {
       );
       render(<App bridge={b} />);
       expect(await screen.findByText("暗号化されていない接続")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Example を自動入力して送信" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Example .*自動入力して送信$/ }));
       expect(await screen.findByRole("status")).toHaveTextContent("送信していません");
       expect(b.close).not.toHaveBeenCalled();
     });
@@ -757,8 +767,15 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("radio", { name: "ホスト" }));
       await waitFor(() => expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: false, hostOnly: true }));
       fireEvent.click(screen.getByRole("button", { name: "戻る" }));
-      // 戻ったら、開いた行にフォーカスを戻す。
-      expect(screen.getByRole("button", { name: /^Example/ })).toHaveFocus();
+      // 戻ったら、フォーカスを一覧に置く。検索で行が出直しても、検索からフォーカスを奪わない。
+      expect(screen.getByRole("list", { name: "アイテム" })).toHaveFocus();
+      const search = screen.getByLabelText("すべてのアイテムを検索");
+      search.focus();
+      fireEvent.change(search, { target: { value: "zzz" } });
+      expect(screen.getByText("該当なし")).toBeInTheDocument();
+      fireEvent.change(search, { target: { value: "" } });
+      expect(screen.getByRole("button", { name: /^Example/ })).toBeInTheDocument();
+      expect(search).toHaveFocus();
     });
 
     const PAGE = { host: "login.example.com", urlMatched: true };
@@ -784,8 +801,8 @@ describe("App", () => {
       const matches = [match, { ...match, id: "c2", itemId: "i2", title: "Framed", host: "login.example.com › other.example.com", submit: false }];
       const b = bridge(() => ({ ok: true, view: unlocked({ matches, page: PAGE }) }));
       render(<App bridge={b} />);
-      expect(await screen.findByRole("button", { name: "Example を自動入力して送信" })).toHaveFocus();
-      expect(screen.getByRole("button", { name: "Framed を自動入力" })).toHaveTextContent("login.example.com › other.example.com");
+      expect(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ })).toHaveFocus();
+      expect(screen.getByRole("button", { name: /^Framed .*自動入力$/ })).toHaveTextContent("login.example.com › other.example.com");
       expect(screen.getByRole("button", { name: "Framedのパスワードをコピー" })).toBeInTheDocument();
     });
 
@@ -813,12 +830,69 @@ describe("App", () => {
             : { ok: true, view: unlocked() },
       );
       render(<App bridge={b} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Example を自動入力して送信" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ }));
       await screen.findByRole("status");
-      const card = screen.getByRole("button", { name: "Example を自動入力して送信" });
-      expect(card).toBeDisabled();
-      expect(card).toHaveTextContent("入力しました");
+      expect(screen.getByRole("button", { name: /^Example .*入力しました$/ })).toBeDisabled();
       expect(screen.queryByText("一致なし")).toBeNull();
+    });
+
+    describe("候補が遅れて届いたとき", () => {
+      /** 候補の応答を、`release` を呼ぶまで返さない。 */
+      function delayed(patch: Partial<View> = {}) {
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        const b = bridge(async (req) => {
+          if (req.type !== "candidates") return { ok: true, view: unlocked(patch) };
+          await gate;
+          return { ok: true, view: unlocked({ ...patch, matches: [match], page: PAGE }) };
+        });
+        return { b, release };
+      }
+      const CARD = { name: /^Example .*自動入力して送信$/ };
+
+      it("何も操作していなければ、最初の候補にフォーカスを置く", async () => {
+        const { b, release } = delayed();
+        render(<App bridge={b} />);
+        await screen.findByText("確認中…");
+        // ショートカットで押したままの修飾キーは、操作に数えない。
+        fireEvent.keyDown(document.body, { key: "Alt" });
+        release();
+        expect(await screen.findByRole("button", CARD)).toHaveFocus();
+      });
+
+      it.each([
+        ["検索", "すべてのアイテムを検索", {}],
+        ["マスターパスワード", "マスターパスワード", { vaults: [{ id: "v1", name: "ログイン情報", sensitive: false, itemCount: 0, state: "needsUnlock" as const }] }],
+      ])("%sの入力中なら、フォーカスを移さない", async (_, label, patch) => {
+        const { b, release } = delayed(patch);
+        render(<App bridge={b} />);
+        const field = await screen.findByLabelText(label);
+        field.focus();
+        fireEvent.change(field, { target: { value: "ma" } });
+        release();
+        await screen.findByRole("button", CARD);
+        expect(field).toHaveFocus();
+        expect(field).toHaveValue("ma");
+        expect(b.sent.some((r) => r.type === "fill")).toBe(false);
+      });
+
+      it("操作したあとにフォーカスが外れていても、移さない", async () => {
+        const { b, release } = delayed();
+        render(<App bridge={b} />);
+        await screen.findByText("確認中…");
+        fireEvent.pointerDown(document.body);
+        release();
+        expect(await screen.findByRole("button", CARD)).not.toHaveFocus();
+      });
+    });
+
+    it("コピーできなかったら、押したボタンの所に文字で出す", async () => {
+      const v = unlocked({ items: [{ ...item, hasPassword: true as const }] });
+      const b = bridge((req) => (req.type === "getLoginField" ? { ok: false, error: "アイテムが見つかりません。", view: v } : { ok: true, view: v }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Exampleのパスワードをコピー" }));
+      expect(await screen.findByText("コピーできませんでした")).toHaveClass("pop-copy-failed");
+      expect(screen.getByRole("alert")).toHaveTextContent("アイテムが見つかりません。");
     });
 
     it("アイテムの名前とユーザー名で検索できる", async () => {

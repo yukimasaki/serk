@@ -376,6 +376,13 @@ body {
     white-space: nowrap;
   }
 
+  /* 入力先のホストは、省略せずに折り返す */
+  .pop-card-host {
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
   .pop-card-warning {
     display: flex;
     align-items: center;
@@ -490,6 +497,25 @@ body {
 
   .pop-copy[data-copied="true"] {
     background: var(--brand-well);
+  }
+
+  /* アイコンだけのコピーのボタンの、失敗の文 */
+  .pop-copy-failed {
+    position: absolute;
+    top: 50%;
+    right: 100%;
+    z-index: 1;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--brand-plate);
+    box-shadow: inset 0 0 0 1.5px var(--brand-warning);
+    color: var(--brand-warning);
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.4;
+    white-space: nowrap;
+    translate: 0 -50%;
+    pointer-events: none;
   }
 
   /* アイテムの一覧 */
