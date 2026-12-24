@@ -363,6 +363,9 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | `先に serk agent migrate で…` | エージェントが `serk agent migrate` を流す（パスワードを聞かれたら、利用者の端末で流してもらう） |
 | `Vault … はサーバに作成済みです。ログアウトしていれば…` | Vault の作成の途中で止まった。Vault はサーバにできているので、別の名前で作り直さない。作成のあいだに `serk logout` か `serk purge` をしていたら、預けかけた鍵は CLI が消している（消せなかったときは、下の `ログアウトのあとに…` も出る）。ログインし直し（[6-b](#6-b-ログインと解錠)）、表示の `serk agent deposit-vault <Vault ID>` を流して、利用者が WebUI と Windows Hello で承認する。ログインしたままなら、同じ名前と説明で `serk vault create <名前> --require-windows-hello` を流し直す |
 | `Vault … は作成後に編集されました` | 作成が終わる前に、WebUI などで Vault が編集された。表示の `serk agent deposit-vault <Vault ID>` をエージェントが流し、利用者が WebUI と Windows Hello で承認する |
+| `サーバの署名鍵一覧（版 …）が、この端末の確認値（版 …）より古くなっています`・`…と一致しません` | サーバをバックアップから復元したか、サーバが古い状態を見せている。`serk purge` は流さない。利用者に復元したかを確かめ、[サーバを復元したあとに失効し直す](creator-key-revocation.md#サーバを復元したあとに失効し直す) に進む |
+| `user モードのエージェントに、端末鍵などが残っています`・`…鍵が残っている可能性があります`（`serk logout` か `serk purge` のあと） | 利用者に伝え、表示の `serk agent forget <識別子> --user-mode` を流してよいかを確かめてから流す。利用者が Windows Hello で承認する |
+| `Windows のサービスに、端末鍵などが残っています`（同上） | サービスがロック中にログアウトしたので、鍵の一部が残った。利用者に伝え、表示の順にコマンドを流してもらう。`serk purge` のあとの `serk login` には `--server <サーバの URL>` が要る。アカウントを削除したあとは、ほかのアカウントでのログインでもよい |
 | `ログアウトのあとに預けた鍵が残っている可能性があります` | 鍵を預けている途中にログアウトしたが、預けた鍵を消せなかった。利用者に伝え、表示のコマンド（`serk logout` か `serk agent forget <識別子>`）を流してよいかを確かめてから流す |
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を預ける。サーバの管理者が設定を有効にすれば CLI から作れる |
 | `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインした端末で、マスターパスワードが要る操作を流した。鍵のローテーション（`serk vault rotate-key`）なら、利用者に WebUI で行ってもらい、終わったら `serk agent deposit-vault <Vault ID>` で鍵を預け直す。Vault の作成なら、`--require-windows-hello` を付けずに流している。ふつうの Vault は [7](#7-vault-を作る) の準備を済ませて `serk vault create <名前> --require-windows-hello` を流し、高機密の Vault と、作成に対応していないサーバでは、利用者に WebUI で作ってもらう |
