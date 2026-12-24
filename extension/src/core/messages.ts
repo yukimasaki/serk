@@ -160,6 +160,8 @@ export type View = {
   email: string | null;
   secretKeyStored: boolean;
   autoLockMinutes: number;
+  /** 選べる自動ロックの時間（分）。1 つも無ければ、常駐エージェントが先にロックする。 */
+  autoLockChoices: number[];
   /** 選ぶ画面の Vault（`selecting` のときだけ）。 */
   candidates: CandidateView[];
   vaults: VaultView[];

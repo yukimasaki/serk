@@ -3,7 +3,6 @@ import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/rollbackText";
 import { ROLLBACK, type AgentPasskeyPending, type ItemView, type LoginRequest, type MatchView, type Request, type Response, type View } from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
-import { AUTO_LOCK_CHOICES } from "../core/storage";
 import { RestoreEntry, RestoreForm, RestoredNotices } from "./ServerRestore";
 import type { Bridge } from "./bridge";
 import { Field, Fingerprint, button, input, subtle } from "./parts";
@@ -180,8 +179,9 @@ export function App({ bridge }: { bridge: Bridge }) {
   };
   const restore = view.accountChanged ? undefined : view.restore;
 
-  // 拡張に出す Vault の変更（ADR 0014 の 9-4）は、ロックの画面から始める。
+  // 拡張に出す Vault の変更（ADR 0014 の 9-4）。解錠中は、今の画面に並べて出す。
   const scopeChange = view.status === "locked" ? view.scopeChange : undefined;
+  const addition = view.status === "unlocked" && !(restoring && restore) && view.scopeChange?.state === "needed" ? view.scopeChange : undefined;
   const startScopeChange = () => void send({ type: "scopeChangeStart" });
   // 拡張だけで解錠する形からの切り替え。今の形の画面に並べて出し、待っているあいだも今の形で使えるようにする。
   const agentSwitch = reselect || (restoring && restore) ? undefined : view.agentSwitch;
@@ -339,6 +339,19 @@ export function App({ bridge }: { bridge: Bridge }) {
           <button type="button" className={subtle} disabled={busy} onClick={() => void send({ type: "forgetChangedAccount", previousId: view.accountChanged!.previousId })}>
             この端末から削除
           </button>
+        </div>
+      )}
+      {addition && (
+        <div className="mb-3">
+          <ScopeChange
+            bridge={bridge}
+            busy={busy}
+            pending={null}
+            signsOut={addition.signsOut}
+            onStart={startScopeChange}
+            onCancel={() => void send({ type: "scopeChangeCancel" })}
+            onPolled={onScopePolled}
+          />
         </div>
       )}
       {agentSwitch === "pending" && (
@@ -1114,21 +1127,23 @@ function Unlocked(props: {
           ログアウト
         </button>
       </div>
-      <label className="flex items-center gap-2 text-sm">
-        自動ロック
-        <select
-          className="rounded border border-gray-300 px-1 py-0.5"
-          value={view.autoLockMinutes}
-          disabled={busy}
-          onChange={(e) => void send({ type: "setAutoLock", minutes: Number(e.target.value) })}
-        >
-          {AUTO_LOCK_CHOICES.map((m) => (
-            <option key={m} value={m}>
-              {m < 60 ? `${m} 分` : `${m / 60} 時間`}
-            </option>
-          ))}
-        </select>
-      </label>
+      {view.autoLockChoices.length > 0 && (
+        <label className="flex items-center gap-2 text-sm">
+          自動ロック
+          <select
+            className="rounded border border-gray-300 px-1 py-0.5"
+            value={view.autoLockMinutes}
+            disabled={busy}
+            onChange={(e) => void send({ type: "setAutoLock", minutes: Number(e.target.value) })}
+          >
+            {view.autoLockChoices.map((m) => (
+              <option key={m} value={m}>
+                {m < 60 ? `${m} 分` : `${m / 60} 時間`}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
     </>
   );
 }

@@ -14,7 +14,7 @@ function view(patch: Partial<View>): View {
     serverUrl: null,
     email: null,
     secretKeyStored: false,
-    autoLockMinutes: 15,
+    autoLockMinutes: 15, autoLockChoices: [1, 5, 15, 30, 60, 240],
     candidates: [],
     vaults: [],
     items: [],
@@ -363,6 +363,26 @@ describe("App", () => {
       expect(open).not.toHaveBeenCalled();
       expect(b.sent.some((r) => r.type === "openApproval")).toBe(false);
       open.mockRestore();
+    });
+
+    it("解錠中は、今の画面に並べて案内を出す", async () => {
+      const b = bridge(() => ({ ok: true, view: { ...needed, status: "unlocked" } }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "ロック" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "承認を開始" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeStart" }));
+    });
+
+    it("自動ロックには選べる時間だけを出し、無ければ選択肢ごと出さない", async () => {
+      const unlocked = locked({ status: "unlocked", autoLockChoices: [1, 5, 15] });
+      const { unmount } = render(<App bridge={bridge(() => ({ ok: true, view: unlocked }))} />);
+      const select = await screen.findByLabelText("自動ロック");
+      expect([...select.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["1 分", "5 分", "15 分"]);
+      unmount();
+      render(<App bridge={bridge(() => ({ ok: true, view: { ...unlocked, autoLockChoices: [] } }))} />);
+      expect(await screen.findByRole("button", { name: "ロック" })).toBeInTheDocument();
+      expect(screen.queryByLabelText("自動ロック")).toBeNull();
     });
 
     it("承認されたら、ロックを解除する画面に替わる。通信の失敗では待ち続ける", async () => {

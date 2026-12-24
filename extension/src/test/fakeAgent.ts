@@ -108,6 +108,8 @@ export type FakeAgentState = {
   unlockGeneration: number | null;
   policyVersion: number;
   extensionVaults: string[];
+  /** 解錠セッションの番号。省けば、古いサービスと同じく伝えない。 */
+  unlockSession?: string;
 };
 
 type UnlockMessage = { id: number; type: "unlock"; recipient: string; request_nonce: string; origin: string; account_id: string; vaults: { vault_id: string; generation: number; key_epoch: number }[] };
@@ -129,6 +131,8 @@ export class FakeAgent {
   wrongKey: Uint8Array | null = null;
   /** 対応している受け渡しの形。`null` なら、古いサービスと同じく状態に載せない。 */
   transferFormats: number[] | null = [2, 3];
+  /** 解錠からロックするまでの時間（秒）。`null` なら、古いサービスと同じく状態に載せない。 */
+  unlockTimeoutSecs: number | null = null;
   /** つながらない（ホストが登録されていない）。 */
   unavailable = false;
   /** つながるが状態を送らない（ホストの起動が遅い）。 */
@@ -199,6 +203,12 @@ export class FakeAgent {
     this.emitStatus();
   }
 
+  /** ポリシーを変える。本物と同じく、版と解錠の世代が 1 つずつ進む。 */
+  setPolicy(extensionVaults: string[]): void {
+    const { policyVersion, unlockGeneration } = this.state;
+    this.set({ extensionVaults, policyVersion: policyVersion + 1, unlockGeneration: unlockGeneration === null ? null : unlockGeneration + 1 });
+  }
+
   /** ホストが終わった（つなぎが切れた）。 */
   drop(): void {
     const l = this.listeners;
@@ -219,10 +229,12 @@ export class FakeAgent {
         lock_epoch: s.lockEpoch,
         unlock_generation: s.unlockGeneration,
         policy_version: s.policyVersion,
+        ...(s.unlockSession !== undefined && { unlock_session: s.locked ? null : s.unlockSession }),
         ...(this.sendsPermissions && {
           extension_permissions: this.permissions().map((p) => ({ vault_id: p.vaultId, origin: p.origin, account_id: p.accountId })),
         }),
         ...(this.transferFormats && { transfer_formats: this.transferFormats }),
+        ...(this.unlockTimeoutSecs !== null && { unlock_timeout_secs: this.unlockTimeoutSecs }),
       }),
     );
   }
@@ -275,6 +287,7 @@ export class FakeAgent {
         lock_epoch: this.state.lockEpoch,
         unlock_generation: this.state.unlockGeneration,
         policy_version: this.state.policyVersion,
+        ...(this.state.unlockSession !== undefined && { unlock_session: this.state.unlockSession }),
         origin: u.origin,
         account_id: u.account_id,
         vaults,

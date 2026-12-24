@@ -1306,8 +1306,8 @@ impl<P: Platform> Service<P> {
 
     /// ブラウザ拡張のための状態（ADR 0014 の 6）。ホストが定期的に照会し、変わったら拡張に知らせる。
     fn extension_status(&self, s: &Signed, id: Option<u64>) -> Response {
-        // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
-        let policy_version = *lock_ignoring_poison(&s.policy_version);
+        // 版と許可の一覧を同じ時点でそろえるため、版のロックを持ったまま core を取る（set_policy と同じ順）
+        let policy_version = lock_ignoring_poison(&s.policy_version);
         let now = self.now();
         let mut core = self.core();
         let generation = core.generation(now).ok();
@@ -1317,7 +1317,8 @@ impl<P: Platform> Service<P> {
                 "locked": generation.is_none(),
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
-                "policy_version": policy_version,
+                "unlock_session": core.unlock_session(now),
+                "policy_version": *policy_version,
                 "extension_permissions": core
                     .config()
                     .extension_permissions()
@@ -1327,6 +1328,8 @@ impl<P: Platform> Service<P> {
                     .collect::<Vec<_>>(),
                 // 対応している受け渡しの形（ADR 0014 の 9-2）。形 3 が無ければ、拡張は鍵を求めない
                 "transfer_formats": [2, 3],
+                // 拡張が、これより長い自動ロックの時間を出さないために使う（ADR 0014 の 5）
+                "unlock_timeout_secs": core.unlock_timeout().as_secs(),
             }),
         )
     }
@@ -1526,6 +1529,7 @@ impl<P: Platform> Service<P> {
                 "agent_unlocked": agent_unlocked,
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
+                "unlock_session": core.unlock_session(self.now()),
                 "policy_version": policy_version,
                 "origin": peer.origin(),
                 "account_id": peer.account_id(),
@@ -8493,6 +8497,40 @@ mod tests {
         let u = Fixture::new();
         let (v, _) = u.send(r#"{"v":1,"cmd":"extension_status"}"#);
         assert_eq!(code(&v), "unsupported", "{v}");
+    }
+
+    /// ポリシーの変更だけでは解錠セッションの番号は変わらず、解錠し直し・ペアリングのやり直し・サービスの
+    /// 再起動では変わる（#420）。
+    #[test]
+    fn extension_status_keeps_the_unlock_session_only_across_policy_changes() {
+        let f = ext_service();
+        let status = |f: &Signed| f.send(r#"{"v":2,"cmd":"extension_status"}"#)["result"].clone();
+        let a = status(&f);
+        assert!(a["unlock_session"].is_string());
+        assert_eq!(a["unlock_timeout_secs"], 900);
+
+        f.set_policy(r#"{"unlock_timeout_secs":60}"#);
+        let b = status(&f);
+        assert_eq!(b["unlock_session"], a["unlock_session"]);
+        assert_ne!(b["unlock_generation"], a["unlock_generation"]);
+        assert_eq!(b["extension_permissions"], json!([]));
+        assert_eq!(b["unlock_timeout_secs"], 60);
+
+        f.svc.core().advance_generation();
+        let c = status(&f);
+        assert_ne!(c["unlock_session"], b["unlock_session"]);
+
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert!(status(&f)["unlock_session"].is_null());
+        f.unlock();
+        assert_ne!(status(&f)["unlock_session"], c["unlock_session"]);
+
+        // 再起動：ロックの世代と解錠の世代が前と同じ値に戻っても、番号は違う
+        let (x, y) = (ext_service(), ext_service());
+        let (x, y) = (status(&x), status(&y));
+        assert_eq!(x["lock_epoch"], y["lock_epoch"]);
+        assert_eq!(x["unlock_generation"], y["unlock_generation"]);
+        assert_ne!(x["unlock_session"], y["unlock_session"]);
     }
 
     #[test]

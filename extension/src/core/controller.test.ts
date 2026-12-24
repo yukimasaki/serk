@@ -1118,6 +1118,168 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     }
   });
 
+  describe("解錠中のポリシーの変更（#420）", () => {
+    const settle = async () => {
+      for (let i = 0; i < 5; i += 1) await flush();
+    };
+    const both = () => [loginVault().id, secretVault().id];
+
+    async function unlocked(vaultIds = both()) {
+      const agent = agentFor(vaultIds);
+      agent.state.unlockSession = "boot-1";
+      const c = new Controller(platform);
+      await agentLogin(c);
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      return { agent, c };
+    }
+    const unlocks = (agent: FakeAgent) => agent.received.filter((m) => m.type === "unlock").length;
+
+    it("外れた Vault の鍵と平文だけを捨て、残りの Vault は解錠したまま使える", async () => {
+      const { agent, c } = await unlocked();
+      expect(c.view().items).toHaveLength(2);
+      agent.setPolicy([loginVault().id]);
+      // 通信も待ちも挟まずに捨てる
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+      expect(c.view().items.map((i) => i.vaultId)).toEqual([loginVault().id]);
+      expect(c.view().vaults.map((v) => v.id)).toEqual([loginVault().id]);
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", notices: [AGENT_POLICY_CHANGED] });
+      expect(c.view().scopeChange).toBeUndefined();
+      expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+      expect((await call(c, { type: "sync" })).view.items.map((i) => i.vaultId)).toEqual([loginVault().id]);
+
+      // 許可が戻っても、鍵は戻らない
+      agent.setPolicy(both());
+      await settle();
+      expect(c.status()).toBe("unlocked");
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+      expect(unlocks(agent)).toBe(1);
+    });
+
+    it("最初の同期のどのページの前で Vault が外れても、その Vault の平文を残さない", async () => {
+      server.pageSize = 1;
+      // 先のページで届くほうの Vault を外す
+      let pages = 1;
+      for (let at = 1; at <= pages; at += 1) {
+        const agent = agentFor(both());
+        agent.state.unlockSession = "boot-1";
+        const c = new Controller(platform);
+        await agentLogin(c);
+        const real = globalThis.fetch;
+        let seen = 0;
+        vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+          if (input.includes("/sync") && ++seen === at) agent.setPolicy([secretVault().id]);
+          return real(input, init);
+        });
+        await call(c, { type: "unlockAgent" });
+        await settle();
+        expect((await call(c, { type: "sync" })).view.status).toBe("unlocked");
+        vi.stubGlobal("fetch", real);
+        pages = Math.max(pages, seen > at ? Math.min(seen, server.items.size + server.vaults.size) : pages);
+        expect(c.view().items.map((i) => i.vaultId), `${at} ページ目`).toEqual([secretVault().id]);
+        await call(c, { type: "logout" });
+      }
+      expect(pages).toBeGreaterThan(2);
+    });
+
+    it("一覧が変わらない変更では、何も捨てず、自動ロックの時刻も延ばさない", async () => {
+      const { agent, c } = await unlocked();
+      const lockAt = platform.lockAt;
+      platform.clock.now += 60_000;
+      agent.setPolicy(both());
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", notices: [] });
+      expect(c.view().items).toHaveLength(2);
+      expect(platform.lockAt).toBe(lockAt);
+      // 続けたあとも、次のロックの通知でロックする
+      agent.set({ locked: true, unlockGeneration: null });
+      await settle();
+      expect(c.view()).toMatchObject({ status: "locked", notices: [LOCKED_AGENT] });
+    });
+
+    it("Vault が増えたら、解錠したまま案内を出し、取りやめると消す", async () => {
+      const { agent, c } = await unlocked([loginVault().id]);
+      agent.setPolicy(both());
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", scopeChange: { state: "needed", signsOut: false } });
+      expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+      const res = await call(c, { type: "scopeChangeCancel" });
+      expect(res.view.status).toBe("unlocked");
+      expect(res.view.scopeChange).toBeUndefined();
+    });
+
+    it("1 つも残らないか、別の相手への許可しか無ければロックする", async () => {
+      for (const other of [false, true]) {
+        const { agent, c } = await unlocked();
+        if (other) agent.others = both().map((vaultId) => ({ vaultId, ...agentPeer(), accountId: "other" }));
+        agent.setPolicy([]);
+        await settle();
+        expect(c.status()).toBe("locked");
+        expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+      }
+    });
+
+    it("解錠が続いていると確かめられなければロックする", async () => {
+      const cases: Record<string, Partial<FakeAgentState>> = {
+        "番号が無い": { policyVersion: 2, unlockGeneration: 2, unlockSession: undefined },
+        "解錠し直した": { policyVersion: 2, unlockGeneration: 2, unlockSession: "boot-2" },
+        "ペアリングのやり直し": { unlockGeneration: 2, unlockSession: "boot-2" },
+        "再起動して、ほかの値が同じに戻った": { unlockSession: "other-1" },
+        "解錠の世代だけが違う": { unlockGeneration: 2 },
+        "版が戻った": { policyVersion: 0, unlockGeneration: 2 },
+        "途中の版が届かなかった": { policyVersion: 3, unlockGeneration: 3 },
+        "ロックの世代が違う": { policyVersion: 2, unlockGeneration: 2, lockEpoch: 2 },
+      };
+      for (const [name, change] of Object.entries(cases)) {
+        const { agent, c } = await unlocked();
+        agent.set(change);
+        await settle();
+        expect(c.status(), name).toBe("locked");
+        expect(c.holdsVaultKey(loginVault().id), name).toBe(false);
+      }
+    });
+
+    it("承認を待っているあいだにポリシーが変わったら、受け取った鍵を使わない", async () => {
+      const agent = agentFor(both());
+      agent.state.unlockSession = "boot-1";
+      const c = new Controller(platform);
+      await agentLogin(c);
+      // 応答は変更の前の版、届いた状態は変更のあとの版にする
+      agent.hold();
+      const pending = call(c, { type: "unlockAgent" });
+      await settle();
+      agent.setPolicy([loginVault().id]);
+      agent.state = { ...agent.state, policyVersion: 1, unlockGeneration: 1, extensionVaults: both() };
+      agent.release();
+      expect((await pending).view.status).toBe("locked");
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+    });
+  });
+
+  it("自動ロックは、常駐エージェントがロックするまでの時間より長いものを選べない。保存した値は残す", async () => {
+    await platform.local.set({ settings: { autoLockMinutes: 240 } });
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    // 時間を伝えない古いサービスでは 15 分とみなす
+    let v = (await call(c, { type: "unlockAgent" })).view;
+    expect(v).toMatchObject({ autoLockMinutes: 15, autoLockChoices: [1, 5, 15] });
+    expect(platform.lockAt).toBe(platform.clock.now + 15 * 60 * 1000);
+    expect((await call(c, { type: "setAutoLock", minutes: 30 })).ok).toBe(false);
+    for (const [secs, minutes, choices] of [[3600, 60, [1, 5, 15, 30, 60]], [300, 5, [1, 5]], [30, 1, []]] as const) {
+      agent.unlockTimeoutSecs = secs;
+      agent.set({});
+      await flush();
+      v = c.view();
+      expect(v).toMatchObject({ autoLockMinutes: minutes, autoLockChoices: choices });
+    }
+    expect(platform.local.read("settings")).toEqual({ autoLockMinutes: 240 });
+    // 拡張だけで解錠する形では、保存した値をそのまま使う
+    await call(c, { type: "logout" });
+    platform.connectNative = undefined;
+    expect(c.view()).toMatchObject({ autoLockMinutes: 240, autoLockChoices: [1, 5, 15, 30, 60, 240] });
+  });
+
   it("つなぎが切れたらロックし、つなぎ直しただけでは解錠しない", async () => {
     const agent = agentFor([loginVault().id]);
     const c = new Controller(platform);
