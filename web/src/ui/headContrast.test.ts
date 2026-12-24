@@ -70,4 +70,12 @@ describe("詳細の見出しのコントラスト（12 色、ライトとダー�
       /\.detail-tools \[data-slot="button"\]:is\(\[data-variant="ghost"\], \[data-variant="text"\]\) \{\s*color: inherit;/,
     );
   });
+
+  it("スクロールして残る操作バーは、素材の色の上に素材の文字の色を載せる", () => {
+    const source = css("../styles/vault.css");
+    expect(source).toMatch(/\.detail-tools-bar \{[^}]*color: var\(--brand-on-vault\);/);
+    expect(source).toMatch(
+      /\.detail-tools-bar\[data-scrolled\]::before \{[^}]*background: var\(--brand-vault\);\s*filter: brightness\(var\(--brand-lamp\)\);/,
+    );
+  });
 });
