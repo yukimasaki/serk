@@ -31,7 +31,7 @@ it("既にある Vault を WebUI から預けると、ログイン情報が拡�
   await expect(w.web.submitLocalVault(altered({ ...scope.subject, extension: false }))).rejects.toThrow();
   await w.web.submitLocalVault(shown.offer);
   expect(await w.finishDeposit(id)).toEqual({ stored: true, recorded: true, reason: null });
-  expect(w.agent.approvals.at(-1)?.body).toContain("ブラウザ拡張\n使用できます");
+  expect(w.agent.approvals.at(-1)?.body).toContain("拡張機能での使用: 可");
   await w.exposeToExtension(vault);
   expect((await w.extensionLogin()).ok).toBe(true);
   const unlocked = await w.call({ type: "unlockAgent" });
