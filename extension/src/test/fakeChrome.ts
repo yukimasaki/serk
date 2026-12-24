@@ -3,6 +3,7 @@
  *
  * 値は JSON にしてから置く（`chrome.storage` と同じく、置いた値と読んだ値は別のオブジェクト）。
  */
+import type { ClipboardPlatform } from "../core/clipboard";
 import type { Platform } from "../core/controller";
 import type { RestrictableArea } from "../core/storage";
 
@@ -70,6 +71,8 @@ export type FakePlatform = Platform & {
   session: FakeArea;
   clock: { now: number };
   lockAt: number | null;
+  /** クリップボードを消した回数と、次に消す時刻。 */
+  clipboard: ClipboardPlatform & { cleared: number; at: number | null };
 };
 
 export function fakePlatform(local = new FakeArea(), session = new FakeArea(), clock = { now: 1_000_000 }): FakePlatform {
@@ -89,6 +92,19 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
     hasHostPermission: async () => true,
     deviceName: "Chrome 拡張機能",
     extensionId: "test-extension",
+    clipboard: {
+      cleared: 0,
+      at: null,
+      clear: async () => {
+        platform.clipboard.cleared += 1;
+      },
+      schedule: (at) => {
+        platform.clipboard.at = at;
+      },
+      cancel: () => {
+        platform.clipboard.at = null;
+      },
+    },
   };
   return platform;
 }

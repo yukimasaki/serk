@@ -107,6 +107,7 @@ import {
   type NativePort,
 } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
+import { ClipboardClearer, type ClipboardPlatform } from "./clipboard";
 import { loginFields, loginValues } from "./autofill/match";
 import { ChromeKnownStorage, WriteQueue } from "./knownStore";
 import { ROLLBACK, type AgentPasskeyPending, type CandidateView, type ConfirmRestoreRequest, type ItemView, type LoginRequest, type Request, type Response, type Status, type VaultView, type View } from "./messages";
@@ -179,6 +180,8 @@ export type Platform = {
   newId?: () => string;
   /** 常駐エージェントのホストにつなぐ（`chrome.runtime.connectNative`。ADR 0014 の 6）。無ければつながない。 */
   connectNative?: () => NativePort;
+  /** コピーした値を消す（#430）。無ければ消さない。 */
+  clipboard?: ClipboardPlatform;
   /** 新しいタブで開く（`chrome.tabs.create`。2 段階認証の承認の画面、ADR 0015 の 3-2）。 */
   openTab?: (url: string) => Promise<void>;
 };
@@ -701,6 +704,7 @@ export class Controller {
   /** 常駐エージェントから鍵を受け取ったときの、常駐エージェントの状態。変わったら `lockOnAgentChange` で確かめる。 */
   private agentSession: AgentSession | null = null;
   private readonly autofill: Autofill;
+  private readonly clipboard: ClipboardClearer | null;
   private readonly itemSource: ItemSource = {
     fillable: () => this.fillable(),
     epoch: () => this.epoch,
@@ -708,6 +712,7 @@ export class Controller {
 
   constructor(platform: Platform) {
     this.platform = platform;
+    this.clipboard = platform.clipboard ? new ClipboardClearer(platform.session, () => platform.now(), platform.clipboard) : null;
     this.autofill = new Autofill(
       platform.pages ?? NO_PAGES,
       (urls, hostOnly, frames) => match_item(urls, hostOnly, frames),
@@ -995,6 +1000,14 @@ export class Controller {
           if (!value) throw new UserError(LOGIN_FIELD_NOT_FOUND);
           return { ok: true, view: this.view(), value };
         }
+        case "clipboard":
+          if (req.step === "begin") {
+            if (!this.keyring) throw new UserError("ロックされています。");
+            await this.clipboard?.begin();
+          } else {
+            await this.clipboard?.end(req.step === "done", this.keyring === null);
+          }
+          break;
         case "agentPasskeyStart": {
           const started = await this.enqueue(() => this.startAgentPasskeyLogin(req.serverUrl, req.email, req.extensionId));
           return {
@@ -1056,8 +1069,16 @@ export class Controller {
     }
   }
 
+  /** コピーした値を消す期限の確認（`chrome.alarms`）。起動（WASM の読み込みなど）に失敗していても消す。 */
+  async onClipboardAlarm(): Promise<void> {
+    await this.start().catch(() => undefined);
+    await this.clipboard?.check();
+  }
+
   /** 端末がロックされた（`chrome.idle` の `locked`）。 */
   async onDeviceLocked(): Promise<void> {
+    // 消す予定も session にあるので、下で session を消す前に読み始める。
+    void this.clipboard?.expire().catch(() => undefined);
     // 起動（WASM の読み込みなど）に失敗していても鍵を消すため、`start` に依らずに先に session を消す。
     // session に置くのは鍵・アクセストークン・最後に操作した時刻だけで、どれも消してよい。
     await this.platform.session.clear().catch(() => undefined);
@@ -4358,6 +4379,7 @@ export class Controller {
 
   private resetUnlocked(): void {
     this.autofill.clear();
+    void this.clipboard?.expire().catch(() => undefined);
     if (this.keyring) {
       this.keyring.clear();
       this.keyring.free();

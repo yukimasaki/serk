@@ -12,6 +12,22 @@ export type Used = { id: string; matches: MatchView[]; page: PageView | null; fi
 const FIELD_LABEL: Record<LoginField, string> = { username: "ユーザー名", password: "パスワード" };
 const COPIED_MS = 1300;
 
+/**
+ * クリップボードに書き込む。service worker に消す期限を先に決めてもらい、決まらなければ書き込まない（#430）。
+ * 書き込めたら `true`。
+ */
+async function copySecret(send: SendFull, value: string): Promise<boolean> {
+  if (!(await send({ type: "clipboard", step: "begin" }))?.ok) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    await send({ type: "clipboard", step: "failed" });
+    return false;
+  }
+  await send({ type: "clipboard", step: "done" });
+  return true;
+}
+
 /** 値を受け取ってクリップボードに入れる。値は表示も保存もしない。 */
 function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, field: LoginField) {
   const [copied, setCopied] = useState(false);
@@ -24,9 +40,7 @@ function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, fiel
     const res = await send({ type: "getLoginField", vaultId: item.vaultId, itemId: item.itemId, field });
     // 渡せなかった理由は、App がエラーとして出す。
     if (!res?.ok || res.value === undefined) return;
-    try {
-      await navigator.clipboard.writeText(res.value);
-    } catch {
+    if (!(await copySecret(send, res.value))) {
       setFailed(true);
       return;
     }
@@ -422,12 +436,8 @@ function TotpRow(props: { item: ItemView; send: SendFull }) {
 
   const copy = async () => {
     if (!totp) return;
-    try {
-      await navigator.clipboard.writeText(totp.code);
-      setCopied(true);
-    } catch {
-      setError("コピーできませんでした。");
-    }
+    if (await copySecret(send, totp.code)) setCopied(true);
+    else setError("コピーできませんでした。");
   };
 
   return (

@@ -40,6 +40,9 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "getTotp", vaultId: 1, itemId: "i" })).toBeNull();
     expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: 1 })).toBeNull();
     expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i" })).toBeNull();
+    expect(parseRequest({ type: "clipboard" })).toBeNull();
+    // 値が付いていても受け取らない。
+    expect(parseRequest({ type: "clipboard", step: "begin", value: "x" })).toEqual({ type: "clipboard", step: "begin" });
     expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i", field: "url" })).toBeNull();
   });
 

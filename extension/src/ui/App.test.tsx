@@ -775,9 +775,37 @@ describe("App", () => {
       for (const [label, field] of [["ユーザー名", "username"], ["パスワード", "password"]] as const) {
         fireEvent.click(screen.getByRole("button", { name: `Exampleの${label}をコピー` }));
         await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(`value of ${field}`));
-        expect(b.sent.at(-1)).toEqual({ type: "getLoginField", vaultId: "v1", itemId: "i1", field });
+        // 値を受け取り、消す期限を決めてもらってから書き込む（#430）。
+        await waitFor(() =>
+          expect(b.sent.slice(-3)).toEqual([
+            { type: "getLoginField", vaultId: "v1", itemId: "i1", field },
+            { type: "clipboard", step: "begin" },
+            { type: "clipboard", step: "done" },
+          ]),
+        );
       }
       expect(screen.queryByText(/value of/)).toBeNull();
+    });
+
+    it("消す期限を決められなければ書き込まず、書き込めなければ service worker に知らせる（#430）", async () => {
+      const writeText = vi.fn(async () => Promise.reject(new Error("denied")));
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const v = unlocked({ matches: [match], page: PAGE });
+      let refuse = true;
+      const b = bridge((req) =>
+        req.type === "clipboard" && refuse
+          ? { ok: false, error: "エラーが発生しました。", view: v }
+          : { ok: true, view: v, ...(req.type === "getLoginField" && { value: "x" }) },
+      );
+      render(<App bridge={b} />);
+      const copy = await screen.findByRole("button", { name: "Exampleのパスワードをコピー" });
+      fireEvent.click(copy);
+      expect(await screen.findByText("コピーできませんでした")).toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      refuse = false;
+      fireEvent.click(copy);
+      await waitFor(() => expect(b.sent.at(-1)).toEqual({ type: "clipboard", step: "failed" }));
+      expect(await screen.findByText("コピーできませんでした")).toBeInTheDocument();
     });
 
     it("一致が 2 件以上なら、並べて出し、別のホストのフレームに入れるものにはホストを出す", async () => {
