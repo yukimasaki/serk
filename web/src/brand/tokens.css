@@ -1,0 +1,115 @@
+/*
+ * 色・影・動き・書体のトークン（#414）。M3E（`--md-sys-*`）と Tailwind の名前とぶつからないよう、
+ * すべて `--brand-` で始める。Tailwind からは `bg-(--brand-window)` の形で使える。
+ */
+
+/* 高さ。影はこの値だけから計算する（brand.css の `.brand-lift`）。動かせるように型を付ける */
+@property --brand-h {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+:root {
+  /* 面 */
+  --brand-bg: oklch(0.895 0.006 225);
+  --brand-window: oklch(0.95 0.005 225);
+  --brand-deck: oklch(0.985 0.002 225);
+  --brand-plate: oklch(0.99 0.001 225);
+  --brand-field: oklch(0.985 0.002 225);
+  --brand-field-line: oklch(0.58 0.02 225);
+
+  /* 溝 */
+  --brand-well: oklch(0.765 0.011 225);
+  --brand-well-high: oklch(1 0 0 / 0.9);
+  --brand-well-low: oklch(0.58 0.02 225);
+
+  /* 文字と線。警告の色は「高機密」と警告だけに使う */
+  --brand-ink: oklch(0.21 0.012 235);
+  --brand-ink-2: oklch(0.42 0.014 235);
+  --brand-line: oklch(0.21 0.012 235 / 0.13);
+  --brand-hover: oklch(0.21 0.012 235 / 0.06);
+  --brand-warning: oklch(0.51 0.17 36);
+
+  /* 光と影。光源は左上に 1 つ */
+  --brand-shade: oklch(0.25 0.03 235 / 0.34);
+  --brand-shade-2: oklch(0.25 0.03 235 / 0.3);
+  --brand-rim: oklch(1 0 0 / 0.95);
+  --brand-edge: oklch(0.21 0.02 235 / 0.1);
+  --brand-lamp: 1;
+
+  /* ボタン */
+  --brand-button: oklch(0.23 0.012 235);
+  --brand-on-button: oklch(0.98 0 0);
+  --brand-button-rim: oklch(1 0 0 / 0.22);
+  --brand-button-2: oklch(0.995 0 0);
+
+  /* 蓋（ロック中・確認コード・伏せた値） */
+  --brand-cover: oklch(0.8 0.142 86);
+  --brand-cover-high: oklch(0.89 0.12 90);
+  --brand-cover-low: oklch(0.62 0.12 80);
+  --brand-on-cover: oklch(0.24 0.045 75);
+  --brand-on-cover-2: oklch(0.33 0.06 75);
+  --brand-carve: oklch(0.95 0.08 92 / 0.7);
+
+  /* 書体（fonts.css）。大きさは 12・14・20・32・52・84、余白は 8・12・20・32・52 */
+  --brand-sans: "LINE Seed JP", "BIZ UDPGothic", "Yu Gothic UI", "Hiragino Sans", sans-serif;
+  --brand-mono: "Spline Sans Mono", "Cascadia Mono", Menlo, monospace;
+  --brand-text-1: 12px;
+  --brand-text-2: 14px;
+  --brand-text-3: 20px;
+  --brand-text-4: 32px;
+  --brand-text-5: 52px;
+  --brand-text-6: 84px;
+  --brand-space-1: 8px;
+  --brand-space-2: 12px;
+  --brand-space-3: 20px;
+  --brand-space-4: 32px;
+  --brand-space-5: 52px;
+
+  /* 動き。spring は図形、slide は蓋 */
+  --brand-spring: linear(
+    0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.4%, 1.067, 1.089 24.8%, 1.081 28.3%,
+    1.021 37.2%, 0.995 45.5%, 0.997 60%, 1
+  );
+  --brand-slide: cubic-bezier(0.22, 0.9, 0.24, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --brand-bg: oklch(0.275 0.007 70);
+    --brand-window: oklch(0.325 0.007 70);
+    --brand-deck: oklch(0.395 0.008 70);
+    --brand-plate: oklch(0.355 0.008 70);
+    --brand-field: oklch(0.235 0.007 70);
+    --brand-field-line: oklch(0.6 0.01 70);
+
+    --brand-well: oklch(0.265 0.007 70);
+    --brand-well-high: oklch(1 0 0 / 0.17);
+    --brand-well-low: oklch(0.16 0.008 70);
+
+    --brand-ink: oklch(0.965 0.006 80);
+    --brand-ink-2: oklch(0.8 0.01 80);
+    --brand-line: oklch(1 0 0 / 0.14);
+    --brand-hover: oklch(1 0 0 / 0.08);
+    --brand-warning: oklch(0.8 0.13 52);
+
+    --brand-shade: oklch(0.08 0.01 60 / 0.7);
+    --brand-shade-2: oklch(0.08 0.01 60 / 0.55);
+    --brand-rim: oklch(1 0 0 / 0.2);
+    --brand-edge: oklch(0 0 0 / 0.38);
+    --brand-lamp: 0.92;
+
+    --brand-button: oklch(0.95 0.008 80);
+    --brand-on-button: oklch(0.22 0.01 70);
+    --brand-button-rim: oklch(1 0 0);
+    --brand-button-2: oklch(0.46 0.009 70);
+
+    --brand-cover: oklch(0.72 0.13 84);
+    --brand-cover-high: oklch(0.81 0.12 88);
+    --brand-cover-low: oklch(0.5 0.1 78);
+    --brand-on-cover: oklch(0.19 0.04 75);
+    --brand-on-cover-2: oklch(0.25 0.05 75);
+    --brand-carve: oklch(0.88 0.1 90 / 0.5);
+  }
+}
