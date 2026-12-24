@@ -213,7 +213,7 @@ pub(crate) fn ensure_pin_keeps_revocations(
     }
     match with_api(home, account, |api| api.creator_registry()) {
         Ok(Some(registry)) if registry.checkpoint().is_ok_and(|own| own == *pin) => {
-            crate::account::ensure_revocations_kept(home, &registry, None)
+            crate::account::ensure_revocations_kept(home, &registry)
         }
         _ => Ok(()),
     }
@@ -260,14 +260,9 @@ pub(crate) fn service_creator_checkpoint(
     }
     let mut link = link_for(ctx, account)?;
     match local_creator_checkpoint(account, &mut link) {
-        Err(e)
-            if matches!(
-                e.downcast_ref::<AgentError>(),
-                Some(AgentError::NotEnrolled | AgentError::Unsupported(_))
-            ) =>
-        {
-            Ok(None)
-        }
+        // この利用者がサービスに登録されていなければ、要求のあいだに user モードへ切り替わる
+        Err(_) if !link.is_service() => Ok(None),
+        Err(e) if matches!(e.downcast_ref(), Some(AgentError::Unsupported(_))) => Ok(None),
         result => result.context("Windows サービスの署名鍵一覧の確認値を読めません"),
     }
 }
@@ -607,7 +602,7 @@ fn keep_creator_registry(
     });
     // 失効が消えた一覧で、前の写しを置き換えない。
     if let Some(registry) =
-        registry.filter(|r| crate::account::ensure_revocations_kept(home, r, None).is_ok())
+        registry.filter(|r| crate::account::ensure_revocations_kept(home, r).is_ok())
     {
         home.remember_creator_registry(&registry);
     }

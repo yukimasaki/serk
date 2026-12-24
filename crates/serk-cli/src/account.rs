@@ -405,11 +405,12 @@ pub(crate) fn lost_revocations<'a>(
 /// 一覧を使う前に通す。
 ///
 /// 写しより古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
-/// `key` があれば、写しの MAC も確かめ、合わない写しは使わない。
+/// 写しの MAC は見ない。写しは、確認値と同じ中身のときだけ書くが、そのとき MAC を確かめられないことが
+/// ある（Account Key が無い）。サーバは MAC だけを変えて返せるので、合わない写しを外すと、検査を通り抜け
+/// られる。同じ OS ユーザーのコードが書き換えた写しとは見分けられず、そのときは止まる側に倒れる。
 pub(crate) fn ensure_revocations_kept(
     home: &Home,
     registry: &serk_core::creator::CreatorRegistry,
-    key: Option<&serk_core::AccountKey>,
 ) -> anyhow::Result<()> {
     let Some(copy) = home.last_creator_registry(&registry.account_id, &registry.account_key_id)
     else {
@@ -417,15 +418,6 @@ pub(crate) fn ensure_revocations_kept(
     };
     if registry.version < copy.version {
         return Ok(());
-    }
-    if let Some(key) = key {
-        let own = copy.checkpoint()?;
-        if copy
-            .verify(key, &copy.account_id, &copy.account_key_id, &own)
-            .is_err()
-        {
-            return Ok(());
-        }
     }
     let lost = lost_revocations(&copy, registry);
     anyhow::ensure!(
@@ -515,7 +507,7 @@ fn update_creator_registry(
                     }
                 })?
                 .pin;
-            ensure_revocations_kept(home, &registry, Some(key)).map_err(|e| {
+            ensure_revocations_kept(home, &registry).map_err(|e| {
                 if revoke.is_some() {
                     e.context("署名鍵を失効していません")
                 } else {
@@ -691,7 +683,7 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
         }
     }
     if let Some(registry) = &registry {
-        ensure_revocations_kept(home, registry, None)?;
+        ensure_revocations_kept(home, registry)?;
     }
     let list = session::with_api(home, &account, |api| api.creator_signers()).map_err(|e| {
         match status_code(&e) {

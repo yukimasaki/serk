@@ -277,11 +277,6 @@ fn an_unusable_copy_is_not_restored() {
     write(&changed);
     assert_guided(device.refused(Some("y"), &[]));
 
-    let mut forged = copy.clone();
-    forged.mac.clone_from(&backup.mac);
-    write(&forged);
-    assert_guided(device.refused(Some("y"), &[]));
-
     let mut other = copy.clone();
     other.account_key_id = "0".repeat(32);
     let pin = other.authenticate(&world.keys.account_key).unwrap();
@@ -692,35 +687,162 @@ fn a_checkpoint_taken_without_the_registry_does_not_hide_the_loss() {
     device.login_with_password().unwrap();
 }
 
-/// 失効の足された新しい一覧は、確認なしで受け入れる。前の版のキャッシュと、MAC の合わない写しでは止めない。
+/// 失効の足された新しい一覧は、確認なしで受け入れる。同期の前のキャッシュの一覧では止めない。
 #[test]
-fn ordinary_changes_and_a_forged_copy_do_not_stop() {
+fn ordinary_changes_do_not_stop() {
     let world = World::new();
     let device = prepared(&world, true);
     let (backup, _) = device.revoke_after_backup();
     device.try_sync().unwrap();
-    let kept = |registry: &CreatorRegistry, key| {
-        crate::account::ensure_revocations_kept(&device.home, registry, key)
-    };
-    let key = &world.keys.account_key;
-    kept(&backup, None).unwrap();
+    crate::account::ensure_revocations_kept(&device.home, &backup).unwrap();
     let (_, second) = device.revoke_after_backup();
     device.try_sync().unwrap();
     assert!(is_revoked(&device.copy().unwrap(), &second));
     device.login_with_password().unwrap();
+}
 
+impl Device<'_> {
+    fn write_copy(&self, registry: &CreatorRegistry) {
+        let bytes = serde_json::to_vec(registry).unwrap();
+        std::fs::write(self.home.dir().join(COPY), bytes).unwrap();
+    }
+
+    fn last_copy(&self) -> CreatorRegistry {
+        let world = self.world;
+        self.home
+            .last_creator_registry(&world.account_id, &world.keys.account_key_id)
+            .unwrap()
+    }
+}
+
+/// この版に上げた直後（写しがまだ無い）に、サーバが MAC だけの違う一覧を返しても、そのあとの失効が消えた
+/// 一覧を受け入れず、次の版も登録しない。戻すと、失効が戻る。
+#[test]
+fn a_wrong_mac_from_the_server_does_not_disable_the_check() {
+    for (only_created, pin_moved) in [(false, false), (true, false), (true, true)] {
+        let world = World::new();
+        let device = prepared(&world, only_created);
+        let extra = device.register_other();
+        let (backup, id) = device.revoke_after_backup();
+        let known = world.registry();
+        std::fs::remove_file(device.home.dir().join(COPY)).unwrap();
+        let mut wrong = known.clone();
+        wrong.mac.clone_from(&backup.mac);
+        world.serve_registry(&wrong);
+        device.try_sync().unwrap();
+        assert_eq!(device.last_copy(), wrong);
+
+        let lost = grown(&world, &backup);
+        if pin_moved {
+            // 中身を見られずに、確認値だけが先に進んだ。
+            let pin = lost.checkpoint().unwrap();
+            device.home.save_creator_pin(&pin, true).unwrap();
+        }
+        world.serve_registry(&lost);
+        let before = device.state();
+        let _ = device.try_sync();
+        assert_eq!(device.login_with_password().is_err(), only_created);
+        assert!(device.revocation_error(&extra).contains(LOST));
+        let (ctx, _) = device.ctx(&[]);
+        assert_lost(
+            crate::local_transfer::register_vault_creator(&ctx, false),
+            &id,
+        );
+        assert_eq!(device.state(), before);
+        assert_eq!(device.last_copy(), wrong);
+
+        device.restore().unwrap();
+        let registry = world.registry();
+        assert_eq!(registry.version, lost.version + 1);
+        assert!(is_revoked(&registry, &id) && !is_revoked(&registry, &extra));
+        assert_eq!(device.copy(), Some(registry));
+        device.login_with_password().unwrap();
+    }
+}
+
+/// MAC の合わない写しからは、失効だけを使う。写しにしか無い有効な署名鍵を、新しい MAC で広げない。
+#[test]
+fn a_forged_copy_cannot_add_a_signer() {
+    let world = World::new();
+    let device = prepared(&world, false);
+    let (backup, id) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let key = serk_core::creator::CreatorSigningKey::generate().unwrap();
+    let mut forged = device.copy().unwrap();
+    forged
+        .register(CreatorSigner {
+            signer_id: key.signer_id(),
+            service_id: "4".repeat(32),
+            public_key: key.public_key(),
+            revoked: false,
+        })
+        .unwrap();
+    // 同じ OS ユーザーのコードが、写しと確認値をそろえて書き換えた。
+    device.write_copy(&forged);
+    std::fs::write(
+        device.home.dir().join("creator-registry-pin.json"),
+        serde_json::to_vec(&forged.checkpoint().unwrap()).unwrap(),
+    )
+    .unwrap();
+    for registry in [&backup, &grown(&world, &backup)] {
+        world.serve_registry(registry);
+        let _ = device.restore();
+        let served = world.registry();
+        assert!(
+            !served
+                .signers
+                .iter()
+                .any(|s| s.signer_id == key.signer_id())
+        );
+        assert!(served.version == registry.version || is_revoked(&served, &id));
+    }
+}
+
+/// 書き換えられた写しで失効になっている署名鍵が、サーバで有効なら、止まる側に倒す。何も登録しない。
+#[test]
+fn a_forged_revocation_in_the_copy_stops() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    device.register_other();
+    device.try_sync().unwrap();
     let mut forged = device.copy().unwrap();
     for signer in &mut forged.signers {
         signer.revoked = true;
     }
-    std::fs::write(
-        device.home.dir().join(COPY),
-        serde_json::to_vec(&forged).unwrap(),
-    )
-    .unwrap();
-    kept(&world.registry(), Some(key)).unwrap();
-    device.login_with_password().unwrap();
-    assert_eq!(device.copy(), Some(world.registry()));
+    device.write_copy(&forged);
+    let served = world.registry();
+    let error = format!("{:#}", device.login_with_password().unwrap_err());
+    assert!(error.contains(LOST), "{error}");
+    assert_eq!(world.registry(), served);
+}
+
+/// サービスは入っていても、この利用者が登録（enroll）していない端末では、user モードに切り替わる。失効も
+/// 復元も止めない。サービスにつながったままの失敗は止める。
+#[test]
+fn an_unenrolled_user_can_still_revoke_and_restore() {
+    for restore in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let extra = device.register_other();
+        let (backup, id) = device.revoke_after_backup();
+        device.try_sync().unwrap();
+        let known = world.registry();
+        world.agent.use_service();
+        world.agent.unenroll_at("");
+        if restore {
+            world.serve_registry(&backup);
+            device.restore().unwrap();
+            assert_eq!(world.registry(), known);
+        } else {
+            let sk = world.f.sk_text();
+            let (ctx, _) = device.ctx(&[PASSWORD, &sk]);
+            crate::account::revoke_creator(&ctx, &extra, false).unwrap();
+            assert!(is_revoked(&world.registry(), &extra));
+        }
+        assert!(is_revoked(&world.registry(), &id));
+    }
 }
 
 // ---------------------------------------------------------------------------

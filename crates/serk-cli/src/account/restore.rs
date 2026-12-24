@@ -25,13 +25,17 @@ struct Plan {
     to: u64,
 }
 
-/// 写し `copy`（確認値と同じ内容）とサーバの一覧を合わせ、`revoke` を失効させる。MAC は確かめてあること。
+/// 写し `copy` とサーバの一覧を合わせ、`revoke` を失効させる。サーバの一覧の MAC は確かめてあること。
+///
+/// `authentic` は、写しの MAC が合うか。合わなければ、写しからは失効だけを使う。写しと確認値は同じ OS
+/// ユーザーのコードが書き換えられるので、有効な署名鍵に新しい MAC を付けて広げないため。
 ///
 /// サーバの一覧が写しと同じか、写しより新しくて失効が 1 つも消えていなければ `None`（戻すものは無い）。
 fn plan(
     copy: &CreatorRegistry,
     server: Option<&CreatorRegistry>,
     revoke: &[String],
+    authentic: bool,
 ) -> anyhow::Result<Option<Plan>> {
     let from = server.map_or(0, |s| s.version);
     if (from > copy.version && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
@@ -44,6 +48,7 @@ fn plan(
     for signer in copy
         .signers
         .iter()
+        .filter(|signer| authentic || signer.revoked)
         .chain(server.iter().flat_map(|s| &s.signers))
     {
         let known = signers
@@ -66,7 +71,7 @@ fn plan(
     }
     let signers: Vec<_> = signers.into_values().collect();
     // 復元の前と同じ内容なら、同じ版で終える。その版を控えたほかの端末は、何もしなくてよい。
-    let to = if from < copy.version && signers == copy.signers {
+    let to = if authentic && from < copy.version && signers == copy.signers {
         copy.version
     } else {
         from.max(copy.version)
@@ -219,7 +224,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         "アカウントの鍵の作り直しが途中です。終えるか取りやめてから、もう一度実行してください"
     );
     let own = copy.checkpoint()?;
-    anyhow::ensure!(copy.verify(key, account_id, id, &own).is_ok(), NO_COPY);
+    let authentic = copy.verify(key, account_id, id, &own).is_ok();
     let server = session::with_api(home, current, |api| api.creator_registry())?;
     if let Some(server) = &server {
         server
@@ -243,7 +248,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
             NO_COPY
         );
     }
-    let Some(plan) = plan(&copy, server.as_ref(), revoke)? else {
+    let Some(plan) = plan(&copy, server.as_ref(), revoke, authentic)? else {
         anyhow::ensure!(
             revoke.is_empty(),
             "サーバの署名鍵一覧に、戻すものはありません。`serk account revoke-creator-key` で失効してください"
@@ -398,7 +403,7 @@ mod tests {
             None,
         ] {
             let from = server.as_ref().map_or(0, |s| s.version);
-            let plan = plan(&copy, server.as_ref(), &[]).unwrap().unwrap();
+            let plan = plan(&copy, server.as_ref(), &[], true).unwrap().unwrap();
             assert_eq!((plan.from, plan.to), (from, 5));
             let (seen, done) = published(plan, None);
             assert!(done);
@@ -417,7 +422,7 @@ mod tests {
         let server = registry(2, vec![signer(1, false), signer(2, false)]);
         let extra = [signer(1, false).signer_id];
         for revoke in [&[][..], &extra] {
-            let first = plan(&copy, Some(&server), revoke).unwrap().unwrap();
+            let first = plan(&copy, Some(&server), revoke, true).unwrap().unwrap();
             let (seen, done) = published(first, Some(1));
             assert!(!done);
             let stopped = seen.last().unwrap();
@@ -425,7 +430,7 @@ mod tests {
             assert!(revoked(stopped, 2));
             assert_eq!(revoked(stopped, 1), !revoke.is_empty());
             // `--revoke` を付けずに流し直しても、足した失効は残る。
-            let again = plan(&copy, Some(stopped), &[]).unwrap().unwrap();
+            let again = plan(&copy, Some(stopped), &[], true).unwrap().unwrap();
             assert_eq!(again.to, if revoke.is_empty() { 5 } else { 6 });
             let (seen, done) = published(again, None);
             assert!(done);
@@ -441,7 +446,7 @@ mod tests {
         for version in [3, 5] {
             let signers = vec![signer(1, true), signer(2, false), signer(3, false)];
             let server = registry(version, signers);
-            let plan = plan(&copy, Some(&server), &[]).unwrap().unwrap();
+            let plan = plan(&copy, Some(&server), &[], true).unwrap().unwrap();
             assert_eq!(plan.to, 6);
             let (seen, _) = published(plan, None);
             let last = seen.last().unwrap();
@@ -471,19 +476,31 @@ mod tests {
                 lost_revocations(&copy, &server),
                 [signer(2, true).signer_id]
             );
-            let plan = plan(&copy, Some(&server), &[]).unwrap().unwrap();
+            let plan = plan(&copy, Some(&server), &[], true).unwrap().unwrap();
             assert_eq!((plan.from, plan.to), (8, 9));
             let (seen, done) = published(plan, None);
             assert!(done && revoked(&seen[0], 2) && !revoked(&seen[0], 4));
         }
     }
 
+    /// MAC の合わない写しからは、失効だけを使う。確認値と同じ版では終えない。
+    #[test]
+    fn only_revocations_are_taken_from_an_unauthenticated_copy() {
+        let copy = registry(5, vec![signer(1, false), signer(2, true), signer(3, false)]);
+        let server = registry(2, vec![signer(1, false), signer(2, false)]);
+        let plan = plan(&copy, Some(&server), &[], false).unwrap().unwrap();
+        assert_eq!((plan.from, plan.to), (2, 6));
+        assert_eq!(plan.signers.len(), 2);
+        let (seen, _) = published(plan, None);
+        assert!(seen.iter().all(|r| revoked(r, 2) && !revoked(r, 1)));
+    }
+
     #[test]
     fn nothing_is_restored_when_the_server_is_not_older() {
         let copy = registry(5, vec![signer(1, false), signer(2, true)]);
-        assert!(plan(&copy, Some(&copy), &[]).unwrap().is_none());
+        assert!(plan(&copy, Some(&copy), &[], true).unwrap().is_none());
         let newer = registry(6, vec![signer(1, true), signer(2, true), signer(3, false)]);
-        assert!(plan(&copy, Some(&newer), &[]).unwrap().is_none());
+        assert!(plan(&copy, Some(&newer), &[], true).unwrap().is_none());
     }
 
     #[test]
@@ -504,10 +521,10 @@ mod tests {
             ..signer(2, false)
         };
         for conflict in [other_key, other_service, other_id] {
-            plan(&copy, Some(&registry(2, vec![conflict])), &[]).unwrap_err();
+            plan(&copy, Some(&registry(2, vec![conflict])), &[], true).unwrap_err();
         }
-        plan(&copy, None, &[id(9)]).unwrap_err();
+        plan(&copy, None, &[id(9)], true).unwrap_err();
         let far = registry(MAX_STEPS + 2, copy.signers.clone());
-        plan(&far, Some(&registry(1, vec![signer(1, false)])), &[]).unwrap_err();
+        plan(&far, Some(&registry(1, vec![signer(1, false)])), &[], true).unwrap_err();
     }
 }

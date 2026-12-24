@@ -375,7 +375,7 @@ impl Home {
 
     /// この Account Key で最後に確かめた一覧の写し。確認値だけを新しく取り込むと、確認値より古いことがある。
     ///
-    /// 使う前に MAC を確かめるか、受け入れを断る向きにだけ使う。
+    /// MAC は確かめていない。受け入れを断る向きか、失効を足す向きにだけ使い、署名鍵を足すなら先に MAC を確かめる。
     pub(crate) fn last_creator_registry(
         &self,
         account_id: &str,

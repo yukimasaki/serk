@@ -234,7 +234,7 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
         if let Some(registry) =
             session::with_api(&ctx.home, &account, |api| api.creator_registry())?
         {
-            crate::account::ensure_revocations_kept(&ctx.home, &registry, None)?;
+            crate::account::ensure_revocations_kept(&ctx.home, &registry)?;
         }
     }
     link.unlock()?;
