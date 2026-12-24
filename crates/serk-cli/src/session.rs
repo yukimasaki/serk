@@ -2146,16 +2146,17 @@ fn deposit_and_save(
 pub(crate) fn forget_after_logout(home: &Home, link: &mut Link, tag: &str) {
     let result = home.with_account(|disk| {
         let same = disk.filter(|account| account.tag == tag);
-        let hint = match &same {
+        let after = match &same {
             Some(account) if !account.logged_out => return,
-            Some(_) => "もう一度 `serk logout` を実行してください".to_owned(),
-            None => purge_forget_hint(tag),
+            Some(_) => After::Logout,
+            None => After::Purge,
         };
         match forget_account_keys(link, tag).1 {
             Some(KeysLeft::Failed(e)) => notify(&format!(
-                "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。{hint}"
+                "ログアウトのあとに預けた鍵が残っている可能性があります（{e}）。{}",
+                after.retry(tag)
             )),
-            Some(left) => notify(&left.message(tag, &hint)),
+            Some(left) => notify(&left.message(tag, after)),
             None => {}
         }
     });
@@ -3039,20 +3040,24 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
     for w in lock_all(ctx, &account) {
         eprintln!("警告: {w}");
     }
+    let mut service_keys_left = false;
     if account.mode == Mode::Agent {
         let removal = before_lock.unwrap_or_else(|| forget_agent_keys(ctx, &account));
+        service_keys_left = removal.service_keys_left();
         removal.print_count();
         for left in &removal.left {
-            let hint = "エージェントを起動してから、もう一度 `serk logout` を実行してください";
-            notify(&format!("警告: {}", left.message(&account.tag, hint)));
+            notify(&format!(
+                "警告: {}",
+                left.message(&account.tag, After::Logout)
+            ));
         }
         if removal.retry_after_lock() {
             eprintln!(
                 "ログアウトの印を残したので、この端末からは `serk login` するまで解錠しません。"
             );
         }
-        if removal.left.is_empty() {
-            // どのエージェントにも、このアカウントの鍵は残っていない
+        if removal.user_mode_is_empty() {
+            // user モードのエージェントに、このアカウントの鍵は残っていない
             if let Some(a) = account.agent.as_mut().filter(|a| a.user_mode_keys) {
                 a.user_mode_keys = false;
                 if let Err(e) = ctx.home.save_account(&account) {
@@ -3068,7 +3073,7 @@ pub fn logout(ctx: &Ctx) -> anyhow::Result<()> {
             e.root_cause()
         ),
     }
-    notify_removed_created_vaults(&created);
+    notify_removed_created_vaults(&created, service_keys_left);
     Ok(())
 }
 
@@ -3084,11 +3089,12 @@ fn created_vault_ids(account: &Account) -> Vec<String> {
 }
 
 /// `logout` と `purge` で控えを消したあとに、パスワードでは戻らない Vault を知らせる。漏えいのときに
-/// すぐ切れるように、消す前の確認は求めない。
-fn notify_removed_created_vaults(ids: &[String]) {
+/// すぐ切れるように、消す前の確認は求めない。`keys_left` は、サービスに鍵が残ったか。
+fn notify_removed_created_vaults(ids: &[String], keys_left: bool) {
     if !ids.is_empty() {
+        let removed = if keys_left { "控え" } else { "鍵と控え" };
         notify(&format!(
-            "Windows Hello で作った Vault の鍵と控えも、この端末から消しました: {}\n\
+            "Windows Hello で作った Vault の{removed}も、この端末から消しました: {}\n\
              次に使うときは、WebUI からの預け直しが要ります（パスワードでは預けられません）。",
             ids.join("、")
         ));
@@ -3100,18 +3106,72 @@ fn notify_removed_created_vaults(ids: &[String]) {
 pub(crate) enum KeysLeft {
     /// 消せなかった（サービスか、エージェントにつなぐ準備の失敗）。
     Failed(String),
+    /// ロック中のサービスに、解錠しないと消せない鍵（端末鍵など）が残っている。
+    ServiceLocked,
     /// ロック中の user モードのエージェントに、解錠しないと消せない鍵（端末鍵など）が残っている。
     UserModeLocked,
     /// user モードのエージェントに、鍵が残っていないことを確かめられない。
     UserModeUnknown(String),
 }
 
+/// 鍵を消した操作。残った鍵を消す手順が、操作のあとの状態で変わる。
+#[derive(Debug, Clone, Copy)]
+enum After {
+    /// `account.json` に、ログアウトの印がある。
+    Logout,
+    /// `account.json` が無い。
+    Purge,
+    /// `serk agent forget`。
+    Forget,
+}
+
+impl After {
+    /// 消せなかったときに、やり直す手順。
+    fn retry(self, tag: &str) -> String {
+        match self {
+            Self::Logout => {
+                "エージェントを起動してから、もう一度 `serk logout` を実行してください".to_owned()
+            }
+            Self::Purge => purge_forget_hint(tag),
+            Self::Forget => {
+                format!(
+                    "エージェントを起動してから、もう一度 `serk agent forget {tag}` を実行してください"
+                )
+            }
+        }
+    }
+
+    /// サービスを解錠して、残った鍵を消す手順。ログアウトと消去のあとは `serk unlock` を使えないので、
+    /// サービスの解錠まで行う `serk login` を使う。
+    fn unlock_and_forget(self, tag: &str) -> String {
+        match self {
+            Self::Logout => {
+                "消すには、`serk login` でログインし直してから、`serk logout` を実行してください"
+                    .to_owned()
+            }
+            // `account.json` が無いので `--server` が要る。メールアドレスを変えたことのあるアカウントは、ログイン
+            // し直すと識別子が変わる。`serk account delete` のあとは、同じアカウントではログインできない
+            Self::Purge => format!(
+                "消すには、`serk login --server <サーバの URL>` でログインしてから（アカウントを削除したあとは、別のアカウントで）、\
+                 `serk agent forget {tag}` を実行してください。端末の設定も消すなら、続けて `serk purge` を実行してください"
+            ),
+            Self::Forget => format!(
+                "消すには、`serk unlock`（ログインしていなければ `serk login`）で解錠してから、もう一度 `serk agent forget {tag}` を実行してください"
+            ),
+        }
+    }
+}
+
 impl KeysLeft {
-    /// 利用者に見せる文。`failed_hint` は [`Self::Failed`] のときにすること。末尾に句点を付けない。
-    fn message(&self, tag: &str, failed_hint: &str) -> String {
+    /// 利用者に見せる文。末尾に句点を付けない。
+    fn message(&self, tag: &str, after: After) -> String {
         let command = format!("`serk agent forget {tag} --user-mode`");
         match self {
-            Self::Failed(e) => format!("{e}。{failed_hint}"),
+            Self::Failed(e) => format!("{e}。{}", after.retry(tag)),
+            Self::ServiceLocked => format!(
+                "Windows のサービスに、端末鍵などが残っています。{}",
+                after.unlock_and_forget(tag)
+            ),
             Self::UserModeLocked => format!(
                 "user モードのエージェントに、端末鍵などが残っています。{command} で消せます"
             ),
@@ -3136,7 +3196,22 @@ impl Removal {
     fn retry_after_lock(&self) -> bool {
         self.left
             .iter()
-            .any(|left| !matches!(left, KeysLeft::UserModeLocked))
+            .any(|left| !matches!(left, KeysLeft::ServiceLocked | KeysLeft::UserModeLocked))
+    }
+
+    /// サービスに、鍵が残ったか、残った可能性があるか。
+    fn service_keys_left(&self) -> bool {
+        self.left
+            .iter()
+            .any(|left| matches!(left, KeysLeft::ServiceLocked | KeysLeft::Failed(_)))
+    }
+
+    /// user モードのエージェントに、鍵が残っていないと確かめたか。[`KeysLeft::Failed`] は、
+    /// user モードのエージェントにつなぐ前の失敗を含む。
+    fn user_mode_is_empty(&self) -> bool {
+        self.left
+            .iter()
+            .all(|left| matches!(left, KeysLeft::ServiceLocked))
     }
 
     fn print_count(&self) {
@@ -3180,33 +3255,32 @@ const NOTHING_FORGOTTEN: agent::Forgotten = agent::Forgotten {
 
 /// アカウントの識別子（`tag`）で始まる鍵を、解錠せずに消せるだけ消させ、残った鍵を調べる。
 fn forget_account_keys(link: &mut Link, tag: &str) -> (agent::Forgotten, Option<KeysLeft>) {
-    match forget_without_unlock(link, tag) {
-        Ok((f, None)) => (f, None),
-        Ok((f, Some(AgentError::Locked))) => (f, Some(KeysLeft::UserModeLocked)),
-        Ok((f, Some(e))) => (f, Some(KeysLeft::UserModeUnknown(forget_error(e)))),
-        Err(e) if link.is_service() => (NOTHING_FORGOTTEN, Some(KeysLeft::Failed(forget_error(e)))),
-        Err(e) => (
-            NOTHING_FORGOTTEN,
-            Some(KeysLeft::UserModeUnknown(forget_error(e))),
-        ),
-    }
+    let (forgotten, error) = match forget_without_unlock(link, tag) {
+        Ok((f, None)) => return (f, None),
+        Ok((f, Some(e))) => (f, e),
+        Err(e) => (NOTHING_FORGOTTEN, e),
+    };
+    // サービスが登録されていないと答えると、要求のあいだに user モードへ切り替わる
+    let left = match (error, link.is_service()) {
+        (AgentError::Locked, true) => KeysLeft::ServiceLocked,
+        (AgentError::Locked, false) => KeysLeft::UserModeLocked,
+        (e, true) => KeysLeft::Failed(forget_error(e)),
+        (e, false) => KeysLeft::UserModeUnknown(forget_error(e)),
+    };
+    (forgotten, Some(left))
 }
 
-/// `tag` で始まる鍵を、解錠せずに消せるだけ消させる。user モードのエージェントに鍵が残ったか、残って
-/// いないと確かめられなければ、その理由も返す（[`AgentError::Locked`] なら、残っている）。
+/// `tag` で始まる鍵を、解錠せずに消せるだけ消させる。鍵が残ったか、残っていないと確かめられなければ、
+/// その理由も返す（[`AgentError::Locked`] なら、残っている）。
 ///
-/// ロック中のエージェントは、承認の要る鍵（端末鍵など）を残して成功を返し、残りだけを選ぶと断る。
-/// 同じ要求をもう一度送って見分ける。
+/// ロック中のエージェントとサービスは、承認の要る鍵（端末鍵など）を残して成功を返し、残りだけを選ぶと
+/// 何も変えずに断る。同じ要求をもう一度送って見分ける。
 fn forget_without_unlock(
     link: &mut Link,
     tag: &str,
 ) -> Result<(agent::Forgotten, Option<AgentError>), AgentError> {
     let prefix = format!("{tag}:");
-    let result = link.forget_keys(&prefix);
-    if link.is_service() {
-        return result.map(|f| (f, None));
-    }
-    match result {
+    match link.forget_keys(&prefix) {
         Ok(f) if f.was_locked => Ok((f, link.forget_keys(&prefix).err())),
         Ok(f) => Ok((f, None)),
         Err(AgentError::Locked) => Ok((NOTHING_FORGOTTEN, Some(AgentError::Locked))),
@@ -3277,27 +3351,29 @@ fn purge_forget_hint(tag: &str) -> String {
     )
 }
 
-/// `serk agent forget [<識別子>] [--user-mode]`：識別子で始まる鍵をエージェントに消させる。`purge` で
-/// 消せなかった鍵を、`account.json` を消したあとに消すのに使う。
+/// `serk agent forget [<識別子>] [--user-mode]`：識別子で始まる鍵をエージェントに消させる。`logout` と
+/// `purge` で残った鍵を消すのに使う（`account.json` を消したあとでもよい）。
 ///
 /// `--user-mode` では、サービスが登録された端末でも、サービスモードに移る前の user モードの
-/// エージェントから消す（識別子を省くと、ログイン中のアカウント）。サービスモードで話していて、
-/// ログイン中のアカウントの鍵を消せたら、`account.json` の `agent.user_mode_keys` を `false` にする。
+/// エージェントから消す（識別子を省くと、`account.json` のアカウント）。そのアカウントの鍵を消せたら、
+/// `account.json` の `agent.user_mode_keys` を `false` にする（ログアウトしたあとも）。
 pub fn agent_forget(ctx: &Ctx, tag: Option<&str>, user_mode: bool) -> anyhow::Result<()> {
     let account = ctx.home.load_account().ok().flatten();
     let tag = match (tag, &account) {
         (Some(tag), _) => tag.trim_end_matches(':').to_owned(),
         (None, Some(a)) if user_mode => a.tag.clone(),
         (None, _) if user_mode => anyhow::bail!(
-            "ログインしていないので、識別子を指定してください（`serk purge` が表示した 16 進の文字列）"
+            "ログインしていないので、識別子を指定してください（`serk logout` か `serk purge` が表示した 16 進の文字列）"
         ),
         (None, _) => {
-            anyhow::bail!("識別子を指定してください（`serk purge` が表示した 16 進の文字列）")
+            anyhow::bail!(
+                "識別子を指定してください（`serk logout` か `serk purge` が表示した 16 進の文字列）"
+            )
         }
     };
     anyhow::ensure!(
         is_tag(&tag),
-        "識別子の形が違います（`serk purge` が表示した 16 進の文字列を指定してください）"
+        "識別子の形が違います（`serk logout` か `serk purge` が表示した 16 進の文字列を指定してください）"
     );
     let link = match &account {
         Some(a) if a.mode == Mode::Agent => link_for(ctx, a)?,
@@ -3327,16 +3403,15 @@ pub fn agent_forget(ctx: &Ctx, tag: Option<&str>, user_mode: bool) -> anyhow::Re
             left: Vec::from_iter(left),
         };
         removal.print_count();
-        match removal.left.first() {
-            Some(KeysLeft::Failed(e)) => anyhow::bail!("{e}"),
-            Some(left) => anyhow::bail!(left.message(&tag, "")),
-            None => {}
+        if let Some(left) = removal.left.first() {
+            anyhow::bail!(left.message(&tag, After::Forget));
         }
     }
-    if from_service {
-        // 消しているあいだにログアウト・消去・別のアカウントへのログインがあれば、書き戻さない
+    if user_mode {
+        // 消しているあいだに、消去か別のアカウントへのログインがあれば、書き戻さない。
+        // サービスの無い端末でログイン中なら、次の解錠で同じエージェントに預け直すので、記録を残す
         ctx.home.update_account(|a| {
-            if a.tag == tag && !a.logged_out {
+            if a.tag == tag && (from_service || a.logged_out) {
                 if let Some(cfg) = a.agent.as_mut() {
                     cfg.user_mode_keys = false;
                 }
@@ -3844,6 +3919,7 @@ pub(crate) fn purge_steps(
         ))?;
         anyhow::ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "取りやめました");
     }
+    let mut service_keys_left = false;
     if let Some(account) = &account {
         match ctx.home.load_session() {
             Ok(Some(_)) => {
@@ -3875,19 +3951,19 @@ pub(crate) fn purge_steps(
         problems.extend(lock_all(ctx, account));
         if account.mode == Mode::Agent {
             let removal = before_lock.unwrap_or_else(|| forget_agent_keys(ctx, account));
+            service_keys_left = removal.service_keys_left();
             removal.print_count();
-            let hint = purge_forget_hint(&account.tag);
             problems.extend(
                 removal
                     .left
                     .iter()
-                    .map(|left| left.message(&account.tag, &hint)),
+                    .map(|left| left.message(&account.tag, After::Purge)),
             );
         }
     }
     let (removed, failed) = ctx.home.purge();
     if let Some(account) = &account {
-        notify_removed_created_vaults(&created_vault_ids(account));
+        notify_removed_created_vaults(&created_vault_ids(account), service_keys_left);
     }
     let removed = removed.into_iter().map(str::to_owned).collect();
     Ok((removed, failed, problems))

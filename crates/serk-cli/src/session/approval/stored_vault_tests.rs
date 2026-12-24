@@ -1042,7 +1042,7 @@ fn leave(device: &Device<'_>, purge: bool) -> String {
             .unwrap();
     });
     shown.extend(told);
-    shown.retain(|text| text.contains("serk agent forget"));
+    shown.retain(|text| text.contains("残って"));
     shown.join("\n")
 }
 
@@ -1144,6 +1144,188 @@ fn a_device_key_left_by_other_removals_is_told() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&command), "{told:?}");
     assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
+}
+
+/// ロック中のサービスに端末鍵や Windows Hello で作った Vault の鍵が残ったら、解錠も承認も求めずに、
+/// 残っていることと消し方を知らせる。案内の手順で、すべて消える（#385）。
+#[test]
+fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
+    for purge in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        let device = world.password_device("service");
+        device.create_vault("made").unwrap();
+        let tag = device.home.account().unwrap().tag;
+        world.agent.lock();
+        world.agent.take_approvals();
+        let policy = world.agent.service.policy();
+        let before = world.agent.log().len();
+        let mut told = String::new();
+        let notes = notices(|| told = leave(&device, purge)).join("\n");
+
+        let left = world.agent.service.key_ids();
+        assert!(left.contains(&format!("{tag}:local")), "{left:?}");
+        assert!(left.len() > 1, "{left:?}");
+        assert!(
+            told.contains("サービスに、端末鍵などが残っています"),
+            "{told}"
+        );
+        assert!(!notes.contains("Vault の鍵と控えも"), "{notes}");
+        let log = world.agent.log().split_off(before);
+        assert!(!log.iter().any(|line| line.contains("unlock")), "{log:?}");
+        assert!(world.agent.take_approvals().is_empty());
+        assert_eq!(world.agent.service.policy(), policy);
+
+        if purge {
+            assert!(told.contains("`serk login --server <"), "{told}");
+            assert!(
+                told.contains(&format!("`serk agent forget {tag}`")),
+                "{told}"
+            );
+            device.login_with_password().unwrap();
+            device
+                .without_password(|ctx| session::agent_forget(ctx, Some(&tag), false))
+                .unwrap();
+        } else {
+            assert!(told.contains("`serk login`"), "{told}");
+            assert!(told.contains("`serk logout`"), "{told}");
+            device.login_with_password().unwrap();
+        }
+        assert_eq!(leave(&device, purge), "");
+        assert_eq!(world.agent.service.key_ids(), [""; 0]);
+    }
+}
+
+/// 残りを見分ける 2 回目の要求は、サービスに残った鍵を変えない。`serk agent forget` は残りを知らせて
+/// 失敗し、解錠してからやり直すと消える。
+#[test]
+fn forgetting_from_a_locked_service_fails_until_it_is_unlocked() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("service");
+    let tag = device.home.account().unwrap().tag;
+    let forget = || device.without_password(|ctx| session::agent_forget(ctx, Some(&tag), false));
+    world.agent.lock();
+    let error = format!("{:#}", forget().unwrap_err());
+    assert!(error.contains("`serk unlock`"), "{error}");
+    let left = world.agent.service.key_ids();
+    assert_eq!(left, [format!("{tag}:local")]);
+    forget().unwrap_err();
+    assert_eq!(world.agent.service.key_ids(), left);
+    device.unlock_with_password().unwrap();
+    forget().unwrap();
+    assert_eq!(world.agent.service.key_ids(), [""; 0]);
+}
+
+/// サービスに鍵が残っても、user モードの側が空なら、その記録は消す。
+#[test]
+fn a_locked_service_does_not_keep_the_user_mode_record() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("service");
+    device.change_config(|config| config.user_mode_keys = true);
+    world.agent.lock();
+    assert!(leave(&device, false).contains("サービスに"));
+    assert!(!device.agent_config().user_mode_keys);
+}
+
+/// ログアウトしたあとに案内のコマンドで消したら、記録も消す。エージェントに届かなくなっても、
+/// 「残っている可能性」を知らせない。
+#[test]
+fn removing_the_left_keys_after_a_logout_clears_the_record() {
+    for service in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let tag = device.home.account().unwrap().tag;
+        if service {
+            world.agent.use_service();
+        }
+        world.agent.user.lock();
+        leave(&device, false);
+        assert!(device.agent_config().user_mode_keys);
+        device
+            .without_password(|ctx| session::agent_forget(ctx, Some(&tag), true))
+            .unwrap();
+        assert!(!device.agent_config().user_mode_keys, "service={service}");
+        world.agent.use_service();
+        world.agent.refuse(Some("user forget_keys".into()));
+        assert_eq!(leave(&device, true), "");
+    }
+}
+
+/// 前のアカウントの鍵を消しても、いまのアカウントの記録は変えない。
+#[test]
+fn removing_keys_of_another_account_keeps_the_record() {
+    for logged_out in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        world.agent.use_service();
+        device
+            .home
+            .update_account(|account| {
+                account.logged_out = logged_out;
+                Ok(())
+            })
+            .unwrap();
+        let before = device.home.account().unwrap();
+        device
+            .without_password(|ctx| session::agent_forget(ctx, Some("0123456789ab"), true))
+            .unwrap();
+        let after = device.home.account().unwrap();
+        assert_eq!(after.agent, before.agent);
+        assert!(after.agent.unwrap().user_mode_keys);
+    }
+}
+
+/// 解錠中の削除を断られても、ロックしたあとの削除で残った端末鍵を知らせる。承認は求めない。
+#[test]
+fn a_refused_removal_followed_by_a_lock_tells_the_left_device_key() {
+    for (purge, service) in [(false, false), (false, true), (true, false), (true, true)] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let tag = device.home.account().unwrap().tag;
+        if service {
+            world.agent.use_service();
+        }
+        world.agent.take_approvals();
+        world.agent.refuse_once("user forget_keys".into());
+        let told = leave(&device, purge);
+        assert!(told.contains("端末鍵などが残っています"), "{told}");
+        assert!(told.contains("--user-mode"), "{told}");
+        assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
+        assert!(world.agent.take_approvals().is_empty());
+    }
+}
+
+/// サービスに登録されていない利用者は、切り替えた先の user モードのエージェントに残った鍵を知らされる。
+#[test]
+fn a_device_key_left_after_switching_to_user_mode_is_told() {
+    for purge in [false, true] {
+        let world = World::new();
+        world.create_vault("dev");
+        world.agent.use_user_mode();
+        let device = world.password_device("user");
+        let tag = device.home.account().unwrap().tag;
+        world.agent.use_service();
+        world.agent.unenroll_at("");
+        world.agent.user.lock();
+        let told = leave(&device, purge);
+        assert!(
+            told.contains(&format!("`serk agent forget {tag} --user-mode`")),
+            "{told}"
+        );
+        assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
+        device
+            .without_password(|ctx| session::agent_forget(ctx, Some(&tag), true))
+            .unwrap_or_else(|e| panic!("purge={purge}: {e:#}"));
+        assert_eq!(world.agent.user.key_ids(), [""; 0]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1624,7 +1806,7 @@ fn writing_continues_when_the_verified_record_is_not_saved() {
 // ---------------------------------------------------------------------------
 
 impl Device<'_> {
-    /// 端末に残っている状態のまま、パスワードで `serk login` する。
+    /// 端末に残っている状態のまま（`serk purge` のあとでもよい）、パスワードで `serk login` する。
     fn login_with_password(&self) -> anyhow::Result<()> {
         self.login_with_password_through(&self.world.f.server.url)
     }
@@ -1637,7 +1819,8 @@ impl Device<'_> {
         let (ctx, _) = self.ctx(&[]);
         let agent = super::prepare_agent(&ctx, Mode::Agent, None)?;
         let kdf = world.f.account.kdf.clone();
-        let server = self.home.account()?.server;
+        let account = self.home.load_account()?;
+        let server = account.map_or_else(|| world.f.account.server.clone(), |a| a.server);
         let first = session::first_stage(&world.f.account.kdf_params()?, PASSWORD, &world.f.sk)?;
         let args = session::LoginArgs {
             server: server.clone(),
