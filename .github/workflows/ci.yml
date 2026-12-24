@@ -26,6 +26,22 @@ env:
 # !cancelled() で独立した検査を続け、必要な準備だけを outcome で確認する。
 # 検査の失敗はそのままジョブの結果に反映する。
 jobs:
+  # 変更の種類にかかわらず、毎回流す。値はログに出さない（ログも公開されるため）。
+  public-info:
+    name: 公開できない情報の検査
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # PR のコミットを 1 つずつ見る
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 検査のテスト
+        run: python3 scripts/test_check_public_info.py
+      - name: ファイル・コミット・PR のタイトルと本文
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-public-info.py ci
+
   rust:
     name: Rust（fmt・clippy・test・wasm32・MSRV・ライセンス）
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
