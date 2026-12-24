@@ -1,47 +1,52 @@
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
-import { ApiError, type ApiClient, type ExtensionApprovalLookup } from "../api/client";
+import { ApiError, type ExtensionApprovalLookup } from "../api/client";
 import { VaultDock, VaultId, VerificationCodeBand, type VaultMarkState } from "../brand";
 import { normalizeDeviceName } from "../lib/deviceName";
 import { formatTime } from "../lib/format";
 import { PasskeyCancelledError, getPasskey, type ServerRequestOptions } from "../lib/webauthn";
-import { describeAuthError, type VaultEntry } from "../vault/session";
+import { describeAuthError, type VaultSession } from "../vault/session";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
 /** アカウントの Vault の ID から名前へ。復号できない Vault は `null`、アカウントに無い Vault は入れない。 */
-export type AccountVaults = ReadonlyMap<string, string | null>;
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function accountVaults(vaults: readonly VaultEntry[]): AccountVaults {
-  return new Map(vaults.map((v) => [v.id, v.meta?.name ?? null]));
-}
+type AccountVaults = ReadonlyMap<string, string | null>;
 
 type Step =
   | { kind: "code" }
-  | { kind: "confirm"; lookup: ExtensionApprovalLookup; options: ServerRequestOptions | null }
-  | { kind: "approved"; lookup: ExtensionApprovalLookup }
+  | {
+      kind: "confirm";
+      lookup: ExtensionApprovalLookup;
+      options: ServerRequestOptions | null;
+      /** 照会のあとに同期できた（手元に無い Vault を、アカウントから削除済みとみなせる）。 */
+      synced: boolean;
+    }
+  | { kind: "approved"; lookup: ExtensionApprovalLookup; synced: boolean }
   | { kind: "denied" };
 
 const SOURCE = "Chrome 拡張機能";
 
 /**
  * 拡張機能のログインと、拡張機能で使う Vault の変更を、パスキーで承認するページ（ADR 0014 の 9-4）。
- * ロックを解除したセッションの `api` と、復号した Vault の名前を渡す（ログインしていなければ、`App` が先に
- * ログインさせる）。確認コードは、URL からも読まず、利用者に入力させる。
+ * ロックを解除したセッションを渡す（ログインしていなければ、`App` が先にログインさせる）。確認コードは、URL からも読まず、利用者に入力させる。
  *
- * 名前を復号できない Vault が 1 つでもあれば、承認させない。
+ * 名前を復号できない Vault が 1 つでもあれば、承認させない。例外は、アカウントから削除済みだと確認できた Vault の
+ * 解除だけ（名前は二度と出ず、解除は何も渡さない）。
  */
 export function ExtensionApproval({
-  api,
-  vaults,
+  session,
   onClose,
 }: {
-  api: ApiClient;
-  vaults: AccountVaults;
+  session: Pick<VaultSession, "api" | "sync" | "subscribe" | "getSnapshot">;
   /** 承認ページを閉じて、Vault の画面に戻る。 */
   onClose: () => void;
 }) {
+  const { api } = session;
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const vaults: AccountVaults = useMemo(
+    () => new Map(snapshot.vaults.map((v) => [v.id, v.meta?.name ?? null])),
+    [snapshot.vaults],
+  );
   const [code, setCode] = useState("");
   const [step, setStep] = useState<Step>({ kind: "code" });
   const [busy, setBusy] = useState(false);
@@ -54,7 +59,12 @@ export function ExtensionApproval({
     setError(null);
     try {
       const found = await api.extensionApprovalLookup(code.trim());
-      setStep({ kind: "confirm", lookup: found, options: found.options });
+      // 名前を最新にする。失敗しても要求は出すが、手元に無い Vault を削除済みとはみなさない
+      const synced = await session.sync().then(
+        () => !session.getSnapshot().syncFailed,
+        () => false,
+      );
+      setStep({ kind: "confirm", lookup: found, options: found.options, synced });
     } catch (err) {
       setError(describeAuthError(err));
     } finally {
@@ -112,8 +122,7 @@ export function ExtensionApproval({
   const approved = step.kind === "approved";
   const scopeChange = found.kind === "scope_change";
   const changes = vaultChanges(found, vaults);
-  /** 渡す Vault は名前を必ず確かめる。解除する Vault は、アカウントから削除済みなら名前が無くてよい（何も渡さないため）。 */
-  const namesMissing = changes.some((c) => c.name === null || (c.name === undefined && c.change !== "removed"));
+  const namesMissing = changes.some((c) => typeof c.name !== "string" && !isDeleted(c, step.synced));
   /** 要求が切れた・消えた・承認済みになった。コードの入力に戻す。 */
   const expired = (err: unknown) =>
     err instanceof ApiError && (err.status === 404 || err.status === 410 || err.code === "login_not_pending");
@@ -133,7 +142,7 @@ export function ExtensionApproval({
       const credential = await getPasskey(options);
       setStep({ ...step, options: null });
       await api.extensionApprovalApprove(found.approval_token, credential);
-      setStep({ kind: "approved", lookup: found });
+      setStep({ kind: "approved", lookup: found, synced: step.synced });
     } catch (err) {
       if (expired(err)) restart();
       else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
@@ -162,7 +171,7 @@ export function ExtensionApproval({
         <FormTitle id={titleId} source={SOURCE}>
           {approved ? (scopeChange ? "変更しました" : "承認しました") : title}
         </FormTitle>
-        <VaultChanges changes={changes} scopeChange={scopeChange} approved={approved} />
+        <VaultChanges changes={changes} synced={step.synced} scopeChange={scopeChange} approved={approved} />
         {approved ? (
           <>
             <p role="status" className="sr-only">
@@ -206,9 +215,6 @@ export function ExtensionApproval({
                 <Unverified />
               </dd>
             </dl>
-            <p className="text-[13px] text-on-surface-variant">
-              承認すると、拡張機能が{scopeChange ? "「追加」と「変更なし」の" : "これらの"} Vault の暗号文を取得できます。
-            </p>
             {namesMissing && <ErrorMessage>名前を復号できない Vault があるため、承認できません。</ErrorMessage>}
             {error && <ErrorMessage>{error}</ErrorMessage>}
             <div className="mt-1 grid grid-cols-2 gap-3">
@@ -256,6 +262,11 @@ function vaultChanges(found: ExtensionApprovalLookup, vaults: AccountVaults): Ch
   ];
 }
 
+/** 解除する Vault が、アカウントから削除済みだと確認できた。復号できないだけの Vault は当たらない。 */
+function isDeleted({ change, name }: Change, synced: boolean): boolean {
+  return change === "removed" && name === undefined && synced;
+}
+
 const CHANGE_LABEL = { added: "追加", removed: "解除", kept: "変更なし" } as const;
 
 /** 図形の高さ：追加は溝の上、解除は溝から外れた所、変更なしは溝の中。承認すると、変更後の位置に動く。 */
@@ -267,27 +278,29 @@ function markState(change: Change["change"], approved: boolean): VaultMarkState 
 
 function VaultChanges({
   changes,
+  synced,
   scopeChange,
   approved,
 }: {
   changes: Change[];
+  synced: boolean;
   scopeChange: boolean;
   approved: boolean;
 }) {
   return (
     <ul aria-label="Vault" className="flex flex-col">
-      {changes.map(({ id, change, name }) => (
-        <li key={id} className="grid min-h-[72px] grid-cols-[62px_minmax(0,1fr)_auto] items-center gap-3 py-1.5">
-          <VaultDock vaultId={id} size={52} state={markState(change, approved)} />
+      {changes.map((c) => (
+        <li key={c.id} className="grid min-h-[72px] grid-cols-[62px_minmax(0,1fr)_auto] items-center gap-3 py-1.5">
+          <VaultDock vaultId={c.id} size={52} state={markState(c.change, approved)} />
           <div className="min-w-0">
             <p className="text-[15px] leading-[1.3] font-bold [overflow-wrap:anywhere]">
-              {name ?? (name === null || change !== "removed" ? "（名前を確認できません）" : "（削除済みの Vault）")}
+              {c.name ?? (isDeleted(c, synced) ? "（削除済みの Vault）" : "（名前を確認できません）")}
             </p>
-            <VaultId vaultId={id} size="small" className="mt-1.5" />
+            <VaultId vaultId={c.id} size="small" className="mt-1.5" />
           </div>
           {scopeChange && (
-            <span className={change === "kept" ? "text-[14px] text-on-surface-variant" : "text-[15px] font-bold"}>
-              {CHANGE_LABEL[change]}
+            <span className={c.change === "kept" ? "text-[14px] text-on-surface-variant" : "text-[15px] font-bold"}>
+              {CHANGE_LABEL[c.change]}
             </span>
           )}
         </li>

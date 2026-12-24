@@ -1,9 +1,12 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type ApiClient, type ExtensionApprovalLookup } from "../api/client";
+import type { ExtensionApprovalLookup } from "../api/client";
 import { formatTime } from "../lib/format";
 import type { CredentialBody } from "../lib/webauthn";
-import { ExtensionApproval, type AccountVaults } from "./ExtensionApproval";
+import type { VaultSession } from "../vault/session";
+import { ExtensionApproval } from "./ExtensionApproval";
+
+type AccountVaults = ReadonlyMap<string, string | null>;
 
 const options = { publicKey: { challenge: "AQID", rpId: "localhost", allowCredentials: [] } };
 
@@ -53,9 +56,24 @@ afterEach(() => {
 
 const NAMES = new Map<string, string | null>([["vlt_personal", "個人用"], ["vlt_work", "仕事用"]]);
 
+/** `sync` が `failed` なら、照会のあとの同期に失敗する。 */
+function fakeSession(api: ReturnType<typeof fakeApi>, vaults: AccountVaults, sync: "ok" | "failed" = "ok") {
+  const snapshot = {
+    syncFailed: sync === "failed",
+    vaults: [...vaults].map(([id, name]) => ({ id, meta: name === null ? null : { name } })),
+  };
+  return {
+    api,
+    sync: vi.fn(async () => undefined),
+    subscribe: () => () => undefined,
+    getSnapshot: () => snapshot,
+  } as unknown as VaultSession;
+}
+
 /** コードを入れて照会する。 */
-async function open(api: ReturnType<typeof fakeApi>, vaults: AccountVaults = NAMES, onClose = vi.fn()) {
-  render(<ExtensionApproval api={api as unknown as ApiClient} vaults={vaults} onClose={onClose} />);
+async function open(api: ReturnType<typeof fakeApi>, vaults: AccountVaults = NAMES, sync: "ok" | "failed" = "ok") {
+  const onClose = vi.fn();
+  render(<ExtensionApproval session={fakeSession(api, vaults, sync)} onClose={onClose} />);
   fireEvent.change(screen.getByLabelText("確認コード"), { target: { value: "abcd-efgh" } });
   fireEvent.click(screen.getByRole("button", { name: "次へ" }));
   await screen.findByRole("button", { name: "拒否" });
@@ -66,12 +84,12 @@ const rows = () => within(screen.getByRole("list", { name: "Vault" })).getAllByR
 
 describe("ExtensionApproval", () => {
   it("コードは空で始め、自分の拡張機能のコードだけを入力するよう出す", () => {
-    render(<ExtensionApproval api={fakeApi() as unknown as ApiClient} vaults={NAMES} onClose={vi.fn()} />);
+    render(<ExtensionApproval session={fakeSession(fakeApi(), NAMES)} onClose={vi.fn()} />);
     expect(screen.getByLabelText("確認コード")).toHaveValue("");
     expect(screen.getByText(/自分の拡張機能に表示されたコードだけ/)).toBeInTheDocument();
   });
 
-  it("ログインでは、確認コード・未確認の値・Vault の名前と ID・承認で起きることを出す", async () => {
+  it("ログインでは、確認コード・未確認の値・Vault の名前と ID を出す", async () => {
     const api = fakeApi();
     await open(api);
     expect(screen.getByRole("heading", { name: "新しい拡張機能のログイン" })).toBeInTheDocument();
@@ -84,7 +102,6 @@ describe("ExtensionApproval", () => {
       expect.stringMatching(/^個人用Vault ID vlt_personal/),
       expect.stringMatching(/^仕事用Vault ID vlt_work/),
     ]);
-    expect(screen.getByText(/これらの Vault の暗号文を取得できます/)).toBeInTheDocument();
     // 最初のフォーカスは［拒否］
     expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
   });
@@ -168,6 +185,17 @@ describe("ExtensionApproval", () => {
     await open(api, vaults);
     expect(screen.getByText("（削除済みの Vault）")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "変更" })).toBeEnabled();
+  });
+
+  it("同期に失敗したら削除済みとはみなさず、解除も承認できない", async () => {
+    const api = fakeApi();
+    api.extensionApprovalLookup.mockResolvedValueOnce(change);
+    const vaults = new Map(changeNames);
+    vaults.delete("vlt_old");
+    await open(api, vaults, "failed");
+    expect(screen.queryByText("（削除済みの Vault）")).toBeNull();
+    expect(screen.getByText("（名前を確認できません）")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "変更" })).toBeDisabled();
   });
 
   it("［キャンセル］で閉じられる", async () => {

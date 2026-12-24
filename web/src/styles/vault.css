@@ -155,6 +155,12 @@
     height: 440px;
   }
 
+  /* 上に載るアイコンが 12 色のすべてで 3:1 に届くよう、共通の部品より模様を弱める（headContrast.test.ts） */
+  .detail-head .brand-backdrop-inlay {
+    fill: color-mix(in oklch, var(--brand-vault), var(--brand-vault-inlay) 38%);
+    color: color-mix(in oklch, var(--brand-vault), var(--brand-vault-inlay) 38%);
+  }
+
   .detail-tools {
     position: absolute;
     top: 14px;
@@ -177,6 +183,8 @@
 
   .detail-sub {
     position: relative;
+    /* 小さい文字は図形に重ねない */
+    max-width: calc(100% - 290px);
     margin-top: 8px;
     font-size: 16px;
     overflow-wrap: anywhere;
@@ -218,6 +226,17 @@
 
     .detail-head {
       padding-left: 24px;
+    }
+
+    .detail-head > .brand-backdrop {
+      top: -90px;
+      right: -130px;
+      width: 290px;
+      height: 290px;
+    }
+
+    .detail-sub {
+      max-width: calc(100% - 145px);
     }
   }
 

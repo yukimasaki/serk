@@ -7,7 +7,7 @@ import { useSettings } from "./lib/settings";
 import { AuthPurposeProvider, AuthScreen, UnlockScreen, type AuthPurpose } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
-import { ExtensionApproval, accountVaults } from "./ui/ExtensionApproval";
+import { ExtensionApproval } from "./ui/ExtensionApproval";
 import { ForgotPassword } from "./ui/ForgotPassword";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { LocalTransferScreen } from "./ui/LocalTransferScreen";
@@ -278,7 +278,7 @@ function SignedIn({
     return <LocalTransferScreen session={session} requestId={vaultDeposit} onClose={closeVaultDeposit} />;
   }
   if (approving) {
-    return <ExtensionApproval api={session.api} vaults={accountVaults(snapshot.vaults)} onClose={closeApproval} />;
+    return <ExtensionApproval session={session} onClose={closeApproval} />;
   }
   return (
     <VaultScreen

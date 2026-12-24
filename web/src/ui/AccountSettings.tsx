@@ -27,7 +27,7 @@ import { ErrorMessage, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput } from
 import { CopyButton } from "./CopyButton";
 import { KIT_OUTDATED, printAccountKit } from "./accountKit";
 import { PrintCancelledError } from "./EmergencyKit";
-import { ExtensionApproval, accountVaults, type AccountVaults } from "./ExtensionApproval";
+import { ExtensionApproval } from "./ExtensionApproval";
 import { SettingsRow } from "./SettingsPanel";
 
 /**
@@ -149,7 +149,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
    * 開いている拡張の承認の画面に渡す、復号済みの Vault の名前（閉じているときは `null`）。
    * 開くときに今の同期の内容から組み立てる。
    */
-  const [approvalVaults, setApprovalVaults] = useState<AccountVaults | null>(null);
+  const [approvingExtension, setApprovingExtension] = useState(false);
   const emailLabelId = useId();
   const passwordLabelId = useId();
   const extensionLabelId = useId();
@@ -160,7 +160,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
         if (session.locked) {
           setForm(null);
           setChanged(null);
-          setApprovalVaults(null);
+          setApprovingExtension(false);
         }
       }),
     [session],
@@ -171,7 +171,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
   }
   return (
     <>
-      {approvalVaults &&
+      {approvingExtension &&
         // 詳細の板は中をスクロールさせるので、画面全体に出すときは body に置く
         createPortal(
         <div
@@ -181,9 +181,8 @@ export function AccountRows({ session }: { session: VaultSession }) {
           className="fixed inset-0 z-50 overflow-y-auto"
         >
           <ExtensionApproval
-            api={session.api}
-            vaults={approvalVaults}
-            onClose={() => setApprovalVaults(null)}
+            session={session}
+            onClose={() => setApprovingExtension(false)}
           />
         </div>,
           document.body,
@@ -225,7 +224,7 @@ export function AccountRows({ session }: { session: VaultSession }) {
         </SettingsRow>
       )}
       <SettingsRow label="Chrome 拡張機能" labelId={extensionLabelId}>
-        <Button size="sm" variant="outlined" aria-describedby={extensionLabelId} onClick={() => setApprovalVaults(accountVaults(session.getSnapshot().vaults))}>
+        <Button size="sm" variant="outlined" aria-describedby={extensionLabelId} onClick={() => setApprovingExtension(true)}>
           承認
         </Button>
       </SettingsRow>
