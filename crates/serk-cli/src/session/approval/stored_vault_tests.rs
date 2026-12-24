@@ -24,6 +24,7 @@ use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
 mod policy_marks;
+mod registry_restore;
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
@@ -3959,7 +3960,9 @@ impl Device<'_> {
 
 const AFTER_RESTORE: &str = "「サーバを復元したあとに失効し直す」";
 
-/// サーバを復元したあとの失効は、止まった理由と手順を示す。Windows Hello で作った Vault だけでも同じ。
+const RESTORE_COMMAND: &str = "`serk account restore-vault-creators`";
+
+/// サーバを復元したあとの失効は、止まった理由と、一覧を戻すコマンドを示す。Windows Hello で作った Vault だけでも同じ。
 #[test]
 fn a_revocation_stopped_after_a_restore_shows_the_guide() {
     for only_created in [false, true] {
@@ -3983,20 +3986,17 @@ fn a_revocation_stopped_after_a_restore_shows_the_guide() {
                 && error.contains("サーバを復元した場合は"),
             "{error}"
         );
-        assert!(
-            error.contains("docs/agents/creator-key-revocation.md")
-                && error.contains(AFTER_RESTORE),
-            "{error}"
-        );
+        assert!(error.contains("署名鍵を失効していません"), "{error}");
+        assert!(error.contains(RESTORE_COMMAND), "{error}");
         assert!(!error.contains("復号に失敗しました"), "{error}");
     }
-    // 案内する節が、手順書にある。
+    // 一覧の写しが無い端末に案内する節が、手順書にある。
     let guide = include_str!("../../../../../docs/agents/creator-key-revocation.md");
     let heading = AFTER_RESTORE.trim_matches(['「', '」']);
     assert!(guide.lines().any(|line| line == format!("## {heading}")));
 }
 
-/// 改ざんされた一覧と、同じ版で内容の違う一覧は、復元の案内を出さない。
+/// 改ざんされた一覧は、復元の案内を出さない。復元のあとに別の変更をして、版だけが同じになった一覧は出す。
 #[test]
 fn a_broken_registry_is_not_explained_as_a_restore() {
     let world = World::new();
@@ -4014,7 +4014,13 @@ fn a_broken_registry_is_not_explained_as_a_restore() {
     same_version.authenticate(&world.keys.account_key).unwrap();
     let mut newer = current.clone();
     newer.version += 1;
-    for registry in [forged, same_version, newer] {
+    world.serve_registry(&same_version);
+    let error = device.revocation_error(&id);
+    assert!(
+        error.contains("一致しません") && error.contains(RESTORE_COMMAND),
+        "{error}"
+    );
+    for registry in [forged, newer] {
         world.serve_registry(&registry);
         let error = device.revocation_error(&id);
         assert!(
@@ -4022,4 +4028,77 @@ fn a_broken_registry_is_not_explained_as_a_restore() {
             "{error}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 署名鍵一覧の写し（#390）
+// ---------------------------------------------------------------------------
+
+const COPY: &str = "creator-registry.json";
+
+impl Device<'_> {
+    fn copy(&self) -> Option<CreatorRegistry> {
+        let pin = self.home.creator_pin().unwrap().unwrap();
+        self.home.creator_registry_copy(&pin)
+    }
+
+    fn try_sync(&self) -> anyhow::Result<()> {
+        session::sync_now(&self.home, &self.home.account()?).map(drop)
+    }
+}
+
+/// 確認値だけを受け取った端末も、次の同期で写しを残す。公開鍵ラップの Vault が無くても同じ。所有者だけが
+/// 読め、`serk purge` で消える。
+#[test]
+fn a_sync_keeps_a_copy_of_the_registry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.revoke_after_backup();
+    let path = device.home.dir().join(COPY);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(device.copy(), None);
+    device.try_sync().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(device.home.purge().0.contains(&COPY));
+    assert!(!path.exists());
+}
+
+/// サーバが古い一覧に戻っても、同期もログインも写しを置き換えない。
+#[test]
+fn an_older_registry_does_not_replace_the_copy() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let copy = device.copy();
+    assert!(copy.is_some());
+    world.serve_registry(&backup);
+    device.try_sync().unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), copy);
+}
+
+/// 写しを保存できなくても、読めなくても、同期とログインは止まらない。
+#[test]
+fn a_copy_that_cannot_be_saved_does_not_stop_the_sync() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.revoke_after_backup();
+    let path = device.home.dir().join(COPY);
+    let _ = std::fs::remove_file(&path);
+    // フォルダがあると、一時ファイルからの置き換えが失敗する。
+    std::fs::create_dir(&path).unwrap();
+    device.try_sync().unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), None);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "{broken").unwrap();
+    device.try_sync().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
 }

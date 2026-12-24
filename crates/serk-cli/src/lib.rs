@@ -223,6 +223,15 @@ pub enum AccountCommand {
         #[arg(long)]
         force: bool,
     },
+    /// サーバを復元したあと、復元の前の署名鍵一覧を戻す
+    RestoreVaultCreators {
+        /// 同時に失効する署名鍵（複数回指定可）
+        #[arg(long, value_name = "SIGNER_ID")]
+        revoke: Vec<String>,
+        /// 鍵が漏れたときだけ使用：失効した鍵で作成した Vault が残っていても戻す（その Vault は開けなくなる）
+        #[arg(long)]
+        force: bool,
+    },
     /// 登録済みの署名鍵を、端末の名前・日時・Vault の数と一緒に一覧する
     ListVaultCreators(JsonArgs),
     /// Account Key を作り直す
@@ -803,6 +812,9 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
             "account revoke-creator-key".to_owned()
         }
+        Command::Account(AccountCommand::RestoreVaultCreators { .. }) => {
+            "account restore-vault-creators".to_owned()
+        }
         Command::Account(AccountCommand::ListVaultCreators(_)) => {
             "account list-vault-creators".to_owned()
         }
@@ -850,6 +862,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id, force }) => {
             account::revoke_creator(&ctx, &signer_id, force)?
+        }
+        Command::Account(AccountCommand::RestoreVaultCreators { revoke, force }) => {
+            account::restore_vault_creators(&ctx, &revoke, force)?
         }
         Command::Account(AccountCommand::ListVaultCreators(a)) => {
             account::list_creator_keys(&ctx, a.json)?
