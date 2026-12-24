@@ -231,12 +231,13 @@ const itemKey = (i: { vaultId: string; id: string }) => `${i.vaultId}/${i.id}`;
 function Items(props: { items: ItemView[]; returnTo: string | null; onReturned: () => void; send: SendFull; onOpen: (item: ItemView) => void }) {
   const { returnTo, onReturned } = props;
   const [query, setQuery] = useState("");
-  // 詳細から戻ったときだけ、開いていた行の見える所に戻す。フォーカスは一覧に置き、行には置かない。
+  // 詳細から戻ったときに 1 回だけ、開いていた行にフォーカスを戻す（行が出直しても、検索からは奪わない）。
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (returnTo === null) return;
-    list.current?.focus({ preventScroll: true });
-    list.current?.querySelector(`[data-key="${CSS.escape(returnTo)}"]`)?.scrollIntoView?.({ block: "nearest" });
+    const rows = [...(list.current?.children ?? [])];
+    const row = rows.find((li) => li instanceof HTMLElement && li.dataset.key === returnTo);
+    (row?.querySelector("button") ?? list.current)?.focus();
     onReturned();
   }, [returnTo, onReturned]);
   const q = query.trim().toLowerCase();

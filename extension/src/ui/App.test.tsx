@@ -767,8 +767,8 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("radio", { name: "ホスト" }));
       await waitFor(() => expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: false, hostOnly: true }));
       fireEvent.click(screen.getByRole("button", { name: "戻る" }));
-      // 戻ったら、フォーカスを一覧に置く。検索で行が出直しても、検索からフォーカスを奪わない。
-      expect(screen.getByRole("list", { name: "アイテム" })).toHaveFocus();
+      // 戻ったら、開いていた行にフォーカスを戻す。検索で行が出直しても、検索からフォーカスを奪わない。
+      expect(screen.getByRole("button", { name: /^Example/ })).toHaveFocus();
       const search = screen.getByLabelText("すべてのアイテムを検索");
       search.focus();
       fireEvent.change(search, { target: { value: "zzz" } });

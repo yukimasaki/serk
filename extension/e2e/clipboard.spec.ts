@@ -1,6 +1,6 @@
 /**
  * コピーした値が、クリップボードから消えること（#430）。ポップアップを閉じ、service worker を止めても 30 秒で消え、
- * ロックするとすぐ消える。保存場所には、消す時刻だけが置かれる。
+ * ロックするとすぐ消える。あとから別のものがコピーされていたら残す。保存場所に、値は置かれない。
  *
  * ヘッドレスの Chromium のクリップボードはブラウザの中だけのもので、手元のクリップボードには触れない。
  */
@@ -19,7 +19,7 @@ const EMAIL = "clipboard@example.com";
 const PASSWORD = "e2e master password";
 const SITE_PASSWORD = "site-password-1";
 
-test("コピーしたパスワードは、ポップアップを閉じて service worker が止まっても 30 秒で消え、ロックするとすぐ消える", async () => {
+test("コピーしたパスワードは、ポップアップを閉じて service worker が止まっても 30 秒で消え、別のものは残す", async () => {
   const tmp = tempDir();
   const server = await startSerkServer(tmp.path);
   const probe = await startProbePage();
@@ -43,6 +43,12 @@ test("コピーしたパスワードは、ポップアップを閉じて service
       await popup.goto(`chrome-extension://${extensionId}/popup.html`);
       return popup;
     };
+    /** 利用者が別のものをコピーした。 */
+    const copyOther = async (text: string) => {
+      await reader.bringToFront();
+      await reader.evaluate((t) => navigator.clipboard.writeText(t), text);
+    };
+    const session = () => browser!.context.serviceWorkers()[0]!.evaluate(() => chrome.storage.session.get("clipboardClear"));
     const copyPassword = async (popup: Page) => {
       await popup.getByRole("button", { name: "Exampleのパスワードをコピー" }).click();
       await expect(popup.getByText("コピーしました")).toBeAttached();
@@ -85,6 +91,27 @@ test("コピーしたパスワードは、ポップアップを閉じて service
       await popup.getByRole("button", { name: "ロック", exact: true }).click();
       await expect.poll(clipboard, { timeout: 10 * 1000 }).toBe("");
       expect(Date.now() - lockedAt).toBeLessThan(15 * 1000);
+      await popup.close();
+    });
+
+    await test.step("別のものがコピーされていたら、30 秒たっても、ロックしても残す", async () => {
+      const popup = await openPopup();
+      await popup.getByLabel("マスターパスワード").fill(PASSWORD);
+      await popup.getByRole("button", { name: "ロックを解除" }).click();
+      await copyPassword(popup);
+      await copyOther("another text");
+      expect(await session()).toHaveProperty("clipboardClear");
+      // 確かめ終わると、照合の値も消える。
+      await expect.poll(session, { timeout: 60 * 1000, intervals: [1000] }).toEqual({});
+      expect(await clipboard()).toBe("another text");
+
+      await popup.bringToFront();
+      await copyPassword(popup);
+      await copyOther("one more text");
+      await popup.bringToFront();
+      await popup.getByRole("button", { name: "ロック", exact: true }).click();
+      await expect.poll(session, { timeout: 10 * 1000 }).toEqual({});
+      expect(await clipboard()).toBe("one more text");
     });
   } finally {
     await browser?.context.close().catch(() => undefined);
