@@ -4,8 +4,11 @@
  * service worker は、拡張のページ（ポップアップ）からのメッセージだけを受け付ける。ページの
  * JavaScript や content script からのメッセージは、この経路では受けない。
  * 応答には鍵も、アイテムの値（パスワードなど）も入れない。値は、選ばれた候補のドキュメントの
- * content script にだけ渡す（`core/autofill`）。例外はワンタイムパスワードのコード（`getTotp`）で、
- * ポップアップに表示するために返す。コードを作る元のセットアップキーは返さない。
+ * content script にだけ渡す（`core/autofill`）。例外は次の 3 つ。
+ * - ユーザー名：アイテムを見分けるために、一覧と候補に出す
+ * - ワンタイムパスワードのコード（`getTotp`）：表示するために返す。コードを作る元のセットアップキーは返さない
+ * - ユーザー名とパスワードの値（`getLoginField`）：利用者がコピーのボタンを押したときに、その 1 つだけを返す。
+ *   ポップアップは表示も保存もせず、クリップボードに入れる
  */
 
 import type { RestoreScope } from "@web/vault/serverRestore";
@@ -64,6 +67,8 @@ export type Request =
    * ポップアップに渡さない。
    */
   | { type: "getTotp"; vaultId: string; itemId: string }
+  /** コピーするユーザー名かパスワード（利用者がコピーのボタンを押したときだけ）。 */
+  | { type: "getLoginField"; vaultId: string; itemId: string; field: LoginField }
   /** 常駐エージェントの範囲で、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。 */
   | { type: "agentPasskeyStart"; serverUrl: string; email: string; extensionId: string }
   /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
@@ -85,6 +90,9 @@ export type Request =
   /** サーバに届かないまま変更を取りやめたあと（`View.scopeChange` の `unsent`）、範囲を縮める要求を送り直す。 */
   | { type: "scopeShrinkRetry" };
 
+/** コピーできるログイン情報のフィールド。 */
+export type LoginField = "username" | "password";
+
 export type Status = "signedOut" | "needsLogin" | "approving" | "locked" | "selecting" | "unlocked";
 
 export type VaultView = {
@@ -103,6 +111,10 @@ export type ItemView = {
   id: string;
   title: string;
   kind: string;
+  /** ログイン情報のユーザー名（無ければ無い）。 */
+  username?: string;
+  /** パスワードがある（`getLoginField` で求められる）。 */
+  hasPassword?: true;
   /** 「入力のみ」（送信しない）。 */
   fillOnly: boolean;
   /** 「ホストが一致したときだけ」候補にする。 */
@@ -111,10 +123,21 @@ export type ItemView = {
   hasTotp?: boolean;
 };
 
-/** タブの候補（ログイン情報）。値は入れない。 */
+/** 候補を求めたページ。 */
+export type PageView = {
+  /** トップのページのホスト（ASCII）。 */
+  host: string;
+  /** URL の一致するログイン情報がある（入力できるフィールドが無くて、候補が無いときも真）。 */
+  urlMatched: boolean;
+};
+
+/** タブの候補（ログイン情報）。パスワードは入れない。 */
 export type MatchView = {
   id: string;
+  vaultId: string;
+  itemId: string;
   title: string;
+  username: string;
   /** 入力欄のあるフレームのホスト（ASCII。国際化ドメイン名は `xn--` のまま）。 */
   host: string;
   /** フレームの列か送り先に http がある。 */
@@ -172,6 +195,8 @@ export type View = {
   syncing: boolean;
   /** 最後に求めたタブの候補。 */
   matches: MatchView[];
+  /** 候補を求めたページ。求めていないか、http・https のページでなければ無い。 */
+  page?: PageView;
   /**
    * 常駐エージェントにつなぐ形のアカウントなら、つながっているか（ADR 0014 の 6）。拡張だけで解錠する形なら `null`。
    */
@@ -255,6 +280,8 @@ export type Response =
        * `period` はコードが替わる間隔（秒）。セットアップキーは入れない。
        */
       totp?: { code: string; remaining: number; period: number };
+      /** コピーする値（`getLoginField` の応答だけ）。 */
+      value?: string;
     }
   | { ok: false; error: string; view: View };
 
@@ -341,6 +368,9 @@ export function parseRequest(value: unknown): Request | null {
     case "getTotp":
       if (!str(r.vaultId) || !str(r.itemId)) return null;
       return { type: "getTotp", vaultId: r.vaultId as string, itemId: r.itemId as string };
+    case "getLoginField":
+      if (!str(r.vaultId) || !str(r.itemId) || (r.field !== "username" && r.field !== "password")) return null;
+      return { type: "getLoginField", vaultId: r.vaultId as string, itemId: r.itemId as string, field: r.field };
     case "agentPasskeyStart":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.extensionId)) return null;
       return {

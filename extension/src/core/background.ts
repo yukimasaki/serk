@@ -23,7 +23,7 @@ export function startBackground(): void {
     scheduleLock: (at) => void chrome.alarms.create(LOCK_ALARM, { when: Math.max(at, Date.now() + 1000) }),
     clearLockSchedule: () => void chrome.alarms.clear(LOCK_ALARM),
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
-    deviceName: "Chrome 拡張",
+    deviceName: "Chrome 拡張機能",
     extensionId: chrome.runtime.id,
     // 2 段階認証の承認の画面（ADR 0015 の 3-2）
     openTab: async (url) => {

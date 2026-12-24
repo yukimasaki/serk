@@ -1,17 +1,17 @@
 /** サーバの復元の確認（ADR 0019 の 7-1、#339）。文言と流れは WebUI（`web/src/ui/ServerRestore.tsx`）とそろえる。 */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { ConfirmRestoreRequest, View } from "../core/messages";
-import { Field, Fingerprint, button, input, subtle } from "./parts";
+import { CodeBand, Field, Note, button, input, link } from "./parts";
 
 /** 止まった場所に置く、確認の画面への入口。`reason` は、古いことを言うエラーをほかに出していなければ真。 */
 export function RestoreEntry(props: { busy: boolean; reason: boolean; onOpen: () => void }) {
   return (
-    <div className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800">
+    <Note warning>
       {props.reason && <p className="mb-2">サーバのデータが、前回の確認より古くなっています</p>}
-      <button type="button" className={subtle} disabled={props.busy} onClick={props.onOpen}>
+      <button type="button" className={link} disabled={props.busy} onClick={props.onOpen}>
         サーバの復元を確認
       </button>
-    </div>
+    </Note>
   );
 }
 
@@ -21,8 +21,8 @@ export function RestoreForm(props: {
   /** ログインの画面で入れた Secret Key（保存していないとき）。 */
   initialSecretKey: string;
   busy: boolean;
-  /** 常駐エージェントに鍵を求めているあいだの、受取先の指紋。 */
-  fingerprint: string | null;
+  /** Windows サービスに鍵を求めているあいだの、承認ウィンドウと見比べる確認コード。 */
+  code: string | null;
   onSubmit: (req: ConfirmRestoreRequest) => void;
   onCancel: () => void;
 }) {
@@ -61,13 +61,13 @@ export function RestoreForm(props: {
 
   return (
     <form aria-labelledby="restore-title" onSubmit={submit}>
-      <h2 id="restore-title" ref={title} tabIndex={-1} className="mb-2 text-sm font-semibold outline-none">
+      <h2 id="restore-title" ref={title} tabIndex={-1} className="pop-title">
         サーバの復元を確認
       </h2>
-      <p className="mb-2 text-sm">{restore.email}</p>
+      <p className="mb-3 text-sm wrap-anywhere">{restore.email}</p>
       {older.length > 0 && (
-        <section className="mb-2 text-sm">
-          <h3 className="font-semibold">前回の確認より古いデータ</h3>
+        <section className="mb-3 text-sm">
+          <h3 className="font-bold">前回の確認より古いデータ</h3>
           <ul className="list-disc pl-5">
             {older.map((label) => (
               <li key={label}>{label}</li>
@@ -75,10 +75,10 @@ export function RestoreForm(props: {
           </ul>
         </section>
       )}
-      <p className="mb-2 rounded bg-red-50 p-2 text-sm text-red-800" role="note">
+      <Note role="note" warning>
         バックアップから復元したことを確認してください。確認できないまま続けると、漏えいした古い鍵が使われるおそれがあります。
-      </p>
-      <label className="mb-2 flex items-center gap-2 text-sm">
+      </Note>
+      <label className="mb-4 flex items-center gap-2 text-sm font-bold">
         <input type="checkbox" checked={confirmed} disabled={busy} onChange={(e) => setConfirmed(e.target.checked)} />
         バックアップから復元したことを確認した
       </label>
@@ -90,17 +90,17 @@ export function RestoreForm(props: {
           <input className={input} spellCheck={false} type="password" value={secretKey} disabled={busy} onChange={(e) => setSecretKey(e.target.value)} autoComplete="off" required />
         </Field>
       )}
-      {props.fingerprint && <Fingerprint value={props.fingerprint} />}
-      <div className="flex flex-wrap gap-2">
+      {props.code && <CodeBand code={props.code} />}
+      <div className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-3">
         <button type="submit" className={button} disabled={busy || !confirmed}>
           {busy ? "確認中…" : "復元を確認"}
         </button>
         {keySaved && (
-          <button type="button" className={subtle} disabled={busy} onClick={() => setManualKey(true)}>
+          <button type="button" className={link} disabled={busy} onClick={() => setManualKey(true)}>
             Secret Key を入力
           </button>
         )}
-        <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
+        <button type="button" className={link} disabled={busy} onClick={props.onCancel}>
           キャンセル
         </button>
       </div>
@@ -110,12 +110,10 @@ export function RestoreForm(props: {
 
 function Notice({ children, action }: { children: ReactNode; action: ReactNode }) {
   return (
-    <div className="mb-2 rounded bg-amber-50 p-2 text-sm text-amber-900">
-      <p role="status" className="mb-2">
-        {children}
-      </p>
-      {action}
-    </div>
+    <Note>
+      <p role="status">{children}</p>
+      {action && <div className="mt-2">{action}</div>}
+    </Note>
   );
 }
 
@@ -124,7 +122,7 @@ export function RestoredNotices(props: { view: View; busy: boolean; onDismiss: (
   const { restored, serverUrl } = props.view;
   if (!restored) return null;
   const openWebUi = serverUrl !== null && (
-    <a className={`${subtle} inline-block`} href={serverUrl} target="_blank" rel="noreferrer">
+    <a className={`${link} inline-block`} href={serverUrl} target="_blank" rel="noreferrer">
       WebUI を開く
     </a>
   );
@@ -133,7 +131,7 @@ export function RestoredNotices(props: { view: View; busy: boolean; onDismiss: (
       {restored.confirmed && (
         <Notice
           action={
-            <button type="button" className={subtle} disabled={props.busy} onClick={props.onDismiss}>
+            <button type="button" className={link} disabled={props.busy} onClick={props.onDismiss}>
               閉じる
             </button>
           }

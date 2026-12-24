@@ -20,8 +20,8 @@ export type MatchFn = (itemUrls: string[], hostOnly: boolean, frameUrls: string[
 
 export type LoginValues = { urls: string[]; username: string; password: string };
 
-/** ログインのアイテムから、URL・ユーザー名・パスワードを取り出す。ログインでなければ `null`。 */
-export function loginValues(payload: ItemPayload): LoginValues | null {
+/** ログインのアイテムの値。無いフィールドは空。ログインでなければ `null`。 */
+export function loginFields(payload: ItemPayload): LoginValues | null {
   if (payload.kind !== "login") return null;
   const urls: string[] = [];
   let username: string | null = null;
@@ -33,8 +33,13 @@ export function loginValues(payload: ItemPayload): LoginValues | null {
       else if (field.name === "password" && password === null) password = field.value;
     }
   }
-  if (urls.length === 0 || password === null || password === "") return null;
-  return { urls, username: username ?? "", password };
+  return { urls, username: username ?? "", password: password ?? "" };
+}
+
+/** 入力の対象にできるログインの値。ログインでないか、URL かパスワードが無ければ `null`。 */
+export function loginValues(payload: ItemPayload): LoginValues | null {
+  const login = loginFields(payload);
+  return login && login.urls.length > 0 && login.password !== "" ? login : null;
 }
 
 /**
