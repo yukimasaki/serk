@@ -404,10 +404,11 @@ pub(crate) fn lost_revocations<'a>(
 /// この端末で確かめた失効が消えた一覧を、版が新しくても受け入れない（#401）。確認値と写しを進める前と、
 /// 一覧を使う前に通す。
 ///
-/// 写しより古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
+/// 確認値より古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
 /// 写しの MAC は見ない。写しは、確認値と同じ中身のときだけ書くが、そのとき MAC を確かめられないことが
 /// ある（Account Key が無い）。サーバは MAC だけを変えて返せるので、合わない写しを外すと、検査を通り抜け
-/// られる。同じ OS ユーザーのコードが書き換えた写しとは見分けられず、そのときは止まる側に倒れる。
+/// られる。同じ OS ユーザーのコードが書き換えた写しとは見分けられず、そのときは止まる側に倒れる。写しの版も使わない（大きい版を書くだけで、
+/// 検査を外せるため）。
 pub(crate) fn ensure_revocations_kept(
     home: &Home,
     registry: &serk_core::creator::CreatorRegistry,
@@ -416,7 +417,12 @@ pub(crate) fn ensure_revocations_kept(
     else {
         return Ok(());
     };
-    if registry.version < copy.version {
+    let is_older = home.creator_pin()?.is_some_and(|pin| {
+        pin.account_id == registry.account_id
+            && pin.account_key_id == registry.account_key_id
+            && registry.version < pin.version
+    });
+    if is_older {
         return Ok(());
     }
     let lost = lost_revocations(&copy, registry);

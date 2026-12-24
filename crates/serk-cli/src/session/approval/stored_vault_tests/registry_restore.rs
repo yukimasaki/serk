@@ -798,6 +798,68 @@ fn a_forged_copy_cannot_add_a_signer() {
     }
 }
 
+impl Device<'_> {
+    /// 写しを、`change` で変えて版だけを大きくしたものに書き換える（MAC は合わない）。`pin` なら確認値もそろえる。
+    fn forge_copy(&self, pin: bool, change: impl Fn(&mut CreatorSigner)) {
+        let mut forged = self.copy().unwrap();
+        forged.version += 5;
+        forged.signers.iter_mut().for_each(change);
+        self.write_copy(&forged);
+        if pin {
+            std::fs::write(
+                self.home.dir().join("creator-registry-pin.json"),
+                serde_json::to_vec(&forged.checkpoint().unwrap()).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// 失効を消して版だけを大きくした偽の写しがあっても、失効の消えた一覧を高い版で登録しない。
+#[test]
+fn the_version_of_a_forged_copy_is_not_trusted() {
+    for pin in [false, true] {
+        let world = World::new();
+        let device = prepared(&world, false);
+        let (backup, _) = device.revoke_after_backup();
+        device.try_sync().unwrap();
+        let mut progressed = world.registry();
+        progressed.version += 1;
+        progressed.authenticate(&world.keys.account_key).unwrap();
+        device.forge_copy(pin, |signer| signer.revoked = false);
+
+        // サーバの一覧が古ければ、手順書に案内して止まる。
+        world.serve_registry(&backup);
+        let error = device.refused(Some("y"), &[]);
+        assert!(error.contains(AFTER_RESTORE), "{error}");
+
+        // サーバの一覧が新しくて失効が残っていれば、版だけを上げる登録はしない。
+        world.serve_registry(&progressed);
+        let before = device.state();
+        let (_, shown) = device.restore_while(Some("y"), &[], false, None);
+        assert_eq!(shown, "");
+        assert_eq!(device.state(), before);
+    }
+}
+
+/// 版を大きくした偽の写しでも、残っている失効は使う。サーバの次の版で終え、写しの版まで上げない。
+#[test]
+fn a_forged_version_neither_hides_a_lost_revocation_nor_raises_the_result() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let (backup, id) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    device.forge_copy(false, |_| {});
+    let lost = grown(&world, &backup);
+    world.serve_registry(&lost);
+    assert_lost(device.login_with_password(), &id);
+    device.restore().unwrap();
+    let registry = world.registry();
+    assert_eq!(registry.version, lost.version + 1);
+    assert!(is_revoked(&registry, &id));
+    device.login_with_password().unwrap();
+}
+
 /// 書き換えられた写しで失効になっている署名鍵が、サーバで有効なら、止まる側に倒す。何も登録しない。
 #[test]
 fn a_forged_revocation_in_the_copy_stops() {

@@ -27,8 +27,9 @@ struct Plan {
 
 /// 写し `copy` とサーバの一覧を合わせ、`revoke` を失効させる。サーバの一覧の MAC は確かめてあること。
 ///
-/// `authentic` は、写しの MAC が合うか。合わなければ、写しからは失効だけを使う。写しと確認値は同じ OS
-/// ユーザーのコードが書き換えられるので、有効な署名鍵に新しい MAC を付けて広げないため。
+/// `authentic` は、写しの MAC が合うか。合わなければ、写しからは失効だけを使い、サーバの版の次で終える。
+/// 写しと確認値は同じ OS ユーザーのコードが書き換えられるので、有効な署名鍵に新しい MAC を付けることも、
+/// 書かれた版まで上げて古い一覧を全端末に広げることもしない。
 ///
 /// サーバの一覧が写しと同じか、写しより新しくて失効が 1 つも消えていなければ `None`（戻すものは無い）。
 fn plan(
@@ -38,7 +39,8 @@ fn plan(
     authentic: bool,
 ) -> anyhow::Result<Option<Plan>> {
     let from = server.map_or(0, |s| s.version);
-    if (from > copy.version && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
+    if ((from > copy.version || !authentic)
+        && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
         || server.is_some_and(|s| s.signers == copy.signers && from == copy.version)
     {
         return Ok(None);
@@ -74,7 +76,12 @@ fn plan(
     let to = if authentic && from < copy.version && signers == copy.signers {
         copy.version
     } else {
-        from.max(copy.version)
+        let above = if authentic {
+            from.max(copy.version)
+        } else {
+            from
+        };
+        above
             .checked_add(1)
             .context("署名鍵一覧の版が上限に達しました")?
     };
@@ -236,12 +243,11 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         .map(CreatorRegistry::checkpoint)
         .transpose()?;
     // 端末の確認値と常駐サービスの控えのどちらについても、手元の写しかサーバの一覧が、それと同じか
-    // 新しくなければ、戻さない。知らない失効が消えた一覧を、新しい版で広げるため。
+    // 新しくなければ、戻さない。MAC の合わない写しの版は信用しない。知らない失効が消えた一覧を、新しい版で広げるため。
     let service = session::service_creator_checkpoint(ctx, current)?;
     for known in std::iter::once(&pin).chain(&service) {
         anyhow::ensure!(
-            own == *known
-                || own.version > known.version
+            (authentic && (own == *known || own.version > known.version))
                 || served
                     .as_ref()
                     .is_some_and(|served| served == known || served.version > known.version),
@@ -483,16 +489,24 @@ mod tests {
         }
     }
 
-    /// MAC の合わない写しからは、失効だけを使う。確認値と同じ版では終えない。
+    /// MAC の合わない写しからは、失効だけを使う。書かれた版によらず、サーバの版の次で終える。
     #[test]
     fn only_revocations_are_taken_from_an_unauthenticated_copy() {
-        let copy = registry(5, vec![signer(1, false), signer(2, true), signer(3, false)]);
-        let server = registry(2, vec![signer(1, false), signer(2, false)]);
-        let plan = plan(&copy, Some(&server), &[], false).unwrap().unwrap();
-        assert_eq!((plan.from, plan.to), (2, 6));
-        assert_eq!(plan.signers.len(), 2);
-        let (seen, _) = published(plan, None);
-        assert!(seen.iter().all(|r| revoked(r, 2) && !revoked(r, 1)));
+        let server = registry(4, vec![signer(1, false), signer(2, false)]);
+        for version in [2, 4, 5, 9, MAX_STEPS + 50] {
+            let copy = registry(
+                version,
+                vec![signer(1, false), signer(2, true), signer(3, false)],
+            );
+            let restored = plan(&copy, Some(&server), &[], false).unwrap().unwrap();
+            assert_eq!((restored.from, restored.to), (4, 5));
+            assert_eq!(restored.signers.len(), 2);
+            let (seen, _) = published(restored, None);
+            assert!(seen.iter().all(|r| revoked(r, 2) && !revoked(r, 1)));
+            // 失効が消えていなければ、版だけを上げない。
+            let copy = registry(version, vec![signer(1, false), signer(3, false)]);
+            assert!(plan(&copy, Some(&server), &[], false).unwrap().is_none());
+        }
     }
 
     #[test]
