@@ -5459,11 +5459,27 @@ mod tests {
             .svc
             .core()
             .replace_config(signed.svc.now(), restricted);
-        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        let saved = || {
+            signed
+                .mock
+                .st()
+                .vault_names
+                .get(&draft.id)
+                .map(str::to_owned)
+        };
+        assert_eq!(saved().as_deref(), Some("Development"));
+        // 毎回の承認が要るなら、承認が通るまで控えない
+        signed.mock.st().vault_names = Default::default();
+        signed.svc.core().set_names(Default::default());
+        let challenge = signed.challenge(&query.to_string());
+        assert_eq!(challenge.choices, [CHOICE_ONCE]);
+        assert!(prompt_body(&request_of(&challenge)).contains("（Development）"));
+        assert_eq!(saved(), None);
         assert_eq!(
             signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
             "Development"
         );
+        assert_eq!(saved().as_deref(), Some("Development"));
         assert!(
             signed
                 .mock
@@ -7708,12 +7724,20 @@ mod tests {
         );
         let pending_write = f.challenge(write);
 
+        // 控えた名前は、ポリシーの名前より先に使う。制御文字は画面に出さない
+        let names = VaultNames::default()
+            .with("k", "fresh", "偽の\n名前\u{1b}")
+            .unwrap();
+        f.svc.core().set_names(names);
         let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
         let c = f.challenge(&line);
         let req = request_of(&c);
         let summary = prompt_body(&req);
         assert!(summary.contains("prod（本番） — 時間付きの許可を無効にする"));
-        assert!(summary.contains("fresh（既定） — 時間付きの許可を無効にする"));
+        assert!(
+            summary.contains("fresh（偽の 名前） — 時間付きの許可を無効にする"),
+            "{summary}"
+        );
         assert!(summary.contains(
             "browser（ブラウザ用） — 毎回の承認を必須にする — 拡張機能での使用を解除する"
         ));
@@ -8353,6 +8377,33 @@ mod tests {
         assert_eq!(saved().as_deref(), Some("本番 DB"));
     }
 
+    /// `serk vault edit` などの暗号化でも、毎回の承認が要る Vault の名前は、承認が通ったときだけ変わる（#414）。
+    #[test]
+    fn encrypting_metadata_of_a_sensitive_vault_saves_the_name_only_after_approval() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(PROMPT_DEV);
+        let saved = || f.mock.st().vault_names.get("dev").map(str::to_owned);
+        let line = json!({
+            "v": 2, "cmd": "encrypt", "key_id": k, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata",
+            "plaintext": b64(json!({"name": "新しい名前"}).to_string().as_bytes()),
+            "current_metadata": vault_metadata("dev", "本番", &[1; 32]),
+        })
+        .to_string();
+        let c = f.challenge(&line);
+        assert!(prompt_body(&request_of(&c)).contains("Vault: dev（新しい名前）"));
+        assert_eq!(saved(), None);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(saved(), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(saved().as_deref(), Some("新しい名前"));
+    }
+
     /// アイテムの値や、別の Vault のメタデータは、名前として控えない（#414）。
     #[test]
     fn only_the_metadata_of_the_vault_is_kept_as_its_name() {
@@ -8572,6 +8623,7 @@ mod tests {
         let c = f.challenge(&line);
         assert_eq!(f.policy_version().as_u64().unwrap(), version);
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
         let req = request_of(&c);
         assert_eq!(req["subject"]["kind"], "policy");
         assert_eq!(req["subject"]["policy_base_version"], version);
@@ -8606,6 +8658,8 @@ mod tests {
                 .check_keys(*f.now.lock().unwrap(), &[key_id])
                 .unwrap()
         );
+        // 画面に出した名前を控える
+        assert_eq!(f.mock.st().vault_names.get("dev"), Some("開発用"));
         // 変更が無ければ承認を出さず、何も変えない
         let v = f.send(&line);
         assert_eq!(v["result"]["applied"], false, "{v}");
