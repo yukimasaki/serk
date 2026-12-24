@@ -45,6 +45,13 @@ async function openPopup(context: BrowserContext, extensionId: string): Promise<
   return page;
 }
 
+/** 設定の画面の Vault の一覧を確かめ、元の画面に戻る。 */
+async function expectVaults(popup: Page, text: string): Promise<void> {
+  await popup.getByRole("button", { name: "設定" }).click();
+  await expect(popup.getByRole("list", { name: "Vault" })).toContainText(text);
+  await popup.getByRole("button", { name: "戻る" }).click();
+}
+
 /** 拡張の service worker を止める（使われないと止められるのと同じ）。 */
 async function stopServiceWorker(context: BrowserContext, page: Page): Promise<void> {
   const cdp = await context.newCDPSession(page);
@@ -96,12 +103,11 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await popup.getByRole("button", { name: "ログイン", exact: true }).click();
-      await expect(popup.getByText("拡張で使う Vault")).toBeVisible();
-      await expect(popup.getByText(/ログイン情報の Vault だけを選択/)).toBeVisible();
+      await expect(popup.getByText("拡張機能で使う Vault")).toBeVisible();
       await expect(popup.getByLabel("本番の API キー")).toBeVisible();
       await popup.getByLabel("ログイン情報").check();
       await popup.getByRole("button", { name: "保存" }).click();
-      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報2 件");
+      await expectVaults(popup, "ログイン情報2 件");
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
       await expect(popup.getByRole("list", { name: "アイテム" })).not.toContainText("Prod key");
       await popup.close();
@@ -134,12 +140,13 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await seeded.other.rotate(loginVaultId);
       const popup = await openPopup(context, extensionId);
       await popup.getByRole("button", { name: "同期" }).click();
-      await expect(popup.getByText("別の端末で Vault の鍵が変更されました")).toBeVisible();
-      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("要ロック解除");
+      await expect(popup.getByText("別のデバイスで Vault の鍵が変更されました")).toBeVisible();
+      await expect(popup.getByRole("region", { name: "ロックされている Vault" })).toContainText("名前を確認できません");
+      await expectVaults(popup, "ロック中");
       await expect(popup.getByRole("list", { name: "アイテム" })).not.toContainText("Example");
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByRole("button", { name: "ロックを解除" }).click();
-      await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報2 件");
+      await expectVaults(popup, "ログイン情報2 件");
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
       await popup.close();
     });
@@ -161,6 +168,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
 
     await test.step("操作しないまま自動ロックの時間が経つとロックする", async () => {
       const popup = await openPopup(context, extensionId);
+      await popup.getByRole("button", { name: "設定" }).click();
       await popup.getByLabel("自動ロック").selectOption("1");
       await popup.close();
       await expect
@@ -170,10 +178,11 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
         })
         .toBeNull();
       const again = await openPopup(context, extensionId);
-      await expect(again.getByText("操作が無いまま時間が経ったため、ロックしました。")).toBeVisible();
+      await expect(again.getByText("一定時間操作がなかったため、ロックしました。")).toBeVisible();
       await again.getByLabel("マスターパスワード").fill(PASSWORD);
       await again.getByRole("button", { name: "ロックを解除" }).click();
       await expect(again.getByRole("list", { name: "アイテム" })).toContainText("Example");
+      await again.getByRole("button", { name: "設定" }).click();
       await again.getByLabel("自動ロック").selectOption("15");
       await again.close();
     });
@@ -201,6 +210,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
       await popup.getByRole("button", { name: "ロックを解除" }).click();
       await expect(popup.getByRole("list", { name: "アイテム" })).toContainText("Example");
+      await popup.getByRole("button", { name: "設定" }).click();
       await popup.getByRole("button", { name: "ログアウト" }).click();
       await expect(popup.getByRole("button", { name: "ログイン", exact: true })).toBeVisible();
     });

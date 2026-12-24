@@ -343,8 +343,7 @@ fn marks_revoke_grants_pending_approvals_and_extension_access() {
     let shown = agent.harness.take_approvals();
     let body = shown[0]["body"].as_str().unwrap();
     assert!(
-        body.contains("時間付きの許可を無効にする")
-            && body.contains("拡張機能での使用を解除する"),
+        body.contains("時間付きの許可を無効にする") && body.contains("拡張機能での使用を解除する"),
         "{body}"
     );
     let after = agent.harness.poll_host();

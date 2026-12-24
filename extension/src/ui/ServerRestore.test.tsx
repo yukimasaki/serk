@@ -51,8 +51,8 @@ describe("入口", () => {
     const entry = await screen.findByRole("button", ENTRY);
     expect(screen.getByText(KEY_SETTINGS_ROLLED_BACK)).toBeInTheDocument();
     expect(screen.queryByText("サーバのデータが、前回の確認より古くなっています")).not.toBeInTheDocument();
-    expect(entry.className).not.toContain("bg-gray-900");
-    expect(screen.getByRole("button", { name: "ロックを解除" }).className).toContain("bg-gray-900");
+    expect(entry.className).not.toContain("pop-button-primary");
+    expect(screen.getByRole("button", { name: "ロックを解除" }).className).toContain("pop-button-primary");
   });
 
   it("Vault を 1 つも開けずに止まったときは、エラーと並べて、サーバのデータが古いことも出す", async () => {

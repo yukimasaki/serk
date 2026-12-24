@@ -37,11 +37,11 @@ async function openPopupFor(browser: Browser, page: Page): Promise<Page> {
   return popup;
 }
 
-async function expectNoCandidates(browser: Browser, page: Page): Promise<void> {
+async function expectNoCandidates(browser: Browser, page: Page, message: string): Promise<void> {
   const popup = await openPopupFor(browser, page);
-  // 候補が無ければ「このページのログイン情報」の節ごと出ない。状態を読み込み、確認が済むまで待つ。
   await expect(popup.getByRole("list", { name: "アイテム" })).toBeVisible();
-  await expect(popup.getByRole("region", { name: "このページのログイン情報" })).toHaveCount(0);
+  await expect(popup.getByText(message)).toBeVisible();
+  await expect(popup.getByRole("list", { name: "候補" })).toHaveCount(0);
   await popup.close();
 }
 
@@ -92,11 +92,12 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const candidates = popup.getByRole("list", { name: "候補" });
       await expect(candidates).toContainText("Example");
-      await expect(candidates).toContainText(`${HOST}:${site.port}`);
+      await expect(popup.getByRole("heading", { name: `${HOST}:${site.port}` })).toBeVisible();
+      await expect(candidates).toContainText("alice");
       await expect(candidates).toContainText("暗号化されていない接続");
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       const sent = site.posted[before]!;
@@ -111,14 +112,14 @@ test("候補が出る・入る・送られる、合わないページでは入�
 
     await test.step("似せたドメインには候補を出さない", async () => {
       await page.goto(site.url("login.examp1e.test", "/login"));
-      await expectNoCandidates(b, page);
+      await expectNoCandidates(b, page, "一致なし");
     });
 
     await test.step("送り先がログイン情報の URL と合わないフォームには入れない", async () => {
       await page.goto(site.url(HOST, "/other-action"));
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await expect(popup.getByRole("alert")).toContainText("送信先がログイン情報の URL と一致しないため、入力しませんでした。");
       await popup.close();
       expect(await page.inputValue("[name=password]")).toBe("");
@@ -133,7 +134,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       // 同じ URL を読み込み直す（ドキュメントが替わる）。
       await page.reload();
       const before = site.posted.length;
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await expect(popup.getByRole("alert")).toContainText("ページが移動したため、入力しませんでした。");
       await popup.close();
       expect(await page.inputValue("[name=password]")).toBe("");
@@ -149,7 +150,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await expect(candidates).not.toContainText("Example");
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Framed を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Framed .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -159,7 +160,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
     await test.step("sandbox 属性の iframe（origin が opaque）では候補を出さない", async () => {
       await page.goto(site.url(HOST, "/sandboxed"));
       await expect(page.frameLocator("iframe").locator("[name=password]")).toBeVisible();
-      await expectNoCandidates(b, page);
+      await expectNoCandidates(b, page, "入力できるフィールドなし");
     });
 
     await test.step("同じ origin の iframe の中のフォームには入れて送る", async () => {
@@ -168,7 +169,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -179,7 +180,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -192,7 +193,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -208,7 +209,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
         await page.goto(site.url(HOST, path));
         const popup = await openPopupFor(b, page);
         const before = site.posted.length;
-        await popup.getByRole("button", { name: "Example を入力して送信" }).click();
+        await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
         await expect(popup.getByRole("status")).toContainText("入力しました。送信先が変わったため、送信していません。");
         await popup.close();
         expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
@@ -221,7 +222,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
         await page.goto(site.url(HOST, path));
         const popup = await openPopupFor(b, page);
         const before = site.posted.length;
-        await popup.getByRole("button", { name: "Example を入力", exact: true }).click();
+        await popup.getByRole("button", { name: /^Example .*自動入力$/ }).click();
         await expect(popup.getByRole("status")).toContainText("入力しました。サイトのボタンで送信してください。");
         await popup.close();
         expect(await page.inputValue("[name=username]")).toBe("alice");
@@ -230,15 +231,17 @@ test("候補が出る・入る・送られる、合わないページでは入�
       });
     }
 
-    await test.step("アイテムで「入力のみ」を選ぶと、入れるだけで送らない", async () => {
+    await test.step("アイテムで「自動で送信しない」を選ぶと、入れるだけで送らない", async () => {
       await page.goto(site.url(HOST, "/login"));
       const popup = await openPopupFor(b, page);
       // 設定は service worker が保存してから画面に戻る（押した直後には変わらない）。
-      await popup.getByLabel("入力のみ（Example）").click();
-      await expect(popup.getByLabel("入力のみ（Example）")).toBeChecked();
+      await popup.getByRole("list", { name: "アイテム" }).getByRole("button", { name: /^Example/ }).first().click();
+      await popup.getByLabel("自動で送信しない").click();
+      await expect(popup.getByLabel("自動で送信しない")).toBeChecked();
+      await popup.getByRole("button", { name: "戻る" }).click();
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を入力", exact: true }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力$/ }).click();
       await closed;
       expect(await page.inputValue("[name=username]")).toBe("alice");
       expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
