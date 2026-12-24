@@ -83,7 +83,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 | メソッドと route | 認証 | すること |
 |---|---|---|
 | `GET /account/recovery-key` | 普通のセッション | 復旧キーの ID（`recovery_key_id`。無ければ null）、作った日、最後に使った日 |
-| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
+| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "wrap_format", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
 | `POST /account/recovery-key/confirm` | 普通のセッション | 本文 `{ "recovery_key_id" }`。保留のものを今の復旧キーに切り替える |
 | `DELETE /account/recovery-key` | 普通のセッション＋本人の確かめ | 無効にする。列を NULL にする |
 

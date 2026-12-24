@@ -375,7 +375,10 @@ export const PASSKEY_NOT_VERIFIED = "パスキーを確認できませんでし�
 export const PRF_UNOPENED = "このパスキーではロック解除できませんでした。";
 /** パスキーだけのログインで、PRF のラップを開けなかった（上の理由のほか、読まなくなった古い形式。ADR 0017 の 1）。 */
 export const PRF_LOGIN_UNOPENED =
-  "このパスキーではロック解除できませんでした。マスターパスワードでログインし、設定でロック解除を再設定してください。";
+  "このパスキーではロック解除できませんでした。マスターパスワードでログインし、設定でロック解除を設定し直してください。";
+/** 上と同じで、Secret Key を入力したとき。打ち間違いを区別できないので、先に Secret Key を確かめてもらう。 */
+export const PRF_LOGIN_UNOPENED_ENTERED =
+  "このパスキーではロック解除できませんでした。Secret Key を確認してください。正しい場合は、マスターパスワードでログインし、設定でロック解除を設定し直してください。";
 /**
  * 復旧キーのラップを開けなかった。復旧キーと Secret Key はサーバが先に確かめているので、入力の誤りではなく、
  * ラップが古い形式か、今の Account Key のものでない（ADR 0018 の 2）。
@@ -1603,7 +1606,7 @@ export class VaultSession {
         assertion.rawId,
         result.prf_account_key_id,
         result.prf_wrapped_account_key,
-        PRF_LOGIN_UNOPENED,
+        saved === null ? PRF_LOGIN_UNOPENED_ENTERED : PRF_LOGIN_UNOPENED,
       );
       const master: MasterState = { generation: state.generation, kdf: state.kdf, account: state.account };
       const lock: PasskeyLock = {

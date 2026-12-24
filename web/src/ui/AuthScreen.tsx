@@ -35,6 +35,7 @@ import { loadWasm } from "../wasm";
 import {
   AccountChangedError,
   PRF_LOGIN_UNOPENED,
+  PRF_LOGIN_UNOPENED_ENTERED,
   PRF_NOT_ENABLED,
   VaultSession,
   checkRegistrationTarget,
@@ -306,7 +307,10 @@ function LoginForm({
       setChanged({ email: err.email, previousId: err.previousId });
     }
     else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfError(PRF_NOT_ENABLED);
-    else if (err instanceof UserError && err.message === PRF_LOGIN_UNOPENED) setPrfError(PRF_LOGIN_UNOPENED);
+    else if (
+      err instanceof UserError &&
+      (err.message === PRF_LOGIN_UNOPENED || err.message === PRF_LOGIN_UNOPENED_ENTERED)
+    ) setPrfError(err.message);
     else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
   };
 

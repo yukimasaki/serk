@@ -19,7 +19,8 @@ import { RecoveryFlow } from "../ui/RecoveryFlow";
 import { VaultScreen } from "../ui/VaultScreen";
 import { webAccountKeysKey } from "./accountRecords";
 import {
-  PRF_LOGIN_UNOPENED, RECOVERY_UNOPENED, VaultSession, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
+  PRF_LOGIN_UNOPENED, PRF_LOGIN_UNOPENED_ENTERED, RECOVERY_UNOPENED, VaultSession, newSecretKey, openRecoveryKey,
+  recoveryAuthKey, registerAccount,
 } from "./session";
 import { emptyPayload } from "./types";
 
@@ -142,7 +143,7 @@ describe("v1 のパスキーのラップ", () => {
     putLegacyPrf(accountKeyId, format);
     server.requests = [];
 
-    await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED);
+    await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED_ENTERED);
     // 発行されたセッションは捨て、サーバのデータと、ID の控えは変えない。
     expect(server.requests.map((r) => `${r.method} ${r.path}`)).toContain("POST /api/v1/auth/logout");
     expect(sent("/sync")).toBe(false);
@@ -176,7 +177,7 @@ describe("v1 のパスキーのラップ", () => {
     server.accountEncryption.delete(EMAIL);
     for (const format of [null, 1, 2]) {
       putLegacyPrf(accountKeyId!, format);
-      await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED);
+      await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED_ENTERED);
     }
     expect(user().wrappedAccountKey).toBe(wrappedAccountKey);
     expect(server.accountEncryption.has(EMAIL)).toBe(false);
@@ -194,6 +195,24 @@ describe("v1 のパスキーのラップ", () => {
     fireEvent.click(screen.getByRole("button", { name: "マスターパスワードでログイン" }));
     expect(screen.queryByText(PRF_LOGIN_UNOPENED)).not.toBeInTheDocument();
     expect(screen.getByLabelText("マスターパスワード")).toHaveFocus();
+  });
+
+  it("Secret Key を入力したときは、先に Secret Key の確認を案内する", async () => {
+    const { session } = await legacyAccount();
+    await session.enablePasskeyUnlock(1, secretKey, null);
+    await session.logout();
+    render(<App />);
+    const open = async (key: string) => {
+      fireEvent.click(await screen.findByRole("button", { name: "パスキーでログイン" }));
+      fireEvent.change(await screen.findByLabelText("Secret Key"), { target: { value: key } });
+      fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    };
+    await open(newSecretKey());
+    expect(await screen.findByText(PRF_LOGIN_UNOPENED_ENTERED)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "マスターパスワードでログイン" })).toBeInTheDocument();
+    // 正しい Secret Key でやり直せる。
+    await open(secretKey);
+    expect((await screen.findAllByRole("button", { name: "設定" })).length).toBeGreaterThan(0);
   });
 });
 
@@ -253,7 +272,7 @@ describe("v2 のラップ", () => {
     expect(accountKeyId).not.toBe(oldPrf.accountKeyId);
     server.prfWraps.set(EMAIL, { ...oldPrf, accountKeyId });
     server.recoveryKeys.set(EMAIL, { ...oldRecovery, accountKeyId });
-    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => key)).rejects.toThrow(PRF_LOGIN_UNOPENED);
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => key)).rejects.toThrow(PRF_LOGIN_UNOPENED_ENTERED);
     await expect(recoverWith(text, key)).rejects.toThrow(RECOVERY_UNOPENED);
   });
 });
