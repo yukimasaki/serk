@@ -13,6 +13,7 @@ mod approval;
 
 pub(crate) use approval::USE_WEBUI;
 pub(crate) use approval::adopt_service_keys;
+pub(crate) use approval::confirm_deposited;
 pub use approval::login as login_with_approval;
 
 use std::collections::BTreeMap;
@@ -2590,13 +2591,16 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             adopt_before_deposit(ctx, &link)?;
             let mut account = ctx.home.account()?;
             // 名前だけが変わった Vault は、預けた鍵で確かめれば、パスワードも預け直しも要らない。
+            let mut skipped = Vec::new();
             if !rekey && link.is_service() {
                 let names = link_for(ctx, &account)?;
-                approval::refresh_names(ctx, names, &cache, false)?;
+                skipped = approval::refresh_names(ctx, names, &cache, false)?;
                 account = ctx.home.account()?;
             }
             let cfg = account.agent.clone().unwrap_or_default();
-            let stale = cfg.stale_vaults(&cache);
+            let mut stale = cfg.stale_vaults(&cache);
+            // 名前の確認だけを飛ばした Vault の鍵は使えるので、パスワードは要らない。
+            stale.retain(|id| !skipped.iter().any(|skipped| skipped == id));
             // 印を足す前の CLI が封印した名前の一覧には、高機密の印が無い（#125）。預け直して入れる。
             let needs_marks = !cfg.sealed_marks && !cache.vaults.is_empty();
             // 第 2 段を目標に上げる・鍵の階層を版 2 に切り替えるには、マスターパスワードが要る
@@ -4695,7 +4699,7 @@ pub fn agent_set_extension_vaults(
             Err(e)
                 if matches!(
                     e.downcast_ref::<crate::store::LookupError>(),
-                    Some(crate::store::LookupError::NoVault(_))
+                    Some(crate::store::LookupError::NoVault { .. })
                 ) =>
             {
                 target.clone()

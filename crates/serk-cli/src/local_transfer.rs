@@ -539,17 +539,18 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                 Ok(())
             })?
             .context("預託中にこの端末の設定が消えました")?;
-        Ok(deposited)
+        Ok((deposited, latest_vault.clone()))
     })()
     .inspect_err(|_| session::forget_after_logout(&ctx.home, &mut link, &account.tag));
     let _ = session::with_api(&ctx.home, &account, |api| {
         api.remove_local_transfer(request_id)
     });
-    let deposited: Deposited = result?;
+    let (deposited, deposited_vault): (Deposited, CachedVault) = result?;
     println!(
         "{}",
         deposited_message(vault_id, vault.wrapping.is_symmetric(), &deposited)
     );
+    session::confirm_deposited(ctx, link, &deposited_vault);
     Ok(())
 }
 

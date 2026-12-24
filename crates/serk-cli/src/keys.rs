@@ -1207,6 +1207,19 @@ fn unverify_names(config: &mut AgentConfig) {
     }
 }
 
+/// 名前と印を確かめていない Vault を、確かめるコマンド。
+pub(crate) fn refresh_guide(ids: &[String]) -> String {
+    let commands: Vec<_> = ids
+        .iter()
+        .map(|id| format!("`serk vault refresh {id}`"))
+        .collect();
+    format!(
+        "名前と高機密の印を確認できていない Vault が {} 個あります。次のコマンドで確認できます: {}",
+        ids.len(),
+        commands.join("、")
+    )
+}
+
 /// パスワードでは預けられない Vault の、鍵の戻し方。
 pub fn created_vault_guide(vault_id: &str) -> String {
     format!(
@@ -1291,6 +1304,16 @@ impl Keys {
                 decrypt_vault_meta(&key, vault).map(|m| Some(m.sensitive))
             }
             Keys::Agent(a) => a.current_sensitive(vault),
+        }
+    }
+
+    /// 今の名前と印を、預けた鍵で確かめられる Vault か（[`refresh_guide`] で案内できるか）。
+    pub fn can_confirm(&self, vault: &CachedVault) -> bool {
+        match self {
+            Keys::Local(_) => false,
+            Keys::Agent(a) => a
+                .key_match(vault)
+                .is_some_and(|found| found != KeyMatch::Changed),
         }
     }
 

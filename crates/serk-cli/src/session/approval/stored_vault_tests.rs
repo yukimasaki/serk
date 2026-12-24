@@ -23,6 +23,7 @@ use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
+mod names;
 mod policy_marks;
 mod registry_restore;
 mod undeposited;
@@ -545,6 +546,14 @@ impl Device<'_> {
     fn deposit_new_vault(&self, name: &str) -> String {
         let id = self.world.create_vault(name);
         self.deposit(&id).unwrap();
+        id
+    }
+
+    /// [`Self::deposit_new_vault`] の、名前をまだ確認していない形（端末鍵も、名前の一覧も無い）。
+    fn deposit_unconfirmed_vault(&self, name: &str) -> String {
+        self.world.agent.refuse_once("svc decrypt".to_owned());
+        let id = self.deposit_new_vault(name);
+        assert!(self.agent_config().sealed_vault_names.is_none());
         id
     }
 }
@@ -1552,7 +1561,7 @@ impl Device<'_> {
 fn the_secret_key_is_never_sealed_with_an_existing_device_key() {
     let world = World::new();
     let device = world.approval_device("new");
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     let known = device.plant_device_key();
     device.edit(&web, Some("renamed"), None).unwrap();
     assert!(device.agent_config().sealed_secret_key.is_none());
@@ -1701,7 +1710,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
     let device = world.approval_device("new");
     let first = device.create_vault("first").unwrap();
     device.change_config(|config| config.sealed_by_service = false);
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     device.change_config(|config| {
         config.sealed_by_service = false;
         config.stored.remove(&web).unwrap();
@@ -1716,7 +1725,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
 fn a_device_key_created_by_another_process_is_used() {
     let world = World::new();
     let device = world.approval_device("new");
-    let id = device.deposit_new_vault("web");
+    let id = device.deposit_unconfirmed_vault("web");
     let tag = device.home.account().unwrap().tag;
     let key_id = device.device_key_id();
     let script = world.agent.script.clone();

@@ -382,6 +382,8 @@ pub(crate) struct VaultRow {
     items: usize,
     /// 高機密の印が分からなければ `None`。
     sensitive: Option<bool>,
+    /// 名前と印を、預けた鍵で確かめられる。
+    can_confirm: bool,
 }
 
 pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
@@ -392,12 +394,14 @@ pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
         let name = store.keys().vault_name(v)?;
         let label = store.vault_label(v)?;
         let sensitive = store.keys().vault_sensitive(v)?;
+        let can_confirm = store.keys().can_confirm(v);
         rows.push(VaultRow {
             id: v.id.clone(),
             name,
             label,
             items: store.cache.items_in(&v.id, false).count(),
             sensitive,
+            can_confirm,
         });
     }
     Ok(rows)
@@ -417,7 +421,10 @@ pub(crate) fn vault_list_json(rows: &[VaultRow]) -> serde_json::Value {
 
 pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let rows = vault_rows(ctx)?;
-    let unknown = rows.iter().filter(|v| v.sensitive.is_none()).count();
+    let (unconfirmed, unusable): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .filter(|v| v.sensitive.is_none())
+        .partition(|v| v.can_confirm);
     if json {
         println!("{}", vault_list_json(&rows));
     } else {
@@ -430,16 +437,51 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             println!("{}\t{}\t{} 件\t{mark}", v.id, v.label, v.items);
         }
     }
-    if unknown > 0 {
-        eprintln!(
-            "高機密の印が分からない Vault が {unknown} 個あります（{}）。`serk unlock` で読み直してください",
+    if !unconfirmed.is_empty() {
+        let ids: Vec<_> = unconfirmed.iter().map(|v| v.id.clone()).collect();
+        session::notify(&crate::keys::refresh_guide(&ids));
+    }
+    if !unusable.is_empty() {
+        let account = ctx.home.account()?;
+        let selects =
+            account.approval_login || account.agent.as_ref().is_some_and(|a| a.selects_vaults());
+        session::notify(&format!(
+            "この PC で鍵を使えない Vault が {} 個あります（{}）。使う場合は {} を実行してください",
+            unusable.len(),
             if json {
                 "\"sensitive\": null"
             } else {
                 "? の行"
+            },
+            if selects {
+                "`serk agent deposit-vault <Vault ID>`"
+            } else {
+                "`serk unlock`"
             }
-        );
+        ));
     }
+    Ok(())
+}
+
+/// `serk vault refresh`：Vault の今の名前と高機密の印を、預けた鍵で確かめて控える。サーバには書き込まない。
+///
+/// 毎回の承認の Vault では、承認の画面が出る。
+pub fn vault_refresh(ctx: &Ctx, vault: &str) -> anyhow::Result<()> {
+    let (_, store) = open_store(ctx)?;
+    let v = store.vault(Some(vault))?;
+    let name = match store.into_keys() {
+        Keys::Agent(mut agent) => {
+            let (metadata, saved) = agent.confirm_metadata(&v)?;
+            saved.context("この端末に Vault の名前と高機密の印を保存できませんでした")?;
+            metadata.name.clone()
+        }
+        // 鍵束の方式では、名前を控えずに毎回読む。
+        mut local => local.vault_name(&v)?.unwrap_or_else(|| v.id.clone()),
+    };
+    println!(
+        "Vault の名前を確認しました: {}",
+        crate::policy_marks::named(&name, &v.id)
+    );
     Ok(())
 }
 
