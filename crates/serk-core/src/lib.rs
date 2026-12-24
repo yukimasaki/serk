@@ -59,7 +59,7 @@ pub use keys::{
 };
 pub use totp::{Totp, TotpAlgorithm, TotpCode};
 pub use url_match::{
-    UrlMatch, match_item, match_url, public_suffix_list_version, registrable_domain,
+    UrlMatch, is_item_url, match_item, match_url, public_suffix_list_version, registrable_domain,
 };
 pub use vault::{
     VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,

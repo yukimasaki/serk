@@ -600,6 +600,14 @@ fn url_match_golden_vectors() {
 }
 
 #[wasm_bindgen_test]
+fn item_url_golden_vectors() {
+    use serk_core::test_vectors::ITEM_URL_VECTORS;
+    for (value, expected) in ITEM_URL_VECTORS {
+        assert_eq!(serk_wasm::is_item_url(value), *expected, "{value:?}");
+    }
+}
+
+#[wasm_bindgen_test]
 fn frame_match_golden_vectors() {
     use serk_core::test_vectors::FRAME_MATCH_VECTORS;
     for v in FRAME_MATCH_VECTORS {
