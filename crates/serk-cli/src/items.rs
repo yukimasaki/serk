@@ -465,9 +465,15 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
 
 /// `serk vault refresh`：Vault の今の名前と高機密の印を、預けた鍵で確かめて控える。サーバには書き込まない。
 ///
-/// 毎回の承認の Vault では、承認の画面が出る。
+/// 毎回の承認の Vault では、承認の画面が出る。手元のキャッシュの名前は古いかもしれないので、必ず先に
+/// 同期し、同期できなければ確かめずに止める。
 pub fn vault_refresh(ctx: &Ctx, vault: &str) -> anyhow::Result<()> {
-    let (_, store) = open_store(ctx)?;
+    anyhow::ensure!(
+        !ctx.no_sync,
+        "Vault の今の名前を確認するには、サーバとの同期が必要です。--no-sync を付けずに実行してください"
+    );
+    let (_, store) =
+        open_for_write(ctx).context("サーバと同期できないので、Vault の名前を確認していません")?;
     let v = store.vault(Some(vault))?;
     let name = match store.into_keys() {
         Keys::Agent(mut agent) => {
@@ -571,7 +577,7 @@ pub(crate) fn vault_create_with_approval(
     after_write(ctx, &account);
     // エージェントの方式では、新しい Vault の鍵を預ける。
     let cache = ctx.home.load_cache()?;
-    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
+    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache, Some(&id))
         .context(session::DEPOSIT_LEFT)?;
     println!(
         "Vault を作りました: {name}（{id}）{}",
@@ -776,8 +782,10 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
     // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
     match session::sync_now(&ctx.home, &account) {
-        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
-            .context(session::DEPOSIT_LEFT)?,
+        Ok((cache, _)) => {
+            session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache, None)
+                .context(session::DEPOSIT_LEFT)?
+        }
         Err(e) => eprintln!(
             "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
              エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",

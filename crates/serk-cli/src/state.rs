@@ -826,6 +826,10 @@ pub struct AgentConfig {
     /// 封印した一覧なので、`serk unlock` で預け直して印を入れる。
     #[serde(default)]
     pub sealed_marks: bool,
+    /// 利用者が `serk agent forget --vault` で、最後の 1 つの Vault の登録を解除した。`stored` が空でも、
+    /// 最初の登録がまだの端末とは違い、登録を求めない（#417）。知らない版が書き直すと落ちるが、偽に戻るだけ。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unregistered_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1058,9 +1062,36 @@ impl AgentConfig {
             .collect()
     }
 
-    /// 使う Vault を選んで預けた端末か。控えが 1 つも無ければ、最初の登録がまだ済んでいない。
+    /// 使う Vault を選んで預けた端末か。控えが 1 つも無ければ、利用者がすべての登録を解除したときを除いて、
+    /// 最初の登録がまだ済んでいない。
     pub fn selects_vaults(&self) -> bool {
-        self.sealed_by_service && !self.stored.is_empty()
+        self.sealed_by_service && (!self.stored.is_empty() || self.unregistered_all)
+    }
+
+    /// パスワードで鍵を預け直すときに、この Vault も預けるか。使う Vault を選んだ端末では、控えのあるものだけ。
+    pub fn registers(&self, vault_id: &str) -> bool {
+        !self.selects_vaults() || self.stored.contains_key(vault_id)
+    }
+
+    /// Vault の登録を解除する（控えを消す）。
+    pub fn unregister(&mut self, vault_id: &str) {
+        if self.stored.remove(vault_id).is_some() && self.stored.is_empty() {
+            self.unregistered_all = true;
+        }
+    }
+
+    /// 預けた鍵は使えるが、今の名前と印を確かめていない Vault。
+    pub fn unconfirmed_vaults(&self, cache: &Cache) -> Vec<String> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| {
+                self.stored.get(&v.id).is_some_and(|s| {
+                    s.key_match(v) != KeyMatch::Changed && !s.has_confirmed_metadata(v)
+                })
+            })
+            .map(|v| v.id.clone())
+            .collect()
     }
 
     /// この端末では使わないとみなす、一度も鍵を預けていない Vault（対称ラップ）。
@@ -1988,6 +2019,14 @@ mod tests {
         stale.sort_unstable();
         assert_eq!(stale, ["recreated", "renamed"]);
         assert_eq!(cfg.unregistered_vaults(&cache), ["new"]);
+
+        // 利用者がすべての登録を解除した。
+        let mut emptied = cfg.clone();
+        for id in ["same", "recreated", "renamed"] {
+            emptied.unregister(id);
+        }
+        assert!(emptied.stale_vaults(&cache).is_empty());
+        assert_eq!(emptied.unregistered_vaults(&cache).len(), 4);
 
         // 控えが 1 つも無ければ、最初の登録としてすべて数える。
         cfg.stored.clear();

@@ -286,7 +286,7 @@ serk vault list --json    # "vaults" に "name":"dev" があること
    | 端末 | すること |
    |---|---|
    | `serk login --approval` でログインした | エージェントが、選ばれた ID ごとに `serk agent deposit-vault <Vault ID>` を流す。利用者は、WebUI に出た Vault の名前を見て［鍵を預ける］を押し、Windows Hello で承認する。全部済んだら、エージェントが `serk unlock` を流す（1 つも預けないうちに流すと、預けるよう案内して止まる） |
-   | マスターパスワードでログインした | 利用者に、自分の端末で `serk unlock` を流してもらう。マスターパスワードを 1 回聞かれ、**パスワードで開ける Vault の鍵が、選ばなかったものも含めて全部預けられる**（更新の前からの動き）。CLI が ID を挙げた Vault（Windows Hello で作ったもの）は、使うものだけ、エージェントが `serk agent deposit-vault <Vault ID>` を流す。預ける Vault を選びたければ、`serk unlock` の前に `serk login --approval` でログインし直し、上の行で進める |
+   | マスターパスワードでログインした | 利用者に、自分の端末で `serk unlock` を流してもらう。マスターパスワードを 1 回聞かれ、**更新の前にこの PC に鍵を預けていた Vault のうち、パスワードで開けるものが、選ばなかったものも含めて全部預けられる**。預けたことのない Vault は預けられない。使わない Vault は、先に `serk agent forget --vault <Vault ID>` で登録を解除できる。CLI が ID を挙げた Vault（Windows Hello で作ったもの）は、使うものだけ、エージェントが `serk agent deposit-vault <Vault ID>` を流す。預ける Vault を選びたければ、`serk unlock` の前に `serk login --approval` でログインし直し、上の行で進める |
 
    名前を控えずに更新したときは、エージェントが `undeposited_vaults` の ID を 1 つずつ `deposit-vault` に渡し、利用者が WebUI の［預託する Vault を確認］に出た名前で決めます。使わない Vault なら［キャンセル］を押してもらい、エージェントは待っているコマンドを止めます
 3. エージェントが、もう一度 `serk status --json` を流し、**選んだ Vault が `undeposited_vaults` に残っていないこと**を確かめます。選ばなかった Vault は残ったままで構いません
@@ -340,8 +340,8 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | 承認の画面でパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、版 2 でない、Account Key の作り直しが途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者の端末で流してもらう |
 | `エージェントに接続できません` | 常駐エージェントが入っていない・動いていない。5 を済ませる |
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
-| `名前と高機密の印を確認できていない Vault が … 個あります`（`Vault が見つかりません` に続くこともある）・`serk vault list --json` の `name` が `null` | 鍵は登録済みで、Vault の今の名前だけを確認できていない。エージェントが、表示の `serk vault refresh <Vault ID>` を流す。毎回の承認の Vault では Windows の承認の画面が出るので、先に利用者に伝える。サーバのデータも高機密の印も変わらない |
-| `この PC に鍵を登録していない Vault が … 個あります` | 解錠は済んでいる。この PC で使わない Vault なら、することは無い。使うなら、エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する |
+| `名前と高機密の印を確認できていない Vault が … 個あります`（`Vault が見つかりません` に続くこともある）・`serk vault list --json` の `name` が `null` | 鍵は登録済みで、Vault の今の名前だけを確認できていない。エージェントが、表示の `serk vault refresh <Vault ID>` を流す（サーバと同期してから確認するので、オフラインでは失敗する）。毎回の承認の Vault では Windows の承認の画面が出るので、先に利用者に伝える。サーバのデータも高機密の印も変わらない |
+| `この PC に鍵を登録していない Vault が … 個あります` | 解錠は済んでいる。この PC で使わない Vault なら、することは無い。使うなら、エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する。すべて登録するなら、利用者の端末で `serk unlock --rekey` を流してもらう（マスターパスワードと Secret Key を聞かれる） |
 | `サーバの応答の形式が不正です` | サーバが、受け付けられない形の ID などを返した。サーバが壊れているか、乗っ取られた疑いがある。応答は取り込んでいない。流し直さずに止め、利用者とサーバの管理者に伝える |
 | `エージェントの鍵か名前が古い Vault … マスターパスワードを入力してください` | 登録した Vault の鍵が変わったか、更新のあとの登録が済んでいない。使う Vault なら [10-2](#10-2-更新のあとに-1-回だけすることwindows-hello-を使う-wsl)。この PC で使わない Vault なら、利用者に確かめてから、エージェントが `serk agent forget --vault <Vault ID>` で登録を解除し、`serk unlock` を流し直す |
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する。`--require-windows-hello` で作った Vault も同じ手順で預けられる。パスワードで預けるなら、利用者の端末で `serk unlock --rekey`（`--require-windows-hello` で作ったまま鍵をローテーションしていない Vault は飛ばされ、CLI が Vault ID と次の操作を出す） |

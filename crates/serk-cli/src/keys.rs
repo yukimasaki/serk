@@ -589,6 +589,8 @@ pub struct AgentKeys {
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
     stored: BTreeMap<String, StoredVault>,
     sealed_by_service: bool,
+    /// 使う Vault を選んで預けた端末か（[`AgentConfig::selects_vaults`]）。
+    selects_vaults: bool,
 }
 
 /// サーバを更新する前に封印まで済ませた、名前と印の一覧（[`AgentKeys::prepare_metadata`]）。
@@ -616,6 +618,7 @@ impl AgentKeys {
             names: None,
             stored: config.stored.clone(),
             sealed_by_service: config.sealed_by_service,
+            selects_vaults: config.selects_vaults(),
         }
     }
 
@@ -683,10 +686,7 @@ impl AgentKeys {
     fn key_unavailable(&self, vault: &CachedVault) -> anyhow::Error {
         if !vault.wrapping.is_symmetric() {
             anyhow::anyhow!("{}", created_vault_guide(&vault.id))
-        } else if self.sealed_by_service
-            && !self.stored.is_empty()
-            && !self.stored.contains_key(&vault.id)
-        {
+        } else if self.selects_vaults && !self.stored.contains_key(&vault.id) {
             anyhow::anyhow!(
                 "Vault {0} の鍵を、この PC に登録していません。`serk agent deposit-vault {0}` を実行してください",
                 vault.id
@@ -1214,7 +1214,7 @@ pub(crate) fn refresh_guide(ids: &[String]) -> String {
         .map(|id| format!("`serk vault refresh {id}`"))
         .collect();
     format!(
-        "名前と高機密の印を確認できていない Vault が {} 個あります。次のコマンドで確認できます: {}",
+        "名前と高機密の印を確認できていない Vault が {} 個あります。次のコマンドで確認できます（Windows の承認の画面が出ることがあります）: {}",
         ids.len(),
         commands.join("、")
     )

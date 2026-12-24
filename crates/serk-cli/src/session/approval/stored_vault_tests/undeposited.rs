@@ -90,3 +90,62 @@ fn the_first_registration_is_still_guided() {
     assert_eq!(prompts.asked.borrow().len(), 1);
     device.write(&id, "api").unwrap();
 }
+
+/// 鍵が変わった Vault のためにパスワードを入力しても、登録していない Vault は登録しない。
+#[test]
+fn a_password_registers_only_the_registered_vaults_again() {
+    let world = World::new();
+    let used = world.create_vault("used");
+    let device = world.password_device("pw");
+    let unused = world.create_vault("unused");
+    device.change_config(|config| config.stored.get_mut(&used).unwrap().key_epoch += 1);
+    let (ctx, prompts) = device.ctx(&[PASSWORD]);
+    let told = notices(|| session::unlock(&ctx, 60, false).unwrap());
+    assert_eq!(prompts.asked.borrow().len(), 1);
+    device.write(&used, "api").unwrap();
+    assert!(!device.agent_config().stored.contains_key(&unused));
+    assert!(told.iter().any(|text| text.contains(&unused)), "{told:?}");
+
+    // この端末で Vault を作ったときも、登録するのは新しい Vault だけ。
+    let (ctx, _) = device.ctx(&[PASSWORD]);
+    items::vault_create(&ctx, "made", "", false).unwrap();
+    let config = device.agent_config();
+    assert_eq!(config.stored.len(), 2);
+    assert!(!config.stored.contains_key(&unused));
+
+    // `--rekey` は、すべて登録する。
+    device.unlock_with_password().unwrap();
+    assert!(device.agent_config().stored.contains_key(&unused));
+}
+
+/// 最後の 1 つの登録を利用者が解除した端末は、最初の登録がまだの端末とは違い、パスワードを求めない。
+#[test]
+fn removing_the_last_registration_does_not_need_the_password() {
+    let world = World::new();
+    let id = world.create_vault("only");
+    let device = world.password_device("pw");
+    device
+        .without_password(|ctx| crate::local_transfer::forget_vault(ctx, &id))
+        .unwrap();
+    assert!(device.agent_config().stored.is_empty());
+    let told = notices(|| device.unlock().unwrap());
+    assert!(told.iter().any(|text| text.contains(&id)), "{told:?}");
+    // 案内のとおりに、もう一度登録できる。
+    device.deposit(&id).unwrap();
+    device.write(&id, "api").unwrap();
+}
+
+/// 案内する `--rekey` が、マスターパスワードのほかに Secret Key も聞くことを伝える。
+#[test]
+fn the_rekey_guide_mentions_the_secret_key() {
+    let world = World::new();
+    world.create_vault("used");
+    let device = world.password_device("pw");
+    world.create_vault("unused");
+    let told = notices(|| device.unlock().unwrap());
+    assert!(
+        told.iter()
+            .any(|text| text.contains("--rekey") && text.contains("Secret Key")),
+        "{told:?}"
+    );
+}

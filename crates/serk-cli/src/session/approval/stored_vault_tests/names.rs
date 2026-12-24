@@ -136,6 +136,55 @@ fn a_reference_by_an_unconfirmed_name_shows_the_command() {
     );
 }
 
+/// 同期した直後のキャッシュが古くても、サーバの今の名前を確認する。同期できなければ、確認したことにしない。
+#[test]
+fn refreshing_a_name_always_syncs_first() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("dev");
+    device.without_password(session::sync_command).unwrap();
+    world.edit_in_webui(&id, Some("dev-2"), None);
+    device
+        .without_password(|ctx| items::vault_refresh(ctx, &id))
+        .unwrap();
+    device.assert_remembered(&id, "dev-2", false);
+
+    world.edit_in_webui(&id, Some("dev-3"), None);
+    let (mut ctx, _) = device.ctx(&[]);
+    ctx.no_sync = true;
+    items::vault_refresh(&ctx, &id).unwrap_err();
+    let before = device.agent_config();
+    // サーバにつながっても同期できない（セッションが失効した）。
+    world.f.server.exec(
+        "UPDATE sessions SET revoked_at = 1 WHERE kind = 'cli_approval'",
+        &[],
+    );
+    device
+        .without_password(|ctx| items::vault_refresh(ctx, &id))
+        .unwrap_err();
+    assert_eq!(device.agent_config(), before);
+}
+
+/// 名前の確認だけが要る Vault には、同期のときも確認のコマンドを案内する。
+#[test]
+fn syncing_guides_to_the_refresh_command_for_a_renamed_vault() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("dev");
+    world.edit_in_webui(&id, Some("dev-2"), None);
+    let told = notices(|| device.without_password(session::sync_command).unwrap());
+    assert!(
+        told.iter().any(|text| {
+            text.contains(&format!("`serk vault refresh {id}`")) && text.contains("承認の画面")
+        }),
+        "{told:?}"
+    );
+    assert!(
+        !told.iter().any(|text| text.contains("serk unlock")),
+        "{told:?}"
+    );
+}
+
 /// 乗っ取られたサーバが、ID に改行や偽のコマンドを入れても、案内にもキャッシュにも入らない。
 #[test]
 fn a_vault_id_with_a_fake_command_is_refused() {

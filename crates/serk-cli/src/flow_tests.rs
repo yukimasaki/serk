@@ -1465,7 +1465,7 @@ fn depositing_keys_to_the_agent_records_the_key_epoch() {
     f.reload();
     let cache = f.server_state();
     let masters = f.masters();
-    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache, None).unwrap();
     assert_eq!(
         f.home
             .load_known()
@@ -1512,7 +1512,7 @@ fn depositing_after_the_service_falls_back_to_user_mode_records_user_mode_keys()
     let cache = f.server_state();
     let masters = f.masters();
     let mut account = f.home.account().unwrap();
-    session::deposit_vault_keys(&ctx, &mut account, &masters, &cache).unwrap();
+    session::deposit_vault_keys(&ctx, &mut account, &masters, &cache, None).unwrap();
     let cfg = f.home.account().unwrap().agent.unwrap();
     assert!(cfg.user_mode_keys, "user モードに預けた鍵を記録する");
     assert!(!cfg.sealed_by_service);
@@ -1562,7 +1562,8 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     let fake = f.use_fake_agent();
     fake.clear_log();
     let masters = f.masters();
-    let err = session::deposit_vault_keys(&ctx, &mut f.account, &masters, &stale).unwrap_err();
+    let err =
+        session::deposit_vault_keys(&ctx, &mut f.account, &masters, &stale, None).unwrap_err();
     assert!(format!("{err:#}").contains(stale_msg), "{err:#}");
     assert!(
         !fake.log().iter().any(|l| l.starts_with("store_key")),
@@ -1582,7 +1583,7 @@ fn cached_vault_key_older_than_the_verified_epoch_is_not_used() {
     let cache = f.server_state();
     assert_eq!(cache.vaults[&vid].key_epoch, 2);
     let masters = f.masters();
-    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache, None).unwrap();
 }
 
 /// #16（3 回目のレビュー P2）：鍵束の方式のログインで、Master Key を確かめるために取り出した
@@ -1683,7 +1684,7 @@ fn agent_key_ids_follow_the_vault_generation_and_key_epoch() {
     let cache = f.server_state();
     let ctx = f.ctx(Scripted::new(&[]));
     let masters = f.masters();
-    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache).unwrap();
+    session::deposit_vault_keys(&ctx, &mut f.account, &masters, &cache, None).unwrap();
     let vault = cache.vaults[&vid].clone();
     let id =
         crate::keys::vault_key_id(&f.account.server_account().unwrap(), &f.account.tag, &vault);

@@ -601,6 +601,7 @@ impl Fixture {
             sealed_vault_names: None,
             sealed_by_service: false,
             sealed_marks: true,
+            unregistered_all: false,
             stored: cache
                 .vaults
                 .values()

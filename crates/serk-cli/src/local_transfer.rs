@@ -571,7 +571,7 @@ pub(crate) fn forget_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     ctx.home.update_account(|current| {
         if current.tag == account.tag {
             if let Some(config) = current.agent.as_mut() {
-                config.stored.remove(vault_id);
+                config.unregister(vault_id);
             }
         }
         Ok(())
