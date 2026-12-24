@@ -6,6 +6,7 @@ import { externalRequest, forwardToHost } from "./checkpointTransfer";
 import { Controller } from "./controller";
 import { isTrustedSender, parseRequest, type Response } from "./messages";
 import { hostPermission } from "./serverUrl";
+import { clearClipboardIfMatches } from "./offscreenClipboard";
 import { loadWasm } from "./wasm";
 import wasmUrl from "@web/wasm/pkg/serk_wasm_bg.wasm?url";
 
@@ -13,6 +14,8 @@ import wasmUrl from "@web/wasm/pkg/serk_wasm_bg.wasm?url";
 const LOCK_ALARM = "serk-lock";
 /** 定期の確認（期限の確かめ直しと同期）。 */
 const TICK_ALARM = "serk-tick";
+/** コピーした値を消す期限に鳴らす（#430）。 */
+const CLIPBOARD_ALARM = "serk-clipboard";
 
 export function startBackground(): void {
   const controller = new Controller({
@@ -25,6 +28,11 @@ export function startBackground(): void {
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [hostPermission(origin)] }),
     deviceName: "Chrome 拡張機能",
     extensionId: chrome.runtime.id,
+    clipboard: {
+      clearIfMatches: clearClipboardIfMatches,
+      schedule: (at) => void chrome.alarms.create(CLIPBOARD_ALARM, { when: at }),
+      cancel: () => void chrome.alarms.clear(CLIPBOARD_ALARM),
+    },
     // 2 段階認証の承認の画面（ADR 0015 の 3-2）
     openTab: async (url) => {
       await chrome.tabs.create({ url });
@@ -79,6 +87,8 @@ export function startBackground(): void {
 
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === LOCK_ALARM || alarm.name === TICK_ALARM) void controller.onAlarm();
+    // 期限のときに消せなかったら、定期の確認でやり直す。
+    if (alarm.name === CLIPBOARD_ALARM || alarm.name === TICK_ALARM) void controller.onClipboardAlarm();
   });
   chrome.idle.onStateChanged.addListener((state) => {
     if (state === "locked") void controller.onDeviceLocked();
