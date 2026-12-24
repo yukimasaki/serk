@@ -511,11 +511,12 @@ export class FakeServer {
     if (path === "/account/passkeys/1/prf" && method === "PUT") {
       const assertion = (b.assertion ?? {}) as Record<string, unknown>;
       if (JSON.stringify(assertion).includes('"prf"')) return json(400, { error: "invalid_json" });
+      if (b.wrap_format !== 2) return json(400, { error: "invalid_wrap_format" });
       if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
       this.prfWraps.set(user.email, {
         credentialId: String(assertion.rawId),
         wrapped: String(b.prf_wrapped_account_key),
-        format: (b.wrap_format as number | undefined) ?? null,
+        format: b.wrap_format,
         accountKeyId: String(b.account_key_id),
       });
       return json(204, undefined);
@@ -764,12 +765,13 @@ export class FakeServer {
       });
     }
     if (path === "/account/recovery-key" && method === "PUT") {
+      if (b.wrap_format !== 2) return json(400, { error: "invalid_wrap_format" });
       if (b.current_auth_key !== user.authKey) return json(403, { error: "reauthentication_failed" });
       if (b.account_key_id !== user.accountKeyId) return json(409, { error: "account_key_changed" });
       this.recoveryKeys.set(user.email, {
         id: String(b.recovery_key_id),
         wrapped: String(b.recovery_wrapped_account_key),
-        format: (b.wrap_format as number | undefined) ?? null,
+        format: b.wrap_format,
         accountKeyId: String(b.account_key_id),
         authKey: String(b.recovery_auth_key),
       });

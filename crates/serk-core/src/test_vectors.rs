@@ -1623,10 +1623,9 @@ pub mod account_key_vectors {
     pub const CREDENTIAL_ID_B64: &str = "wP_uABEiM0RVZneImaq7zA";
     pub const PRF_WRAP_KEY_HEX: &str =
         "06746be8a4807c7080338029f18850757e15494ac951f243e369b3b109018b23";
-    /// PRF Wrap Key で包んだ Account Key（nonce は `d0`〜`e7`）。
-    pub const PRF_WRAP: &str = "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:uuXrXuHjQWqF_hIl3uDdnKo3U1vCsxBGgUIDU1S6hHqlosHfXhkIpZgZJu1OyXYR";
-    pub const PRF_WRAP_NONCE_START: u8 = 0xd0;
-    /// 同じ鍵で包んだ v2 のラップ（AAD の `vault_id` に [`ACCOUNT_KEY_ID`]。nonce は `10`〜`27`）。
+    /// 読まなくなった v1 のラップ（AAD の `vault_id` が空。nonce は `d0`〜`e7`）。開かないことを確かめる。
+    pub const PRF_WRAP_V1: &str = "v1:xchacha20poly1305:0NHS09TV1tfY2drb3N3e3-Dh4uPk5ebn:uuXrXuHjQWqF_hIl3uDdnKo3U1vCsxBGgUIDU1S6hHqlosHfXhkIpZgZJu1OyXYR";
+    /// PRF Wrap Key で包んだ Account Key（AAD の `vault_id` に [`ACCOUNT_KEY_ID`]。nonce は `10`〜`27`）。
     pub const PRF_WRAP_V2: &str = "v1:xchacha20poly1305:EBESExQVFhcYGRobHB0eHyAhIiMkJSYn:jejs05d7q6Gr242tksT6-lwNZhb_C0aA95rS9DiWFSSK2UBUFgQRs4JL_LLEgW3K";
     pub const PRF_WRAP_V2_NONCE_START: u8 = 0x10;
 
@@ -1639,10 +1638,9 @@ pub mod account_key_vectors {
     pub const RECOVERY_AUTH_KEY_HEX: &str =
         "811ee7fd6dd38c300101ba887d359549c39c7d9b23664209112d393f592e5a48";
     pub const RECOVERY_KEY_ID: &str = "ffeeddccbbaa99887766554433221100";
-    /// Recovery Wrap Key で包んだ Account Key（nonce は `e0`〜`f7`）。
-    pub const RECOVERY_WRAP: &str = "v1:xchacha20poly1305:4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3:IOKESz7wjz87xa9JbfBSUZJBsN_hpmdM5xBBBAzmbt3CamG3ehmBK_inU59ehMxc";
-    pub const RECOVERY_WRAP_NONCE_START: u8 = 0xe0;
-    /// 同じ鍵で包んだ v2 のラップ（AAD の `vault_id` に [`ACCOUNT_KEY_ID`]。nonce は `30`〜`47`）。
+    /// 読まなくなった v1 のラップ（AAD の `vault_id` が空。nonce は `e0`〜`f7`）。開かないことを確かめる。
+    pub const RECOVERY_WRAP_V1: &str = "v1:xchacha20poly1305:4OHi4-Tl5ufo6err7O3u7_Dx8vP09fb3:IOKESz7wjz87xa9JbfBSUZJBsN_hpmdM5xBBBAzmbt3CamG3ehmBK_inU59ehMxc";
+    /// Recovery Wrap Key で包んだ Account Key（AAD の `vault_id` に [`ACCOUNT_KEY_ID`]。nonce は `30`〜`47`）。
     pub const RECOVERY_WRAP_V2: &str = "v1:xchacha20poly1305:MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH:mNF6Sw3d3c0tG-avLrH53LAzRVssmkVsgEncnGLwAZsJL-6ePP8REdwxOvTmNefM";
     pub const RECOVERY_WRAP_V2_NONCE_START: u8 = 0x30;
 
@@ -1878,6 +1876,38 @@ mod tests {
         assert_eq!(decode_hex("00ff10"), vec![0x00, 0xff, 0x10]);
     }
 
+    /// v1 の AAD（`vault_id` が空）を手で組み立てて開く。v1 のラップの定数が、鍵も暗号文も正しく、AAD だけの
+    /// 違いで断られることを確かめるため。v1 の `record_kind` は型に無い。
+    fn open_v1(
+        key: &SymmetricKey,
+        record_kind: &str,
+        item_id: &str,
+        wrapped: &Envelope,
+    ) -> Vec<u8> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        let mut aad = Vec::new();
+        for field in [
+            "serk/aad",
+            "v1",
+            "xchacha20poly1305",
+            record_kind,
+            "",
+            item_id,
+        ] {
+            aad.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            aad.extend_from_slice(field.as_bytes());
+        }
+        chacha20poly1305::XChaCha20Poly1305::new(key.as_bytes().into())
+            .decrypt(
+                chacha20poly1305::XNonce::from_slice(&wrapped.nonce),
+                Payload {
+                    msg: &wrapped.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap()
+    }
+
     #[test]
     fn account_key_golden_vectors() {
         use super::account_key_vectors as v;
@@ -1932,15 +1962,19 @@ mod tests {
         let prf = PrfOutput::from_slice(&decode_hex(v::PRF_OUTPUT_HEX)).unwrap();
         let wk = derive_prf_wrap_key(&prf, &sk, &cred).unwrap();
         assert_eq!(wk.as_bytes().to_vec(), decode_hex(v::PRF_WRAP_KEY_HEX));
-        let wrapped: Envelope = v::PRF_WRAP.parse().unwrap();
+        let wrapped: Envelope = v::PRF_WRAP_V1.parse().unwrap();
         assert_eq!(
-            unwrap_account_key_with_prf(&wk, &cred, v::ACCOUNT_KEY_ID, &wrapped).unwrap(),
-            (ak.clone(), AccountKeyWrapFormat::V1)
+            open_v1(&wk, "account_key_prf", v::CREDENTIAL_ID_B64, &wrapped),
+            ak.as_bytes()
+        );
+        assert_eq!(
+            unwrap_account_key_with_prf(&wk, &cred, v::ACCOUNT_KEY_ID, &wrapped),
+            Err(crate::Error::Decryption)
         );
         let wrapped: Envelope = v::PRF_WRAP_V2.parse().unwrap();
         assert_eq!(
             unwrap_account_key_with_prf(&wk, &cred, v::ACCOUNT_KEY_ID, &wrapped).unwrap(),
-            (ak.clone(), AccountKeyWrapFormat::V2)
+            ak
         );
         let again = encrypt_with_nonce(
             &wk,
@@ -1954,14 +1988,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.to_string(), v::PRF_WRAP_V2);
-        let again = encrypt_with_nonce(
-            &wk,
-            &v::nonce(v::PRF_WRAP_NONCE_START),
-            ak.as_bytes(),
-            &Aad::new("", v::CREDENTIAL_ID_B64, RecordKind::AccountKeyPrfWrap),
-        )
-        .unwrap();
-        assert_eq!(again.to_string(), v::PRF_WRAP);
 
         // 復旧キー
         let rk = RecoveryKey::from_slice(&decode_hex(v::RECOVERY_KEY_HEX)).unwrap();
@@ -2000,16 +2026,24 @@ mod tests {
             keys.auth_key.as_bytes().to_vec(),
             decode_hex(v::RECOVERY_AUTH_KEY_HEX)
         );
-        let wrapped: Envelope = v::RECOVERY_WRAP.parse().unwrap();
+        let wrapped: Envelope = v::RECOVERY_WRAP_V1.parse().unwrap();
+        assert_eq!(
+            open_v1(
+                &keys.wrap_key,
+                "account_key_recovery",
+                v::RECOVERY_KEY_ID,
+                &wrapped
+            ),
+            ak.as_bytes()
+        );
         assert_eq!(
             unwrap_account_key_with_recovery(
                 &keys.wrap_key,
                 v::RECOVERY_KEY_ID,
                 v::ACCOUNT_KEY_ID,
                 &wrapped
-            )
-            .unwrap(),
-            (ak.clone(), AccountKeyWrapFormat::V1)
+            ),
+            Err(crate::Error::Decryption)
         );
         let wrapped: Envelope = v::RECOVERY_WRAP_V2.parse().unwrap();
         assert_eq!(
@@ -2020,7 +2054,7 @@ mod tests {
                 &wrapped
             )
             .unwrap(),
-            (ak.clone(), AccountKeyWrapFormat::V2)
+            ak
         );
         let again = encrypt_with_nonce(
             &keys.wrap_key,
@@ -2034,14 +2068,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(again.to_string(), v::RECOVERY_WRAP_V2);
-        let again = encrypt_with_nonce(
-            &keys.wrap_key,
-            &v::nonce(v::RECOVERY_WRAP_NONCE_START),
-            ak.as_bytes(),
-            &Aad::new("", v::RECOVERY_KEY_ID, RecordKind::AccountKeyRecoveryWrap),
-        )
-        .unwrap();
-        assert_eq!(again.to_string(), v::RECOVERY_WRAP);
         let again = encrypt_with_nonce(
             &ak.as_symmetric_key(),
             &v::nonce(v::VAULT_WRAP_NONCE_START),

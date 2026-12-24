@@ -75,8 +75,6 @@ fn aad(vault_id: &str, item_id: &str, record_kind: &str) -> Result<Aad, serk_cor
             "item_revision は encrypt_revision / decrypt_revision を使ってください",
         )),
         RecordKind::AccountKeyWrap
-        | RecordKind::AccountKeyPrfWrap
-        | RecordKind::AccountKeyRecoveryWrap
         | RecordKind::AccountKeyPrfWrapV2
         | RecordKind::AccountKeyRecoveryWrapV2 => Err(serk_core::Error::MalformedEnvelope(
             "Account Key のラップは Keyring の Account Key の操作を使ってください",

@@ -11,7 +11,7 @@ import {
   KEY_SETTINGS_CHANGED,
   PASSKEY_NOT_VERIFIED,
   PRF_NOT_RETURNED,
-  PRF_UNOPENED,
+  PRF_LOGIN_UNOPENED_ENTERED,
   UserError,
   VaultSession,
   newSecretKey,
@@ -143,7 +143,7 @@ describe("パスキーの PRF で開く", () => {
     await session.logout();
     prfValue = 3;
     const before = posts("/auth/logout").length;
-    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(PRF_UNOPENED);
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey)).rejects.toThrow(PRF_LOGIN_UNOPENED_ENTERED);
     expect(posts("/auth/logout").length).toBe(before + 1);
     // Secret Key を聞かれてキャンセルしても、受け取ったセッションを失効させる。
     prfValue = 9;

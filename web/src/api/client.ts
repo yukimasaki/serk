@@ -198,8 +198,8 @@ function reauthBody(authKey: string | null): RequestOptions {
 export type LoginResult = { kind: "signedIn" } | { kind: "secondFactor"; pending: PendingLogin };
 
 /**
- * この版が作る、PRF と復旧キーのラップの形式の番号（ADR 0017 の 1）。サーバは番号を控えるだけで、番号の無い
- * ラップ（`null`）は設定し直しを案内する。
+ * この版が作る、PRF と復旧キーのラップの形式の番号（ADR 0017 の 1）。サーバは、ほかの番号と
+ * 番号の無い登録を断る。前の版が保存した番号の無いラップ（`null`）には、設定し直しを案内する。
  */
 export const WRAP_FORMAT = 2;
 

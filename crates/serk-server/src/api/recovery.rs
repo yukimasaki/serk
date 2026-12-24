@@ -101,7 +101,7 @@ pub struct PendingKey {
     expected_recovery_key_id: Option<String>,
     recovery_key_id: String,
     recovery_wrapped_account_key: String,
-    /// ラップの形式の番号。省略したら NULL にする（前の番号を残さない）。
+    /// ラップの形式の番号（[`validate_wrap_format`]）。省略も `invalid_wrap_format` で断るため `Option` で受ける。
     wrap_format: Option<i64>,
     account_key_id: String,
     #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
@@ -199,6 +199,19 @@ pub async fn confirm(
     require_full_session(&user)?;
     let mut tx = user.begin_write(&state).await?;
     let now = now_ms();
+    // 番号の無いラップを受け付けていた前の版が置いた保留は、確定させない。今の復旧キーは残る。
+    let pending: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT recovery_pending_wrap_format FROM users
+         WHERE id = ? AND recovery_pending_key_id = ? AND recovery_pending_expires_at > ?",
+    )
+    .bind(user.user_id)
+    .bind(&req.recovery_key_id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(format) = pending {
+        validate_wrap_format(format)?;
+    }
     let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE users SET recovery_key_id = recovery_pending_key_id,
              recovery_wrapped_account_key = recovery_pending_wrapped_account_key,
