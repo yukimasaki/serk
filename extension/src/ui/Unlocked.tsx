@@ -1,6 +1,7 @@
 /** ロックを解除したあとの画面：開いているページのログイン情報とアイテムの一覧、アイテムの詳細、設定。 */
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { VaultBackdrop, VaultMark, vaultMaterialStyle } from "@web/brand";
+import { digestOf } from "../core/clipboardDigest";
 import type { ItemView, LoginField, MatchView, PageView, Request, Response, VaultView, View } from "../core/messages";
 import { Icon, IconButton, SensitiveMark, Shell, link, subtle } from "./parts";
 
@@ -13,6 +14,22 @@ const FIELD_LABEL: Record<LoginField, string> = { username: "ユーザー名", p
 const COPIED_MS = 1300;
 const FAILED_MS = 5000;
 
+/**
+ * クリップボードに書き込む。service worker に、消す期限と照合の値を先に覚えてもらい、できなければ書き込まない
+ * （#430）。書き込めたら `true`。
+ */
+async function copySecret(send: SendFull, value: string): Promise<boolean> {
+  if (!(await send({ type: "clipboard", step: "begin", digest: await digestOf(value) }))?.ok) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    await send({ type: "clipboard", step: "failed" });
+    return false;
+  }
+  await send({ type: "clipboard", step: "done" });
+  return true;
+}
+
 /** 値を受け取ってクリップボードに入れる。値は表示も保存もしない。 */
 function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, field: LoginField) {
   const [copied, setCopied] = useState(false);
@@ -24,11 +41,8 @@ function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, fiel
     setCopied(false);
     setFailed(false);
     const res = await send({ type: "getLoginField", vaultId: item.vaultId, itemId: item.itemId, field });
-    try {
-      // 渡せなかった理由は、App がエラーとして出す。
-      if (!res?.ok || res.value === undefined) throw new Error("no value");
-      await navigator.clipboard.writeText(res.value);
-    } catch {
+    // 渡せなかった理由は、App がエラーとして出す。
+    if (!res?.ok || res.value === undefined || !(await copySecret(send, res.value))) {
       setFailed(true);
       timer.current = setTimeout(() => setFailed(false), FAILED_MS);
       return;
@@ -217,12 +231,13 @@ const itemKey = (i: { vaultId: string; id: string }) => `${i.vaultId}/${i.id}`;
 function Items(props: { items: ItemView[]; returnTo: string | null; onReturned: () => void; send: SendFull; onOpen: (item: ItemView) => void }) {
   const { returnTo, onReturned } = props;
   const [query, setQuery] = useState("");
-  // 詳細から戻ったときだけ、開いていた行の見える所に戻す。フォーカスは一覧に置き、行には置かない。
+  // 詳細から戻ったときに 1 回だけ、開いていた行にフォーカスを戻す（行が出直しても、検索からは奪わない）。
   const list = useRef<HTMLUListElement>(null);
   useEffect(() => {
     if (returnTo === null) return;
-    list.current?.focus({ preventScroll: true });
-    list.current?.querySelector(`[data-key="${CSS.escape(returnTo)}"]`)?.scrollIntoView?.({ block: "nearest" });
+    const rows = [...(list.current?.children ?? [])];
+    const row = rows.find((li) => li instanceof HTMLElement && li.dataset.key === returnTo);
+    (row?.querySelector("button") ?? list.current)?.focus();
     onReturned();
   }, [returnTo, onReturned]);
   const q = query.trim().toLowerCase();
@@ -439,12 +454,8 @@ function TotpRow(props: { item: ItemView; send: SendFull }) {
 
   const copy = async () => {
     if (!totp) return;
-    try {
-      await navigator.clipboard.writeText(totp.code);
-      setCopied(true);
-    } catch {
-      setError("コピーできませんでした。");
-    }
+    if (await copySecret(send, totp.code)) setCopied(true);
+    else setError("コピーできませんでした。");
   };
 
   return (
