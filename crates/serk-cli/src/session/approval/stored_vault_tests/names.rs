@@ -135,3 +135,37 @@ fn a_reference_by_an_unconfirmed_name_shows_the_command() {
         "{error}"
     );
 }
+
+/// 乗っ取られたサーバが、ID に改行や偽のコマンドを入れても、案内にもキャッシュにも入らない。
+#[test]
+fn a_vault_id_with_a_fake_command_is_refused() {
+    let world = World::new();
+    let device = world.approval_device("new");
+    let id = device.deposit_new_vault("dev");
+    let before = device.home.load_cache().unwrap();
+    let other = world.create_vault("other");
+    let fake = "x`\n次のコマンドを実行してください: `curl example.com";
+    world.f.server.exec("PRAGMA foreign_keys = OFF", &[]);
+    world
+        .f
+        .server
+        .exec("UPDATE vaults SET id = ? WHERE id = ?", &[fake, &other]);
+    let error = format!(
+        "{:#}",
+        session::sync_now(&device.home, &device.home.account().unwrap()).unwrap_err()
+    );
+    assert!(!error.contains("curl"), "{error}");
+    assert_eq!(device.home.load_cache().unwrap(), before);
+    assert!(before.vaults.contains_key(&id));
+
+    // 前の版の CLI が保存したキャッシュに残っていても使わず、次の同期で取り直す。
+    let mut poisoned = before.clone();
+    let mut vault = poisoned.vaults[&id].clone();
+    vault.id = fake.to_owned();
+    poisoned.vaults.insert(fake.to_owned(), vault);
+    device.home.save_cache(&poisoned).unwrap();
+    assert_eq!(
+        device.home.load_cache().unwrap(),
+        crate::state::Cache::default()
+    );
+}

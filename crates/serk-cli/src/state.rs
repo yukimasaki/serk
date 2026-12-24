@@ -291,6 +291,10 @@ impl Home {
 
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
         let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
+        if !cache.has_valid_ids() {
+            // ID を確かめる前の版が保存したもの。使わずに、次の同期で全件を取り直す。
+            return Ok(Cache::default());
+        }
         cache.attach_account_encryption();
         Ok(cache)
     }
@@ -1649,6 +1653,35 @@ pub struct Cache {
     pub vaults: BTreeMap<String, CachedVault>,
     /// Vault の ID ごとのアイテム。
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
+}
+
+/// サーバから受け取ってよい ID（Vault・アイテムなど）の形か。サーバが作成のときに受け付ける形と同じ
+/// （1〜128 文字の英数字・`-`・`_`。`-` で始まるものを含む）。
+pub(crate) fn is_server_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Cache {
+    fn has_valid_ids(&self) -> bool {
+        self.vaults.iter().all(|(id, vault)| {
+            is_server_id(id)
+                && *id == vault.id
+                && vault.account_key_id.as_deref().is_none_or(is_server_id)
+        }) && self.items.iter().all(|(vault, items)| {
+            is_server_id(vault)
+                && items
+                    .iter()
+                    .all(|(id, item)| is_server_id(id) && *id == item.id && *vault == item.vault_id)
+        })
+    }
+}
+
+/// 画面に出す名前から、端末の表示を書き換えられる制御文字を除く。
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// AAD の検証を通ったアイテムの版番号（復号できた、または自分が書いた）。

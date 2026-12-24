@@ -98,7 +98,7 @@ impl Store {
         Ok(self
             .keys()
             .vault_name(vault)?
-            .unwrap_or_else(|| vault.id.clone()))
+            .map_or_else(|| vault.id.clone(), |name| crate::state::printable(&name)))
     }
 
     /// Vault を ID か名前で探す。`None` なら、Vault が 1 つだけのときにそれを使う。
