@@ -86,7 +86,7 @@ pub fn lock_data_dir(dir: &Path) -> Result<fs::File, String> {
         .open(dir.join(LOCK_FILE))
         .map_err(|e| {
             if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-                "同じデータのフォルダを、別のエージェントが使っています".to_string()
+                "同じデータのフォルダを、別の user モードのエージェントが使っています".to_string()
             } else {
                 format!("open {LOCK_FILE}: {e}")
             }
@@ -100,7 +100,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 }
 
 /// 解錠の本人確認（`consent` 方式）のダイアログに出す文面。
-const UNLOCK_MESSAGE: &str = "serk: エージェントを解錠します";
+const UNLOCK_MESSAGE: &str = "serk: ロックを解除します";
 
 /// 確認のウィンドウが閉じた理由を、応答の理由にする。
 fn deny_reason(closed: &str) -> DenyReason {
@@ -138,13 +138,11 @@ where
         }
         Ok(Outcome::Denied(closed)) => Ok(Err(deny_reason(closed))),
         Err(e) if text.timed.is_some() => {
-            eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");
+            eprintln!("serk-win-agent: 承認ウィンドウを出せないので、承認しません: {e}");
             Ok(Err(DenyReason::NoWindow))
         }
         Err(e) => {
-            eprintln!(
-                "serk-win-agent: 確認のウィンドウを出せません（親なしで本人確認します）: {e}"
-            );
+            eprintln!("serk-win-agent: 承認ウィンドウを出せません（親なしで本人確認します）: {e}");
             let verify = slot.lock().ok().and_then(|mut v| v.take());
             match verify {
                 Some(verify) => verify(None, false).map(Ok),
@@ -211,7 +209,7 @@ impl Platform for WinPlatform {
                         format!(
                             "{m}。Windows Hello の鍵が作り直されたか、unlock_method を変えた可能性があります。\
                              {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と \
-                             {POLICY_MAC_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
+                             {POLICY_MAC_FILE} を退避すると、次のロック解除で作り直します（保存した鍵は保存し直す必要があります）"
                         ),
                     )
                 };
@@ -239,7 +237,7 @@ impl Platform for WinPlatform {
                         ErrorCode::UnlockKeyUnavailable,
                         format!(
                             "{SEALED_FILE} があるのに {UNLOCK_KEY_FILE} がありません。\
-                             {UNLOCK_KEY_FILE} をバックアップから戻すか、{SEALED_FILE} を退避してから解錠し直してください"
+                             {UNLOCK_KEY_FILE} をバックアップから戻すか、{SEALED_FILE} を退避してからロックを解除し直してください"
                         ),
                     ));
                 }

@@ -697,7 +697,7 @@ fn on_ready(raw: isize) {
     };
     if !post_show(&webview, &text) || !post_plain(&webview, &guard) {
         // 戻すのは Shown から（decide は Loading・Shown で決められる）
-        fall_back(raw, "承認の画面に文面を送れません");
+        fall_back(raw, "承認ウィンドウに文面を送れません");
         return;
     }
     post(raw, WM_FOCUS, 0);
@@ -841,7 +841,7 @@ fn rearm(raw: isize) {
     .flatten();
     if let Some((guard, Some(webview))) = r {
         if !post_plain(&webview, &guard) {
-            fall_back(raw, "承認の画面にガードを送れません");
+            fall_back(raw, "承認ウィンドウにガードを送れません");
         }
     }
 }
@@ -871,11 +871,11 @@ fn tick(raw: isize) {
     .unwrap_or(Next::None);
     match next {
         Next::None => {}
-        Next::Fallback => fall_back(raw, "承認の画面の準備が 5 秒で終わりません"),
+        Next::Fallback => fall_back(raw, "承認ウィンドウの準備が 5 秒で終わりません"),
         Next::Timeout => decide(raw, End::Denied("timeout")),
         Next::Arm(json, Some(webview)) => {
             if !post_plain(&webview, &json) {
-                fall_back(raw, "承認の画面に armed を送れません");
+                fall_back(raw, "承認ウィンドウに armed を送れません");
             }
         }
         Next::Arm(_, None) => {}

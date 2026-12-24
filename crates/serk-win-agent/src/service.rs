@@ -190,7 +190,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
     fn save_creator_checkpoint(
@@ -200,7 +200,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
 
@@ -415,8 +415,8 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     let mut text = String::from("ポリシーは変えていません");
     for (vault, reason) in refused.iter().take(MAX_REFUSALS_SHOWN) {
         let reason = match reason {
-            MarkRefusal::Missing => "今の世代の鍵を預かっていません",
-            MarkRefusal::DifferentKeys => "預かっている鍵の値が食い違っています",
+            MarkRefusal::Missing => "今の世代の鍵が保存されていません",
+            MarkRefusal::DifferentKeys => "保存されている鍵の値が一致しません",
             MarkRefusal::OtherAccount => {
                 "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります"
             }
@@ -433,10 +433,10 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     // 次の操作は、Vault ごとに繰り返さない。
     let any = |reasons: &[MarkRefusal]| refused.iter().any(|(_, r)| reasons.contains(r));
     if any(&[MarkRefusal::Missing]) {
-        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で預けられます");
+        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で保存できます");
     }
     if any(&[MarkRefusal::DifferentKeys, MarkRefusal::NotRestored]) {
-        text.push_str("。食い違う鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で消して預け直してください");
+        text.push_str("。一致しない鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で削除して保存し直してください");
     }
     text
 }
@@ -864,7 +864,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::ExtensionUnlock {
@@ -887,7 +887,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::SetPolicyFromMarks {
@@ -901,7 +901,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "高機密の印の反映にはサービスモードが必要です",
+                    "高機密の設定の反映にはサービスモードが必要です",
                 ),
             },
             Command::SetExtensionVaults {
@@ -913,7 +913,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "拡張に出す Vault の変更にはサービスモードが必要です",
+                    "拡張機能で使う Vault の変更にはサービスモードが必要です",
                 ),
             },
             Command::SetPolicy { policy, version } => match self.signed() {
@@ -1100,7 +1100,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
@@ -1154,13 +1154,13 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let unlock_key = self
             .platform
             .obtain_unlock_key()
-            .map_err(|e| platform_err_as(id, "解錠", e))?;
+            .map_err(|e| platform_err_as(id, "ロック解除", e))?;
         // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
         let _sealed = lock_ignoring_poison(&self.sealed_lock);
         let sealed = self
@@ -1239,7 +1239,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Internal,
-                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+                "保存した鍵の記録を読めません。CLI と WebUI で保存し直してください",
             )
         };
         match self.platform.load_key_records() {
@@ -1375,7 +1375,7 @@ impl<P: Platform> Service<P> {
                     Response::err(
                         id,
                         ErrorCode::Denied,
-                        "このサーバとアカウントのブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
+                        "このサーバとアカウントの拡張機能での使用を許可していない Vault が含まれているため、鍵を渡しません",
                     )
                 })
         };
@@ -1687,13 +1687,13 @@ impl<P: Platform> Service<P> {
         // 版番号を確かめてから適用し終えるまで、ほかの set_policy を待たせる
         let mut current = lock_ignoring_poison(&s.policy_version);
         let Some(new_version) = version.or_else(|| current.checked_add(1)) else {
-            return Response::err(id, ErrorCode::Internal, "版番号を上げられません");
+            return Response::err(id, ErrorCode::Internal, "バージョン番号を上げられません");
         };
         if new_version > MAX_POLICY_VERSION {
             return Response::err(
                 id,
                 ErrorCode::BadRequest,
-                format!("版番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
+                format!("バージョン番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
             );
         }
         if new_version <= *current {
@@ -1701,7 +1701,7 @@ impl<P: Platform> Service<P> {
                 id,
                 ErrorCode::BadRequest,
                 format!(
-                    "版番号 {new_version} は今のポリシーの版（{}）以下なので、適用しません",
+                    "バージョン番号 {new_version} は今のポリシーのバージョン（{}）以下なので、適用しません",
                     *current
                 ),
             );
@@ -1821,7 +1821,7 @@ impl<P: Platform> Service<P> {
             Err(message) => return bad(id, &message),
         };
         let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = config.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -1902,7 +1902,7 @@ impl<P: Platform> Service<P> {
                 return Response::err(
                     id,
                     ErrorCode::Locked,
-                    "ロックされています。解錠してからやり直してください",
+                    "ロックされています。ロックを解除してからやり直してください",
                 );
             };
             // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。読めなければ断る
@@ -1915,7 +1915,7 @@ impl<P: Platform> Service<P> {
                 if before.require_prompt_every_time {
                     return bad(
                         id,
-                        "高機密の Vault はブラウザ拡張に出せません（高機密の印を外してから実行してください）",
+                        "高機密の Vault はブラウザ拡張機能では使えません（高機密の設定を解除してから実行してください）",
                     );
                 }
                 if before.extension_accounts.contains(account) {
@@ -1950,13 +1950,13 @@ impl<P: Platform> Service<P> {
                     ExtensionMetadataKey::Missing => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。CLI で鍵を預けてから実行してください",
+                            "拡張機能に渡せる鍵がありません。CLI で鍵を保存してから実行してください",
                         );
                     }
                     ExtensionMetadataKey::Redeposit => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。WebUI から預け直してから実行してください",
+                            "拡張機能に渡せる鍵がありません。WebUI から保存し直してから実行してください",
                         );
                     }
                 };
@@ -1975,7 +1975,7 @@ impl<P: Platform> Service<P> {
                     Err(_) => {
                         return bad(
                             id,
-                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確かめてください",
+                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確認してください",
                         );
                     }
                 };
@@ -2016,7 +2016,7 @@ impl<P: Platform> Service<P> {
             Err(message) => return bad(id, &message),
         };
         let Some(next_version) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = next.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -2053,7 +2053,7 @@ impl<P: Platform> Service<P> {
         if *current != base {
             return bad(
                 id,
-                "ポリシーの版が変わったので適用しません。もう一度実行してください",
+                "ポリシーのバージョンが変わったので適用しません。もう一度実行してください",
             );
         }
         match self.commit_policy(s, &mut current, &mut core, next_version, &bytes, next) {
@@ -2362,7 +2362,7 @@ impl<P: Platform> Service<P> {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
-                "ロック中は高機密 Vault・端末鍵・預託鍵を削除できません。解錠してから削除してください",
+                "ロック中は高機密 Vault・デバイスの鍵・保存した鍵を削除できません。ロックを解除してから削除してください",
             )));
         }
         let before = file.keys.len();
@@ -2397,7 +2397,7 @@ impl<P: Platform> Service<P> {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
-                "サービスモードで確認値を取得してください",
+                "サービスモードでチェックポイントを取得してください",
             );
         }
         if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
@@ -2418,7 +2418,12 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         payload: &[u8],
     ) -> Result<(), PlatformError> {
-        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        let invalid = || {
+            PlatformError::new(
+                ErrorCode::BadRequest,
+                "署名鍵一覧のチェックポイントが不正です",
+            )
+        };
         if self.signed().is_none()
             || scope.subject != TransferSubject::CreatorCheckpoint
             || scope.validate().is_err()
@@ -2456,7 +2461,7 @@ impl<P: Platform> Service<P> {
             if old.version >= pin.version {
                 return Err(PlatformError::new(
                     ErrorCode::BadRequest,
-                    "署名鍵一覧の確認値が巻き戻されています",
+                    "署名鍵一覧のチェックポイントが巻き戻されています",
                 ));
             }
         }
@@ -2872,8 +2877,8 @@ fn declared_vault_names(
     let read = |core: &mut AgentCore| -> Result<BTreeMap<String, String>, &'static str> {
         let vault_id = match core.key_lookup(now, &names.key_id) {
             Ok((Some(v), _)) if is_device_vault(&v) => v,
-            Ok(_) => return Err("端末鍵ではない鍵か、預かっていない鍵が指定されました"),
-            Err(_) => return Err("鍵を確かめられません"),
+            Ok(_) => return Err("デバイスの鍵ではない鍵か、保存されていない鍵が指定されました"),
+            Err(_) => return Err("鍵を確認できません"),
         };
         let env = Envelope::from_str(&names.envelope).map_err(|_| "暗号文の形式が不正です")?;
         let pt = core
@@ -4019,17 +4024,17 @@ mod tests {
             (
                 DenyReason::Rejected,
                 "rejected",
-                "承認の画面で［拒否］が選ばれたか、画面が閉じられました",
+                "承認ウィンドウで［拒否］が選ばれたか、画面が閉じられました",
             ),
             (
                 DenyReason::Timeout,
                 "timeout",
-                "承認の画面が 2 分で時間切れになりました",
+                "承認ウィンドウが 2 分で時間切れになりました",
             ),
             (
                 DenyReason::NoWindow,
                 "no_window",
-                "承認の画面を表示できませんでした",
+                "承認ウィンドウを表示できませんでした",
             ),
             (
                 DenyReason::HelloCanceled,
@@ -8396,7 +8401,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("解錠してから"),
+                .contains("ロックを解除してから"),
             "{v}"
         );
         f.unlock();
@@ -8426,7 +8431,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("WebUI から預け直して"),
+                .contains("WebUI から保存し直して"),
             "{v}"
         );
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
@@ -8927,7 +8932,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("預けた鍵の記録を読めません"),
+                .contains("保存した鍵の記録を読めません"),
             "{v}"
         );
     }

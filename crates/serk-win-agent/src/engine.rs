@@ -410,9 +410,11 @@ pub enum Decision {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EngineError {
-    #[error("エージェントはロックされています")]
+    #[error("Windows サービスはロックされています")]
     Locked,
-    #[error("承認の途中でロック・再解錠されたか、ポリシーが変わりました。やり直してください")]
+    #[error(
+        "承認中にロックまたは再度ロック解除されたか、ポリシーが変更されました。やり直してください"
+    )]
     SessionChanged,
     #[error("鍵が見つかりません")]
     NotFound,
@@ -420,21 +422,21 @@ pub enum EngineError {
         "この key_id は別の Vault の鍵か、別の鍵素材か、預託鍵か、復元できなかった鍵として預かっています"
     )]
     KeyConflict,
-    #[error("Vault の鍵かラップが、この端末に残っている記録と一致しません")]
+    #[error("Vault の鍵かラップが、このデバイスに残っている記録と一致しません")]
     RecordConflict,
     #[error(
         "エンベロープを復号・暗号化できません（鍵・item_id・record_kind・暗号文のいずれかが合いません）"
     )]
     Crypto,
-    #[error("預かっている鍵で、Vault の今のメタデータを開けないので、暗号化しませんでした")]
+    #[error("保存されている鍵で、Vault の今のメタデータを開けないので、暗号化しませんでした")]
     VaultKeyMismatch,
     #[error(
-        "Vault の鍵での暗号化には、今のメタデータ（current_metadata）が要ります。serk の CLI を更新してください"
+        "Vault の鍵での暗号化には、今のメタデータ（current_metadata）が必要です。serk の CLI を更新してください"
     )]
     MetadataRequired,
     #[error("鍵を封印できません: {0}")]
     Seal(#[from] SealError),
-    #[error("鍵をディスクに保存できないため、預かりませんでした: {0}")]
+    #[error("鍵をディスクに保存できませんでした: {0}")]
     Persist(String),
 }
 

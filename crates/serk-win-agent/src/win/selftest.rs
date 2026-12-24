@@ -163,7 +163,7 @@ fn sign_confirmed(
         }
         hello::sign(&key, Some(hwnd), &message).map(Some)
     })
-    .map_err(|m| format!("確認のウィンドウを出せません: {m}"))?;
+    .map_err(|m| format!("承認ウィンドウを出せません: {m}"))?;
     match shown {
         Outcome::Approved {
             result: Ok(Some(sig)),

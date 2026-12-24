@@ -443,7 +443,7 @@ pub enum Command {
 }
 
 /// `extension_unlock` に相手が無いときの文。相手を送らない古い拡張からの要求で起きる。
-pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張を更新してください";
+pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張機能を更新してください";
 /// CLI の要求に相手が無いときの文。相手を送らない古い CLI からの要求で起きる。
 pub const CLI_UPDATE_REQUIRED: &str = "serk の CLI を更新してください";
 
@@ -842,13 +842,13 @@ impl DenyReason {
     pub fn message(self) -> String {
         match self {
             DenyReason::Rejected => {
-                "承認の画面で［拒否］が選ばれたか、画面が閉じられました".to_string()
+                "承認ウィンドウで［拒否］が選ばれたか、画面が閉じられました".to_string()
             }
             DenyReason::Timeout => format!(
-                "承認の画面が {} 分で時間切れになりました",
+                "承認ウィンドウが {} 分で時間切れになりました",
                 CONFIRM_TIMEOUT_SECS / 60
             ),
-            DenyReason::NoWindow => "承認の画面を表示できませんでした".to_string(),
+            DenyReason::NoWindow => "承認ウィンドウを表示できませんでした".to_string(),
             DenyReason::HelloCanceled => {
                 "Windows Hello の本人確認がキャンセルされました".to_string()
             }
@@ -950,7 +950,7 @@ impl Response {
             id,
             body: Err(ErrorBody {
                 code: ErrorCode::ApprovalRequired,
-                message: "承認が要ります。承認の要求に署名して、同じ要求を送り直してください"
+                message: "承認が必要です。承認の要求に署名して、同じ要求を送り直してください"
                     .into(),
                 reason: None,
                 approval: Some(Box::new(challenge)),
@@ -2637,7 +2637,7 @@ mod tests {
         ));
         assert_eq!(
             v,
-            json!({"v":1,"id":3,"ok":false,"error":{"code":"denied","message":"承認の画面が 2 分で時間切れになりました","reason":"timeout"}})
+            json!({"v":1,"id":3,"ok":false,"error":{"code":"denied","message":"承認ウィンドウが 2 分で時間切れになりました","reason":"timeout"}})
         );
         // 理由の無いエラーには reason を書かない
         let v = line_json(&Response::err(None, ErrorCode::Locked, "m"));

@@ -159,7 +159,7 @@ fn approve(req: &HelperRequest, key_name: &str, create: bool) -> HelperOutcome {
         Ok(Outcome::Denied(_)) => denied(DenyReason::Rejected),
         Err(m) => failed(
             ErrorCode::Internal,
-            format!("確認のウィンドウを出せません: {m}"),
+            format!("承認ウィンドウを出せません: {m}"),
         ),
     }
 }

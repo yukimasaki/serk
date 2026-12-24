@@ -100,7 +100,7 @@ impl HelperReply {
         let r: Self = serde_json::from_slice(trim_ascii(line))
             .map_err(|_| "承認ヘルパーの出力を解釈できません".to_string())?;
         if r.v != HELPER_VERSION {
-            return Err(format!("承認ヘルパーの版が違います（{}）", r.v));
+            return Err(format!("承認ヘルパーのバージョンが違います（{}）", r.v));
         }
         Ok(r)
     }
@@ -119,7 +119,7 @@ impl HelperRequest {
         let r: Self = serde_json::from_slice(trim_ascii(line))
             .map_err(|_| "承認の要求を解釈できません".to_string())?;
         if r.v != HELPER_VERSION {
-            return Err(format!("承認の要求の版が違います（{}）", r.v));
+            return Err(format!("承認の要求のバージョンが違います（{}）", r.v));
         }
         Ok(r)
     }

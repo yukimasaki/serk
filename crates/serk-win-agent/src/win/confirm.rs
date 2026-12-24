@@ -193,7 +193,7 @@ fn confirm_erased(
                 // 承認ヘルパーの標準出力はブリッジとのやりとりに使い、標準エラーはブリッジが捨てるので、
                 // 利用者のフォルダのログにも 1 行書く。文面（Vault などの名前）は書かない
                 eprintln!(
-                    "serk: 承認の画面を WebView2 で出せないので、標準の確認のウィンドウに戻します（{reason}）"
+                    "serk: 承認ウィンドウを WebView2 で出せないので、標準のダイアログに切り替えます（{reason}）"
                 );
                 log_fallback(&reason);
                 verify

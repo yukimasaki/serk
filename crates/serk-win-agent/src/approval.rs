@@ -535,14 +535,14 @@ impl ApprovalError {
             }
             ApprovalError::Expired => "承認の要求の期限が切れました。やり直してください",
             ApprovalError::Locked => {
-                "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
+                "承認のあいだにロックされたので、中止しました。ロックを解除してからやり直してください"
             }
             ApprovalError::SessionChanged => {
-                "承認のあいだにロック・再解錠されたか、ポリシーが変わったので、取りやめました。やり直してください"
+                "承認中にロックまたは再度ロック解除されたか、ポリシーが変更されたため、中止しました。やり直してください"
             }
             ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
             ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
-            ApprovalError::BadSignature => "承認の署名を確かめられません",
+            ApprovalError::BadSignature => "承認の署名を確認できません",
         }
     }
 }

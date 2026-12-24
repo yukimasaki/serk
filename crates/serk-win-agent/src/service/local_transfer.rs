@@ -693,7 +693,7 @@ impl<P: Platform> Service<P> {
                     };
                     let Ok(verified) = pairing.reveal(&public, &random, request_now_ms) else {
                         // C と合わない・期限切れ。秘密は捨てる（ドロップでゼロ化される）
-                        return bad(id, "ペアリングの確認値が合いません");
+                        return bad(id, "ペアリングの確認値が一致しません");
                     };
                     let other =
                         self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
@@ -732,7 +732,7 @@ impl<P: Platform> Service<P> {
                         return bad(id, "先に確認コードの承認を求めてください");
                     };
                     if *browser_public != public || **browser_random != *random {
-                        return bad(id, "ペアリングの確認値が合いません");
+                        return bad(id, "ペアリングの確認値が一致しません");
                     }
                     let other =
                         self.other_pairings(&pending.origin, &pending.account_id, &pending.slot);
@@ -1032,7 +1032,11 @@ impl<P: Platform> Service<P> {
         };
         let transfers = lock_ignoring_poison(&signed.local_transfers);
         let Some(transfer) = transfers.pending.get(request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+            return Response::err(
+                id,
+                ErrorCode::NotFound,
+                "署名鍵のチェックポイントの要求がありません",
+            );
         };
         let offer = transfer.pending.offer();
         if offer.request.scope.origin != origin
@@ -1040,7 +1044,11 @@ impl<P: Platform> Service<P> {
             || offer.request.expires_at_ms <= now_ms()
             || transfer.lock_epoch != self.core().lock_epoch()
         {
-            return Response::err(id, ErrorCode::NotFound, "署名鍵の確認値の要求がありません");
+            return Response::err(
+                id,
+                ErrorCode::NotFound,
+                "署名鍵のチェックポイントの要求がありません",
+            );
         }
         Response::ok(id, serde_json::json!({"offer": offer}))
     }
@@ -1072,7 +1080,7 @@ impl<P: Platform> Service<P> {
             v.lock_epoch == lock_epoch && v.pending.offer().request.expires_at_ms > now
         });
         let Some(transfer) = transfers.pending.get(&reply.request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "預託の要求がありません");
+            return Response::err(id, ErrorCode::NotFound, "保存の要求がありません");
         };
         let request = &transfer.pending.offer().request;
         if let Some(origin) = checkpoint_origin {
@@ -1235,13 +1243,13 @@ impl<P: Platform> Service<P> {
         };
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
         let Some(transfer) = transfers.approved_vaults.remove(request_id) else {
-            return Response::err(id, ErrorCode::NotFound, "承認済みの預託要求がありません");
+            return Response::err(id, ErrorCode::NotFound, "承認済みの保存要求がありません");
         };
         if transfer.expires_at_ms <= now_ms() || self.core().lock_epoch() != transfer.lock_epoch {
             return Response::err(
                 id,
                 ErrorCode::Denied,
-                "預託の承認が期限切れか、常駐エージェントがロックされました",
+                "保存の承認が期限切れか、Windows サービスがロックされました",
             );
         }
         if let TransferSubject::CreatedVaultKey { .. } = &transfer.scope.subject {

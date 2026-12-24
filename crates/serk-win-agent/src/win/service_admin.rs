@@ -53,7 +53,7 @@ fn require_elevated() -> Result<(), String> {
     if is_elevated()? {
         Ok(())
     } else {
-        Err("管理者として（昇格して）流してください".into())
+        Err("管理者として（昇格して）実行してください".into())
     }
 }
 
@@ -82,7 +82,7 @@ fn run_install() -> Result<(), String> {
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     if open_service(&scm, SERVICE_QUERY_CONFIG)?.is_some() {
         return Err(format!(
-            "サービス {SERVICE_NAME} は既に登録されています。入れ直すときは、先に service uninstall を流してください"
+            "サービス {SERVICE_NAME} は既に登録されています。入れ直すときは、先に service uninstall を実行してください"
         ));
     }
 
@@ -96,7 +96,7 @@ fn run_install() -> Result<(), String> {
         .to_path_buf();
     if src_dir == dir {
         return Err(format!(
-            "{} の中からではなく、ビルドした exe のあるフォルダから流してください",
+            "{} の中からではなく、ビルドした exe のあるフォルダから実行してください",
             dir.display()
         ));
     }
@@ -176,7 +176,7 @@ fn run_install() -> Result<(), String> {
         match stop_and_delete(&svc) {
             Ok(()) => println!("失敗したので、サービス {SERVICE_NAME} の登録を取り消しました"),
             Err(d) => println!(
-                "サービス {SERVICE_NAME} の登録を取り消せません（{d}）。service uninstall を流してください"
+                "サービス {SERVICE_NAME} の登録を取り消せません（{d}）。service uninstall を実行してください"
             ),
         }
         return Err(e.clone());
@@ -191,9 +191,9 @@ fn prepare_and_start(svc: &ScHandle) -> Result<(), String> {
     let agent = svcdir::agent_dir()?;
     let root = agent.parent().ok_or("agent のフォルダの親がありません")?;
     svcdir::create_protected_dir(root, &service_sid)
-        .map_err(|e| format!("{e}（中身は消していません）"))?;
+        .map_err(|e| format!("{e}（中身は削除していません）"))?;
     svcdir::create_protected_dir(&agent, &service_sid)
-        .map_err(|e| format!("{e}（中身は消していません）"))?;
+        .map_err(|e| format!("{e}（中身は削除していません）"))?;
     println!("{} を用意しました", agent.display());
     let dir = svcdir::install_dir()?;
     register_event_source(&dir.join(AGENT_EXE).display().to_string())?;
@@ -220,7 +220,7 @@ fn run_uninstall() -> Result<(), String> {
     // 残る。サービスを止める前に断る
     if running_from(&dir)? {
         return Err(format!(
-            "{} の中の exe からは流せません。ビルドしたフォルダなど、別のコピーの serk-win-agent.exe から流してください",
+            "{} の中の exe からは実行できません。ビルドしたフォルダなど、別のコピーの serk-win-agent.exe から実行してください",
             dir.display()
         ));
     }
@@ -237,7 +237,7 @@ fn run_uninstall() -> Result<(), String> {
                 || !account.eq_ignore_ascii_case(SERVICE_ACCOUNT)
             {
                 return Err(format!(
-                    "サービス {SERVICE_NAME} の ImagePath かアカウントが service install の登録と違うので、止めも消しもしません（{image}、{account}）"
+                    "サービス {SERVICE_NAME} の ImagePath かアカウントが service install の登録と違うので、停止も削除もしません（{image}、{account}）"
                 ));
             }
             stop_and_delete(&svc)?;
@@ -249,7 +249,7 @@ fn run_uninstall() -> Result<(), String> {
     let agent = svcdir::agent_dir()?;
     if let Some(root) = agent.parent().filter(|r| r.exists()) {
         println!(
-            "{} は消していません（預けた鍵があります。要らなければ管理者が消してください）",
+            "{} は削除していません（保存した鍵があります。要らなければ管理者が削除してください）",
             root.display()
         );
     }
@@ -302,7 +302,7 @@ fn remove_install_files(dir: &Path) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(500));
         }
         if let Some(e) = last {
-            return Err(format!("{} を消せません: {e}", path.display()));
+            return Err(format!("{} を削除できません: {e}", path.display()));
         }
     }
     match std::fs::remove_dir(dir) {

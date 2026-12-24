@@ -103,7 +103,7 @@ impl<P: Platform> Service<P> {
         }
         match self.platform.load_creator_setup(&setup.service_account()) {
             Ok(Some(old)) if is_rollback(&old, setup) => {
-                return bad(id, "受取先鍵または署名鍵一覧が以前の版です");
+                return bad(id, "受取先鍵または署名鍵一覧が以前のバージョンです");
             }
             Ok(_) => {}
             Err(err) => return platform_err(id, err),
@@ -281,7 +281,7 @@ impl<P: Platform> Service<P> {
         {
             return Err(bad(
                 id,
-                "この Vault ID の鍵か記録が、この端末に既にあります",
+                "この Vault ID の鍵か記録が、このデバイスに既にあります",
             ));
         }
         Ok(())
@@ -433,7 +433,7 @@ impl<P: Platform> Service<P> {
                 pending.committed_generation = Some(server_generation);
                 if !pending.recorded {
                     eprintln!(
-                        "serk-win-agent: 作成した Vault の記録を保存できませんでした。ブラウザ拡張に出すには、WebUI から鍵を預け直してください"
+                        "serk-win-agent: 作成した Vault の記録を保存できませんでした。ブラウザ拡張機能で使うには、WebUI から鍵を保存し直してください"
                     );
                 }
                 Response::ok(id, json!({"stored": true, "recorded": pending.recorded}))
