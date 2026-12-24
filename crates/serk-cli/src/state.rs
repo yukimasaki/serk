@@ -373,6 +373,22 @@ impl Home {
             .then_some(copy)
     }
 
+    /// この Account Key で最後に確かめた一覧の写し。確認値だけを新しく取り込むと、確認値より古いことがある。
+    ///
+    /// 使う前に MAC を確かめるか、受け入れを断る向きにだけ使う。
+    pub(crate) fn last_creator_registry(
+        &self,
+        account_id: &str,
+        account_key_id: &str,
+    ) -> Option<serk_core::creator::CreatorRegistry> {
+        let copy: serk_core::creator::CreatorRegistry =
+            self.read(CREATOR_REGISTRY).ok().flatten()?;
+        (copy.account_id == account_id
+            && copy.account_key_id == account_key_id
+            && copy.checkpoint().is_ok())
+        .then_some(copy)
+    }
+
     /// `registry` が確認値と同じ版・同じ内容なら、写しを残す（サーバを復元したあとに登録し直すため。#390）。
     /// 残せなくても、呼び出し元の処理は止めない。
     pub(crate) fn remember_creator_registry(&self, registry: &serk_core::creator::CreatorRegistry) {

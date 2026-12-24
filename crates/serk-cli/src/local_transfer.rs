@@ -225,6 +225,18 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
     let account_key_id = state
         .account_key_id
         .context("Account Key を用意してください")?;
+    // WebUI は一覧の写しを持たず、失効が消えたことに気づけない。サービスの控えが進む前に止める。
+    if ctx
+        .home
+        .last_creator_registry(account_id, &account_key_id)
+        .is_some()
+    {
+        if let Some(registry) =
+            session::with_api(&ctx.home, &account, |api| api.creator_registry())?
+        {
+            crate::account::ensure_revocations_kept(&ctx.home, &registry, None)?;
+        }
+    }
     link.unlock()?;
     let subject = if let Some(initialize) = initialize {
         let mut nonce = [0; 32];
@@ -282,6 +294,7 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
                 pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
                 "署名鍵一覧の確認値のアカウントが一致しません"
             );
+            session::ensure_pin_keeps_revocations(&ctx.home, &account, &pin)?;
             ctx.home.save_creator_pin(&pin, true)?;
             println!("署名鍵一覧の確認値を登録しました。");
             return Ok(());

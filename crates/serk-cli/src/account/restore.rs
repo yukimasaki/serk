@@ -27,14 +27,14 @@ struct Plan {
 
 /// 写し `copy`（確認値と同じ内容）とサーバの一覧を合わせ、`revoke` を失効させる。MAC は確かめてあること。
 ///
-/// サーバの一覧が写しと同じか、写しより新しければ `None`（戻すものは無い）。
+/// サーバの一覧が写しと同じか、写しより新しくて失効が 1 つも消えていなければ `None`（戻すものは無い）。
 fn plan(
     copy: &CreatorRegistry,
     server: Option<&CreatorRegistry>,
     revoke: &[String],
 ) -> anyhow::Result<Option<Plan>> {
     let from = server.map_or(0, |s| s.version);
-    if from > copy.version
+    if (from > copy.version && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
         || server.is_some_and(|s| s.signers == copy.signers && from == copy.version)
     {
         return Ok(None);
@@ -69,7 +69,7 @@ fn plan(
     let to = if from < copy.version && signers == copy.signers {
         copy.version
     } else {
-        copy.version
+        from.max(copy.version)
             .checked_add(1)
             .context("署名鍵一覧の版が上限に達しました")?
     };
@@ -202,7 +202,9 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     let pin = home
         .creator_pin()?
         .context("署名鍵一覧の確認値がありません。`serk trust-creator-checkpoint --local` を実行してください")?;
-    let copy = home.creator_registry_copy(&pin).context(NO_COPY)?;
+    let copy = home
+        .last_creator_registry(&pin.account_id, &pin.account_key_id)
+        .context(NO_COPY)?;
 
     let opened = open_account_key(ctx, &initial)?;
     let current = &opened.current;
@@ -216,7 +218,8 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         current.newest_known().pending_account_key()?.is_none(),
         "アカウントの鍵の作り直しが途中です。終えるか取りやめてから、もう一度実行してください"
     );
-    copy.verify(key, account_id, id, &pin)
+    let own = copy.checkpoint()?;
+    copy.verify(key, account_id, id, &own)
         .context("この端末の署名鍵一覧を確認できません")?;
     let server = session::with_api(home, current, |api| api.creator_registry())?;
     if let Some(server) = &server {
@@ -224,12 +227,20 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
             .verify(key, account_id, id, &server.checkpoint()?)
             .context("サーバの署名鍵一覧を確認できません")?;
     }
+    // サーバの一覧が確認値より前なら、確認値と同じ内容の写しが要る。確認値以上なら、写しが古くても、
+    // 消えた失効を戻せる。
+    let is_older = match &server {
+        None => true,
+        Some(server) if server.version == pin.version => server.checkpoint()? != pin,
+        Some(server) => server.version < pin.version,
+    };
+    anyhow::ensure!(!is_older || own == pin, NO_COPY);
     let Some(plan) = plan(&copy, server.as_ref(), revoke)? else {
         anyhow::ensure!(
             revoke.is_empty(),
-            "サーバの署名鍵一覧は古くなっていません。`serk account revoke-creator-key` で失効してください"
+            "サーバの署名鍵一覧に、戻すものはありません。`serk account revoke-creator-key` で失効してください"
         );
-        println!("サーバの署名鍵一覧は古くなっていません。");
+        println!("サーバの署名鍵一覧に、戻すものはありません。");
         return Ok(());
     };
 
@@ -251,13 +262,22 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     } else {
         format!("\n開けなくなる Vault:{list}")
     };
+    let state = if is_older {
+        format!(
+            "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。",
+            plan.from, pin.version
+        )
+    } else {
+        format!(
+            "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません。",
+            plan.from
+        )
+    };
     let answer = ctx.prompter.visible(&format!(
-        "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。\n\
+        "{state}\n\
          サーバに戻す内容:{}{lost}\n\
          復元していない場合は、続けずにサーバの管理者に連絡してください。\n\
          サーバをバックアップから復元しましたか [y/N]: ",
-        plan.from,
-        pin.version,
         changes(server.as_ref(), &plan.signers),
     ))?;
     anyhow::ensure!(
@@ -414,11 +434,40 @@ mod tests {
         }
     }
 
+    /// 版が新しくても、失効が消えていれば戻し、サーバの次の版で終える。
+    #[test]
+    fn lost_revocations_are_restored_above_the_server() {
+        let copy = registry(5, vec![signer(1, false), signer(2, true)]);
+        let same_key = CreatorSigner {
+            signer_id: signer(3, false).signer_id,
+            ..signer(2, false)
+        };
+        assert_eq!(
+            lost_revocations(&copy, &registry(8, vec![signer(2, true), same_key])),
+            [signer(2, true).signer_id]
+        );
+        assert_eq!(lost_revocations(&copy, &copy), [""; 0]);
+        for signers in [
+            vec![signer(2, false), signer(4, false)],
+            vec![signer(4, false)],
+        ] {
+            let server = registry(8, signers);
+            assert_eq!(
+                lost_revocations(&copy, &server),
+                [signer(2, true).signer_id]
+            );
+            let plan = plan(&copy, Some(&server), &[]).unwrap().unwrap();
+            assert_eq!((plan.from, plan.to), (8, 9));
+            let (seen, done) = published(plan, None);
+            assert!(done && revoked(&seen[0], 2) && !revoked(&seen[0], 4));
+        }
+    }
+
     #[test]
     fn nothing_is_restored_when_the_server_is_not_older() {
         let copy = registry(5, vec![signer(1, false), signer(2, true)]);
         assert!(plan(&copy, Some(&copy), &[]).unwrap().is_none());
-        let newer = registry(6, vec![signer(1, false)]);
+        let newer = registry(6, vec![signer(1, true), signer(2, true), signer(3, false)]);
         assert!(plan(&copy, Some(&newer), &[]).unwrap().is_none());
     }
 

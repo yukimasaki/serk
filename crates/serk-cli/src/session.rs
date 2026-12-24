@@ -190,7 +190,33 @@ pub fn trust_creator_checkpoint(ctx: &Ctx, file: &std::path::Path) -> anyhow::Re
                 == Some(pin.account_key_id.as_str()),
         "署名鍵一覧の確認値のアカウントが一致しません"
     );
+    if !ctx.no_sync {
+        ensure_pin_keeps_revocations(&ctx.home, &account, &pin)?;
+    }
     ctx.home.save_creator_pin(&pin, true)
+}
+
+/// 版とダイジェストだけの確認値を取り込む前に、その一覧で、この端末で確かめた失効が消えていないかを見る。
+///
+/// 中身は、サーバの今の一覧が確認値と同じときだけ分かる。分からなければ通す。写しは残るので、一覧を使う
+/// ときに [`crate::account::ensure_revocations_kept`] が止める。
+pub(crate) fn ensure_pin_keeps_revocations(
+    home: &Home,
+    account: &Account,
+    pin: &serk_core::creator::CreatorRegistryPin,
+) -> anyhow::Result<()> {
+    let known = home
+        .last_creator_registry(&pin.account_id, &pin.account_key_id)
+        .and_then(|copy| copy.checkpoint().ok());
+    if known.is_none_or(|known| known == *pin) {
+        return Ok(());
+    }
+    match with_api(home, account, |api| api.creator_registry()) {
+        Ok(Some(registry)) if registry.checkpoint().is_ok_and(|own| own == *pin) => {
+            crate::account::ensure_revocations_kept(home, &registry, None)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// 照合済みのローカルサービスから、サーバ・アカウント・Account Key の一致する控えを取得する。
@@ -227,6 +253,7 @@ pub(crate) fn take_local_creator_checkpoint(
     }) {
         return Ok(());
     }
+    ensure_pin_keeps_revocations(home, account, &pin)?;
     home.save_creator_pin(&pin, true)
 }
 
@@ -543,7 +570,10 @@ fn keep_creator_registry(
             .ok()
             .flatten()
     });
-    if let Some(registry) = registry {
+    // 失効が消えた一覧で、前の写しを置き換えない。
+    if let Some(registry) =
+        registry.filter(|r| crate::account::ensure_revocations_kept(home, r, None).is_ok())
+    {
         home.remember_creator_registry(&registry);
     }
 }

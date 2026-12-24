@@ -303,7 +303,8 @@ fn open_public_wrapped_vault(
     let pin = home
         .creator_pin()?
         .context("署名鍵一覧の確認済みの版がありません")?;
-    open_with_registry(masters, vault, &pin, |registry, verified| {
+    open_with_registry(masters, vault, &pin, |registry, verified, key| {
+        crate::account::ensure_revocations_kept(home, registry, Some(key))?;
         // 一覧の MAC が有効なら、個々の署名が失効していても版の巻き戻しを防ぐ。
         home.save_creator_pin(verified, false)?;
         home.remember_creator_registry(registry);
@@ -314,7 +315,7 @@ fn open_public_wrapped_vault(
 /// 公開鍵ラップの Vault の名前。一覧の版を確認値と比べないので、画面に出す名前にだけ使う。何も保存しない。
 pub(crate) fn public_vault_label(masters: &Masters, vault: &CachedVault) -> Option<String> {
     let pin = vault.creator_registry.as_deref()?.checkpoint().ok()?;
-    let key = open_with_registry(masters, vault, &pin, |_, _| Ok(())).ok()?;
+    let key = open_with_registry(masters, vault, &pin, |_, _, _| Ok(())).ok()?;
     decrypt_vault_name(&key, vault).ok()
 }
 
@@ -326,6 +327,7 @@ fn open_with_registry(
     on_verified: impl FnOnce(
         &serk_core::creator::CreatorRegistry,
         &serk_core::creator::CreatorRegistryPin,
+        &serk_core::AccountKey,
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<SymmetricKey> {
     use base64::Engine as _;
@@ -368,7 +370,7 @@ fn open_with_registry(
             crate::account::restored_registry_error(registry, account, pin)
                 .unwrap_or_else(|| e.into())
         })?;
-    on_verified(registry, &verified.pin)?;
+    on_verified(registry, &verified.pin, account)?;
     let signed = serk_core::creator::SignedVaultWrap::parse(&vault.wrapped_key)?;
     let vault_binding = PublicVaultKeyBinding {
         recipient: binding,
@@ -400,6 +402,8 @@ fn has_current_creator_registry(home: Option<&Home>, vault: &CachedVault) -> any
     let Some(recipient) = state.recipient_for(vault) else {
         return Ok(false);
     };
+    // 一覧が確認値と違うときも、確認値を取り込み直す案内より先に、失効が消えたことを知らせる。
+    crate::account::ensure_revocations_kept(home, registry, None)?;
     if home.creator_pin()?.as_ref() != Some(&registry.checkpoint()?) {
         return Ok(false);
     }

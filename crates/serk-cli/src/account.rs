@@ -378,6 +378,65 @@ pub(crate) fn restored_registry_error(
     ))
 }
 
+/// `copy` で失効しているのに、`next` で失効になっていない（有効か、一覧に無い）署名鍵の ID。
+///
+/// 正しい更新では起きない。サーバは失効の取り消しと署名鍵の削除を断り、Account Key を作り直すと一覧の
+/// Account Key の ID が変わる。
+pub(crate) fn lost_revocations<'a>(
+    copy: &'a serk_core::creator::CreatorRegistry,
+    next: &serk_core::creator::CreatorRegistry,
+) -> Vec<&'a str> {
+    copy.signers
+        .iter()
+        .filter(|old| old.revoked)
+        .filter(|old| {
+            let mut same = next
+                .signers
+                .iter()
+                .filter(|new| new.signer_id == old.signer_id || new.public_key == old.public_key)
+                .peekable();
+            same.peek().is_none() || same.any(|new| !new.revoked)
+        })
+        .map(|old| old.signer_id.as_str())
+        .collect()
+}
+
+/// この端末で確かめた失効が消えた一覧を、版が新しくても受け入れない（#401）。確認値と写しを進める前と、
+/// 一覧を使う前に通す。
+///
+/// 写しより古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
+/// `key` があれば、写しの MAC も確かめ、合わない写しは使わない。
+pub(crate) fn ensure_revocations_kept(
+    home: &Home,
+    registry: &serk_core::creator::CreatorRegistry,
+    key: Option<&serk_core::AccountKey>,
+) -> anyhow::Result<()> {
+    let Some(copy) = home.last_creator_registry(&registry.account_id, &registry.account_key_id)
+    else {
+        return Ok(());
+    };
+    if registry.version < copy.version {
+        return Ok(());
+    }
+    if let Some(key) = key {
+        let own = copy.checkpoint()?;
+        if copy
+            .verify(key, &copy.account_id, &copy.account_key_id, &own)
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+    let lost = lost_revocations(&copy, registry);
+    anyhow::ensure!(
+        lost.is_empty(),
+        "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
+        registry.version,
+        lost.join("、")
+    );
+    Ok(())
+}
+
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
@@ -433,6 +492,13 @@ fn update_creator_registry(
                     }
                 })?
                 .pin;
+            ensure_revocations_kept(home, &registry, Some(key)).map_err(|e| {
+                if revoke.is_some() {
+                    e.context("署名鍵を失効していません")
+                } else {
+                    e
+                }
+            })?;
             home.save_creator_pin(&verified, false)?;
             home.remember_creator_registry(&registry);
             registry
@@ -599,6 +665,9 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
                 "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
             );
         }
+    }
+    if let Some(registry) = &registry {
+        ensure_revocations_kept(home, registry, None)?;
     }
     let list = session::with_api(home, &account, |api| api.creator_signers()).map_err(|e| {
         match status_code(&e) {

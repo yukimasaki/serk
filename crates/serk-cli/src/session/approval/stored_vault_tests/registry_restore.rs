@@ -510,3 +510,210 @@ fn the_restore_does_not_need_a_sync() {
     assert_eq!(device.state(), before);
     assert_eq!(files(), kept);
 }
+
+// ---------------------------------------------------------------------------
+// 版は新しいのに、失効が消えた一覧（#401）
+// ---------------------------------------------------------------------------
+
+const LOST: &str = "失効になっていません";
+
+/// 復元のあとに、別の端末が `backup` に署名鍵を 2 つ登録した一覧。版は復元の前より新しい。
+fn grown(world: &World, backup: &CreatorRegistry) -> CreatorRegistry {
+    let mut registry = backup.clone();
+    for _ in 0..2 {
+        let key = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        registry
+            .register(CreatorSigner {
+                signer_id: key.signer_id(),
+                service_id: "3".repeat(32),
+                public_key: key.public_key(),
+                revoked: false,
+            })
+            .unwrap();
+        registry.version += 1;
+    }
+    registry.authenticate(&world.keys.account_key).unwrap();
+    registry
+}
+
+#[track_caller]
+fn assert_lost(result: anyhow::Result<()>, id: &str) {
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains(LOST) && error.contains(id) && error.contains(RESTORE_COMMAND),
+        "{error}"
+    );
+}
+
+/// 一覧を受け入れるどの操作でも止まり、確認値・写し・常駐サービスの控えを進めない。一覧から消えていても
+/// 同じ。戻すと、ほかの端末の登録を残したまま、サーバの次の版で終わる。
+#[test]
+fn a_newer_registry_without_a_known_revocation_is_not_accepted() {
+    for (only_created, missing) in [(true, false), (true, true), (false, false)] {
+        let world = World::new();
+        let device = prepared(&world, only_created);
+        let (backup, id) = device.revoke_after_backup();
+        device.try_sync().unwrap();
+        let before = device.state();
+        let mut lost = grown(&world, &backup);
+        if missing {
+            lost.signers.retain(|signer| signer.signer_id != id);
+            lost.authenticate(&world.keys.account_key).unwrap();
+        }
+        assert!(lost.version > before.1.version);
+        world.serve_registry(&lost);
+        device.try_sync().unwrap();
+
+        let (ctx, _) = device.ctx(&[]);
+        assert_lost(crate::account::creator_signer_rows(&ctx).map(drop), &id);
+        for register in [false, true] {
+            let result = if register {
+                crate::local_transfer::register_vault_creator(&ctx, false)
+            } else {
+                crate::local_transfer::trust_local_creator_checkpoint(&ctx)
+            };
+            assert_lost(result, &id);
+        }
+        let pin = device.home.dir().join("exported.json");
+        let exported = lost.checkpoint().unwrap();
+        std::fs::write(&pin, serde_json::to_vec(&exported).unwrap()).unwrap();
+        assert_lost(session::trust_creator_checkpoint(&ctx, &pin), &id);
+        let error = device.revocation_error(&id);
+        assert!(
+            error.contains("署名鍵を失効していません") && error.contains(LOST),
+            "{error}"
+        );
+        if only_created {
+            let vaults = device.home.load_cache().unwrap().vaults;
+            let made = vaults.keys().next().unwrap();
+            assert_lost(device.write(made, "api"), &id);
+            assert_lost(device.login_with_password(), &id);
+        } else {
+            device.login_with_password().unwrap();
+        }
+        let now = device.state();
+        assert_eq!((now.1, now.2, now.3), (before.1, before.2, before.3));
+
+        let refused = device.state();
+        for confirm in [Some("n"), None] {
+            device.refused(confirm, &[]);
+        }
+        assert_eq!(device.state(), refused);
+        let (result, shown) = device.restore_while(Some("y"), &[], false, None);
+        result.unwrap();
+        assert!(shown.contains(LOST) && shown.contains(&id), "{shown}");
+        let (registry, pin, copy, _) = device.state();
+        assert_eq!(registry.version, lost.version + 1);
+        assert!(is_revoked(&registry, &id));
+        for signer in &lost.signers {
+            assert!(
+                registry
+                    .signers
+                    .iter()
+                    .any(|s| s.signer_id == signer.signer_id)
+            );
+        }
+        assert_eq!(pin, registry.checkpoint().unwrap());
+        assert_eq!(copy, Some(registry));
+        device.login_with_password().unwrap();
+        device.install_setup(&pin);
+        device.create_vault("after").unwrap();
+    }
+}
+
+/// 常駐サービスが先に受け入れていても、ログインで端末の確認値に取り込まない。戻したあとの版は、
+/// 常駐サービスの控えより上になる。
+#[test]
+fn a_service_that_accepted_the_registry_does_not_pass_it_on() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let (backup, id) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let before = device.state();
+    let lost = grown(&world, &backup);
+    world.serve_registry(&lost);
+    device.install_setup(&lost.checkpoint().unwrap());
+    assert_lost(device.login_with_password(), &id);
+    // サービスの控えと一覧が同じでも、Vault を作らない。
+    device.try_sync().unwrap();
+    assert_lost(device.create_vault("late").map(drop), &id);
+    let now = device.state();
+    assert_eq!((now.1, now.2), (before.1, before.2));
+    device.restore().unwrap();
+    let restored = device.home.creator_pin().unwrap().unwrap();
+    assert!(restored.version > device.service_pin().version);
+    device.install_setup(&restored);
+    device.login_with_password().unwrap();
+    device.create_vault("after").unwrap();
+}
+
+/// 中身を確かめられずに確認値だけが進んだ端末でも、一覧を使う所で止まる。写しは古いまま残り、戻せる。
+#[test]
+fn a_checkpoint_taken_without_the_registry_does_not_hide_the_loss() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let (backup, id) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let known = device.copy().unwrap();
+    let lost = grown(&world, &backup);
+    let pin = lost.checkpoint().unwrap();
+    let path = device.home.dir().join("exported.json");
+    std::fs::write(&path, serde_json::to_vec(&pin).unwrap()).unwrap();
+    let (mut ctx, _) = device.ctx(&[]);
+    ctx.no_sync = true;
+    session::trust_creator_checkpoint(&ctx, &path).unwrap();
+    assert_eq!(device.home.creator_pin().unwrap().unwrap(), pin);
+
+    // 確認値より前の一覧に戻すには、確認値と同じ写しが要る。
+    world.serve_registry(&backup);
+    let error = device.refused(Some("y"), &[]);
+    assert!(error.contains(AFTER_RESTORE), "{error}");
+
+    world.serve_registry(&lost);
+    device.try_sync().unwrap();
+    let last = || {
+        device
+            .home
+            .last_creator_registry(&known.account_id, &known.account_key_id)
+    };
+    assert_eq!(last(), Some(known.clone()));
+    let vaults = device.home.load_cache().unwrap().vaults;
+    let made = vaults.keys().next().unwrap();
+    assert_lost(device.write(made, "api"), &id);
+    assert_lost(device.login_with_password(), &id);
+    device.restore().unwrap();
+    assert!(is_revoked(&world.registry(), &id));
+    assert_eq!(world.registry().version, lost.version + 1);
+    device.login_with_password().unwrap();
+}
+
+/// 失効の足された新しい一覧は、確認なしで受け入れる。前の版のキャッシュと、MAC の合わない写しでは止めない。
+#[test]
+fn ordinary_changes_and_a_forged_copy_do_not_stop() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let kept = |registry: &CreatorRegistry, key| {
+        crate::account::ensure_revocations_kept(&device.home, registry, key)
+    };
+    let key = &world.keys.account_key;
+    kept(&backup, None).unwrap();
+    let (_, second) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    assert!(is_revoked(&device.copy().unwrap(), &second));
+    device.login_with_password().unwrap();
+
+    let mut forged = device.copy().unwrap();
+    for signer in &mut forged.signers {
+        signer.revoked = true;
+    }
+    std::fs::write(
+        device.home.dir().join(COPY),
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+    kept(&world.registry(), Some(key)).unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
+}
