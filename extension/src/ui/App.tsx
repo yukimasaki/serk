@@ -437,7 +437,7 @@ export function App({ bridge }: { bridge: Bridge }) {
                   {needsUnlock.map((v) => (
                     <li key={v.id} className="flex min-h-10 items-center gap-3 text-sm font-bold">
                       <VaultMark vaultId={v.id} size={24} />
-                      <span className="min-w-0 wrap-anywhere">{v.name ?? "（名前なし）"}</span>
+                      <span className="min-w-0 wrap-anywhere">{v.name ?? "（名前を確認できません）"}</span>
                     </li>
                   ))}
                 </ul>

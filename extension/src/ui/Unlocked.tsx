@@ -262,7 +262,7 @@ function ItemDetail(props: { item: ItemView; vault: VaultView | undefined; busy:
           <VaultBackdrop vaultId={item.vaultId} />
           <h2 className="pop-card-title">{item.title}</h2>
           {item.username && <p className="pop-card-sub">{item.username}</p>}
-          <p className="pop-card-action text-sm!">{vault?.name ?? "（名前なし）"}</p>
+          <p className="pop-card-action text-sm!">{vault?.name ?? "（名前を確認できません）"}</p>
         </div>
       </div>
       {item.kind === "login" && (
@@ -328,7 +328,7 @@ function Settings(props: { view: View; busy: boolean; send: SendFull; extra: Rea
           <li key={v.id} className="flex min-h-12 items-center gap-3 text-sm">
             <VaultMark vaultId={v.id} size={24} />
             <span className="min-w-0 flex-1 wrap-anywhere">
-              {v.name ?? "（名前なし）"}
+              {v.name ?? "（名前を確認できません）"}
               {v.sensitive && (
                 <span className="ml-2">
                   <SensitiveMark />

@@ -142,7 +142,7 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       const popup = await openPopup(context, extensionId);
       await popup.getByRole("button", { name: "同期" }).click();
       await expect(popup.getByText("別のデバイスで Vault の鍵が変更されました")).toBeVisible();
-      await expect(popup.getByRole("region", { name: "ロックされている Vault" })).toContainText("ログイン情報");
+      await expect(popup.getByRole("region", { name: "ロックされている Vault" })).toContainText("名前を確認できません");
       await expectVaults(popup, "ロック中");
       await expect(popup.getByRole("list", { name: "アイテム" })).not.toContainText("Example");
       await popup.getByLabel("マスターパスワード").fill(PASSWORD);
