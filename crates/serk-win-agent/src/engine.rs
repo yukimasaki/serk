@@ -4597,6 +4597,65 @@ mod tests {
         assert_eq!(core.status(now).key_count, 1);
     }
 
+    /// 毎回の承認が要る Vault のメタデータは、承認なしには暗号化できない。ただし、毎回の承認にする前に
+    /// 暗号化したものは、そのあとも同じ鍵で復号できる（#414。メタデータの AAD に版が無いため）。
+    #[test]
+    fn metadata_encrypted_before_a_vault_became_sensitive_still_opens() {
+        let now = Instant::now();
+        let mut core = unlocked(now);
+        store(&mut core, now, "k", "dev", 1);
+        let g = core.generation(now).unwrap();
+        let metadata = |name: &str| {
+            serk_core::encrypt_vault_metadata(
+                &vkey(1),
+                "dev",
+                &serk_core::VaultMetadata {
+                    name: name.into(),
+                    description: String::new(),
+                    sensitive: false,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap()
+        };
+        let current = metadata("開発用");
+        let write = req("dev", Operation::Write);
+        assert!(matches!(core.evaluate(now, &write), Decision::Allowed(_)));
+        let plaintext = serde_json::to_vec(&serde_json::json!({"name": "偽の名前"})).unwrap();
+        let fake = core
+            .encrypt(
+                now,
+                g,
+                "k",
+                "dev",
+                "",
+                RecordKind::VaultMetadata,
+                0,
+                &plaintext,
+                Some(&current),
+            )
+            .unwrap();
+        let mut sensitive = config();
+        sensitive.vaults.insert(
+            "dev".into(),
+            VaultPolicy {
+                require_prompt_every_time: true,
+                ..VaultPolicy::default()
+            },
+        );
+        core.replace_config(now, sensitive);
+        // 毎回の承認にしたあとは、暗号化に承認が要る
+        assert!(matches!(
+            core.evaluate(now, &write),
+            Decision::NeedsPrompt(_)
+        ));
+        // 先に作っておいた偽の名前は、今も開ける
+        let opened = serk_core::decrypt_vault_metadata(&vkey(1), "dev", &fake).unwrap();
+        assert_eq!(opened.name.as_str(), "偽の名前");
+        // 別の Vault のものとしては開けない（AAD に Vault の ID が入っている）
+        assert!(serk_core::decrypt_vault_metadata(&vkey(1), "other", &fake).is_err());
+    }
+
     /// 標準のダイアログの文では、名前に何を書かれても Vault の ID が先頭に出る。並べた一覧の区切りは、名前では作れない（#397）。
     #[test]
     fn vault_ids_come_before_names_that_imitate_them() {
