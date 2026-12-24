@@ -1094,6 +1094,18 @@ impl AgentConfig {
             .collect()
     }
 
+    /// 控えがあるのに `cache` に無く、サーバで削除されたとも確認できない Vault。
+    ///
+    /// 控えの版まで同期していないキャッシュ（同期に成功していない、作成のあとの同期に失敗した）では、
+    /// まだ取り込んでいないだけのことがある。控えの版まで同期していて無ければ、サーバで削除されている。
+    pub fn unsynced_vaults(&self, cache: &Cache) -> Vec<&str> {
+        self.stored
+            .iter()
+            .filter(|(id, stored)| !cache.vaults.contains_key(*id) && stored.version > cache.cursor)
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
     /// この端末では使わないとみなす、一度も鍵を預けていない Vault（対称ラップ）。
     pub fn unregistered_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
         cache
