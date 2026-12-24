@@ -32,10 +32,12 @@ Windows に serk の常駐エージェント（サービスモード）を入れ
 
 ## ビルドとテスト
 
-Rust（`wasm32-unknown-unknown` のターゲット）、`wasm-bindgen-cli`（`Cargo.lock` と同じ版）、Bun が要ります。
+Rust（`wasm32-unknown-unknown` のターゲット）、`wasm-bindgen-cli`（`Cargo.lock` と同じ版）、`cargo-about`（[README](../README.md#試してみる) の前提と同じ）、Bun が要ります。
 
 ```bash
-bun install
+(cd ../web && bun install --frozen-lockfile)
+bun install --frozen-lockfile
+(cd .. && bun third-party/generate.mjs --profile extension --out extension/public/THIRD-PARTY-NOTICES.txt)   # 無いと build が失敗する
 bun run build       # serk-wasm をビルドしてから .output/chrome-mv3 に出す
 bun run typecheck
 bun run lint
