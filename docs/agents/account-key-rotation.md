@@ -4,7 +4,7 @@
 
 ## 最初に守ること
 
-- **再生成とマスターパスワードの変更は、利用者に流してもらう。** `serk account rotate-key` と `serk account password` は、マスターパスワードと Secret Key を端末（`/dev/tty`）から読みます。エージェントは代わりに入力しません（[setup.md](setup.md) の「最初に守ること」と同じ）
+- **再生成とマスターパスワードの変更は、利用者に流してもらう。** `serk account rotate-key` と `serk account password` は、マスターパスワードと Secret Key をターミナル（`/dev/tty`）から読みます。エージェントは代わりに入力しません（[setup.md](setup.md) の「最初に守ること」と同じ）
 - **秘密の値を会話に出さない。** 漏れた疑いのあるパスワードも、貼らせない・聞かない
 
 ## 1. 何が漏れた疑いかを聞く
@@ -12,8 +12,8 @@
 次のどれかを 1 つずつ聞きます。
 
 - マスターパスワード
-- パスキー（盗まれた・無くした端末やセキュリティキー）
-- それ以外（端末のマルウェア、古いバックアップなど）
+- パスキー（盗まれた・無くしたデバイスやセキュリティキー）
+- それ以外（デバイスのマルウェア、古いバックアップなど）
 
 ## 2. 順番を決める
 
@@ -23,7 +23,7 @@
 | 再生成の途中で、マスターパスワードの漏えいに気づいた | ① `serk account rotate-key` で今の再生成を完了 → ② `serk account password` → ③ もう一度 `serk account rotate-key` |
 | パスワードは漏れていない | `serk account rotate-key` だけ |
 
-途中かどうかは、利用者に `serk account rotate-key` を流してもらうと分かります（途中なら続きから進みます）。再生成のあいだは、パスワードの変更が `account_key_rotation_pending` で断られます。
+途中かどうかは、利用者に `serk account rotate-key` を流してもらうと分かります（途中なら続きから進みます）。再生成のあいだは、パスワードの変更が `account_key_rotation_pending` で拒否されます。
 
 ## 3. パスキーを選ぶ
 
@@ -33,7 +33,7 @@
 
 ## 4. 終わったあと
 
-- ほかの端末は、サーバのセッションが切れています。利用者に、各端末でログインし直してもらいます
-- 再生成すると、すべての Vault の鍵が変わります。常駐エージェントの方式では、`serk login --approval` でログインする端末は、エージェントが `serk agent deposit-vault <Vault ID>` で Vault ごとに預け直し、利用者が WebUI と Windows Hello で承認します。パスワードで `serk login` する端末は、そのときに預け直されます。どちらも、先に `serk logout` は流しません
+- ほかのデバイスは、サーバのセッションが切れています。利用者に、各デバイスでログインし直してもらいます
+- 再生成すると、すべての Vault の鍵が変わります。Windows サービスの方式では、`serk login --approval` でログインするデバイスは、エージェントが `serk agent deposit-vault <Vault ID>` で Vault ごとに保存し直し、利用者が WebUI と Windows Hello で承認します。パスワードで `serk login` するデバイスは、そのときに保存し直されます。どちらも、先に `serk logout` は流しません
 - パスキーでのロック解除と復旧キーは、設定し直してもらいます
-- Windows サービスを使う場合は、WebUI のペアリング（`serk agent pair-web --replace`）を新しい Account Key で更新し、Vault 作成用の公開鍵の登録（`serk account register-vault-creator`）を行います。ペアリングの更新は、移行を始める前に済ませます。エージェントが `serk agent pair-web --replace` を流し、利用者が WebUI の［更新を開始］と Windows Hello の承認を行います（[セットアップ](setup.md#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)）
+- Windows サービスを使う場合は、WebUI のペアリング（`serk agent pair-web --replace`）を新しいアカウントの鍵で更新し、Vault 作成用の公開鍵の登録（`serk account register-vault-creator`）を行います。ペアリングの更新は、移行を始める前に済ませます。エージェントが `serk agent pair-web --replace` を流し、利用者が WebUI の［更新を開始］と Windows Hello の承認を行います（[セットアップ](setup.md#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)）
