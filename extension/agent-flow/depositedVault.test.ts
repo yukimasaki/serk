@@ -27,7 +27,7 @@ it("既にある Vault を WebUI から預けると、ログイン情報が拡�
   const scope = shown.offer.request.scope;
   const altered = (subject: object) =>
     ({ ...shown.offer, request: { ...shown.offer.request, scope: { ...scope, subject } } }) as LocalTransferOffer;
-  await expect(w.web.submitLocalVault(altered({ purpose: "future_key", vault_id: vault.id }))).rejects.toThrow("Vault の預託要求が必要です。");
+  await expect(w.web.submitLocalVault(altered({ purpose: "future_key", vault_id: vault.id }))).rejects.toThrow("Vault の鍵を保存する要求が必要です。");
   await expect(w.web.submitLocalVault(altered({ ...scope.subject, extension: false }))).rejects.toThrow();
   await w.web.submitLocalVault(shown.offer);
   expect(await w.finishDeposit(id)).toEqual({ stored: true, recorded: true, reason: null });
