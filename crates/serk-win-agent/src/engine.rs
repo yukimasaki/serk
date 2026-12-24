@@ -410,7 +410,7 @@ pub enum Decision {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum EngineError {
-    #[error("Windows サービスはロックされています")]
+    #[error("ロックされています")]
     Locked,
     #[error(
         "承認中にロックまたは再度ロック解除されたか、ポリシーが変更されました。やり直してください"

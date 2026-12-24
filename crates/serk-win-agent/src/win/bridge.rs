@@ -94,9 +94,12 @@ fn run() -> Result<(), (u8, String)> {
         Some(n) => n,
         None => pipe_name_for_sid(&current_user_sid_string().map_err(|e| (1, e))?),
     };
-    let pipe = connect(&name)
-        .map_err(|e| (1, e))?
-        .ok_or_else(|| (3, format!("Windows サービスが動いていません（{name}）")))?;
+    let pipe = connect(&name).map_err(|e| (1, e))?.ok_or_else(|| {
+        (
+            3,
+            format!("Windows サービスか user モードのエージェントが動いていません（{name}）"),
+        )
+    })?;
 
     // パイプの所有者が自分であることを確かめる（先に同名のパイプを作ったプロセスに、
     // 承認の要求や鍵を送らないため）
@@ -235,7 +238,7 @@ fn relay(pipe: File, owner: PipeOwner, approver_dir: Option<PathBuf>) -> Result<
                         written?;
                     }
                     LineRead::Eof => {
-                        return Err((1, "Windows サービスが接続を閉じました".to_string()));
+                        return Err((1, "応答の前に接続が閉じられました".to_string()));
                     }
                     LineRead::TooLong => {
                         // 応答の対応がずれるので、エラーを 1 行返して終わる
@@ -246,7 +249,7 @@ fn relay(pipe: File, owner: PipeOwner, approver_dir: Option<PathBuf>) -> Result<
                         )
                         .to_line();
                         write_out(&mut stdout, &out, false)?;
-                        return Err((1, "Windows サービスの応答が上限を超えました".to_string()));
+                        return Err((1, "応答の長さが上限を超えました".to_string()));
                     }
                 }
             }

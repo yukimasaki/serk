@@ -2362,7 +2362,7 @@ impl<P: Platform> Service<P> {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
-                "ロック中は高機密 Vault・デバイスの鍵・保存した鍵を削除できません。ロックを解除してから削除してください",
+                "ロック中は高機密の Vault の鍵、デバイスの鍵、WebUI から保存した鍵、Windows Hello で作った Vault の鍵を削除できません。ロックを解除してから削除してください",
             )));
         }
         let before = file.keys.len();
