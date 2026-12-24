@@ -30,6 +30,19 @@ Windows に serk の Windows サービス（サービスモード）を入れ、
 - 拡張の ID は `wxt.config.ts` の `key` で `hnfmbjiopnedcjldcldgicgjefldoilo` に固定してある。ホストのマニフェストの
   `allowed_origins` はこの ID だけ
 
+## 権限
+
+| 権限 | 使う所 |
+|---|---|
+| `storage` | ログインの状態と設定を置く。値の置き場所は ADR 0014 の 5 |
+| `alarms` | 自動ロック、定期の同期、コピーした値を消す期限 |
+| `idle` | デバイスがロックされたら、拡張機能もロックする |
+| `webNavigation` | 候補を出すフレームの URL とドキュメントの ID を、ブラウザから取る |
+| `nativeMessaging` | Windows サービスに接続する |
+| `offscreen`・`clipboardRead`・`clipboardWrite` | コピーした値を、30 秒あとかロックしたときにクリップボードから消す（#430）。読むのは、中身がコピーした値のままかを確かめるときだけ |
+
+サーバへのアクセスは、ログインのときにそのサーバの分だけを求める。
+
 ## ビルドとテスト
 
 Rust（`wasm32-unknown-unknown` のターゲット）、`wasm-bindgen-cli`（`Cargo.lock` と同じ版）、Bun が要ります。

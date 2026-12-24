@@ -40,6 +40,13 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "getTotp", vaultId: 1, itemId: "i" })).toBeNull();
     expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: 1 })).toBeNull();
     expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i" })).toBeNull();
+    expect(parseRequest({ type: "clipboard" })).toBeNull();
+    expect(parseRequest({ type: "clipboard", step: "begin" })).toBeNull();
+    expect(parseRequest({ type: "clipboard", step: "begin", digest: { salt: "ab", hash: "cd" } })).toBeNull();
+    // 値が付いていても受け取らない。
+    const digest = { salt: "ab".repeat(16), hash: "cd".repeat(32) };
+    expect(parseRequest({ type: "clipboard", step: "begin", digest: { ...digest, value: "x" }, value: "x" }))
+      .toEqual({ type: "clipboard", step: "begin", digest });
     expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i", field: "url" })).toBeNull();
   });
 

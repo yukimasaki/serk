@@ -12,6 +12,7 @@
  */
 
 import type { RestoreScope } from "@web/vault/serverRestore";
+import { parseDigest, type ClipboardDigest } from "./clipboardDigest";
 
 /** 確認済みの基準より古い Vault かアイテムが届いた（通知）。 */
 export const ROLLBACK = "サーバが古いデータを返しました。";
@@ -69,6 +70,12 @@ export type Request =
   | { type: "getTotp"; vaultId: string; itemId: string }
   /** コピーするユーザー名かパスワード（利用者がコピーのボタンを押したときだけ）。 */
   | { type: "getLoginField"; vaultId: string; itemId: string; field: LoginField }
+  /**
+   * クリップボードへの書き込みの前と後（#430）。`begin` の応答を待ってから書き込む。値は渡さず、照合の値だけを渡す。
+   * service worker が、30 秒あとか、ロックしたときに、中身がその値のままなら消す。
+   */
+  | { type: "clipboard"; step: "begin"; digest: ClipboardDigest }
+  | { type: "clipboard"; step: "done" | "failed" }
   /** 常駐エージェントの範囲で、WebUI のパスキーの承認によるログインを始める（ADR 0014 の 9-4）。 */
   | { type: "agentPasskeyStart"; serverUrl: string; email: string; extensionId: string }
   /** 始めた承認を 1 回問い合わせる（間隔より早いとサーバが 429 を返す）。 */
@@ -371,6 +378,13 @@ export function parseRequest(value: unknown): Request | null {
     case "getLoginField":
       if (!str(r.vaultId) || !str(r.itemId) || (r.field !== "username" && r.field !== "password")) return null;
       return { type: "getLoginField", vaultId: r.vaultId as string, itemId: r.itemId as string, field: r.field };
+    case "clipboard":
+      if (r.step === "begin") {
+        const digest = parseDigest(r.digest);
+        return digest && { type: "clipboard", step: "begin", digest };
+      }
+      if (r.step !== "done" && r.step !== "failed") return null;
+      return { type: "clipboard", step: r.step };
     case "agentPasskeyStart":
       if (!str(r.serverUrl) || !str(r.email) || !str(r.extensionId)) return null;
       return {
