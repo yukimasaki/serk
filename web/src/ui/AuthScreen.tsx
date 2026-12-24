@@ -1,4 +1,6 @@
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
   useRef,
@@ -8,10 +10,8 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { Menu } from "@base-ui/react/menu";
 import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
-import { Card } from "@/components/m3e/card";
 import { Checkbox } from "@/components/m3e/checkbox";
 import { TextField } from "@/components/m3e/text-field";
 import { ApiError, type ApiClient, type PendingLogin } from "../api/client";
@@ -49,9 +49,11 @@ import {
   RegistrationNotSentError,
   UserError,
 } from "../vault/session";
+import { CoverGrip } from "../brand";
 import { CopyButton } from "./CopyButton";
 import { PrintCancelledError, PrintNotOpenedError, printEmergencyKit } from "./EmergencyKit";
 import { TrashIcon } from "./icons";
+import { MenuItem, MoreMenu } from "./MoreMenu";
 import { CONFIRM_RESTORE, ServerRestoreForm } from "./ServerRestore";
 
 type Mode = "login" | "register";
@@ -126,23 +128,19 @@ export function AuthScreen({
 }
 
 /**
- * ログイン・新規登録・ロックの解除の画面の枠。ワイヤーフレームの「ログイン」の画面（#93）。
+ * ログイン・新規登録・ロック解除・承認ページの枠（#414）。左の蓋に見出し（`FormTitle`）、右にフォームを置く。
  * `below` は枠の下の 1 行（アカウントの作成など。#227）。
  */
 export function AuthLayout({ children, below }: { children: ReactNode; below?: ReactNode }) {
   return (
-    <div className="grid min-h-dvh grid-rows-[auto_1fr] bg-surface-container max-[700px]:bg-surface">
-      <header className="px-7 py-6 max-[700px]:p-5">
-        <span className="text-title-large-emphasized">serk</span>
+    <div className="auth-page">
+      <header className="brand-cover auth-door">
+        <span className="brand-carved auth-logo">serk</span>
+        <CoverGrip count={5} />
       </header>
-      <main className="grid place-items-center px-5 pt-2 pb-18 max-[700px]:place-items-start max-[700px]:pt-6 max-[700px]:pb-10">
-        <div className="flex w-full max-w-[400px] flex-col max-[700px]:mx-auto">
-          <Card
-            variant="elevated"
-            className="w-full gap-0 px-8 py-8 max-[700px]:rounded-none max-[700px]:bg-transparent max-[700px]:p-0 max-[700px]:shadow-none"
-          >
-            {children}
-          </Card>
+      <main className="auth-main">
+        <div className="auth-form">
+          <div className="brand-lift auth-card">{children}</div>
           {below && <div className="mt-4 flex flex-wrap justify-center gap-2">{below}</div>}
         </div>
       </main>
@@ -150,12 +148,50 @@ export function AuthLayout({ children, below }: { children: ReactNode; below?: R
   );
 }
 
-/** `focusRef` を渡すと、画面を切り替えたあとに見出しへフォーカスを移せる。 */
-export function FormTitle({ id, focusRef, children }: { id: string; focusRef?: Ref<HTMLHeadingElement>; children: ReactNode }) {
+/**
+ * CLI や拡張機能から開いた画面の、ログインの目的（#414）。ログインとロック解除の画面が、「ログイン」の代わりに
+ * 見出しに出す。URL から受け取った文字は入れず、決まった文だけを渡す。
+ */
+export type AuthPurpose = { source: string; title: ReactNode };
+
+const AuthPurposeContext = createContext<AuthPurpose | null>(null);
+export const AuthPurposeProvider = AuthPurposeContext.Provider;
+
+/** 蓋の上の見出し。`source` は要求元（CLI など）。`focusRef` を渡すと、画面を切り替えたあとに見出しへフォーカスを移せる。 */
+export function FormTitle({
+  id,
+  focusRef,
+  source,
+  children,
+}: {
+  id: string;
+  focusRef?: Ref<HTMLHeadingElement>;
+  source?: string;
+  children: ReactNode;
+}) {
   return (
-    <h1 id={id} ref={focusRef} tabIndex={focusRef ? -1 : undefined} className="mb-6 text-headline-small outline-none">
-      {children}
-    </h1>
+    <div className="brand-carved auth-title">
+      {source && <p>{source}</p>}
+      <h1 id={id} ref={focusRef} tabIndex={focusRef ? -1 : undefined} className="outline-none">
+        {children}
+      </h1>
+    </div>
+  );
+}
+
+/**
+ * ログインとロック解除の見出し。目的があれば目的を出す。`step` は、そのときにフォームの中に出す段階の名前
+ * （2 段階認証など）。
+ */
+function LoginTitle({ id, step, children }: { id: string; step?: string; children: ReactNode }) {
+  const purpose = useContext(AuthPurposeContext);
+  return (
+    <>
+      <FormTitle id={id} source={purpose?.source}>
+        {purpose?.title ?? children}
+      </FormTitle>
+      {purpose && step && <h2 className="text-[20px] font-bold">{step}</h2>}
+    </>
   );
 }
 
@@ -197,15 +233,9 @@ function FormActions({ children, alt }: { children: ReactNode; alt?: ReactNode }
   );
 }
 
-/** 「または」の区切り。塗りのボタンと、ほかの入り方のボタンのあいだに置く。 */
+/** 塗りのボタンと、ほかの入り方のあいだの区切り。 */
 export function OrDivider() {
-  return (
-    <div className="flex items-center gap-3 text-body-small text-on-surface-variant" role="separator">
-      <span className="h-px flex-1 bg-outline-variant" />
-      または
-      <span className="h-px flex-1 bg-outline-variant" />
-    </div>
-  );
+  return <div className="my-2 h-px bg-outline-variant" role="separator" />;
 }
 
 const formClass = "flex flex-col gap-4";
@@ -572,7 +602,7 @@ function LoginForm({
         }
       >
         <form className={formClass} onSubmit={next} aria-labelledby={titleId}>
-          <FormTitle id={titleId}>ログイン</FormTitle>
+          <LoginTitle id={titleId}>ログイン</LoginTitle>
           {alerts}
           <fieldset disabled={busy} className="contents">
             <EmailInput id={emailId} value={email} onChange={onEmailChange} autoFocus />
@@ -592,14 +622,14 @@ function LoginForm({
   return (
     <AuthLayout below={below}>
       <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
-        <FormTitle id={titleId}>ログイン</FormTitle>
+        <LoginTitle id={titleId}>ログイン</LoginTitle>
         {alerts}
         {/* ログインの処理中は、入力・保存の選択・画面の切り替えを止める（送信したときの値で進むため）。 */}
         <fieldset disabled={busy} className="contents">
           <AccountBadge
             email={loginEmail}
             menu={
-              <AccountMenu disabled={busy}>
+              <MoreMenu label="アカウントのメニュー" disabled={busy}>
                 <MenuItem icon={<SwitchAccountIcon />} onSelect={switchAccount}>
                   別のアカウントでログイン
                 </MenuItem>
@@ -608,7 +638,7 @@ function LoginForm({
                     この端末から削除
                   </MenuItem>
                 )}
-              </AccountMenu>
+              </MoreMenu>
             }
           />
           {/* パスワードの管理ツールが、どのアカウントのパスワードかを知るための欄（画面には出さない）。 */}
@@ -677,7 +707,9 @@ function SecretKeyForm({ email, onAnswer }: { email: string; onAnswer: (key: str
         onAnswer(secretKey);
       }}
     >
-      <FormTitle id={titleId}>パスキーでログイン</FormTitle>
+      <LoginTitle id={titleId} step="パスキーでログイン">
+        パスキーでログイン
+      </LoginTitle>
       <AccountBadge email={email} />
       <SecretKeyInput value={secretKey} onChange={setSecretKey} />
       <FormActions
@@ -695,55 +727,13 @@ function SecretKeyForm({ email, onAnswer }: { email: string; onAnswer: (key: str
   );
 }
 
-/** 保存したアカウント・ロック中のアカウントの表示（頭文字とメールアドレス）。`menu` は右の「⋮」。 */
+/** ログインする・ロック中のアカウントの表示。`menu` は右の「⋮」。 */
 export function AccountBadge({ email, menu }: { email: string; menu?: ReactNode }) {
   return (
-    <div className="relative mb-2 flex items-center gap-3">
-      <span
-        aria-hidden="true"
-        className="grid size-10 shrink-0 place-items-center rounded-full bg-primary-container text-title-medium text-on-primary-container uppercase"
-      >
-        {email.slice(0, 1)}
-      </span>
-      <span className="min-w-0 flex-1 truncate text-title-medium">{email}</span>
+    <div className="mb-2 flex min-h-10 items-center gap-3">
+      <span className="min-w-0 flex-1 text-[20px] leading-[1.25] font-bold [overflow-wrap:anywhere]">{email}</span>
       {menu}
     </div>
-  );
-}
-
-/** アカウントの表示の「⋮」と、そのメニュー（Base UI のメニュー。矢印キーでの移動と、閉じたあとのフォーカスの戻りを含む）。 */
-function AccountMenu({ disabled = false, children }: { disabled?: boolean; children: ReactNode }) {
-  return (
-    <Menu.Root>
-      <Menu.Trigger
-        disabled={disabled}
-        render={<Button type="button" variant="text" size="icon" aria-label="アカウントのメニュー" className="shrink-0" />}
-      >
-        <MoreIcon />
-      </Menu.Trigger>
-      <Menu.Portal>
-        <Menu.Positioner side="bottom" align="end" sideOffset={4} className="z-50">
-          <Menu.Popup
-            aria-label="アカウントのメニュー"
-            className="min-w-[232px] rounded-sm bg-surface-container py-2 shadow-elevation-2 outline-none"
-          >
-            {children}
-          </Menu.Popup>
-        </Menu.Positioner>
-      </Menu.Portal>
-    </Menu.Root>
-  );
-}
-
-function MenuItem({ icon, onSelect, children }: { icon: ReactNode; onSelect: () => void; children: ReactNode }) {
-  return (
-    <Menu.Item
-      onClick={onSelect}
-      className="flex h-12 w-full cursor-pointer items-center gap-3 px-3 text-left text-body-large text-on-surface outline-none select-none data-highlighted:bg-on-surface/8 [&_svg]:size-6 [&_svg]:text-on-surface-variant"
-    >
-      {icon}
-      {children}
-    </Menu.Item>
   );
 }
 
@@ -836,7 +826,9 @@ export function SecondFactorForm({
   if (mode === "recovery") {
     return (
       <form className={formClass} onSubmit={submitRecoveryCode} aria-labelledby={titleId}>
-        <FormTitle id={titleId}>2 段階認証</FormTitle>
+        <LoginTitle id={titleId} step="2 段階認証">
+        2 段階認証
+      </LoginTitle>
         <AccountBadge email={email} />
         <TextField
           label="復旧コード"
@@ -877,7 +869,9 @@ export function SecondFactorForm({
 
   return (
     <div className={formClass} role="group" aria-labelledby={titleId}>
-      <FormTitle id={titleId}>2 段階認証</FormTitle>
+      <LoginTitle id={titleId} step="2 段階認証">
+        2 段階認証
+      </LoginTitle>
       <AccountBadge email={email} />
       {error && <ErrorMessage>{error}</ErrorMessage>}
       <FormActions
@@ -1320,12 +1314,32 @@ export function UnlockScreen({
     }
   };
 
+  const passkey = session.canUnlockWithPasskey;
   return (
-    <AuthLayout>
+    <AuthLayout
+      below={
+        <>
+          {keySaved && (
+            <Button
+              type="button"
+              variant="text"
+              disabled={busy}
+              onClick={() => {
+                setManualKey(true);
+                setError(null);
+              }}
+            >
+              Secret Key を入力
+            </Button>
+          )}
+          <Button type="button" variant="text" onClick={onLogout}>
+            ログアウト
+          </Button>
+        </>
+      }
+    >
       <form className={formClass} onSubmit={submit} aria-labelledby={titleId}>
-        <h1 id={titleId} className="sr-only">
-          ロック中
-        </h1>
+        <LoginTitle id={titleId}>ロック中</LoginTitle>
         <AccountBadge email={session.email} />
         {(lockReason === KEY_SETTINGS_ROLLED_BACK || error === KEY_SETTINGS_ROLLED_BACK) && (
           <ErrorWithAction action={CONFIRM_RESTORE} onAction={onConfirmRestore}>
@@ -1333,41 +1347,21 @@ export function UnlockScreen({
           </ErrorWithAction>
         )}
         {lockReason && lockReason !== KEY_SETTINGS_ROLLED_BACK && <InfoMessage>{lockReason}</InfoMessage>}
-        <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
-        {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
         {error && error !== KEY_SETTINGS_ROLLED_BACK && <ErrorMessage>{error}</ErrorMessage>}
-        <FormActions
-          alt={
-            <div className="flex flex-wrap justify-center gap-2">
-              {keySaved && (
-                <Button
-                  type="button"
-                  variant="text"
-                  disabled={busy}
-                  onClick={() => {
-                    setManualKey(true);
-                    setError(null);
-                  }}
-                >
-                  Secret Key を入力
-                </Button>
-              )}
-              <Button type="button" variant="text" onClick={onLogout}>
-                ログアウト
-              </Button>
-            </div>
-          }
-        >
-          <Button type="submit" className="w-full" disabled={busy}>
-            <LockIcon />
-            {busy ? "ロックを解除中…" : "ロックを解除"}
-          </Button>
-          {session.canUnlockWithPasskey && (
-            <Button type="button" variant="outlined" className="w-full" disabled={busy} onClick={() => void passkeyUnlock()}>
-              パスキーでロックを解除
+        {/* Secret Key は、パスキーとマスターパスワードのどちらで解除するときも使う */}
+        {!keySaved && <SecretKeyInput value={secretKey} onChange={setSecretKey} />}
+        {passkey && (
+          <>
+            <Button type="button" className="w-full" disabled={busy} onClick={() => void passkeyUnlock()}>
+              パスキーでロック解除
             </Button>
-          )}
-        </FormActions>
+            <OrDivider />
+          </>
+        )}
+        <PasswordInput label="マスターパスワード" value={password} onChange={setPassword} autoComplete="current-password" />
+        <Button type="submit" variant={passkey ? "tonal" : "default"} className="w-full" disabled={busy}>
+          {busy ? "ロックを解除中…" : passkey ? "パスワードでロック解除" : "ロックを解除"}
+        </Button>
       </form>
     </AuthLayout>
   );
@@ -1451,30 +1445,6 @@ function WarningIcon() {
       className="mt-0.5 size-5 shrink-0 fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
     >
       <path d="M12 3.5 2.5 20h19L12 3.5zM12 10v4.5M12 17.2v.1" />
-    </svg>
-  );
-}
-
-function LockIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      aria-hidden="true"
-      data-icon="inline-start"
-      className="fill-none stroke-current stroke-2 [stroke-linecap:round] [stroke-linejoin:round]"
-    >
-      <rect x="5" y="10.5" width="14" height="10" rx="2" />
-      <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" />
-    </svg>
-  );
-}
-
-function MoreIcon() {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-      <circle cx="12" cy="5" r="1.8" />
-      <circle cx="12" cy="12" r="1.8" />
-      <circle cx="12" cy="19" r="1.8" />
     </svg>
   );
 }

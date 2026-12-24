@@ -2,16 +2,72 @@
  * WebUI の CSS の入口。
  *
  * 層の順（後ろほど強い）：Tailwind の theme・base（preflight）→ 部品（components）→ ユーティリティ（utilities）。
+ * 色・書体・影は `web/src/brand/`（#414）が持つ。M3E の部品が読む色の役割（`--md-sys-color-*`）は、
+ * 下で brand の色に結び直す。
  */
 @layer theme, base, components, utilities;
 
 @import "tailwindcss";
-/* クラス名を探すのは画面のソースだけにする（WASM の出力・テスト・承認の画面は除く） */
+/* クラス名を探すのは画面のソースだけにする（WASM の出力・テスト・承認ウィンドウは除く） */
 @source not "../wasm/pkg";
 @source not "../**/*.test.{ts,tsx}";
 @source not "../test";
 @source not "../approval";
 @import "./m3e.css";
+@import "../brand/brand.css";
+@import "./auth.css";
+@import "./vault.css";
+
+@theme {
+  --font-sans: var(--brand-sans);
+  --font-heading: var(--brand-sans);
+  --font-mono: var(--brand-mono);
+}
+
+:root {
+  --md-sys-color-background: var(--brand-bg);
+  --md-sys-color-surface: var(--brand-bg);
+  --md-sys-color-surface-bright: var(--brand-plate);
+  --md-sys-color-surface-dim: var(--brand-well);
+  --md-sys-color-surface-container-lowest: var(--brand-field);
+  --md-sys-color-surface-container-low: var(--brand-plate);
+  --md-sys-color-surface-container: var(--brand-plate);
+  --md-sys-color-surface-container-high: var(--brand-window);
+  --md-sys-color-surface-container-highest: color-mix(in oklch, var(--brand-window), var(--brand-ink) 8%);
+  --md-sys-color-surface-variant: var(--brand-window);
+  --md-sys-color-surface-tint: var(--brand-ink);
+  --md-sys-color-on-background: var(--brand-ink);
+  --md-sys-color-on-surface: var(--brand-ink);
+  --md-sys-color-on-surface-variant: var(--brand-ink-2);
+  --md-sys-color-outline: var(--brand-field-line);
+  --md-sys-color-outline-variant: var(--brand-line);
+  --md-sys-color-inverse-surface: var(--brand-button);
+  --md-sys-color-inverse-on-surface: var(--brand-on-button);
+  --md-sys-color-inverse-primary: var(--brand-on-button);
+
+  --md-sys-color-primary: var(--brand-button);
+  --md-sys-color-primary-dim: var(--brand-button);
+  --md-sys-color-on-primary: var(--brand-on-button);
+  --md-sys-color-primary-container: var(--brand-cover);
+  --md-sys-color-on-primary-container: var(--brand-on-cover);
+  --md-sys-color-secondary: var(--brand-ink);
+  --md-sys-color-secondary-dim: var(--brand-ink-2);
+  --md-sys-color-on-secondary: var(--brand-on-button);
+  --md-sys-color-secondary-container: var(--brand-button-2);
+  --md-sys-color-on-secondary-container: var(--brand-ink);
+  --md-sys-color-tertiary: var(--brand-ink-2);
+  --md-sys-color-tertiary-container: var(--brand-window);
+  --md-sys-color-on-tertiary-container: var(--brand-ink);
+
+  /* 警告の色は、「高機密」と警告・エラーだけに使う */
+  --md-sys-color-error: var(--brand-warning);
+  --md-sys-color-error-dim: var(--brand-warning);
+  --md-sys-color-on-error: var(--brand-on-button);
+  --md-sys-color-error-container: color-mix(in oklch, var(--brand-plate), var(--brand-warning) 16%);
+  --md-sys-color-on-error-container: var(--brand-ink);
+  --serk-color-sensitive-container: color-mix(in oklch, var(--brand-plate), var(--brand-warning) 16%);
+  --serk-color-on-sensitive-container: var(--brand-ink);
+}
 
 @layer base {
   html {
@@ -21,7 +77,88 @@
   }
 
   body {
-    background-color: var(--md-sys-color-surface);
-    color: var(--md-sys-color-on-surface);
+    background-color: var(--brand-bg);
+    color: var(--brand-ink);
+  }
+}
+
+/*
+ * M3E のボタンを、置いてある板の形にする。影は brand の光源（`--brand-h`）から作る。
+ * 層の外に置いて、部品のユーティリティより強くする（承認ウィンドウはこのファイルを読まないので変わらない）。
+ */
+[data-slot="button"] {
+  --btn-r: 6px;
+  --btn-r-pressed: 6px;
+  --brand-h: 0;
+
+  font-weight: 700;
+}
+
+[data-slot="button"][data-size^="icon"] {
+  --btn-r: 8px;
+  --btn-r-pressed: 8px;
+}
+
+[data-slot="button"][data-size^="icon"] > svg:not([class*="size-"]) {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.8;
+}
+
+[data-slot="button"]:is([data-variant="default"], [data-variant="filled"], [data-variant="tonal"], [data-variant="outlined"], [data-variant="destructive"]) {
+  --brand-h: 4;
+
+  border: 0;
+  box-shadow:
+    inset 0 0 0 0.5px var(--brand-edge),
+    inset 0.6px 1px 0 var(--brand-rim),
+    calc(var(--brand-h) * 0.05px) calc(var(--brand-h) * 0.16px) calc(var(--brand-h) * 0.2px) var(--brand-shade-2),
+    calc(var(--brand-h) * 0.28px) calc(var(--brand-h) * 0.9px) calc(var(--brand-h) * 1.5px)
+      calc(var(--brand-h) * -0.22px) var(--brand-shade);
+  transition:
+    --brand-h 0.25s,
+    translate 0.12s;
+}
+
+[data-slot="button"]:is([data-variant="default"], [data-variant="filled"], [data-variant="destructive"]) {
+  --brand-rim: var(--brand-button-rim);
+}
+
+[data-slot="button"]:is([data-variant="tonal"], [data-variant="outlined"]) {
+  background-color: var(--brand-button-2);
+  color: var(--brand-ink);
+}
+
+[data-slot="button"]:is([data-variant="default"], [data-variant="filled"], [data-variant="tonal"], [data-variant="outlined"], [data-variant="destructive"]):hover {
+  --brand-h: 7;
+}
+
+[data-slot="button"]:is([data-variant="default"], [data-variant="filled"], [data-variant="tonal"], [data-variant="outlined"], [data-variant="destructive"]):active {
+  --brand-h: 0;
+
+  translate: 0.4px 1.6px;
+}
+
+/* Vault の色の面に載るボタンは、その面の文字の色にする */
+.detail-tools [data-slot="button"]:is([data-variant="ghost"], [data-variant="text"]) {
+  color: inherit;
+}
+
+.auth-card [data-slot="button"].w-full {
+  --btn-r: 8px;
+  --btn-r-pressed: 8px;
+
+  height: 52px;
+  font-size: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
   }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 /**
  * 行の高さが一定の一覧を、見えている範囲（と前後の数行）だけ描く。数千件でも DOM の行は数十に収まる。
@@ -13,6 +13,7 @@ export function VirtualList<T>({
   className = "relative h-full min-h-0 overflow-y-auto",
   scrollRequest,
   pinIndex,
+  isHeading,
 }: {
   items: readonly T[];
   rowHeight: number;
@@ -31,6 +32,8 @@ export function VirtualList<T>({
    * DOM から外さない（外すとフォーカスが body に落ちる）。
    */
   pinIndex?: number | null;
+  /** まとまりの見出しの行。一覧の項目として数えない。描画のたびに変わらない関数を渡す。 */
+  isHeading?: (item: T) => boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -78,6 +81,15 @@ export function VirtualList<T>({
   for (let i = first; i < last; i++) rows.push(i);
   if (pinIndex != null && pinIndex >= last && pinIndex < items.length) rows.push(pinIndex);
 
+  /** 見出しを除いた、行ごとの順番（1 から）。見出しは `null` */
+  const positions = useMemo(() => {
+    const out: (number | null)[] = [];
+    let position = 0;
+    for (const item of items) out.push(isHeading?.(item) ? null : ++position);
+    return out;
+  }, [items, isHeading]);
+  const size = useMemo(() => positions.filter((p) => p !== null).length, [positions]);
+
   return (
     <div
       ref={ref}
@@ -92,11 +104,11 @@ export function VirtualList<T>({
         return (
           <div
             key={getKey(item)}
-            role="listitem"
+            role={positions[index] === null ? "presentation" : "listitem"}
             className="absolute inset-x-0 top-0"
             style={{ transform: `translateY(${index * rowHeight}px)`, height: rowHeight }}
-            aria-setsize={items.length}
-            aria-posinset={index + 1}
+            aria-setsize={positions[index] === null ? undefined : size}
+            aria-posinset={positions[index] ?? undefined}
           >
             {renderRow(item, index)}
           </div>

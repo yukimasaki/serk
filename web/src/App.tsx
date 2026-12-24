@@ -3,12 +3,13 @@ import { ApiClient } from "./api/client";
 import { clipboardGuard } from "./lib/clipboard";
 import { watchIdle } from "./lib/idle";
 import { useSettings } from "./lib/settings";
-import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
+import { AuthPurposeProvider, AuthScreen, UnlockScreen, type AuthPurpose } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
 import { ForgotPassword } from "./ui/ForgotPassword";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { LocalTransferScreen } from "./ui/LocalTransferScreen";
+import { DEPOSIT_TITLE } from "./ui/depositTitle";
 import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { ServerRestoreForm } from "./ui/ServerRestore";
 import { VaultScreen } from "./ui/VaultScreen";
@@ -23,6 +24,14 @@ import { ACCOUNT_KEY_SCOPE, RestoreScopeError, type RestoreScope } from "./vault
  * - `relogin`：step-up のパスキーで確かめられなかった（ADR 0015 の 4）。ログインのあとは Vault の画面に戻る
  */
 type Resume = "delete" | "relogin" | null;
+
+/** CLI が開いた画面の、ログインの目的。URL の文字は出さず、パラメータの有無だけで決まった文を選ぶ。 */
+function cliPurpose(): AuthPurpose | null {
+  const params = new URLSearchParams(window.location.search);
+  if (params.has("pair-local")) return { source: "CLI", title: "Windows サービスの登録" };
+  if (params.has("local-transfer")) return { source: "CLI", title: DEPOSIT_TITLE };
+  return null;
+}
 
 export function App({ forgot = false }: { forgot?: boolean } = {}) {
   const api = useMemo(() => new ApiClient(), []);
@@ -88,7 +97,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
   }} />;
 
   return (
-    <>
+    <AuthPurposeProvider value={cliPurpose()}>
       {session ? (
         <SignedIn
           session={session}
@@ -127,7 +136,7 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
         />
       )}
       <ClipboardNotice />
-    </>
+    </AuthPurposeProvider>
   );
 }
 
@@ -228,8 +237,11 @@ function SignedIn({
     );
   }
   if (snapshot.locked) {
+    // 画面を閉じて URL から指定を消したあとは、目的を出さない
     return (
-      <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
+      <AuthPurposeProvider value={cliPurpose()}>
+        <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
+      </AuthPurposeProvider>
     );
   }
   if (pairing) {

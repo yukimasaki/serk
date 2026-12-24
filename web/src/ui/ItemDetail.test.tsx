@@ -58,7 +58,7 @@ describe("FieldRow のカード", () => {
     const { container } = render(
       <FieldRow field={{ name: "number", value: "4111111111111111", type: "hidden", protected: false }} />,
     );
-    expect(screen.getByText("••••••••")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "numberを表示" })).toBeInTheDocument();
     expect(container.textContent).not.toContain("4111");
     expect(inAttributes(container, "4111")).toBe(false);
 
@@ -156,8 +156,9 @@ describe("FieldRow のワンタイムパスワード", () => {
   });
 
   it("履歴の版（otp なし）では、今までどおり伏せ字で出す", () => {
-    render(<FieldRow field={otp(seed)} />);
+    const { container } = render(<FieldRow field={otp(seed)} />);
     expect(screen.queryByText("287 082")).not.toBeInTheDocument();
-    expect(screen.getByText("••••••••")).toBeInTheDocument();
+    expect(container.textContent).not.toContain(seed);
+    expect(screen.getByRole("button", { name: "otpを表示" })).toBeInTheDocument();
   });
 });
