@@ -265,6 +265,12 @@ impl Harness {
         found
     }
 
+    /// 控えた Vault の名前を消す（名前を控える前の版から更新した直後の代わり）。
+    pub fn remove_vault_names(&self) {
+        self.mock.st().vault_names = Default::default();
+        self.svc.core().set_names(Default::default());
+    }
+
     /// 記録のファイルだけを消す（記録を作る前の版で預けた鍵と同じ状態にする）。
     pub fn remove_key_records(&self) {
         self.mock.st().key_records = None;

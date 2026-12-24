@@ -238,7 +238,10 @@ pub enum Command {
     /// 生存確認。Windows Hello のダイアログは出さない。
     Ping,
     /// ロック状態と、解錠の残り時間を返す。
-    Status,
+    Status {
+        /// 名前を控えていない Vault を返すアカウントの識別子（#414）。
+        account_tag: Option<String>,
+    },
     /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
     CheckKeys {
         key_ids: Vec<String>,
@@ -1214,7 +1217,9 @@ impl Command {
         };
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
-            "status" => Command::Status,
+            "status" => Command::Status {
+                account_tag: r.transfer_account_tag,
+            },
             "creator_setup" => Command::CreatorSetup {
                 account: required(r.creator_account, "creator_account")?,
             },
@@ -1423,11 +1428,13 @@ impl Command {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Command::Ping
-            | Command::Status
             | Command::Unlock
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::Status { account_tag } => {
+                account_tag.as_deref().map_or(Ok(()), check_transfer_tag)
+            }
             Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::VaultKeyIds { vault_id } => check_id("vault_id", vault_id),
             Command::LocalCheckpointOffer { origin, request_id } => {
@@ -2048,7 +2055,7 @@ mod tests {
     #[test]
     fn parses_simple_commands() {
         for (cmd, want) in [
-            ("status", Command::Status),
+            ("status", Command::Status { account_tag: None }),
             ("unlock", Command::Unlock),
             ("lock", Command::Lock),
             (

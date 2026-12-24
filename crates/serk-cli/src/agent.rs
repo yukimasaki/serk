@@ -233,6 +233,12 @@ pub struct Status {
     /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_present: Option<bool>,
+    /// サービスが名前を控えていない Vault（[`Link::status_for`]）。承認なしで開けるもの。古いサービスは返さない。
+    #[serde(default)]
+    pub unnamed_vaults: Option<Vec<String>>,
+    /// 同じく、開くのに承認が要るもの。
+    #[serde(default)]
+    pub unnamed_vaults_needing_approval: Option<Vec<String>>,
 }
 
 impl Status {
@@ -1042,6 +1048,13 @@ impl Link {
 
     pub fn status(&mut self) -> Result<Status, AgentError> {
         self.typed(Req::new("status"))
+    }
+
+    /// 状態と、`tag` のアカウントの鍵のうち、サービスが名前を控えていない Vault（#414）。
+    pub fn status_for(&mut self, tag: &str) -> Result<Status, AgentError> {
+        let mut req = Req::new("status");
+        req.transfer_account_tag = Some(tag);
+        self.typed(req)
     }
 
     pub fn unlock(&mut self) -> Result<Unlocked, AgentError> {

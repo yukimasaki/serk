@@ -165,6 +165,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 - `ping` の結果に `mode`（`service`／`user`）が入る。`status` の `unlock_method` は `signed`
 - `approve_policy` は `unsupported`。ポリシーは利用者が書けないフォルダから読み、MAC を使わずに信頼する。
   ポリシーを変えるのは `set_policy`（下の「ポリシーの変更」）。`status` の `policy_version` に今の版番号が出る。`policy_present` は、利用者のフォルダに `policy.json` があるか（`enroll --policy` で置いたものを含む。版番号は 0 のまま）
+- `status` に `transfer_account_tag` を付けると、そのアカウントの鍵があるのに名前を保存していない Vault の ID を返す
+  （`unnamed_vaults` は承認なしで開けるもの、`unnamed_vaults_needing_approval` は毎回の承認が要るもの。ロック中はどちらも空）。
+  名前を保存する条件は ADR 0014 の 9-7
 - `shutdown` はサービスを止めず、その利用者をロックするだけ（`"shutting_down":false`）
 
 ### 登録・インストーラー・自己テスト

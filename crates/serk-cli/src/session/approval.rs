@@ -254,13 +254,89 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     for batch in key_ids.chunks(128) {
         anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
     }
-    refresh_names(ctx, link, &cache, names_lost)?;
+    let checked = refresh_names(ctx, link, &cache, names_lost)?;
+    save_names_in_service(ctx, &cache, checked);
     println!("Windows サービスのロックを解除しました。");
     Ok(())
 }
 
-/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。承認が要るかもしれないので飛ばした Vault の
-/// ID を返す。
+/// 名前を確かめた結果。
+#[derive(Default)]
+pub(super) struct NameCheck {
+    /// 承認が要るかもしれないので飛ばした Vault。[`save_names_in_service`] が、確かめるコマンドを案内する。
+    pub skipped: Vec<String>,
+    /// 確かめられなかった Vault。同じコマンドの中では、もう頼まない。
+    pub failed: Vec<String>,
+}
+
+/// 1 回のコマンドで、サービスに名前を控えさせる Vault の数。残りは、次の同期かロック解除で頼む。
+const MAX_NAMES_PER_RUN: usize = 20;
+
+/// サービスが名前を控えていない Vault のメタデータを開かせ、承認ウィンドウに名前が出るようにする（#414）。
+///
+/// サービスは、メタデータを開いたときに名前を控える。この CLI で名前を確かめ済みの Vault は、ほかに開く機会が
+/// 無いので、`serk sync` と `serk unlock` の終わりに頼む。承認が要る Vault は頼まず、`checked` で飛ばした
+/// ものと合わせて、確かめるコマンドを 1 回だけ案内する。頼めなくても、同期とロックの解除は成功とする。
+pub(super) fn save_names_in_service(ctx: &Ctx, cache: &Cache, checked: NameCheck) {
+    let NameCheck {
+        skipped: mut ask,
+        failed,
+    } = checked;
+    let missing = (|| -> anyhow::Result<Vec<String>> {
+        let account = ctx.home.account()?;
+        let config = account.agent.clone().unwrap_or_default();
+        if !config.sealed_by_service {
+            return Ok(Vec::new());
+        }
+        let mut link =
+            crate::agent::open_link(ctx.caller.clone(), super::agent_pipe(Some(&config)), || {
+                anyhow::bail!("サービスが登録されていません")
+            })?;
+        let status = link.status_for(&account.tag)?;
+        let mut keys = crate::keys::AgentKeys::new(
+            link,
+            account.tag.clone(),
+            account.server_account(),
+            &config,
+        )
+        .with_home(ctx.home.clone());
+        let usable = |id: &String| {
+            cache.vaults.get(id).filter(|vault| {
+                config
+                    .stored
+                    .get(id)
+                    .is_some_and(|stored| stored.key_match(vault) != KeyMatch::Changed)
+            })
+        };
+        let unnamed = status.unnamed_vaults.unwrap_or_default();
+        for vault in unnamed
+            .iter()
+            .filter(|id| !ask.contains(id) && !failed.contains(id))
+            .filter_map(usable)
+            .take(MAX_NAMES_PER_RUN)
+        {
+            // 名前が出ないだけなので、開けなくても知らせない。鍵が違うときは、鍵を使うときに分かる
+            let _ = keys.confirm_metadata(vault);
+        }
+        Ok(status
+            .unnamed_vaults_needing_approval
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| usable(id).is_some())
+            .collect())
+    })()
+    .unwrap_or_default();
+    for id in missing {
+        if !ask.contains(&id) {
+            ask.push(id);
+        }
+    }
+    if !ask.is_empty() {
+        super::notify(&crate::keys::refresh_guide(&ask));
+    }
+}
+
+/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。
 ///
 /// 毎回の承認にしていないと分かる Vault だけを確かめる。解錠のあとに、予告の無い承認の画面を
 /// 続けて出さないため。ほかの Vault には、確かめるコマンドを案内する。
@@ -269,7 +345,7 @@ pub(super) fn refresh_names(
     link: Link,
     cache: &Cache,
     names_lost: bool,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<NameCheck> {
     let account = ctx.home.account()?;
     let config = account.agent.clone().unwrap_or_default();
     let mut keys =
@@ -284,13 +360,13 @@ pub(super) fn refresh_names(
         .cloned()
         .collect();
     if pending.is_empty() {
-        return Ok(Vec::new());
+        return Ok(NameCheck::default());
     }
     let status = keys.link.status()?;
-    let mut skipped = Vec::new();
+    let mut checked = NameCheck::default();
     for vault in pending {
         if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
-            skipped.push(vault.id);
+            checked.skipped.push(vault.id);
             continue;
         }
         if let Err(e) = keys.confirm_metadata(&vault).and_then(|(_, saved)| saved) {
@@ -298,12 +374,10 @@ pub(super) fn refresh_names(
                 "警告: Vault {} の名前と高機密の設定を確認できませんでした（{e:#}）",
                 vault.id
             );
+            checked.failed.push(vault.id);
         }
     }
-    if !skipped.is_empty() {
-        super::notify(&crate::keys::refresh_guide(&skipped));
-    }
-    Ok(skipped)
+    Ok(checked)
 }
 
 /// 鍵を預けたばかりの Vault の名前と印を、その鍵で確かめる（#418）。

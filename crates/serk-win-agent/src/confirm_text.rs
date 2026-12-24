@@ -574,7 +574,7 @@ impl ConfirmText {
 
     /// WebUI から受け取った Vault の鍵の保存。`extension` は、拡張機能で使えるか（分かるとき）。
     pub fn vault_key_deposit(
-        vault_id: &str,
+        vault: ConfirmVault,
         key_epoch: u64,
         extension: Option<bool>,
         peer: Peer,
@@ -585,8 +585,7 @@ impl ConfirmText {
             "鍵を保存",
         )
         .requested_by_cli(peer);
-        text.vaults
-            .push(VaultGroup::of(vec![ConfirmVault::new(vault_id, None, 0)]));
+        text.vaults.push(VaultGroup::of(vec![vault]));
         if let Some(usable) = extension {
             text.items.push(ConfirmItem::text(
                 "拡張機能での使用",
