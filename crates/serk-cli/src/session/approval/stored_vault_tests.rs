@@ -23,6 +23,7 @@ use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
+mod missing_from_cache;
 mod names;
 mod policy_marks;
 mod registry_restore;

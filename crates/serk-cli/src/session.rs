@@ -2092,6 +2092,27 @@ impl Targets<'_> {
     }
 }
 
+/// 預け直すと控えが消える Vault がキャッシュに無ければ、先に同期させる（#425）。Windows Hello で作った
+/// Vault の控えは、消すとパスワードでは戻せない。
+fn ensure_records_synced(config: &AgentConfig, cache: &Cache) -> anyhow::Result<()> {
+    let ids = config.unsynced_vaults(cache);
+    // サーバを古いバックアップに戻したときなどは、同期しても残る。
+    let remove = if config.sealed_by_service {
+        "その Vault を使わないことを確かめて、`serk agent forget --vault <Vault ID>` で登録を解除してください"
+    } else {
+        "`serk logout` のあと `serk login` でログインし直してください"
+    };
+    anyhow::ensure!(
+        ids.is_empty(),
+        "この PC に登録した Vault のうち {} 個が、ローカルのキャッシュにありません: {}\n\
+         登録は変更していません。`serk sync` を実行してから、もう一度実行してください。\
+         同期しても同じエラーになる場合は、{remove}",
+        ids.len(),
+        crate::state::printable(&ids.join("、"))
+    );
+    Ok(())
+}
+
 /// エージェントに鍵を預ける：端末鍵（Secret Key と Vault の名前の一覧の暗号化用）と、
 /// `targets` の Vault の Vault Key。どれも `persist: true`。
 ///
@@ -2114,6 +2135,7 @@ fn deposit_keys(
     let owner = account.server_account().context(ACCOUNT_UNKNOWN)?;
     let tag = account.tag.clone();
     let previous = account.agent.clone().unwrap_or_default();
+    ensure_records_synced(&previous, cache)?;
     // 先に全 Vault の鍵を取り出し、サービスにある鍵も確かめる。端末鍵を置き換えてから止まると、前の
     // 端末鍵で封印した Secret Key と名前の一覧を戻せなくなる。
     let mut opened = Vec::with_capacity(cache.vaults.len());
@@ -2631,6 +2653,11 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             );
         }
         Mode::Agent => {
+            // 承認とパスワードを求める前に確かめる。`deferred` なら、パスワードを入れたあとに同期し直すので、
+            // 鍵を預けるときに確かめる。
+            if rekey && !deferred {
+                ensure_records_synced(&account.agent.clone().unwrap_or_default(), &cache)?;
+            }
             let mut link = link_for(ctx, &account)?;
             let un = link.unlock()?;
             policy_notice(un.policy_trusted);
@@ -2665,6 +2692,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 || needs_marks
                 || cfg.sealed_secret_key.is_none()
             {
+                if !only_switch && !deferred {
+                    ensure_records_synced(&cfg, &cache).context("解錠はしました")?;
+                }
                 if switch && !rekey {
                     eprintln!(
                         "サーバの設定に合わせて鍵を切り替えます。マスターパスワードを入力してください。"
@@ -3729,6 +3759,7 @@ pub(crate) fn agent_migrate_from(ctx: &Ctx, source: PolicySource) -> anyhow::Res
     // 3. 鍵を作り直す（サービスにはまだ鍵を送らない）
     let (cache, _) = cache_for_unlock(ctx, &account, false)?;
     let account = same_account(ctx, &tag)?;
+    ensure_records_synced(&account.agent.clone().unwrap_or_default(), &cache)?;
     let password = read_password(ctx, false)?;
     let sk = match user_mode_secret_key(&mut old, &account) {
         Ok(sk) => sk,
