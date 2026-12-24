@@ -285,12 +285,19 @@ export function VaultScreen({
                 </Button>
               }
             >
-              サーバのデータが、前回の確認より古くなっています
+              {snapshot.rolledBack.lostRevocations
+                ? "失効した署名鍵が、サーバで有効に戻っています。CLI で serk account restore-vault-creators を実行してください"
+                : "サーバのデータが、前回の確認より古くなっています"}
             </NoticeBar>
           )}
           {snapshot.restored?.confirmed && (
             <NoticeBar tone="info" onDismiss={() => session.dismissRestoreNotice()}>
               マスターパスワードも、復元した時点のものに戻っています
+            </NoticeBar>
+          )}
+          {snapshot.restored?.signers !== undefined && (
+            <NoticeBar tone="info">
+              失効した署名鍵 {snapshot.restored.signers} 個が、有効に戻っています。CLI で serk account restore-vault-creators を実行してください
             </NoticeBar>
           )}
           {snapshot.restored?.accountKey && (

@@ -200,9 +200,10 @@ export type View = {
   };
   /**
    * 復元を確認したあとの案内（解錠中だけ）。`confirmed` は、マスターパスワードも戻っていることの案内（閉じるまで）。
-   * `accountKey` と `vaults`（拡張に出している Vault のうちの数）は、鍵が古いもののまま（作り直すまで）。
+   * `accountKey` と `vaults`（拡張に出している Vault のうちの数）は、鍵が古いもののまま（作り直すまで）。`signers` は、
+   * 確認した一覧で有効に戻った、失効した署名鍵の数（閉じるまで）。
    */
-  restored?: { confirmed: boolean; accountKey: boolean; vaults: number };
+  restored?: { confirmed: boolean; accountKey: boolean; vaults: number; signers?: number };
   /** 続けているパスキー承認ログインの待ち（期限内のものだけ）。 */
   agentPasskeyPending?: AgentPasskeyPending;
   /**

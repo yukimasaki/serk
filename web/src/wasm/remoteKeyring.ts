@@ -459,6 +459,11 @@ export class RemoteKeyring {
     return this.call("verify_creator_registry", [accountId, registry, pin]);
   }
 
+  /** 前に確かめた一覧の写しで失効しているのに、`registry` で失効になっていない署名鍵の ID（#401）。 */
+  lostCreatorRevocations(accountId: string, copy: CreatorRegistry, registry: CreatorRegistry): Promise<string[]> {
+    return this.call("lost_creator_revocations", [accountId, copy, registry]);
+  }
+
   /** 確認済みの版と比べずに、一覧の MAC だけを確かめて確認値を返す（サーバの復元の確認だけで使う）。 */
   confirmCreatorRegistry(accountId: string, registry: CreatorRegistry): Promise<string | null> {
     return this.call("confirm_creator_registry", [accountId, registry]);

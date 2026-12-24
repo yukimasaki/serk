@@ -141,6 +141,11 @@ export function RestoredNotices(props: { view: View; busy: boolean; onDismiss: (
           マスターパスワードも、復元した時点のものに戻っています
         </Notice>
       )}
+      {restored.signers !== undefined && (
+        <Notice action={null}>
+          失効した署名鍵 {restored.signers} 個が、有効に戻っています。CLI で serk account restore-vault-creators を実行してください
+        </Notice>
+      )}
       {restored.accountKey && <Notice action={openWebUi}>アカウントの鍵が、復元した時点のものに戻っています。再生成してください</Notice>}
       {!restored.accountKey && restored.vaults > 0 && (
         <Notice action={openWebUi}>

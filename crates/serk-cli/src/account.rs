@@ -378,29 +378,6 @@ pub(crate) fn restored_registry_error(
     ))
 }
 
-/// `copy` で失効しているのに、`next` で失効になっていない（有効か、一覧に無い）署名鍵の ID。
-///
-/// 正しい更新では起きない。サーバは失効の取り消しと署名鍵の削除を断り、Account Key を作り直すと一覧の
-/// Account Key の ID が変わる。
-pub(crate) fn lost_revocations<'a>(
-    copy: &'a serk_core::creator::CreatorRegistry,
-    next: &serk_core::creator::CreatorRegistry,
-) -> Vec<&'a str> {
-    copy.signers
-        .iter()
-        .filter(|old| old.revoked)
-        .filter(|old| {
-            let mut same = next
-                .signers
-                .iter()
-                .filter(|new| new.signer_id == old.signer_id || new.public_key == old.public_key)
-                .peekable();
-            same.peek().is_none() || same.any(|new| !new.revoked)
-        })
-        .map(|old| old.signer_id.as_str())
-        .collect()
-}
-
 /// この端末で確かめた失効が消えた一覧を、版が新しくても受け入れない（#401）。確認値と写しを進める前と、
 /// 一覧を使う前に通す。
 ///
@@ -425,7 +402,7 @@ pub(crate) fn ensure_revocations_kept(
     if is_older {
         return Ok(());
     }
-    let lost = lost_revocations(&copy, registry);
+    let lost = copy.lost_revocations(registry);
     anyhow::ensure!(
         lost.is_empty(),
         "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
