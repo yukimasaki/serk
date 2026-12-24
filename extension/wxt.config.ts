@@ -21,9 +21,9 @@ export default defineConfig({
     // webNavigation：候補を出すフレームと、トップから入力欄までのフレームの URL・ドキュメントの ID を、
     // content script の申告ではなくブラウザから取る（ADR 0014 の 4）。
     // nativeMessaging：Windows の常駐エージェントのホスト（serk.agent）につなぎ、Windows Hello で解錠する（ADR 0014 の 6）。
-    // offscreen・clipboardWrite：コピーした値を、ポップアップを閉じたあとにクリップボードから消す（#430）。
-    // 中身を読む権限（clipboardRead）は持たない。
-    permissions: ["storage", "alarms", "idle", "webNavigation", "nativeMessaging", "offscreen", "clipboardWrite"],
+    // offscreen・clipboardRead・clipboardWrite：コピーした値を、ポップアップを閉じたあとにクリップボードから消す。
+    // 読むのは、消す前に、中身がコピーした値のままかを確かめる 1 回だけ（ADR 0014 の 5、#430）。
+    permissions: ["storage", "alarms", "idle", "webNavigation", "nativeMessaging", "offscreen", "clipboardRead", "clipboardWrite"],
     // ポップアップ（候補）をキーボードで開く。ページの DOM の外で選ばせる（ADR 0014 の 4）。
     commands: {
       _execute_action: { suggested_key: { default: "Alt+Shift+L" } },

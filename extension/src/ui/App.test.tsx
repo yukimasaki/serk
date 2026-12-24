@@ -796,7 +796,8 @@ describe("App", () => {
         await waitFor(() =>
           expect(b.sent.slice(-3)).toEqual([
             { type: "getLoginField", vaultId: "v1", itemId: "i1", field },
-            { type: "clipboard", step: "begin" },
+            // 値ではなく、照合の値だけを渡す。
+            { type: "clipboard", step: "begin", digest: { salt: expect.stringMatching(/^[0-9a-f]{32}$/), hash: expect.stringMatching(/^[0-9a-f]{64}$/) } },
             { type: "clipboard", step: "done" },
           ]),
         );

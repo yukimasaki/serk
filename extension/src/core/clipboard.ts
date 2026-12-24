@@ -1,44 +1,62 @@
 /**
- * ポップアップでコピーした値を、決めた時間のあとにクリップボードから消す（ADR 0014 の 5、#430）。
+ * ポップアップでコピーした値を、決めた時間のあとにクリップボードから消す（ADR 0014 の 5、#430）。中身がコピーした
+ * 値のままのときだけ消し、あとから別のものがコピーされていたら消さない。
  *
  * ポップアップは閉じると処理が止まるので、期限は service worker が持つ。service worker も止められるので、期限を
- * `chrome.storage.session` に置き、`chrome.alarms` で起こしてもらう。置くのは時刻だけで、コピーした値は受け取らない。
+ * `chrome.storage.session` に置き、`chrome.alarms` で起こしてもらう。値は受け取らず、照合の値（`clipboardDigest.ts`）
+ * だけを一緒に置く。中身を読んで比べるのは offscreen document の中（`offscreenClipboard.ts`）で、ここには結果だけが返る。
  *
  * - ポップアップは、書き込む前に `begin`、書き込みが終わったら `end` を送る（`begin` の応答を待ってから書き込む。
  *   書き込んだ直後にポップアップが閉じても、期限は残っている）
- * - 書き込みに失敗したら、クリップボードには前の値が残っているので、前の期限に戻す
- * - ロックとログアウトのときは、期限を待たずに消す（`expire`）
+ * - 書き込みに失敗したら、クリップボードには前の値が残っているので、前の予定に戻す
+ * - ロックとログアウトのときは、期限を待たずに、同じように比べてから消す（`expire`）
  */
+import { parseDigest, type ClipboardDigest } from "./clipboardDigest";
 import type { RestrictableArea } from "./storage";
 
 /** コピーした値を消すまでの時間（WebUI の既定と同じ）。`chrome.alarms` の最短も 30 秒。 */
 export const CLIPBOARD_CLEAR_MS = 30 * 1000;
-/** 消せなかったときに、やり直すのをやめるまでの時間。あとからコピーされたものを、いつまでも消そうとしない。 */
+/** 読めないか、消せなかったときに、やり直すのをやめるまでの時間。 */
 export const CLIPBOARD_GIVE_UP_MS = 5 * 60 * 1000;
 export const SESSION_CLIPBOARD = "clipboardClear";
 
 export type ClipboardPlatform = {
-  /** クリップボードを空にする。できなければ例外。 */
-  clear(): Promise<void>;
+  /**
+   * クリップボードの中身が `digests` のどれかの値のままなら、空にする。違えば何もしない。中身を読めないか、
+   * 書き込めなければ例外（そのときも消さない）。
+   */
+  clearIfMatches(digests: ClipboardDigest[]): Promise<void>;
   /** `at`（ミリ秒）に `check` を呼ぶよう予約する（`chrome.alarms`）。 */
   schedule(at: number): void;
   cancel(): void;
 };
 
-type Pending = {
+type Copy = {
+  digest: ClipboardDigest;
   /** 消す時刻。 */
   at: number;
-  /** ポップアップが書き込んでいる最中。失敗したら `previous`（前のコピーを消す時刻）に戻す。 */
-  writing: boolean;
-  previous: number | null;
 };
 
-function parsePending(value: unknown): Pending | null {
+type Pending = Copy & {
+  /** ポップアップが書き込んでいる最中。書き込めたかはまだ分からない。 */
+  writing: boolean;
+  /** 書き込みの前に入っていた、まだ消していないコピー。 */
+  previous: Copy | null;
+};
+
+function parseCopy(value: unknown): Copy | null {
   if (typeof value !== "object" || value === null) return null;
-  const { at, writing, previous } = value as Record<string, unknown>;
-  if (typeof at !== "number" || typeof writing !== "boolean") return null;
-  if (previous !== null && typeof previous !== "number") return null;
-  return { at, writing, previous };
+  const { digest, at } = value as Record<string, unknown>;
+  const parsed = parseDigest(digest);
+  return parsed && typeof at === "number" ? { digest: parsed, at } : null;
+}
+
+function parsePending(value: unknown): Pending | null {
+  const copy = parseCopy(value);
+  if (!copy) return null;
+  const { writing, previous } = value as Record<string, unknown>;
+  if (typeof writing !== "boolean") return null;
+  return { ...copy, writing, previous: parseCopy(previous) };
 }
 
 export class ClipboardClearer {
@@ -54,11 +72,11 @@ export class ClipboardClearer {
   ) {}
 
   /** ポップアップが値を書き込む前に呼ぶ。終わるまで書き込ませない。 */
-  begin(): Promise<void> {
+  begin(digest: ClipboardDigest): Promise<void> {
     return this.enqueue(async () => {
       const pending = await this.load();
-      const previous = pending === null ? null : pending.writing ? pending.previous : pending.at;
-      await this.save({ at: this.now() + CLIPBOARD_CLEAR_MS, writing: true, previous });
+      const previous = pending === null ? null : pending.writing ? pending.previous : { digest: pending.digest, at: pending.at };
+      await this.save({ digest, at: this.now() + CLIPBOARD_CLEAR_MS, writing: true, previous });
     });
   }
 
@@ -67,8 +85,8 @@ export class ClipboardClearer {
     return this.enqueue(async () => {
       const pending = await this.load();
       if (!pending?.writing) return;
-      if (ok) await this.save({ at: locked ? this.now() : pending.at, writing: false, previous: null });
-      else await this.save(pending.previous === null ? null : { at: pending.previous, writing: false, previous: null });
+      const left: Copy | null = ok ? pending : pending.previous;
+      await this.save(left && { digest: left.digest, at: locked ? this.now() : left.at, writing: false, previous: null });
       await this.clearIfDue();
     });
   }
@@ -86,10 +104,10 @@ export class ClipboardClearer {
       await loaded;
       const pending = await this.load();
       if (pending === null) return;
-      // 書き込みの最中なら、このあと値が入るかもしれないので、期限も残しておく。
       if (pending.writing) {
-        await this.platform.clear().catch(() => undefined);
-        await this.save({ ...pending, previous: null });
+        // このあと値が入るかもしれないので、予定は残しておく（`end` か、期限のときに消す）。
+        await this.save(pending);
+        await this.platform.clearIfMatches(digestsOf(pending)).catch(() => undefined);
         return;
       }
       await this.save({ ...pending, at: this.now() });
@@ -101,7 +119,7 @@ export class ClipboardClearer {
     const pending = await this.load();
     if (pending === null || pending.at > this.now()) return;
     try {
-      await this.platform.clear();
+      await this.platform.clearIfMatches(digestsOf(pending));
     } catch {
       // 次の定期の確認でやり直す。
       if (this.now() - pending.at < CLIPBOARD_GIVE_UP_MS) return;
@@ -134,4 +152,9 @@ export class ClipboardClearer {
     this.queue = run.catch(() => undefined);
     return run;
   }
+}
+
+/** クリップボードに入っているかもしれない値。書き込めたか分からなければ、前のコピーも含める。 */
+function digestsOf(pending: Pending): ClipboardDigest[] {
+  return pending.previous ? [pending.digest, pending.previous.digest] : [pending.digest];
 }

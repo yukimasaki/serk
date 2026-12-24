@@ -1003,7 +1003,7 @@ export class Controller {
         case "clipboard":
           if (req.step === "begin") {
             if (!this.keyring) throw new UserError("ロックされています。");
-            await this.clipboard?.begin();
+            await this.clipboard?.begin(req.digest);
           } else {
             await this.clipboard?.end(req.step === "done", this.keyring === null);
           }

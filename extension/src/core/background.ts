@@ -6,7 +6,7 @@ import { externalRequest, forwardToHost } from "./checkpointTransfer";
 import { Controller } from "./controller";
 import { isTrustedSender, parseRequest, type Response } from "./messages";
 import { hostPermission } from "./serverUrl";
-import { clearClipboard } from "./offscreenClipboard";
+import { clearClipboardIfMatches } from "./offscreenClipboard";
 import { loadWasm } from "./wasm";
 import wasmUrl from "@web/wasm/pkg/serk_wasm_bg.wasm?url";
 
@@ -29,7 +29,7 @@ export function startBackground(): void {
     deviceName: "Chrome 拡張機能",
     extensionId: chrome.runtime.id,
     clipboard: {
-      clear: clearClipboard,
+      clearIfMatches: clearClipboardIfMatches,
       schedule: (at) => void chrome.alarms.create(CLIPBOARD_ALARM, { when: at }),
       cancel: () => void chrome.alarms.clear(CLIPBOARD_ALARM),
     },

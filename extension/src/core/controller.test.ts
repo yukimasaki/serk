@@ -980,23 +980,25 @@ describe("ログイン情報のコピー（#414）", () => {
 });
 
 describe("コピーした値を消す（#430）", () => {
-  const begin = { type: "clipboard", step: "begin" } as const;
+  const digest = { salt: "ab".repeat(16), hash: "cd".repeat(32) };
+  const other = { salt: "ef".repeat(16), hash: "01".repeat(32) };
+  const begin = { type: "clipboard", step: "begin", digest } as const;
   const done = { type: "clipboard", step: "done" } as const;
   const failed = { type: "clipboard", step: "failed" } as const;
 
-  it("30 秒たつまで消さず、service worker が起き直していても消す。保存するのは時刻だけ", async () => {
+  it("30 秒たつまで消さず、service worker が起き直していても消す。保存するのは時刻と照合の値だけ", async () => {
     const c = new Controller(platform);
     await signIn(c);
     await call(c, begin);
     await call(c, done);
     expect(platform.clipboard.at).toBe(platform.clock.now + CLIPBOARD_CLEAR_MS);
-    expect(platform.session.read(SESSION_CLIPBOARD)).toEqual({ at: platform.clipboard.at, writing: false, previous: null });
+    expect(platform.session.read(SESSION_CLIPBOARD)).toEqual({ digest, at: platform.clipboard.at, writing: false, previous: null });
     platform.clock.now += CLIPBOARD_CLEAR_MS - 1;
     await c.onClipboardAlarm();
-    expect(platform.clipboard.cleared).toBe(0);
+    expect(platform.clipboard.cleared).toEqual([]);
     platform.clock.now += 1;
     await new Controller(platform).onClipboardAlarm();
-    expect(platform.clipboard.cleared).toBe(1);
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
     expect(platform.clipboard.at).toBeNull();
     expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
     await c.onClipboardAlarm();
@@ -1017,7 +1019,19 @@ describe("コピーした値を消す（#430）", () => {
     await call(c, done);
     platform.clock.now = first;
     await c.onClipboardAlarm();
-    expect(platform.clipboard.cleared).toBe(0);
+    expect(platform.clipboard.cleared).toEqual([]);
+  });
+
+  it("書き込めたか分からないままポップアップが閉じたら、前のコピーとも比べる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    await call(c, { ...begin, digest: other });
+    platform.clock.now += CLIPBOARD_CLEAR_MS;
+    await new Controller(platform).onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([[other, digest]]);
+    expect(platform.clipboard.at).toBeNull();
   });
 
   it("何もコピーしていないところで書き込みに失敗したら、消す予定を残さない", async () => {
@@ -1028,7 +1042,7 @@ describe("コピーした値を消す（#430）", () => {
     expect(platform.clipboard.at).toBeNull();
     await call(c, { type: "lock" });
     await c.onClipboardAlarm();
-    expect(platform.clipboard.cleared).toBe(0);
+    expect(platform.clipboard.cleared).toEqual([]);
   });
 
   it.each([
@@ -1042,7 +1056,7 @@ describe("コピーした値を消す（#430）", () => {
     await call(c, begin);
     await call(c, done);
     await act(c);
-    await vi.waitFor(() => expect(platform.clipboard.cleared).toBe(1));
+    await vi.waitFor(() => expect(platform.clipboard.cleared).toEqual([[digest]]));
     await vi.waitFor(() => expect(platform.clipboard.at).toBeNull());
   });
 
@@ -1053,9 +1067,9 @@ describe("コピーした値を消す（#430）", () => {
     await call(c, { type: "lock" });
     // ポップアップが閉じて `done` が届かなくても、期限は残す。
     await vi.waitFor(() => expect(platform.clipboard.at).not.toBeNull());
-    const before = platform.clipboard.cleared;
+    const before = platform.clipboard.cleared.length;
     await call(c, done);
-    expect(platform.clipboard.cleared).toBe(before + 1);
+    expect(platform.clipboard.cleared).toHaveLength(before + 1);
     expect(platform.clipboard.at).toBeNull();
     // ロック中は、新しいコピーを始めない。
     expect(await call(c, begin)).toMatchObject({ ok: false });
@@ -1066,7 +1080,7 @@ describe("コピーした値を消す（#430）", () => {
     await signIn(c);
     await call(c, begin);
     await call(c, done);
-    platform.clipboard.clear = async () => {
+    platform.clipboard.clearIfMatches = async () => {
       throw new Error("offscreen");
     };
     platform.clock.now += CLIPBOARD_CLEAR_MS;

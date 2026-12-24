@@ -1,6 +1,7 @@
 /** ロックを解除したあとの画面：開いているページのログイン情報とアイテムの一覧、アイテムの詳細、設定。 */
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { VaultBackdrop, VaultMark, vaultMaterialStyle } from "@web/brand";
+import { digestOf } from "../core/clipboardDigest";
 import type { ItemView, LoginField, MatchView, PageView, Request, Response, VaultView, View } from "../core/messages";
 import { Icon, IconButton, SensitiveMark, Shell, link, subtle } from "./parts";
 
@@ -14,11 +15,11 @@ const COPIED_MS = 1300;
 const FAILED_MS = 5000;
 
 /**
- * クリップボードに書き込む。service worker に消す期限を先に決めてもらい、決まらなければ書き込まない（#430）。
- * 書き込めたら `true`。
+ * クリップボードに書き込む。service worker に、消す期限と照合の値を先に覚えてもらい、できなければ書き込まない
+ * （#430）。書き込めたら `true`。
  */
 async function copySecret(send: SendFull, value: string): Promise<boolean> {
-  if (!(await send({ type: "clipboard", step: "begin" }))?.ok) return false;
+  if (!(await send({ type: "clipboard", step: "begin", digest: await digestOf(value) }))?.ok) return false;
   try {
     await navigator.clipboard.writeText(value);
   } catch {
