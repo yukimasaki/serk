@@ -50,7 +50,7 @@ concurrency:
 jobs:
   audit:
     name: Rust・WebUI・Chrome 拡張の依存を監査
-    runs-on: ${{ (github.event_name == 'schedule' || github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') }}
+    runs-on: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         id: checkout

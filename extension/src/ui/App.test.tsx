@@ -418,11 +418,12 @@ describe("App", () => {
       expect(screen.queryByText("サーバに接続できません")).toBeNull();
     });
 
-    it("一覧が空なら、［承認を開始］を出さない", async () => {
+    it("一覧が空なら、追加するコマンドを案内し、［承認を開始］を出さない", async () => {
       const b = bridge(() => ({ ok: true, view: locked({ scopeChange: { state: "needed", signsOut: true, empty: true } }) }));
       render(<App bridge={b} />);
       expect(await screen.findByRole("button", { name: "キャンセルしてログアウト" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "承認を開始" })).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("serk agent extension-vaults --add <Vault>");
     });
 
     it("取りやめるとログアウトするときは、ボタンに示す", async () => {

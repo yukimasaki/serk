@@ -13,8 +13,11 @@ export type BodyRow = { kind: "field"; label: string; value: string } | { kind: 
 const MAX_LABEL_CHARS = 40;
 const SEPARATOR = ": ";
 
-/** 1 行を、名前と値か、文に分ける。 */
+/** 1 行を、名前と値か、文に分ける。Vault を 1 件ずつ並べた行（`- <ID>（名前）`）は、名前に「: 」が入りうるので分けない。 */
 export function parseRow(line: string): BodyRow {
+  if (line.startsWith(VAULT_ITEM)) {
+    return { kind: "text", text: line };
+  }
   const at = line.indexOf(SEPARATOR);
   if (at > 0 && at <= MAX_LABEL_CHARS) {
     const value = line.slice(at + SEPARATOR.length);
@@ -23,6 +26,30 @@ export function parseRow(line: string): BodyRow {
     }
   }
   return { kind: "text", text: line };
+}
+
+/** Vault を 1 件ずつ並べた行の頭。 */
+export const VAULT_ITEM = "- ";
+/** 1 行に並べた Vault の区切り（engine.rs の `VAULT_SEPARATOR`）。幅の無い文字は名前に入らない。 */
+export const VAULT_SEPARATOR = "、\u200B";
+
+/** Vault の 1 件。`id` は Vault の ID、`rest` は後ろの「（名前）」など。ID の形でなければ `id` は `null`。 */
+export type VaultLabel = { id: string | null; rest: string };
+
+/**
+ * Vault を並べた値を、1 件ずつの ID と残りに分ける（engine.rs の `vault_label`）。ID は必ず先頭にあり、「（」を
+ * 含まないので、名前に何が書かれていても、先頭から「（」までが ID になる。
+ */
+export function vaultLabels(value: string): VaultLabel[] {
+  return value.split(VAULT_SEPARATOR).map((text) => {
+    const m = /^([A-Za-z0-9._:-]+)((?:（| — )[^]*)?$/.exec(text);
+    return m?.[1] !== undefined ? { id: m[1], rest: m[2] ?? "" } : { id: null, rest: text };
+  });
+}
+
+/** 値が Vault の一覧の行か（`Vault`、`承認が要る Vault`、`…の Vault（全 N 件）` など）。 */
+export function isVaultRow(label: string): boolean {
+  return label === "Vault" || label === "承認が要る Vault" || /Vault（(?:全 )?\d+ 件）$/.test(label);
 }
 
 /** 行の配列を、空の行で区切ったまとまりに分ける。空のまとまりは作らない。 */

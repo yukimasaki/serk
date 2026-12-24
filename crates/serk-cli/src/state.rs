@@ -359,6 +359,78 @@ impl Home {
         self.write(CREATOR_PIN, pin)
     }
 
+    /// 確認値 `pin` と完全に同じ一覧の写し。無い・壊れている・違う版のものなら `None`。
+    ///
+    /// 確かめるのはダイジェストだけ。使う前に MAC を確かめる。
+    pub(crate) fn creator_registry_copy(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> Option<serk_core::creator::CreatorRegistry> {
+        let copy: serk_core::creator::CreatorRegistry =
+            self.read(CREATOR_REGISTRY).ok().flatten()?;
+        copy.checkpoint()
+            .is_ok_and(|own| own == *pin)
+            .then_some(copy)
+    }
+
+    /// この Account Key で最後に確かめた一覧の写し。確認値だけを新しく取り込むと、確認値より古いことがある。
+    ///
+    /// MAC は確かめていない。受け入れを断る向きか、失効を足す向きにだけ使い、署名鍵を足すか版を使うなら、先に MAC を
+    /// 確かめる。
+    pub(crate) fn last_creator_registry(
+        &self,
+        account_id: &str,
+        account_key_id: &str,
+    ) -> Option<serk_core::creator::CreatorRegistry> {
+        let copy: serk_core::creator::CreatorRegistry =
+            self.read(CREATOR_REGISTRY).ok().flatten()?;
+        (copy.account_id == account_id
+            && copy.account_key_id == account_key_id
+            && copy.checkpoint().is_ok())
+        .then_some(copy)
+    }
+
+    /// `registry` が確認値と同じ版・同じ内容なら、写しを残す（サーバを復元したあとに登録し直すため。#390）。
+    /// 残せなくても、呼び出し元の処理は止めない。
+    pub(crate) fn remember_creator_registry(&self, registry: &serk_core::creator::CreatorRegistry) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let saved = || -> anyhow::Result<()> {
+            let _guard = self.lock(CREATOR_PIN_LOCK)?;
+            let Some(pin) = self.creator_pin()? else {
+                return Ok(());
+            };
+            // ダイジェストは MAC を含まない。MAC だけが違う写しも、確かめた一覧で書き直す。
+            if registry.checkpoint()? != pin
+                || self.creator_registry_copy(&pin).as_ref() == Some(registry)
+            {
+                return Ok(());
+            }
+            self.write(CREATOR_REGISTRY, registry)
+        };
+        if let Err(e) = saved() {
+            WARNED.call_once(|| {
+                eprintln!("警告: 署名鍵一覧の写しを保存できませんでした（{e:#}）");
+            });
+        }
+    }
+
+    /// 登録し終えた一覧を、キャッシュにも入れる（一覧を持つときだけ）。次の同期まで、前の一覧と確認値が
+    /// 食い違って、公開鍵ラップの Vault を使えなくなるのを防ぐ。
+    pub(crate) fn cache_creator_registry(
+        &self,
+        registry: &serk_core::creator::CreatorRegistry,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock_cache()?;
+        let mut cache = self.load_cache()?;
+        if cache.creator_registry.as_ref().is_some_and(|cached| {
+            cached.account_id == registry.account_id && cached.version < registry.version
+        }) {
+            cache.creator_registry = Some(registry.clone());
+            self.save_cache(&cache)?;
+        }
+        Ok(())
+    }
+
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
         self.write(CACHE, cache)
     }
@@ -472,6 +544,7 @@ impl Home {
             CACHE_LOCK,
             CREATOR_PIN,
             CREATOR_PENDING,
+            CREATOR_REGISTRY,
             CREATOR_PIN_LOCK,
             VAULT_CREATE,
             VAULT_CREATE_LOCK,
@@ -687,6 +760,8 @@ const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
 const CREATOR_PIN: &str = "creator-registry-pin.json";
 const CREATOR_PENDING: &str = "creator-registry-pending.json";
+/// 確認値と同じ版の、署名鍵一覧の本文（公開鍵と ID と MAC。秘密の値は無い）。
+const CREATOR_REGISTRY: &str = "creator-registry.json";
 const CREATOR_PIN_LOCK: &str = "creator-registry-pin.lock";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";

@@ -1341,6 +1341,35 @@ impl Keyring {
             .map_err(|_| JsError::new("署名鍵一覧の版を保存できません"))
     }
 
+    /// 前に確かめた一覧の写し `copy` で失効しているのに、`registry` で失効になっていない署名鍵の ID。
+    ///
+    /// `registry` は、先に [`Keyring::verify_creator_registry`] で確かめておく。写しは MAC を確かめてから
+    /// 残すので、ここでは見ない。合わない写しは書き換えられたもので、検査から外さずに止まる側に倒す。
+    pub fn lost_creator_revocations(
+        &self,
+        account_id: &str,
+        copy: &str,
+        registry: &str,
+    ) -> Result<Vec<String>, JsError> {
+        use serk_core::creator::CreatorRegistry;
+
+        let registry: CreatorRegistry = serde_json::from_str(registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let (id, _) = self.account_key()?;
+        let copy = serde_json::from_str::<CreatorRegistry>(copy)
+            .ok()
+            .filter(|copy| copy.account_id == account_id && copy.account_key_id == *id);
+        // 読めない写しと、作り直す前の Account Key の写しは、無いものとして扱う
+        let Some(copy) = copy else {
+            return Ok(Vec::new());
+        };
+        Ok(copy
+            .lost_revocations(&registry)
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// 解錠済みの鍵束で、利用者が信頼済みの経路で確かめた署名公開鍵一覧に MAC を付ける。
     /// 秘密の Account Key は WASM の外に出さない。
     pub fn authenticate_creator_registry(&self, draft: &str) -> Result<String, JsError> {

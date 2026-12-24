@@ -563,16 +563,23 @@ function ScopeChange(props: {
       {pending ? (
         <PasskeyWait pending={pending} cancelLabel={cancelLabel} busy={busy} onCancel={props.onCancel} />
       ) : (
-        <div className="flex gap-2">
-          {props.onStart && (
-            <button type="button" className={button} disabled={busy} onClick={props.onStart}>
-              承認を開始
-            </button>
+        <>
+          {!props.onStart && (
+            <p className="mb-2 text-sm" role="status">
+              拡張に出す Vault がありません。<code>serk agent extension-vaults --add &lt;Vault&gt;</code> で追加してください。
+            </p>
           )}
-          <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
-            {cancelLabel}
-          </button>
-        </div>
+          <div className="flex gap-2">
+            {props.onStart && (
+              <button type="button" className={button} disabled={busy} onClick={props.onStart}>
+                承認を開始
+              </button>
+            )}
+            <button type="button" className={subtle} disabled={busy} onClick={props.onCancel}>
+              {cancelLabel}
+            </button>
+          </div>
+        </>
       )}
     </section>
   );

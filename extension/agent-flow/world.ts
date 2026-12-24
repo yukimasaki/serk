@@ -63,12 +63,23 @@ export class World {
     await agent.cli("unlock");
     const page = { origin: server.url };
     stubPage(page, agent);
+    return World.signIn(server, agent, vaults, email, dir, page);
+  }
+
+  private static async signIn(
+    server: ServerHandle, agent: AgentHarness, vaults: SeedVault[], email: string, dir: { path: string; remove(): void }, page: { origin: string },
+  ): Promise<World> {
     const seeded = await seedAccount(server.url, email, PASSWORD, vaults, { keyHierarchy: 2 });
     const api = new ApiClient({ baseUrl: server.url, credentials: "omit" });
     const web = await VaultSession.login(api, email, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
     const platform = fakePlatform();
     platform.connectNative = agent.connect;
     return new World(server, agent, seeded, api, web, new Controller(platform), email, dir, page);
+  }
+
+  /** 同じ端末で、同じサーバの別のアカウント（攻撃者のもの）を使う。`stop` は元のほうで呼ぶ。 */
+  otherAccount(vaults: SeedVault[] = []): Promise<World> {
+    return World.signIn(this.server, this.agent, vaults, `${randomId()}@example.com`, this.dir, this.page);
   }
 
   async stop(): Promise<void> {
@@ -139,6 +150,24 @@ export class World {
         .prepare("UPDATE vaults SET id = ?, encrypted_metadata = ?, wrapped_key = ? WHERE id = ?")
         .run(row.id, row.encrypted_metadata, row.wrapped_key, id);
       if (changes !== 1) throw new Error("Vault の行がありません");
+    } finally {
+      db.close();
+    }
+  }
+
+  /** サーバが、`genuine` を消し、別のアカウントの Vault を、中身ごとこのアカウントのものに見せる。どの鍵で包んだかの値も `genuine` に合わせる。 */
+  takeOverVault(genuine: ServerVault, foreign: ServerVault): void {
+    const db = new DatabaseSync(join(this.dir.path, "e2e.db"));
+    try {
+      const own = db.prepare("SELECT user_id FROM vaults WHERE id = ?").get(genuine.id) as { user_id: number };
+      db.prepare("DELETE FROM vaults WHERE id = ?").run(genuine.id);
+      const { changes } = db
+        .prepare("UPDATE vaults SET user_id = ?, account_key_id = ?, recipient_key_id = ?, recipient_key_generation = ? WHERE id = ?")
+        .run(own.user_id, genuine.account_key_id ?? null, genuine.recipient_key_id ?? null, genuine.recipient_key_generation ?? null, foreign.id);
+      if (changes !== 1) throw new Error("Vault の行がありません");
+      db.prepare("UPDATE items SET user_id = ? WHERE vault_pk = (SELECT pk FROM vaults WHERE id = ?)").run(own.user_id, foreign.id);
+      // 移した行の変更番号が、このアカウントの同期の範囲に入るようにする
+      db.prepare("UPDATE users SET sync_seq = sync_seq + 1000 WHERE id = ?").run(own.user_id);
     } finally {
       db.close();
     }
@@ -277,6 +306,14 @@ export class World {
         key_epoch: vault.key_epoch,
         metadata_ciphertext: (await this.api.vault(vault.id)).encrypted_metadata,
       }],
+    });
+  }
+
+  /** ポリシーで、`vaults` をどの相手の拡張にも出す（許可のほかの守りを確かめるため）。前の許可は消える。 */
+  async permitForAll(vaults: ServerVault[], peers: { origin: string; account_id: string }[]): Promise<void> {
+    const accounts = peers.map(({ origin, account_id }) => ({ origin, account_id }));
+    await this.agent.cli("set_policy", {
+      policy: JSON.stringify({ vaults: Object.fromEntries(vaults.map((v) => [v.id, { extension_accounts: accounts }])) }),
     });
   }
 

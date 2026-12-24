@@ -186,6 +186,7 @@ fn logout_forgets_agent_keys_of_the_account() {
     let mut f = Fixture::new(Mode::Keyring);
     f.create_vault("dev");
     let fake = f.use_fake_agent();
+    fake.flag("unlocked-user", true);
     fake.clear_log();
     let ctx = f.ctx(Scripted::new(&[]));
     session::logout(&ctx).unwrap();
@@ -278,21 +279,28 @@ fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
     let mut f = Fixture::new(Mode::Keyring);
     f.create_vault("dev");
     let fake = f.use_fake_agent();
+    // ロック中は、残った鍵を見分けるために同じ要求をもう一度送るので、解錠中にして数える
+    fake.flag("unlocked-user", true);
+    fake.flag("unlocked-svc", true);
     let ctx = f.ctx(Scripted::new(&[]));
     // 代わりのブリッジは --service を見ないので、同じブリッジがサービスと user モードの両方を務める
     crate::agent::test_mode::set(crate::agent::AgentMode::Service {
         bridge: fake.script.clone(),
     });
     let account = f.home.account().unwrap();
-    let got = session::forget_agent_keys(&ctx, &account).unwrap();
-    assert_eq!(got.forgotten, 4, "サービスと user モードで 2 件ずつ");
+    let got = session::forget_agent_keys(&ctx, &account);
+    assert!(got.left.is_empty(), "{got:?}");
+    assert_eq!(
+        got.forgotten.forgotten, 4,
+        "サービスと user モードで 2 件ずつ"
+    );
     let forgets = |log: &[String]| log.iter().filter(|l| l.starts_with("forget_keys")).count();
     assert_eq!(forgets(&fake.log()), 2);
 
     // サービスモードでログインしたアカウントなら、user モードには送らない
     let mut account = account;
     account.agent.as_mut().unwrap().user_mode_keys = false;
-    session::forget_agent_keys(&ctx, &account).unwrap();
+    session::forget_agent_keys(&ctx, &account);
     assert_eq!(forgets(&fake.log()), 3);
 
     // serk lock も、user モードのエージェントをロックする
@@ -304,8 +312,9 @@ fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
     session::logout(&ctx).unwrap();
     let account = f.home.account().unwrap();
     assert!(!account.agent.as_ref().unwrap().user_mode_keys);
+    fake.flag("unlocked-svc", true);
     let before = forgets(&fake.log());
-    session::forget_agent_keys(&ctx, &account).unwrap();
+    session::forget_agent_keys(&ctx, &account);
     assert_eq!(forgets(&fake.log()), before + 1);
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
 }
@@ -324,18 +333,19 @@ fn agent_keys_that_cannot_be_forgotten_are_reported() {
     let account = f.home.account().unwrap();
 
     fake.flag("down", true);
-    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    let e = format!("{:?}", session::forget_agent_keys(&ctx, &account).left);
     assert!(e.contains("動いていない"), "{e}");
     fake.flag("down", false);
 
     fake.flag("old", true);
-    let e = session::forget_agent_keys(&ctx, &account).unwrap_err();
+    let e = format!("{:?}", session::forget_agent_keys(&ctx, &account).left);
     assert!(e.contains("古く"), "{e}");
     fake.flag("old", false);
 
-    let got = session::forget_agent_keys(&ctx, &account).unwrap();
-    assert_eq!(got.forgotten, 2);
-    assert!(got.was_locked);
+    let got = session::forget_agent_keys(&ctx, &account);
+    assert!(got.left.is_empty(), "{got:?}");
+    assert_eq!(got.forgotten.forgotten, 2);
+    assert!(got.forgotten.was_locked);
 
     // 動いていなくても、logout は印を残して終わり、purge はファイルを消して終わる
     fake.flag("down", true);
@@ -345,7 +355,7 @@ fn agent_keys_that_cannot_be_forgotten_are_reported() {
     assert!(failed.is_empty());
     assert!(f.home.load_account().unwrap().is_none());
     // account.json を消したあとでも、案内の識別子でこのアカウントの鍵だけを消せる
-    let hint = format!("`serk agent forget {}`", account.tag);
+    let hint = format!("`serk agent forget {} --user-mode`", account.tag);
     assert!(problems.iter().any(|p| p.contains(&hint)), "{problems:?}");
     fake.flag("down", false);
     fake.clear_log();
@@ -3796,6 +3806,40 @@ fn onepassword_import_maps_vaults() {
         "{table}"
     );
     assert!(!json.contains("dummy"), "{json}");
+}
+
+/// #394：`status` は、承認の画面と見比べるサーバの origin とアカウント ID を出す。控えていなければ省く。
+#[test]
+fn status_shows_the_origin_and_account_id_of_approvals() {
+    if crate::keyring::keyring_unavailable() {
+        return;
+    }
+    const ID: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+    let f = Fixture::new(Mode::Keyring);
+    let ctx = f.ctx(Scripted::new(&[]));
+    let show = |id: Option<&str>| {
+        ctx.home
+            .update_account(|a| {
+                a.server = "https://Serk.Example.com:443/base".into();
+                a.account_id = id.map(str::to_owned);
+                Ok(())
+            })
+            .unwrap();
+        let view = session::status_view(&ctx, true).unwrap().unwrap();
+        (session::status_json(Some(&view)), view.account_lines())
+    };
+    let (json, lines) = show(Some(ID));
+    assert_eq!(json["server"], "https://Serk.Example.com:443/base");
+    assert_eq!(json["origin"], "https://serk.example.com");
+    assert_eq!(json["account_id"], ID);
+    assert!(lines.contains(&"origin:       https://serk.example.com".to_owned()));
+    assert!(lines.contains(&format!("アカウント ID: {ID}")));
+
+    let (json, lines) = show(None);
+    for key in ["origin", "account_id"] {
+        assert!(json.get(key).is_none(), "{json}");
+    }
+    assert_eq!(lines.len(), 2, "{lines:?}");
 }
 
 /// #179：`status`・`vault list`・`item list` の `--json` は、一覧に出ている項目だけを決まった形で出し、

@@ -243,7 +243,10 @@ function SignedIn({
       session={session}
       snapshot={snapshot}
       onLogout={logout}
-      onConfirmRestore={() => setRestoring({ accountKey: false, vaults: 0, creators: false, items: 0, ...snapshot.rolledBack })}
+      onConfirmRestore={() => {
+        const { vaults = 0, items = 0, lostRevocations = false } = snapshot.rolledBack ?? {};
+        setRestoring({ accountKey: false, vaults, creators: lostRevocations, items });
+      }}
       onRelogin={() => {
         void session.logout().finally(() => onSignedOut(null, "relogin", "error", session.email));
       }}

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { wrapWith } from "../test/fakeAgent";
-import { AgentError, AgentLink, OPEN_TIMEOUT_MS, parseStatus, parseUnlockResult, supportsScopedTransfer, supportsTransferV2, type NativePort } from "./agentLink";
+import { AgentError, AgentLink, OPEN_TIMEOUT_MS, parseStatus, parseUnlockResult, statusFor, supportsScopedTransfer, supportsTransferV2, type NativePort } from "./agentLink";
 
 /** 手で動かす Port。 */
 function manualPort() {
@@ -24,7 +24,7 @@ function manualPort() {
 const PEER = { origin: "https://serk.example.com", accountId: "d3d3d3d3d3d3d3d3d3d3dw" };
 /** 応答が返す相手。 */
 const PEER_REPLY = { origin: PEER.origin, account_id: PEER.accountId };
-const STATUS = { type: "status", locked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3, extension_vaults: ["w"] };
+const STATUS = { type: "status", locked: false, lock_epoch: 1, unlock_generation: 2, policy_version: 3, extension_permissions: [{ vault_id: "w", ...PEER_REPLY }] };
 
 describe("包み方（serk-core の transfer と同じ）", () => {
   it("golden vector と同じ値になる", () => {
@@ -44,25 +44,47 @@ describe("包み方（serk-core の transfer と同じ）", () => {
 });
 
 describe("状態と応答の形", () => {
+  const read = (status: ReturnType<typeof parseStatus>) => {
+    if (status === null || status === "outdated") throw new Error(String(status));
+    return status;
+  };
+
   it("状態の形が合わなければ読まない", () => {
-    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, extensionVaults: ["w"], transferFormats: [1] });
+    expect(parseStatus(STATUS)).toEqual({ locked: false, lockEpoch: 1, unlockGeneration: 2, policyVersion: 3, permissions: [{ vaultId: "w", ...PEER }], transferFormats: [1] });
     expect(parseStatus({ ...STATUS, locked: true })).toBeNull(); // ロック中なのに解錠の世代がある
     expect(parseStatus({ ...STATUS, lock_epoch: -1 })).toBeNull();
-    expect(parseStatus({ ...STATUS, extension_vaults: [1] })).toBeNull();
     expect(parseStatus({ ...STATUS, locked: true, unlock_generation: null })).not.toBeNull();
+  });
+
+  it("許可の一覧が無いか、相手の分からないものがあれば、更新が要るとみなす", () => {
+    for (const bad of [undefined, null, "w", ["w"], [{ vault_id: "w" }], [{ vault_id: "w", origin: PEER.origin }], [{ ...PEER_REPLY, vault_id: 1 }]]) {
+      expect(parseStatus({ ...STATUS, extension_permissions: bad })).toBe("outdated");
+    }
+    expect(parseStatus({ ...STATUS, extension_permissions: [] })).toMatchObject({ permissions: [] });
+  });
+
+  it("許可の一覧を、サーバとアカウントの組で絞る", () => {
+    const at = (vaultId: string, over: Partial<typeof PEER> = {}) => ({ vaultId, ...PEER, ...over });
+    const status = {
+      locked: false, lockEpoch: 1, unlockGeneration: 1, policyVersion: 1, transferFormats: [2, 3],
+      permissions: [at("a"), at("b", { accountId: "other" }), at("c", { origin: "https://other.example.com" }), at("a", { accountId: "other" })],
+    };
+    expect(statusFor(status, PEER.origin, PEER.accountId).extensionVaults).toEqual(["a"]);
+    expect(statusFor(status, PEER.origin, null).extensionVaults).toEqual(["a", "b"]);
+    expect(statusFor(status, null, PEER.accountId).extensionVaults).toEqual([]);
   });
 
   it("対応している受け渡しの形は、古いサービスなら形 1 だけとみなす", () => {
     // 古いサービスは transfer_formats を省く（形 1 だけ）
-    const v1 = parseStatus(STATUS)!;
+    const v1 = read(parseStatus(STATUS));
     expect(v1.transferFormats).toEqual([1]);
     expect(supportsTransferV2(v1)).toBe(false);
     expect(supportsScopedTransfer(v1)).toBe(false);
-    const v2 = parseStatus({ ...STATUS, transfer_formats: [1, 2] })!;
+    const v2 = read(parseStatus({ ...STATUS, transfer_formats: [1, 2] }));
     expect(v2.transferFormats).toEqual([1, 2]);
     expect(supportsTransferV2(v2)).toBe(true);
     expect(supportsScopedTransfer(v2)).toBe(false);
-    const v3 = parseStatus({ ...STATUS, transfer_formats: [2, 3] })!;
+    const v3 = read(parseStatus({ ...STATUS, transfer_formats: [2, 3] }));
     expect(supportsTransferV2(v3)).toBe(true);
     expect(supportsScopedTransfer(v3)).toBe(true);
     // 形の番号は 1 以上の整数だけ

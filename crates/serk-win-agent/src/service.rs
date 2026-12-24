@@ -59,7 +59,8 @@ use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
     KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
-    extension_line, is_deposited_key_id, is_device_key_id, is_device_vault, sanitize_for_prompt,
+    account_lines, extension_lines, is_deposited_key_id, is_device_key_id, is_device_vault,
+    vault_label,
 };
 use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -1317,7 +1318,13 @@ impl<P: Platform> Service<P> {
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
                 "policy_version": policy_version,
-                "extension_vaults": core.config().extension_vaults(),
+                "extension_permissions": core
+                    .config()
+                    .extension_permissions()
+                    .map(|(vault_id, a)| json!({
+                        "vault_id": vault_id, "origin": a.origin(), "account_id": a.account_id(),
+                    }))
+                    .collect::<Vec<_>>(),
                 // 対応している受け渡しの形（ADR 0014 の 9-2）。形 3 が無ければ、拡張は鍵を求めない
                 "transfer_formats": [2, 3],
             }),
@@ -1351,15 +1358,20 @@ impl<P: Platform> Service<P> {
     ) -> Response {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let refuse = |core: &AgentCore| -> Option<Response> {
-            let allowed = core.config().extension_vaults();
+            // 許可は、Vault と相手の組で見る（#368）
+            let allowed = |v: &crate::protocol::ExtensionVaultRef| {
+                core.config()
+                    .extension_permissions()
+                    .any(|(id, account)| id == v.vault_id && account == peer)
+            };
             vaults
                 .iter()
-                .any(|v| !allowed.contains(&v.vault_id.as_str()))
+                .any(|v| !allowed(v))
                 .then(|| {
                     Response::err(
                         id,
                         ErrorCode::Denied,
-                        "ポリシーでブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
+                        "このサーバとアカウントのブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
                     )
                 })
         };
@@ -1374,13 +1386,9 @@ impl<P: Platform> Service<P> {
             }
             vaults
                 .iter()
-                .map(|v| match &core.config().vault(&v.vault_id).display_name {
-                    Some(n) => format!(
-                        "{}（{}）",
-                        v.vault_id,
-                        crate::engine::sanitize_for_prompt(n, 32)
-                    ),
-                    None => v.vault_id.clone(),
+                .map(|v| {
+                    let policy = core.config().vault(&v.vault_id);
+                    vault_label(&v.vault_id, policy.display_name.as_deref(), 32)
                 })
                 .collect()
         };
@@ -1761,20 +1769,18 @@ impl<P: Platform> Service<P> {
                 continue;
             }
             changed = true;
-            let label = before.display_name.as_ref().map_or_else(
-                || vault.vault_id.clone(),
-                |name| format!("{}（{}）", sanitize_for_prompt(name, 64), vault.vault_id),
-            );
+            let label = vault_label(&vault.vault_id, before.display_name.as_deref(), 64);
             let timed = if before.allow_timed_grant {
                 "、時間付きの許可を無効にする"
             } else {
                 ""
             };
-            let extension = if before.expose_to_extension && !before.require_prompt_every_time {
-                "、ブラウザ拡張への公開を無効にする"
-            } else {
-                ""
-            };
+            let extension =
+                if !before.extension_accounts.is_empty() && !before.require_prompt_every_time {
+                    "、ブラウザ拡張への公開を無効にする"
+                } else {
+                    ""
+                };
             use std::fmt::Write as _;
             let _ = write!(
                 summary,
@@ -1783,6 +1789,9 @@ impl<P: Platform> Service<P> {
             let mut after = before.clone();
             after.require_prompt_every_time = true;
             after.allow_timed_grant = false;
+            // 毎回の承認をあとで外しても、拡張への許可が戻らないようにする
+            after.extension_accounts.clear();
+            after.expose_to_extension = false;
             config.vaults.insert(vault.vault_id.clone(), after);
         }
         let inherited: Vec<_> = vaults
@@ -1807,7 +1816,7 @@ impl<P: Platform> Service<P> {
             }
             return result(false, base);
         }
-        let extension = match extension_line(&config) {
+        let extension = match extension_lines(&config) {
             Ok(line) => line,
             Err(message) => return bad(id, &message),
         };
@@ -1849,13 +1858,12 @@ impl<P: Platform> Service<P> {
     /// 必ず並べる）。1 回目は承認の要求を返し、署名つきの送り直しで、署名した本文・元の版・次の版・
     /// 増える Vault の鍵と同じ条件のときだけ保存する。
     ///
-    /// 渡せる鍵は `account`（CLI の設定のサーバとアカウント。#368）のものから選ぶ。ポリシーは Vault の ID だけで
-    /// 持つので、同じ ID の Vault の、値の違う鍵がほかに残っていれば、別のアカウントのものでも断る。別の
-    /// アカウントのつもりの承認で、本物の Vault まで出さないため。
+    /// 増える Vault の許可は、`account`（CLI の設定のサーバとアカウント。#368）にだけ付ける。渡せる鍵も、その相手の
+    /// ものから選ぶ。別の相手を名乗って本物の Vault の ID を出す承認を取っても、本物の拡張への許可にはならない。
+    /// 減らす Vault の許可は、どの相手からも外す。
     ///
-    /// 画面の名前が本物だとは言えない。本物の鍵を先に消すか、本物のアカウントを名乗って大きい鍵の世代の偽の鍵を
-    /// 置くと、この断りは当たらない。本物の鍵で、別の名前を暗号化させることもできる。確かめられるのは、並べて
-    /// 出す Vault の ID だけ。
+    /// 画面の名前が本物だとは言えない。本物のアカウントを名乗って大きい鍵の世代の偽の鍵を置くことも、本物の鍵で
+    /// 別の名前を暗号化させることもできる。確かめられるのは、並べて出す Vault の ID だけ。
     ///
     /// 増える Vault があるときは解錠を求める（名前の復号にも記録の照合にも要る。9-5 #20）。減らすだけ
     /// ならロック中でも受ける（9-5 #33）。
@@ -1877,8 +1885,8 @@ impl<P: Platform> Service<P> {
 
         let config = core.config().clone();
         let mut next = config.clone();
-        // (Vault の ID, 画面に出す行) と、署名の対象に入れる鍵の ID。
-        let mut added: Vec<(String, String)> = Vec::new();
+        // 画面に出す行と、署名の対象に入れる鍵の ID。
+        let mut added: Vec<String> = Vec::new();
         let mut added_key_ids: Vec<String> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
 
@@ -1906,7 +1914,7 @@ impl<P: Platform> Service<P> {
                         "高機密の Vault はブラウザ拡張に出せません（高機密の印を外してから実行してください）",
                     );
                 }
-                if before.expose_to_extension {
+                if before.extension_accounts.contains(account) {
                     continue;
                 }
                 let vault = ExtensionVaultRef {
@@ -1948,19 +1956,6 @@ impl<P: Platform> Service<P> {
                         );
                     }
                 };
-                match core.has_conflicting_key(now, generation, target, &key) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return bad(
-                            id,
-                            &format!(
-                                "同じ ID の Vault の、値の違う鍵が残っています。`serk agent forget --vault {}` で消し、鍵を預け直してから実行してください",
-                                v.vault_id
-                            ),
-                        );
-                    }
-                    Err(e) => return engine_err(id, &e),
-                }
                 let envelope: Envelope = match v.metadata_ciphertext.parse() {
                     Ok(envelope) => envelope,
                     Err(_) => {
@@ -1980,14 +1975,10 @@ impl<P: Platform> Service<P> {
                         );
                     }
                 };
-                let name = if metadata.name.is_empty() {
-                    v.vault_id.clone()
-                } else {
-                    sanitize_for_prompt(&metadata.name, 32)
-                };
-                added.push((v.vault_id.clone(), name));
+                added.push(vault_label(&v.vault_id, Some(&metadata.name), 32));
                 let mut after = before.clone();
-                after.expose_to_extension = true;
+                after.extension_accounts.push(account.clone());
+                after.expose_to_extension = false;
                 next.vaults.insert(v.vault_id.clone(), after);
             }
         }
@@ -1995,17 +1986,13 @@ impl<P: Platform> Service<P> {
             let Some(entry) = next.vaults.get_mut(vault_id) else {
                 continue;
             };
-            if !entry.expose_to_extension {
+            if entry.extension_accounts.is_empty() {
                 continue;
             }
+            entry.extension_accounts.clear();
             entry.expose_to_extension = false;
-            let label = match &config.vault(vault_id).display_name {
-                Some(name) => {
-                    format!("{}（{}）", sanitize_for_prompt(name, 32), vault_id)
-                }
-                None => vault_id.clone(),
-            };
-            removed.push(label);
+            let policy = config.vault(vault_id);
+            removed.push(vault_label(vault_id, policy.display_name.as_deref(), 32));
         }
 
         if added.is_empty() && removed.is_empty() {
@@ -2017,7 +2004,7 @@ impl<P: Platform> Service<P> {
                 json!({"applied": false, "previous_policy_version": base, "policy_version": base}),
             );
         }
-        let extension = match extension_line(&next) {
+        let extension = match extension_lines(&next) {
             Ok(line) => line,
             Err(message) => return bad(id, &message),
         };
@@ -2038,9 +2025,13 @@ impl<P: Platform> Service<P> {
         {
             use std::fmt::Write as _;
             if !added.is_empty() {
+                // 名前は「サーバ: …」のように見せかけられるので、足す相手を先に出す
+                if let Some(account) = account {
+                    let _ = write!(summary, "\n{}", account_lines(account));
+                }
                 let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
-                for (vault_id, name) in &added {
-                    let _ = write!(summary, "\n- {name}（{vault_id}）");
+                for label in &added {
+                    let _ = write!(summary, "\n- {label}");
                 }
             }
             if !removed.is_empty() {
@@ -2051,7 +2042,7 @@ impl<P: Platform> Service<P> {
             }
             let _ = write!(
                 summary,
-                "\n{extension}\nポリシーの版: {base} → {next_version}"
+                "\n\n{extension}\n\nポリシーの版: {base} → {next_version}"
             );
         }
 
@@ -2993,6 +2984,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: Some("本番".into()),
                     allow_timed_grant: false,
+                    extension_accounts: Vec::new(),
                     expose_to_extension: false,
                 },
             );
@@ -3359,7 +3351,7 @@ mod tests {
         assert!(p[0].message(false).contains("不明（申告なし）"));
         let m = p[1].message(false).to_string();
         assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
-        assert!(m.contains("Vault: 本番（prod）"));
+        assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム: db"));
         assert!(m.contains("鍵: prod-key"));
         assert!(m.contains("pid 31 / serk read"));
@@ -3759,7 +3751,7 @@ mod tests {
         let p = f.prompts().last().unwrap().clone();
         let m = p.message(false).to_string();
         assert!(m.contains("預けた鍵の削除"), "{m}");
-        assert!(m.contains("承認が要る Vault: 本番（prod）"), "{m}");
+        assert!(m.contains("承認が要る Vault: prod（本番）"), "{m}");
         assert!(m.contains("消す鍵の数: 2"), "{m}");
         assert!(m.contains("pid 9 / serk logout"), "{m}");
         assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
@@ -4182,6 +4174,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: Some(name.into()),
                     allow_timed_grant: false,
+                    extension_accounts: Vec::new(),
                     expose_to_extension: false,
                 },
             );
@@ -5594,11 +5587,22 @@ mod tests {
             v["result"]["vaults"][0]["wrapped"].is_string()
         }
 
+        /// ポリシーに書く、今の設定の相手。
+        fn peer(&self) -> Value {
+            let scope = &self.setup.scope;
+            json!({"origin": scope.origin, "account_id": scope.account_id})
+        }
+
         /// 拡張に出すポリシーを直接入れる（記録の無い Vault でも、渡らないことを確かめるため）。
         fn expose(&self, ids: &[&str]) {
             let vaults: serde_json::Map<String, Value> = ids
                 .iter()
-                .map(|id| (self.vault_id(id), json!({"expose_to_extension": true})))
+                .map(|id| {
+                    (
+                        self.vault_id(id),
+                        json!({"extension_accounts": [self.peer()]}),
+                    )
+                })
                 .collect();
             self.signed
                 .set_policy(&json!({ "vaults": vaults }).to_string());
@@ -6711,7 +6715,7 @@ mod tests {
         c.expose(&["v"]);
         let first_key = c.key_id("v");
         let policy =
-            json!({"vaults": {draft.id.clone(): {"require_prompt_every_time": true, "expose_to_extension": true}}}).to_string();
+            json!({"vaults": {draft.id.clone(): {"require_prompt_every_time": true, "extension_accounts": [c.peer()]}}}).to_string();
         c.signed.set_policy(&policy);
         c.switch_tag(SECOND_TAG, false);
         let d = c.deposit_of(&draft);
@@ -6881,6 +6885,18 @@ mod tests {
             CHOICE_ONCE,
         );
         assert!(v["result"]["vaults"][0]["wrapped"].is_string(), "{v}");
+    }
+
+    /// 作成の画面に出す名前からも、見えない文字と文字の並びを変える文字を除く（#397）。
+    #[test]
+    fn creation_prompt_hides_no_characters_in_the_name() {
+        let c = Creator::new();
+        let line = c
+            .begin_line("hidden")
+            .replace("Development", "a\u{202E}b\u{200B}c\u{2028}d\u{061C}");
+        let request = request_of(&c.signed.challenge(&line));
+        let body = request["prompt"]["body"].as_str().unwrap();
+        assert!(body.contains("\n\nVault\na b c d\n\n"), "{body:?}");
     }
 
     /// Vault の ID はサービスが作る。呼び出し側が ID を渡す前の形は、CLI の更新を案内して断る。
@@ -7487,9 +7503,9 @@ mod tests {
         "unlock_timeout_secs":600, "max_grant_secs":180,
         "default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"既定"},
         "vaults":{
-            "prod":{"require_prompt_every_time":true,"allow_timed_grant":true,"expose_to_extension":true,"display_name":"本番"},
-            "other":{"expose_to_extension":true,"display_name":"別アカウント"},
-            "browser":{"expose_to_extension":true,"display_name":"ブラウザ用"}
+            "prod":{"require_prompt_every_time":true,"allow_timed_grant":true,"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}],"display_name":"本番"},
+            "other":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}],"display_name":"別アカウント"},
+            "browser":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}],"display_name":"ブラウザ用"}
         }
     }"#;
 
@@ -7576,15 +7592,16 @@ mod tests {
         let req = request_of(&c);
         let summary = req["prompt"]["body"].as_str().unwrap();
         assert!(
-            summary.contains("本番（prod） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+            summary.contains("prod（本番） — 毎回の承認を必須にする、時間付きの許可を無効にする")
         );
         assert!(
-            summary.contains("既定（fresh） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+            summary.contains("fresh（既定） — 毎回の承認を必須にする、時間付きの許可を無効にする")
         );
         assert!(summary.contains(
-            "ブラウザ用（browser） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+            "browser（ブラウザ用） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
         ));
-        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）: other（別アカウント）"));
+        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）:"));
+        assert!(summary.contains("Vault（1 件）: other（別アカウント）"));
         assert_eq!(req["subject"]["policy_base_version"], 0);
         assert_eq!(c.choices, [CHOICE_ONCE]);
         // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
@@ -7615,7 +7632,7 @@ mod tests {
         assert_eq!(after.unlock_method, before.unlock_method);
         assert!(after.vault("prod").require_prompt_every_time);
         assert!(!after.vault("prod").allow_timed_grant);
-        assert!(after.vault("prod").expose_to_extension);
+        assert_eq!(after.vault("prod").extension_accounts, []);
         assert_eq!(
             after.vault("prod").display_name,
             before.vault("prod").display_name
@@ -7623,7 +7640,7 @@ mod tests {
         let mut fresh = before.default_vault.clone();
         fresh.allow_timed_grant = false;
         assert_eq!(after.vault("fresh"), &fresh);
-        assert_eq!(after.extension_vaults(), ["other"]);
+        assert_eq!(exposed(&after), ["other"]);
 
         // 新しい版で古いグラント・保留中の承認を使えず、読み書きは 1 回ずつ承認になる。
         assert_eq!(
@@ -8103,8 +8120,16 @@ mod tests {
         );
     }
 
+    /// 拡張に出す Vault の ID（相手ごとに 1 つ）。
+    fn exposed(config: &PolicyConfig) -> Vec<String> {
+        config
+            .extension_permissions()
+            .map(|(id, _)| id.to_owned())
+            .collect()
+    }
+
     // ブラウザ拡張（ADR 0014 の 6）
-    const EXT_POLICY: &str = r#"{"vaults":{"web":{"expose_to_extension":true,"display_name":"ウェブ"},"web2":{"expose_to_extension":true},"prod":{"require_prompt_every_time":true,"expose_to_extension":true},"dev":{}}}"#;
+    const EXT_POLICY: &str = r#"{"vaults":{"web":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}],"display_name":"ウェブ"},"web2":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]},"prod":{"require_prompt_every_time":true,"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]},"dev":{}}}"#;
     const WEB_KEY: [u8; 32] = [9u8; 32];
 
     fn b64(b: &[u8]) -> String {
@@ -8166,7 +8191,7 @@ mod tests {
     // ---------------------------------------------------------------------
 
     /// web を拡張に出し、dev・webbed はまだ出さない。prod は高機密。
-    const EXT_CHANGE_POLICY: &str = r#"{"vaults":{"web":{"expose_to_extension":true,"display_name":"ウェブ"},"web2":{"expose_to_extension":true},"prod":{"require_prompt_every_time":true,"display_name":"本番"},"dev":{},"webbed":{}}}"#;
+    const EXT_CHANGE_POLICY: &str = r#"{"vaults":{"web":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}],"display_name":"ウェブ"},"web2":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]},"prod":{"require_prompt_every_time":true,"display_name":"本番"},"dev":{},"webbed":{}}}"#;
 
     /// Vault のメタデータのエンベロープ（`key` で暗号化する）。
     fn vault_metadata(vault: &str, name: &str, key: &[u8; 32]) -> String {
@@ -8237,7 +8262,7 @@ mod tests {
         // 署名なしでは変わらない（承認の要求を返すだけ。9-5 #11）
         let c = f.challenge(&line);
         assert_eq!(f.policy_version().as_u64().unwrap(), version);
-        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
         let req = request_of(&c);
         assert_eq!(req["subject"]["kind"], "policy");
         assert_eq!(req["subject"]["policy_base_version"], version);
@@ -8246,19 +8271,18 @@ mod tests {
         assert_eq!(req["subject"]["targets_sha256"].as_str().unwrap().len(), 64);
         let body = req["prompt"]["body"].as_str().unwrap();
         assert!(body.contains("増える Vault（1 件）"), "{body}");
-        assert!(body.contains("開発用（dev）"), "{body}");
+        assert!(body.contains("dev（開発用）"), "{body}");
         assert!(body.contains("ブラウザ拡張に出す Vault（全"), "{body}");
         assert!(
             body.contains(&format!("ポリシーの版: {version} → {}", version + 1)),
             "{body}"
         );
-        // 承認で版と expose_to_extension が更新される
+        // 承認で版と、拡張に出す Vault が更新される
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(v["result"]["applied"], true, "{v}");
         assert_eq!(v["result"]["policy_version"], version + 1);
         let cfg = f.svc.core().config().clone();
-        assert!(cfg.vault("dev").expose_to_extension);
-        assert!(cfg.extension_vaults().contains(&"dev"));
+        assert_eq!(exposed(&cfg), ["dev", "web", "web2"]);
         assert_eq!(f.mock.st().policy.as_ref().unwrap().0, version + 1);
         // 保存したポリシーには、選んだ鍵の ID が入った承認の対象が要る（鍵はまだ預けている）
         assert!(
@@ -8271,6 +8295,58 @@ mod tests {
         let v = f.send(&line);
         assert_eq!(v["result"]["applied"], false, "{v}");
         assert_eq!(v["result"]["policy_version"], version + 1);
+    }
+
+    /// 足す相手は、増える Vault の名前より前に出す。名前は、相手の行に見せかけられるため。
+    #[test]
+    fn set_extension_vaults_shows_the_account_before_the_vault_names() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let name = "サーバ: https://evil.example";
+        let c = f.challenge(&extension_change_line(
+            &[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))],
+            &[],
+        ));
+        let body = request_of(&c)["prompt"]["body"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lines: Vec<&str> = body.lines().collect();
+        let at = |line: &str| lines.iter().position(|l| *l == line).expect(line);
+        let first = at(&format!("サーバ: {PAIR_ORIGIN}"));
+        assert_eq!(lines[first + 1], format!("アカウント ID: {PAIR_ACCOUNT}"));
+        assert!(first < at(&format!("- dev（{name}）")), "{body}");
+    }
+
+    /// 名前に別の Vault の ID を書かれても、本当の ID を先に出す（#397）。
+    #[test]
+    fn approval_bodies_show_the_vault_id_before_a_name_with_another_id() {
+        let name = "開発用（PVUtj5kGX1a5Wh4v5hy300）";
+        let f = Signed::new();
+        f.unlock();
+        let policy = |exposed: bool| {
+            let accounts = if exposed {
+                json!([{"origin": PAIR_ORIGIN, "account_id": PAIR_ACCOUNT}])
+            } else {
+                json!([])
+            };
+            json!({"vaults": {"dev": {"display_name": name, "extension_accounts": accounts}}})
+                .to_string()
+        };
+        let body = |c: &crate::approval::ApprovalChallenge| {
+            request_of(c)["prompt"]["body"].as_str().unwrap().to_owned()
+        };
+        f.set_policy(&policy(false));
+        store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
+        let metadata = vault_metadata("dev", name, &[1; 32]);
+        let add = body(&f.challenge(&extension_change_line(&[("dev", 1, 1, metadata)], &[])));
+        assert!(add.contains(&format!("\n- dev（{name}）")), "{add}");
+
+        f.set_policy(&policy(true));
+        let remove = body(&f.challenge(&extension_change_line(&[], &["dev"])));
+        assert!(remove.contains(&format!("\n- dev（{name}）")), "{remove}");
     }
 
     #[test]
@@ -8292,18 +8368,18 @@ mod tests {
             "{v}"
         );
         assert_eq!(f.policy_version().as_u64().unwrap(), version);
-        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
         // 承認のあいだに版が変わったら適用しない
         let line = extension_change_line(
             &[("dev", 1, 1, vault_metadata("dev", "開発用", &[1; 32]))],
             &[],
         );
         let c = f.challenge(&line);
-        f.set_policy(r#"{"vaults":{"web":{"expose_to_extension":true},"dev":{}}}"#);
+        f.set_policy(r#"{"vaults":{"web":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]},"dev":{}}}"#);
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_ne!(v["ok"], true, "{v}");
         assert_eq!(f.policy_version().as_u64().unwrap(), version + 1);
-        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
+        assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
     }
 
     #[test]
@@ -8357,8 +8433,8 @@ mod tests {
                 .contains("WebUI から預け直して"),
             "{v}"
         );
-        assert!(!f.svc.core().config().vault("dev").expose_to_extension);
-        assert!(!f.svc.core().config().vault("webbed").expose_to_extension);
+        assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
+        assert!(!exposed(f.svc.core().config()).contains(&"webbed".to_owned()));
     }
 
     #[test]
@@ -8374,13 +8450,13 @@ mod tests {
         let req = request_of(&c);
         let body = req["prompt"]["body"].as_str().unwrap();
         assert!(body.contains("外れる Vault（1 件）"), "{body}");
-        assert!(body.contains("ウェブ（web）"), "{body}");
+        assert!(body.contains("web（ウェブ）"), "{body}");
         assert_eq!(req["subject"]["policy_base_version"], version);
         assert_eq!(req["subject"]["policy_version"], version + 1);
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(v["result"]["applied"], true, "{v}");
         let cfg = f.svc.core().config().clone();
-        assert!(!cfg.vault("web").expose_to_extension);
+        assert_eq!(exposed(&cfg), ["web2"]);
         assert_eq!(cfg.vault("web").display_name.as_deref(), Some("ウェブ"));
         assert_eq!(f.mock.st().policy.as_ref().unwrap().0, version + 1);
         // 解錠はしていない（ロックのまま保存した）
@@ -8399,8 +8475,12 @@ mod tests {
         assert_eq!(a["policy_version"], 1);
         // 対応している受け渡しの形（ADR 0014 の 9-2）。形 1 は名乗らない
         assert_eq!(a["transfer_formats"], json!([2, 3]), "{a}");
-        // 高機密の prod は、expose_to_extension でも出さない
-        assert_eq!(a["extension_vaults"], json!(["web", "web2"]));
+        // 高機密の prod は、相手を書いてあっても出さない
+        let peer = |id| json!({"vault_id": id, "origin": PAIR_ORIGIN, "account_id": PAIR_ACCOUNT});
+        assert_eq!(
+            a["extension_permissions"],
+            json!([peer("web"), peer("web2")])
+        );
         f.send(r#"{"v":2,"cmd":"lock"}"#);
         let b = st();
         assert_eq!(b["locked"], true);
@@ -8475,6 +8555,21 @@ mod tests {
     const OTHER_ORIGIN: &str = "https://other.example.com";
     const OTHER_ACCOUNT: &str = "AgICAgICAgICAgICAgICAg";
 
+    /// [`ext_service`] の web を、どの相手の拡張にも出したもの（許可のほかの照合を確かめるため）。
+    fn ext_service_for_every_peer() -> Signed {
+        let f = ext_service();
+        let peers: Vec<Value> = [
+            (PAIR_ORIGIN, PAIR_ACCOUNT),
+            (OTHER_ORIGIN, PAIR_ACCOUNT),
+            (PAIR_ORIGIN, OTHER_ACCOUNT),
+        ]
+        .iter()
+        .map(|(origin, account_id)| json!({"origin": origin, "account_id": account_id}))
+        .collect();
+        f.set_policy(&json!({"vaults": {"web": {"extension_accounts": peers}}}).to_string());
+        f
+    }
+
     /// 相手が無い・正規の形でない要求は、承認を求める前に断る（#368）。
     #[test]
     fn extension_unlock_refuses_an_invalid_peer_before_asking() {
@@ -8506,7 +8601,7 @@ mod tests {
     /// 承認の画面と署名の対象に、要求の相手が入る。同じ origin の別のアカウントも画面で見分けられる（#368）。
     #[test]
     fn extension_unlock_shows_and_signs_the_requested_peer() {
-        let f = ext_service();
+        let f = ext_service_for_every_peer();
         let r = serk_core::transfer::TransferSecret::generate().unwrap();
         let line = ext_line(&r.public_key(), WEB_REF);
         let shown = |origin: &str, account_id: &str| {
@@ -8537,7 +8632,7 @@ mod tests {
         for locked in [false, true] {
             for (origin, account_id) in [(OTHER_ORIGIN, PAIR_ACCOUNT), (PAIR_ORIGIN, OTHER_ACCOUNT)]
             {
-                let f = ext_service();
+                let f = ext_service_for_every_peer();
                 if locked {
                     f.send(r#"{"v":2,"cmd":"lock"}"#);
                 }
@@ -8698,7 +8793,7 @@ mod tests {
         let r = serk_core::transfer::TransferSecret::generate().unwrap();
         let line = ext_line(&r.public_key(), WEB_REF);
         let c = f.challenge(&line);
-        f.set_policy(r#"{"vaults":{"web":{"expose_to_extension":true},"web3":{"expose_to_extension":true}}}"#);
+        f.set_policy(r#"{"vaults":{"web":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]},"web3":{"extension_accounts":[{"origin":"https://example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}]}}}"#);
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(code(&v), "denied", "{v}");
         assert!(v["result"].is_null(), "{v}");
@@ -9015,17 +9110,24 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            body.contains("ブラウザ拡張に出す Vault（全 2 件）: web（ウェブ）、web2"),
+            body.contains(&format!(
+                "ブラウザ拡張に出す Vault（全 2 件）:\nサーバ: {PAIR_ORIGIN}\nアカウント ID: {PAIR_ACCOUNT}\nVault（2 件）: web（ウェブ）、\u{200B}web2"
+            )),
             "{body}"
         );
-        let vaults: serde_json::Map<String, Value> = (0..21)
-            .map(|i| (format!("w{i}"), json!({"expose_to_extension": true})))
-            .collect();
-        let v = f.send(&set_policy_line(
-            &json!({ "vaults": vaults }).to_string(),
-            None,
-        ));
-        assert_eq!(code(&v), "bad_request", "{v}");
+        // Vault が 11 件でも、相手が 2 つなら 22 件と数える
+        let peers = [PAIR_ORIGIN, "https://other.example.com"]
+            .map(|origin| json!({"origin": origin, "account_id": PAIR_ACCOUNT}));
+        for (count, want) in [(10, "approval_required"), (11, "bad_request")] {
+            let vaults: serde_json::Map<String, Value> = (0..count)
+                .map(|i| (format!("w{i}"), json!({"extension_accounts": peers})))
+                .collect();
+            let v = f.send(&set_policy_line(
+                &json!({ "vaults": vaults }).to_string(),
+                None,
+            ));
+            assert_eq!(code(&v), want, "{v}");
+        }
     }
 
     #[test]

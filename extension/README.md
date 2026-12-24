@@ -14,9 +14,9 @@ serk のログイン情報をブラウザで使うための拡張です。設計
 
 ## Windows の常駐エージェントにつなぐ形（ADR 0014 の 6）
 
-Windows に serk の常駐エージェント（サービスモード）を入れ、ポリシーで拡張に出す Vault（`expose_to_extension`）を決めてあれば、
-ログインのときにネイティブメッセージングのホスト（`serk.agent`、`serk-native-host.exe`）につなぎ、選ぶ画面を出さずに
-ポリシーの Vault を範囲にする。ロックの解除は［Windows Hello でロックを解除］で、鍵は常駐エージェントから受け取り、
+Windows に serk の常駐エージェント（サービスモード）を入れ、`serk agent extension-vaults --add <Vault>` で拡張に出す Vault を
+許可してあれば、ログインのときにネイティブメッセージングのホスト（`serk.agent`、`serk-native-host.exe`）につなぎ、選ぶ画面を出さずに
+許可した Vault を範囲にする。許可はサーバとアカウントごとで、拡張はログイン中のアカウントの分だけを使う。ロックの解除は［Windows Hello でロックを解除］で、鍵は常駐エージェントから受け取り、
 保存場所に置かない。常駐エージェントがロックしたとき・ポリシーが変わったとき・つなぎが切れたときは、拡張もロックする。
 
 - つなぎの処理は `src/core/agentLink.ts`、ログインと解錠は `src/core/controller.ts`

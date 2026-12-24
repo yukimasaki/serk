@@ -260,7 +260,10 @@ impl World {
     }
 
     pub(super) fn expose(&self, vault: &str) {
-        let policy = json!({"vaults": {vault: {"expose_to_extension": true}}});
+        let account = self.account();
+        let policy = json!({"vaults": {vault: {"extension_accounts": [
+            {"origin": account.origin(), "account_id": account.account_id()},
+        ]}}});
         self.agent
             .install_policy(1, policy.to_string().as_bytes())
             .unwrap();
@@ -269,6 +272,11 @@ impl World {
 
     /// 拡張が Vault の鍵を求めたときに、何か渡るか。`v2` は、サーバが公開鍵ラップだと答えた Vault。
     pub(super) fn passes(&self, vault: &str, v2: bool) -> bool {
+        let reply = ok(self.request_for_extension(vault, v2));
+        reply["result"]["vaults"][0]["wrapped"].is_string()
+    }
+
+    pub(super) fn request_for_extension(&self, vault: &str, v2: bool) -> Value {
         let recipient = TransferSecret::generate().unwrap().public_key();
         let mut line = json!({
             "v": 2, "cmd": "extension_unlock", "recipient": B64.encode(recipient),
@@ -280,8 +288,7 @@ impl World {
         if v2 {
             line["v2_vault_ids"] = json!([vault]);
         }
-        let reply = ok(self.agent.cli(&line));
-        reply["result"]["vaults"][0]["wrapped"].is_string()
+        self.agent.cli(&line)
     }
 }
 

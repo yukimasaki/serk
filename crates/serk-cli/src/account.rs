@@ -17,6 +17,9 @@ use crate::masterkdf::{self, Masters, WrapKey};
 use crate::session::{self, Ctx};
 use crate::state::{Account, Cache, Home, KdfCandidate, MasterKdfDto, Mode};
 
+mod restore;
+pub use restore::restore_vault_creators;
+
 /// パスキーを登録したアカウントで、サーバが step-up を求めたときの案内（ADR 0016 の 5-3）。
 const USE_WEBUI: &str =
     "パスキーを登録したアカウントでは、WebUI のアカウントの設定で行ってください";
@@ -145,16 +148,24 @@ fn vaults_signed_by(
         .map(|v| {
             let name = crate::keys::open_vault_key_any(Some(home), masters, v)
                 .and_then(|key| crate::keys::decrypt_vault_name(&key, v))
-                .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
-                .ok()
-                .filter(|name| !name.trim().is_empty());
-            let label = match name {
-                Some(name) => format!("{name}（{}）", v.id),
-                None => v.id.clone(),
-            };
-            (v.id.clone(), label)
+                .ok();
+            (v.id.clone(), vault_label(name, &v.id))
         })
         .collect()
+}
+
+/// 表示する Vault の名前（制御文字を落とす）と ID。名前を読めなければ ID だけ。
+fn vault_label(name: Option<String>, id: &str) -> String {
+    let name: String = name
+        .iter()
+        .flat_map(|name| name.chars())
+        .filter(|c| !c.is_control())
+        .collect();
+    if name.trim().is_empty() {
+        id.to_owned()
+    } else {
+        format!("{name}（{id}）")
+    }
 }
 
 /// 失効の前の確認。失効を進めてよければ、開けなくなることを利用者が確かめた Vault の ID と、パスキーの
@@ -191,42 +202,137 @@ fn confirm_revocation(
             vaults.len()
         );
     }
-    // パスキーのあるアカウントでは、サーバも承認を求める。前の承認は使い回さない。
-    let passkeys = session::with_api(home, account, |api| api.account())?.passkeys;
-    if vaults.is_empty() && passkeys == 0 {
-        return Ok((Vec::new(), None));
-    }
     if !vaults.is_empty() {
         notice(&format!(
             "警告: 署名鍵を失効すると、次の Vault が開けなくなります。{list}"
         ));
     }
-    const NOT_APPROVED: &str = "承認を完了できなかったため、署名鍵を失効していません";
-    if !vaults.is_empty() && account.mode == Mode::Agent {
-        // 解錠中のエージェントは承認を求めない。ロックしてから解錠し、Windows Hello の承認を出す。
-        notice("失効を続けるには、Windows Hello で承認してください。");
-        let mut link = session::link_for(ctx, account)?;
-        link.lock().context(NOT_APPROVED)?;
-        let unlocked = link.unlock().context(
-            "承認を完了できなかったため、署名鍵を失効していません。\
-             エージェントはロックされています。`serk unlock` で解錠してください",
-        )?;
-        anyhow::ensure!(!unlocked.already_unlocked, NOT_APPROVED);
+    let approved = approve_registry_change(ctx, account, first, sk, !vaults.is_empty(), &REVOKE)?;
+    Ok((vaults.into_iter().map(|(id, _)| id).collect(), approved))
+}
+
+/// 承認を求める操作の名前と、承認されなかったときの文。
+struct ChangeWords {
+    action: &'static str,
+    not_done: &'static str,
+}
+
+const REVOKE: ChangeWords = ChangeWords {
+    action: "失効",
+    not_done: "署名鍵を失効していません",
+};
+const RESTORE: ChangeWords = ChangeWords {
+    action: "復元",
+    not_done: "署名鍵一覧を戻していません",
+};
+
+/// 一覧を変える前の、本人の承認。開けなくなる Vault がある（`loses_vaults`）か、パスキーのあるアカウント
+/// なら、新しく求める。パスキーの承認で作ったセッションを返す。
+fn approve_registry_change(
+    ctx: &Ctx,
+    account: &Account,
+    first: &FirstStage,
+    sk: &SecretKey,
+    loses_vaults: bool,
+    words: &ChangeWords,
+) -> anyhow::Result<Option<session::OneTimeSession>> {
+    let ChangeWords { action, not_done } = words;
+    // パスキーのあるアカウントでは、サーバも承認を求める。前の承認は使い回さない。
+    let passkeys = session::with_api(&ctx.home, account, |api| api.account())?.passkeys;
+    if !loses_vaults && passkeys == 0 {
+        return Ok(None);
     }
-    let mut approved = None;
+    let not_approved = format!("承認を完了できなかったため、{not_done}");
+    if loses_vaults && account.mode == Mode::Agent {
+        // 解錠中のエージェントは承認を求めない。ロックしてから解錠し、Windows Hello の承認を出す。
+        notice(&format!(
+            "{action}を続けるには、Windows Hello で承認してください。"
+        ));
+        let mut link = session::link_for(ctx, account)?;
+        link.lock().context(not_approved.clone())?;
+        let unlocked = link.unlock().with_context(|| {
+            format!(
+                "{not_approved}。\
+                 エージェントはロックされています。`serk unlock` で解錠してください"
+            )
+        })?;
+        anyhow::ensure!(!unlocked.already_unlocked, "{not_approved}");
+    }
     if passkeys > 0 {
-        notice("失効を続けるには、承認の画面でパスキーを使って承認してください。");
-        approved = Some(session::approve_with_passkey(ctx, account, first).context(NOT_APPROVED)?);
-    } else if account.mode == Mode::Keyring {
-        notice("失効を続けるには、マスターパスワードをもう一度入力してください。");
-        let password = session::read_password(ctx, false).context(NOT_APPROVED)?;
+        notice(&format!(
+            "{action}を続けるには、承認の画面でパスキーを使って承認してください。"
+        ));
+        return session::approve_with_passkey(ctx, account, first)
+            .context(not_approved)
+            .map(Some);
+    }
+    if account.mode == Mode::Keyring {
+        notice(&format!(
+            "{action}を続けるには、マスターパスワードをもう一度入力してください。"
+        ));
+        let password = session::read_password(ctx, false).context(not_approved)?;
         let again = session::first_stage(&account.kdf_params()?, &password, sk)?;
         anyhow::ensure!(
             *session::auth_key_b64(&again)? == *session::auth_key_b64(first)?,
-            "マスターパスワードが違うため、署名鍵を失効していません"
+            "マスターパスワードが違うため、{not_done}"
         );
     }
-    Ok((vaults.into_iter().map(|(id, _)| id).collect(), approved))
+    Ok(None)
+}
+
+/// マスターパスワードで開いた Account Key。
+struct OpenedAccount {
+    first: FirstStage,
+    sk: SecretKey,
+    /// 開いたあとに読み直した端末の設定。
+    current: Account,
+    masters: Masters,
+}
+
+impl OpenedAccount {
+    fn account_id(&self) -> anyhow::Result<&str> {
+        self.current
+            .account_id
+            .as_deref()
+            .context("アカウント ID を確認できません")
+    }
+
+    /// 今の Account Key の ID と鍵。
+    fn account_key(&self) -> anyhow::Result<(&str, &serk_core::AccountKey)> {
+        match self
+            .masters
+            .wrap_key(self.current.newest_known().generation)?
+        {
+            Some(WrapKey::Account { id, key }) => Ok((id, key)),
+            _ => anyhow::bail!("アカウントの鍵を確認できません"),
+        }
+    }
+}
+
+/// マスターパスワードを聞き、Vault を復号せずに、Account Key の認証付きラップを解く。
+fn open_account_key(ctx: &Ctx, initial: &Account) -> anyhow::Result<OpenedAccount> {
+    let password = session::read_password(ctx, false)?;
+    let sk = match initial.mode {
+        Mode::Agent => {
+            let mut link = session::link_for(ctx, initial)?;
+            link.unlock()?;
+            session::agent_secret_key(ctx, &mut link, initial, false)?
+        }
+        Mode::Keyring => secret_key(ctx, initial)?,
+    };
+    let first = session::first_stage(&initial.kdf_params()?, &password, &sk)?;
+    drop(password);
+    let verify = masterkdf::verify_with_first(&first);
+    session::refresh_master_kdf_with(&ctx.home, Some(&verify))?;
+    drop(verify);
+    let current = ctx.home.account()?;
+    let masters = Masters::derive(&first, &current)?;
+    Ok(OpenedAccount {
+        first,
+        sk,
+        current,
+        masters,
+    })
 }
 
 /// 一覧の更新を断られたときの文。`forced` は、開けなくなる Vault を確かめたうえでの失効か。
@@ -243,6 +349,78 @@ pub(crate) fn registry_update_error(e: anyhow::Error, forced: bool) -> anyhow::E
     }
 }
 
+/// サーバを復元したときにすること。
+const AFTER_RESTORE: &str = "サーバを復元した場合は、`serk account restore-vault-creators` を実行してください。\n\
+     復元していない場合は、サーバの管理者に連絡してください";
+
+/// 検証を断られた一覧が、このアカウントの鍵で認証した、確認値より前（か、復元のあとに別の変更をした
+/// 同じ版）のものなら、その理由とすることを示すエラー。エラーの文を選ぶためだけに使う。
+///
+/// サーバが古い一覧を偽って返したときも、同じ文になる。
+pub(crate) fn restored_registry_error(
+    registry: &serk_core::creator::CreatorRegistry,
+    key: &serk_core::AccountKey,
+    pin: &serk_core::creator::CreatorRegistryPin,
+) -> Option<anyhow::Error> {
+    let own = registry.checkpoint().ok()?;
+    registry
+        .verify(key, &pin.account_id, &pin.account_key_id, &own)
+        .ok()?;
+    let reason = match own.version.cmp(&pin.version) {
+        std::cmp::Ordering::Less => "より古くなっています",
+        std::cmp::Ordering::Equal if own.digest != pin.digest => "と一致しません",
+        _ => return None,
+    };
+    Some(anyhow::anyhow!(
+        "サーバの署名鍵一覧（版 {}）が、この端末の確認値（版 {}）{reason}。\n{AFTER_RESTORE}",
+        own.version,
+        pin.version
+    ))
+}
+
+/// この端末で確かめた失効が消えた一覧を、版が新しくても受け入れない（#401）。確認値と写しを進める前と、
+/// 一覧を使う前に通す。
+///
+/// 確認値より古い版は、確認値との照合で断る（同期の前のキャッシュのこともある）ので、ここでは見ない。
+/// 写しの MAC は見ない。写しは、確認値と同じ中身のときだけ書くが、そのとき MAC を確かめられないことが
+/// ある（Account Key が無い）。サーバは MAC だけを変えて返せるので、合わない写しを外すと、検査を通り抜け
+/// られる。同じ OS ユーザーのコードが書き換えた写しとは見分けられず、そのときは止まる側に倒れる。写しの版も使わない（大きい版を書くだけで、
+/// 検査を外せるため）。
+pub(crate) fn ensure_revocations_kept(
+    home: &Home,
+    registry: &serk_core::creator::CreatorRegistry,
+) -> anyhow::Result<()> {
+    let Some(copy) = home.last_creator_registry(&registry.account_id, &registry.account_key_id)
+    else {
+        return Ok(());
+    };
+    let is_older = home.creator_pin()?.is_some_and(|pin| {
+        pin.account_id == registry.account_id
+            && pin.account_key_id == registry.account_key_id
+            && registry.version < pin.version
+    });
+    if is_older {
+        return Ok(());
+    }
+    let lost = copy.lost_revocations(registry);
+    anyhow::ensure!(
+        lost.is_empty(),
+        "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
+        registry.version,
+        lost.join("、")
+    );
+    Ok(())
+}
+
+/// 登録し終えた一覧をキャッシュに入れる。失敗しても、登録は済んでいるので知らせるだけにする。
+fn note_registered(home: &Home, registry: &serk_core::creator::CreatorRegistry) {
+    if let Err(e) = home.cache_creator_registry(registry) {
+        eprintln!(
+            "警告: 署名鍵一覧をキャッシュに保存できませんでした（{e:#}）。`serk sync` を実行してください"
+        );
+    }
+}
+
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
@@ -255,31 +433,16 @@ fn update_creator_registry(
     track_account_id(home, false)?;
     let initial = home.account()?;
     initial.ensure_logged_in()?;
-    // 失効済みの Vault を復号せず、Account Key の認証付きラップを解く。
-    let password = session::read_password(ctx, false)?;
-    let sk = match initial.mode {
-        Mode::Agent => {
-            let mut link = session::link_for(ctx, &initial)?;
-            link.unlock()?;
-            session::agent_secret_key(ctx, &mut link, &initial, false)?
-        }
-        Mode::Keyring => secret_key(ctx, &initial)?,
-    };
-    let first = session::first_stage(&initial.kdf_params()?, &password, &sk)?;
-    drop(password);
-    let verify = masterkdf::verify_with_first(&first);
-    session::refresh_master_kdf_with(home, Some(&verify))?;
-    let current = home.account()?;
-    let masters = Masters::derive(&first, &current)?;
-    let account_id = current
-        .account_id
-        .as_deref()
-        .context("アカウント ID を確認できません")?;
-    let Some(WrapKey::Account { id, key }) = masters.wrap_key(current.newest_known().generation)?
-    else {
-        anyhow::bail!("アカウントの鍵を確認できません");
-    };
-    let remote = session::with_api(home, &current, |api| api.creator_registry())?;
+    let opened = open_account_key(ctx, &initial)?;
+    let account_id = opened.account_id()?;
+    let (id, key) = opened.account_key()?;
+    let OpenedAccount {
+        first,
+        sk,
+        current,
+        masters,
+    } = &opened;
+    let remote = session::with_api(home, current, |api| api.creator_registry())?;
     let mut registry = match remote {
         Some(registry) => {
             if initialize == Some(true) {
@@ -292,6 +455,7 @@ fn update_creator_registry(
                 );
                 registry.verify(key, account_id, id, &pending)?;
                 home.save_creator_pin(&pending, true)?;
+                home.remember_creator_registry(&registry);
                 home.clear_creator_pending(&pending)?;
                 println!("{}", serde_json::to_string(&pending)?);
                 return Ok(());
@@ -299,9 +463,42 @@ fn update_creator_registry(
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
+            // 常駐サービスの控えが端末の確認値より新しければ、そちらとも照らす。
+            if let Some(service) = session::service_creator_checkpoint(ctx, current)? {
+                registry
+                    .verify(key, account_id, id, &service)
+                    .map_err(|e| {
+                        let e = restored_registry_error(&registry, key, &service)
+                            .unwrap_or_else(|| e.into());
+                        if revoke.is_some() {
+                            e.context("署名鍵を失効していません")
+                        } else {
+                            e
+                        }
+                    })?;
+            }
             // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
-            let verified = registry.verify(key, account_id, id, &pin)?.pin;
+            let verified = registry
+                .verify(key, account_id, id, &pin)
+                .map_err(|e| {
+                    let e =
+                        restored_registry_error(&registry, key, &pin).unwrap_or_else(|| e.into());
+                    if revoke.is_some() {
+                        e.context("署名鍵を失効していません")
+                    } else {
+                        e
+                    }
+                })?
+                .pin;
+            ensure_revocations_kept(home, &registry).map_err(|e| {
+                if revoke.is_some() {
+                    e.context("署名鍵を失効していません")
+                } else {
+                    e
+                }
+            })?;
             home.save_creator_pin(&verified, false)?;
+            home.remember_creator_registry(&registry);
             registry
         }
         None => {
@@ -311,7 +508,7 @@ fn update_creator_registry(
                     && old
                         .as_ref()
                         .is_none_or(|pin| pin.account_id == account_id && pin.account_key_id != id),
-                "署名鍵一覧が見つかりません"
+                "サーバに署名鍵一覧がありません。{AFTER_RESTORE}"
             );
             CreatorRegistry {
                 account_id: account_id.to_owned(),
@@ -339,15 +536,14 @@ fn update_creator_registry(
             .find(|entry| entry.signer_id == revoke.signer_id)
             .with_context(|| format!("署名鍵が見つかりません。登録済みの署名鍵:{known}"))?;
         anyhow::ensure!(!signer.revoked, "この署名鍵は失効済みです");
-        (acknowledged, approved) =
-            confirm_revocation(ctx, &current, &first, &sk, &masters, revoke)?;
+        (acknowledged, approved) = confirm_revocation(ctx, current, first, sk, masters, revoke)?;
         signer.revoked = true;
     } else {
         anyhow::ensure!(
             current.mode == Mode::Agent,
             "署名鍵の登録は Windows 常駐サービスで行います"
         );
-        let mut link = session::link_for(ctx, &current)?;
+        let mut link = session::link_for(ctx, current)?;
         let mut nonce = [0; 32];
         getrandom::getrandom(&mut nonce)
             .map_err(|_| anyhow::anyhow!("乱数の取得に失敗しました"))?;
@@ -369,7 +565,7 @@ fn update_creator_registry(
         .checked_add(1)
         .context("署名鍵一覧の版が上限に達しました")?;
     let pin = registry.authenticate(key)?;
-    let auth = session::auth_key_b64(&first)?;
+    let auth = session::auth_key_b64(first)?;
     if initialize == Some(true) {
         home.save_creator_pending(&pin)?;
     }
@@ -378,13 +574,15 @@ fn update_creator_registry(
     };
     let confirmed = match approved.as_mut() {
         Some(session) => session.call(put),
-        None => session::with_api(home, &current, put),
+        None => session::with_api(home, current, put),
     }
     .map_err(|e| registry_update_error(e, !acknowledged.is_empty()))?;
     // 承認で作ったセッションは、更新を終えたらすぐに失効させる。
     drop(approved);
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
+    home.remember_creator_registry(&registry);
+    note_registered(home, &registry);
     if initialize == Some(true) {
         home.clear_creator_pending(&pin)?;
     }
@@ -450,22 +648,25 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
     // （ADR 0020：既知の版より古い一覧は断る）。
     anyhow::ensure!(
         registry.is_some() || pin.is_none(),
-        "署名鍵一覧がサーバにありません。確認値（版 {}）より前の状態に戻されている可能性があります",
+        "署名鍵一覧がサーバにありません。確認値（版 {}）より前の状態に戻されている可能性があります。\n{AFTER_RESTORE}",
         pin.as_ref().map_or(0, |pin| pin.version)
     );
     if let (Some(registry), Some(pin)) = (&registry, &pin) {
         anyhow::ensure!(
             registry.version >= pin.version,
-            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。一覧を使わずに、失効のコマンドで確かめてください",
+            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。\n{AFTER_RESTORE}",
             pin.version,
             registry.version
         );
         if registry.version == pin.version {
             anyhow::ensure!(
                 registry.checkpoint()?.digest == pin.digest,
-                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください"
+                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
             );
         }
+    }
+    if let Some(registry) = &registry {
+        ensure_revocations_kept(home, registry)?;
     }
     let list = session::with_api(home, &account, |api| api.creator_signers()).map_err(|e| {
         match status_code(&e) {

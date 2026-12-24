@@ -1,14 +1,13 @@
 /**
  * 拡張に出す Vault の変更（ADR 0014 の 9-4）を、始める必要があるかの判定。
  *
- * 常駐エージェントのポリシーの一覧（`AgentStatus.extensionVaults`）と、アカウントの記録にある範囲を比べる。
- * ポリシーの一覧には別のアカウントの Vault も入りうるが、拡張用のセッションでは見分けられない。サーバが
- * 「無い」と返した ID をポリシーの版と一緒に控え（`StoredAccount.scopeMissing`）、同じ版のあいだは数えない。
+ * 常駐エージェントのポリシーのうち、このアカウントに許可した一覧（`AccountAgentStatus.extensionVaults`）と、アカウントの
+ * 記録にある範囲を比べる。許可したあとに消した Vault は一覧に残るので、サーバが「無い」と返した ID をポリシーの版と一緒に控え（`StoredAccount.scopeMissing`）、同じ版のあいだは数えない。
  */
-import { supportsTransferV2, type AgentStatus } from "./agentLink";
+import { supportsTransferV2, type AccountAgentStatus } from "./agentLink";
 import type { ScopeMissing, StoredAccount } from "./storage";
 
-type Policy = Pick<AgentStatus, "extensionVaults" | "policyVersion" | "transferFormats">;
+type Policy = Pick<AccountAgentStatus, "extensionVaults" | "policyVersion" | "transferFormats">;
 
 /** ログインのときにポリシーが拡張に出すとしていた Vault（前の版のアカウントは範囲そのもの）。 */
 export function agentScopeOf(account: StoredAccount): string[] {

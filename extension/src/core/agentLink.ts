@@ -28,15 +28,31 @@ export type NativePort = {
   disconnect(): void;
 };
 
+/** 拡張に出す許可の 1 件（ADR 0014 の 9-3、#368）。 */
+export type AgentPermission = AgentPeer & { vaultId: string };
+
 export type AgentStatus = {
   locked: boolean;
   lockEpoch: number;
   unlockGeneration: number | null;
   policyVersion: number;
-  extensionVaults: string[];
+  /** 拡張に出す Vault と、その相手（サーバとアカウント）。別の相手の分も入る。 */
+  permissions: AgentPermission[];
   /** 常駐サービスが対応している受け渡しの形（ADR 0014 の 9-2）。古いサービスは省くので、無ければ形 1 だけ（鍵を求めない）。 */
   transferFormats: number[];
 };
+
+/** 1 つのサーバとアカウントから見た状態。`extensionVaults` は、その相手に許可した Vault の ID。 */
+export type AccountAgentStatus = AgentStatus & { extensionVaults: string[] };
+
+/**
+ * 許可の一覧を、1 つのサーバとアカウントの分に絞る。ログインの前はアカウント ID が分からないので、`null` なら
+ * サーバだけで絞る（鍵を渡すかは、常駐サービスがアカウント ID まで比べて決める）。
+ */
+export function statusFor(status: AgentStatus, origin: string | null, accountId: string | null): AccountAgentStatus {
+  const own = status.permissions.filter((p) => p.origin === origin && (accountId === null || p.accountId === accountId));
+  return { ...status, extensionVaults: [...new Set(own.map((p) => p.vaultId))] };
+}
 
 /** 鍵を使う相手（ログイン中のアカウントのサーバの origin と、アカウントの ID。#368）。 */
 export type AgentPeer = { origin: string; accountId: string };
@@ -88,12 +104,23 @@ function isCount(v: unknown): v is number {
   return Number.isSafeInteger(v) && (v as number) >= 0;
 }
 
-export function parseStatus(m: Record<string, unknown>): AgentStatus | null {
-  const { locked, lock_epoch, unlock_generation, policy_version, extension_vaults, transfer_formats } = m;
+function parsePermission(v: unknown): AgentPermission | null {
+  if (!isObject(v)) return null;
+  const { vault_id: vaultId, origin, account_id: accountId } = v;
+  if (typeof vaultId !== "string" || typeof origin !== "string" || typeof accountId !== "string") return null;
+  return { vaultId, origin, accountId };
+}
+
+/**
+ * 状態の知らせを読む。拡張に出す Vault と相手の組の一覧が無いか、形が違えば `"outdated"`（相手の分からない一覧は使わない）。
+ */
+export function parseStatus(m: Record<string, unknown>): AgentStatus | "outdated" | null {
+  const { locked, lock_epoch, unlock_generation, policy_version, extension_permissions, transfer_formats } = m;
   if (typeof locked !== "boolean" || !isCount(lock_epoch) || !isCount(policy_version)) return null;
   if (unlock_generation !== null && !isCount(unlock_generation)) return null;
   if (locked !== (unlock_generation === null)) return null;
-  if (!Array.isArray(extension_vaults) || !extension_vaults.every((v) => typeof v === "string")) return null;
+  const permissions = Array.isArray(extension_permissions) ? extension_permissions.map(parsePermission) : [null];
+  if (!permissions.every((p) => p !== null)) return "outdated";
   // 対応している受け渡しの形（ADR 0014 の 9-2）。古いサービスは省くので、無ければ形 1 だけとみなす
   let transferFormats: number[] = [1];
   if (transfer_formats !== undefined) {
@@ -105,7 +132,7 @@ export function parseStatus(m: Record<string, unknown>): AgentStatus | null {
     lockEpoch: lock_epoch,
     unlockGeneration: unlock_generation,
     policyVersion: policy_version,
-    extensionVaults: [...extension_vaults],
+    permissions,
     transferFormats,
   };
 }
@@ -191,6 +218,8 @@ export class AgentLink {
   status: AgentStatus | null = null;
   /** 最後の `open` が、切れたのではなく時間切れで終わった（ホストはあるが応答が遅い）。 */
   timedOut = false;
+  /** 最後の `open` が、許可の相手を伝えない常駐エージェントかホストだったので終わった。更新が要る。 */
+  outdated = false;
 
   constructor(connect: () => NativePort, handlers: AgentLinkHandlers) {
     this.connect = connect;
@@ -213,6 +242,7 @@ export class AgentLink {
     }
     this.port = port;
     this.timedOut = false;
+    this.outdated = false;
     const opening = new Promise<AgentStatus | null>((resolve) => {
       const timer = setTimeout(() => {
         if (this.port === port && !this.status) {
@@ -230,7 +260,7 @@ export class AgentLink {
       port.onMessage((m) => {
         if (this.port !== port) return;
         this.receive(m);
-        if (this.status) {
+        if (this.status || this.outdated) {
           clearTimeout(timer);
           resolve(this.status);
         }
@@ -271,13 +301,13 @@ export class AgentLink {
     await this.request({ type: "lock" }, LOCK_TIMEOUT_MS).catch(() => undefined);
   }
 
-  /** つなぎを閉じる。 */
-  close(): void {
+  /** つなぎを閉じる。`notify` なら `onDisconnect` を呼ぶ。 */
+  close(notify = false): void {
     // 閉じたあとの `open` に、閉じたつなぎの待ちを返さない
     this.opening = null;
     if (this.port) {
       const port = this.port;
-      this.drop(port, false);
+      this.drop(port, notify);
       try {
         port.disconnect();
       } catch {
@@ -311,6 +341,11 @@ export class AgentLink {
     if (m.type === "status") {
       const status = parseStatus(m);
       if (!status) return;
+      if (status === "outdated") {
+        this.outdated = true;
+        this.close(true);
+        return;
+      }
       this.status = status;
       this.handlers.onStatus(status);
       return;

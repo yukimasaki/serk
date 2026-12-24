@@ -223,6 +223,15 @@ pub enum AccountCommand {
         #[arg(long)]
         force: bool,
     },
+    /// サーバを復元したあと、復元の前の署名鍵一覧を戻す
+    RestoreVaultCreators {
+        /// 同時に失効する署名鍵（複数回指定可）
+        #[arg(long, value_name = "SIGNER_ID")]
+        revoke: Vec<String>,
+        /// 鍵が漏れたときだけ使用：失効した鍵で作成した Vault が残っていても戻す（その Vault は開けなくなる）
+        #[arg(long)]
+        force: bool,
+    },
     /// 登録済みの署名鍵を、端末の名前・日時・Vault の数と一緒に一覧する
     ListVaultCreators(JsonArgs),
     /// Account Key を作り直す
@@ -367,9 +376,9 @@ pub enum AgentCommand {
         #[arg(long, requires = "from_marks")]
         allow_downgrade: bool,
     },
-    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
+    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk logout` か `serk purge` で残ったとき）。
     Forget {
-        /// `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとログイン中のアカウント。
+        /// `serk logout` か `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとこの端末のアカウント。
         tag: Option<String>,
         /// サービスではなく、サービスモードに移る前の user モードのエージェントから消す。
         #[arg(long)]
@@ -395,10 +404,10 @@ pub enum AgentCommand {
     /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。承認の画面で要約を確かめ、
     /// Windows Hello で承認する）。
     ExtensionVaults {
-        /// 拡張に出す Vault（名前または ID）。複数回指定できる。
+        /// 拡張に出す Vault（名前または ID）。ログイン中のサーバとアカウントの拡張だけに出す。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         add: Vec<String>,
-        /// 拡張に出さない Vault（名前または ID）。複数回指定できる。
+        /// 拡張に出さない Vault（名前または ID）。どのサーバとアカウントの拡張にも出さなくなる。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         remove: Vec<String>,
         /// 結果を JSON で出す。
@@ -803,6 +812,9 @@ fn describe(cmd: &Command) -> String {
         Command::Account(AccountCommand::RevokeCreatorKey { .. }) => {
             "account revoke-creator-key".to_owned()
         }
+        Command::Account(AccountCommand::RestoreVaultCreators { .. }) => {
+            "account restore-vault-creators".to_owned()
+        }
         Command::Account(AccountCommand::ListVaultCreators(_)) => {
             "account list-vault-creators".to_owned()
         }
@@ -850,6 +862,9 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Account(AccountCommand::RevokeCreatorKey { signer_id, force }) => {
             account::revoke_creator(&ctx, &signer_id, force)?
+        }
+        Command::Account(AccountCommand::RestoreVaultCreators { revoke, force }) => {
+            account::restore_vault_creators(&ctx, &revoke, force)?
         }
         Command::Account(AccountCommand::ListVaultCreators(a)) => {
             account::list_creator_keys(&ctx, a.json)?

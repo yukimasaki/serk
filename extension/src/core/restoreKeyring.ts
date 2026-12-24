@@ -5,7 +5,7 @@ import type { ServerVault } from "@web/api/client";
 import type { RevisionsRecord } from "@web/vault/knownRevisions";
 import type { RestoreKeyring } from "@web/vault/serverRestore";
 import type { Keyring } from "@web/wasm";
-import { confirmCreatorRegistry } from "@web/wasm/creatorPin";
+import { confirmCreatorRegistry, lostCreatorRevocations } from "@web/wasm/creatorPin";
 import { openPublicVault } from "@web/wasm/publicVaultWrap";
 
 /**
@@ -51,6 +51,7 @@ export function restoreKeyring(keyring: Keyring, revisions: RevisionsRecord): Re
     openPublicVault: async (id, epoch, wrapped, recipient, registry, pin) =>
       attempt(() => openPublicVault(keyring, id, epoch, wrapped, recipient, registry, pin)),
     confirmCreatorRegistry: async (accountId, registry) => attempt(() => confirmCreatorRegistry(keyring, accountId, registry)),
+    lostCreatorRevocations: async (accountId, copy, registry) => lostCreatorRevocations(keyring, accountId, copy, registry),
     decryptItems: async (list) =>
       list.map(({ vaultId, itemId, revision, envelope }) => {
         const key = `${vaultId}/${itemId}`;

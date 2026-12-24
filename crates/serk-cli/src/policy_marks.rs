@@ -6,7 +6,7 @@
 //!
 //! - 元にするのは利用者の policy.json（サービスのポリシーは利用者から読めない。ADR 0011 の 2）。
 //!   書き換えるのは、このアカウントの Vault の `vaults.<id>.require_prompt_every_time` だけで、
-//!   ほかの欄（`display_name`・`allow_timed_grant`・`expose_to_extension`）と、ほかのアカウントの
+//!   ほかの欄（`display_name`・`allow_timed_grant`・`extension_accounts`）と、ほかのアカウントの
 //!   Vault・`default_vault`・一番上の設定は元のファイルのまま残す。元のファイルは書き換えない
 //! - 印のある Vault は真にする（`vaults` に無ければ足す）
 //! - 印の無い Vault は、`vaults` にあれば偽にする（毎回の承認を外す変更は、`--allow-downgrade` を
@@ -400,7 +400,7 @@ mod tests {
           "default_vault": { "require_prompt_every_time": false },
           "vaults": {
             "prod": { "display_name": "本番", "allow_timed_grant": true },
-            "dev": { "require_prompt_every_time": true, "expose_to_extension": true },
+            "dev": { "require_prompt_every_time": true, "extension_accounts": [{ "origin": "https://serk.example.com", "account_id": "AQEBAQEBAQEBAQEBAQEBAQ" }] },
             "other-account": { "require_prompt_every_time": true }
           }
         }"#;
@@ -420,7 +420,10 @@ mod tests {
         assert_eq!(v["vaults"]["prod"]["display_name"], "本番");
         assert_eq!(v["vaults"]["prod"]["allow_timed_grant"], true);
         assert_eq!(v["vaults"]["dev"]["require_prompt_every_time"], false);
-        assert_eq!(v["vaults"]["dev"]["expose_to_extension"], true);
+        assert_eq!(
+            v["vaults"]["dev"]["extension_accounts"][0]["origin"],
+            "https://serk.example.com"
+        );
         assert_eq!(v["vaults"]["new"]["require_prompt_every_time"], true);
         // 印の無い、vaults に無い Vault は足さない。ほかのアカウントの Vault はそのまま
         assert!(v["vaults"].get("plain").is_none());

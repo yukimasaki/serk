@@ -13,10 +13,10 @@
 //   screens.fixture.json（Rust のテストが書き出し、食い違えば落ちる）
 // - 高機密の判定（`isSensitive`）と表への分け方（`groupRows`）は body.ts のまま使う
 
-import { type BodyRow, groupRows, isSensitive, parseRow } from "./body";
+import { type BodyRow, groupRows, isSensitive, isVaultRow, parseRow, vaultLabels } from "./body";
 
-/** 1 文の一部。`strong` は太字、`mark` は高機密の琥珀の印、`code` は等幅（ID）。 */
-export type Segment = { text: string; strong?: boolean; mark?: boolean; code?: boolean };
+/** 1 文の一部。`strong` は太字、`mark` は高機密の琥珀の印、`code` は等幅（ID）、`vaults` は Vault の ID と名前の並び。 */
+export type Segment = { text: string; strong?: boolean; mark?: boolean; code?: boolean; vaults?: boolean };
 
 /** ［詳細］の 1 行。`tag` は値の出どころ（WSL 側の申告か、Windows 側で確かめたか）。 */
 export type DetailRow = {
@@ -25,6 +25,8 @@ export type DetailRow = {
   tag?: "declared" | "verified";
   /** 値を等幅で出す（コマンド、ID）。 */
   code?: boolean;
+  /** Vault の ID と名前の並び。 */
+  vaults?: boolean;
 };
 
 /** つながりの右のアイコン（左の呼び出し元は、確かめていないので、どの画面でも汎用のアイコン）。 */
@@ -45,9 +47,16 @@ export type Screen =
       /** 時間付きの承認の範囲の 1 行。 */
       scope: string | null;
       /** 畳まずに出す、取り違えると困る結果（拡張の解錠で常駐エージェントも解錠すること）。 */
-      notice: string | null;
+      notice: Segment[] | null;
     }
-  | { kind: "table"; heading: string; sensitive: boolean; groups: BodyRow[][] };
+  | {
+      kind: "table";
+      heading: string;
+      sensitive: boolean;
+      groups: BodyRow[][];
+      /** 拡張に出す相手（サーバとアカウント）の行があるので、開いた直後に見えるよう行を詰める（#368）。 */
+      dense: boolean;
+    };
 
 export type ShowView = { heading: string; lines: readonly string[] };
 
@@ -57,6 +66,11 @@ const INTENT = "理由（申告）";
 const PEER = "接続元（Windows 側で確認）";
 const FINGERPRINT = "受取先の指紋";
 const PEER_LABELS = ["要求されたサーバ", "要求されたアカウント ID"];
+/** ポリシーの画面の、拡張に出す相手の行（engine.rs の `account_lines`）。 */
+export const isPeerLabel = (label: string) => label === "サーバ" || label === "アカウント ID";
+/** この長さを超える相手の値は、いつもの組み方では、開いた直後に末尾まで見えない。 */
+const LONG_PEER_CHARS = 80;
+export const isLongPeer = (peer: DetailRow[] | null) => peer?.some((r) => r.value.length > LONG_PEER_CHARS) ?? false;
 const UNLOCK_AGENT_TOO = "常駐エージェントも解錠します";
 
 type Field = { label: string; value: string };
@@ -100,7 +114,7 @@ function detailOf(f: Field, codeLabels: readonly string[]): DetailRow[] {
     case PEER:
       return [{ label: "接続元", value: f.value, tag: "verified" }];
     default:
-      return [{ label: f.label, value: f.value, code: codeLabels.includes(f.label) }];
+      return [{ label: f.label, value: f.value, code: codeLabels.includes(f.label), ...(isVaultRow(f.label) && { vaults: true }) }];
   }
 }
 
@@ -121,7 +135,13 @@ const value = (fields: Field[], label: string) => fields.find((f) => f.label ===
 export function screenOf(view: ShowView): Screen {
   const sensitive = isSensitive(view.heading);
   const { fields, texts, scope } = split(view.lines);
-  const table = (): Screen => ({ kind: "table", heading: view.heading, sensitive, groups: groupRows(view.lines) });
+  const table = (): Screen => ({
+    kind: "table",
+    heading: view.heading,
+    sensitive,
+    groups: groupRows(view.lines),
+    dense: fields.some((f) => isPeerLabel(f.label)),
+  });
 
   // Vault の操作（engine.rs の vault_lines）：「(高機密 )Vault の(種別の)操作を承認しますか」
   const vault = /^(?:高機密 )?Vault の(.+)を承認しますか$/.exec(view.heading);
@@ -148,7 +168,7 @@ export function screenOf(view: ShowView): Screen {
       // 今回のみの承認はアイテムごとに効くので、アイテムの ID（承認の対象。申告ではない）も 1 文に出す
       sentence: [
         { text: `${SUBJECT}が ` },
-        sensitive ? { text: name, mark: true } : { text: name, strong: true },
+        { text: name, vaults: true, ...(sensitive && { mark: true }) },
         ...(item !== undefined
           ? [{ text: ` の${kind} ` }, { text: item.value, strong: true, code: true }, { text: ` の${op ?? what}を要求しています` }]
           : key !== undefined && what.startsWith("鍵の")
@@ -162,7 +182,7 @@ export function screenOf(view: ShowView): Screen {
       details: details(fields, [...skip, ...(policy !== undefined ? ["ポリシー"] : [])], ["アイテム", "鍵"]),
       scope,
       // ポリシーが未承認なら、Vault の名前はまだ承認していないポリシーのもの。［詳細］に畳まずに出す
-      notice: policy !== undefined ? `ポリシー: ${policy}` : null,
+      notice: policy !== undefined ? [{ text: `ポリシー: ${policy}` }] : null,
     };
   }
 
@@ -225,7 +245,7 @@ export function screenOf(view: ShowView): Screen {
       peer: null,
       details: details(fields, ["消す鍵の数"], ["鍵"]),
       scope,
-      notice: guarded !== undefined ? `承認が要る Vault: ${guarded}` : null,
+      notice: guarded !== undefined ? [{ text: "承認が要る Vault: " }, { text: guarded, vaults: true }] : null,
     };
   }
 
@@ -249,22 +269,26 @@ export function screenOf(view: ShowView): Screen {
   const passing = fields.find((f) => /^渡す Vault（\d+ 件）$/.test(f.label));
   const fingerprint = value(fields, FINGERPRINT);
   const peer = PEER_LABELS.flatMap((label) => fields.filter((f) => f.label === label)).map((f) => ({ ...f, code: true }));
+  const count = Number(/（(\d+) 件）/.exec(passing?.label ?? "")?.[1] ?? "0");
+  const labels = passing === undefined ? [] : vaultLabels(passing.value);
   if (
     view.heading === "ブラウザ拡張を解錠しますか" &&
     passing !== undefined &&
+    // ID と名前の境目が決まらなければ、全部の行を表で出す
+    labels.length === count &&
+    labels.every((l) => l.id !== null) &&
     fingerprint !== undefined &&
     peer.length === PEER_LABELS.length &&
     texts.every((t) => t === UNLOCK_AGENT_TOO)
   ) {
-    const count = Number(/（(\d+) 件）/.exec(passing.label)?.[1] ?? "0");
-    // 渡す Vault は、件数を先に出し、名前を全部続ける（一覧が長く、1 文の中をスクロールしても、全部で何件かが
-    // 分かる）。名前に「、」が入っていても分けない
+    // 渡す Vault は、件数を先に出し、ID と名前を全部続ける（一覧が長く、1 文の中をスクロールしても、全部で何件かが
+    // 分かる）
     const target: Segment[] = [
       { text: `Vault ${count} 件（` },
-      { text: passing.value, strong: true },
+      { text: passing.value, vaults: true },
       { text: "）" },
     ];
-    const rows: DetailRow[] = [{ label: "Vault", value: `${passing.value}（${count} 件）` }];
+    const rows: DetailRow[] = [{ label: `Vault（${count} 件）`, value: passing.value, vaults: true }];
     for (const f of fields) {
       if (f !== passing && f.label !== FINGERPRINT && !PEER_LABELS.includes(f.label)) {
         rows.push({ label: f.label, value: f.value });
@@ -281,7 +305,7 @@ export function screenOf(view: ShowView): Screen {
       peer,
       details: rows,
       scope,
-      notice: texts.length > 0 ? UNLOCK_AGENT_TOO : null,
+      notice: texts.length > 0 ? [{ text: UNLOCK_AGENT_TOO }] : null,
     };
   }
 

@@ -218,6 +218,11 @@ describe("確認したあとの案内", () => {
     expect(screen.queryByText(/個の Vault の鍵/)).not.toBeInTheDocument();
   });
 
+  it("失効した署名鍵が有効に戻ったときは、数と、戻すコマンドを出す", async () => {
+    open(view({ status: "unlocked", restored: { confirmed: true, accountKey: false, vaults: 0, signers: 2 } }));
+    expect(await screen.findByText(/^失効した署名鍵 2 個が、有効に戻っています。.*restore-vault-creators/)).toBeInTheDocument();
+  });
+
   it("Vault の鍵だけが戻ったときは、数を出す", async () => {
     open(view({ status: "unlocked", restored: { confirmed: false, accountKey: false, vaults: 2 } }));
     expect(await screen.findByText("2 個の Vault の鍵が、復元した時点のものに戻っています。ローテーションしてください")).toBeInTheDocument();

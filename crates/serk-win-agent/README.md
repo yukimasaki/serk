@@ -85,10 +85,18 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 ## 預けた鍵の削除（`forget_keys`）
 
 CLI の `serk logout` と `serk purge` は、ログアウトの印を保存してエージェントをロックしてから、アカウントの識別子で
-始まる鍵（`key_prefix` に `<識別子>:`）を消させる（ロック中なので承認は求めない）。`purge` で消せなかったときは、
-`account.json` を消したあとでも `serk agent forget <識別子>` で、そのアカウントの鍵だけを消せる。
-サービスが登録された端末で、サービスモードに移る前の user モードのエージェントから消すときは `--user-mode` を付ける
-（識別子を省くと、ログイン中のアカウント。消せたら `account.json` の `agent.user_mode_keys` を `false` にする）。
+始まる鍵（`key_prefix` に `<識別子>:`）を消させる。解錠中なら、ロックする前に消す。ロック中なら解錠も承認も求めず、
+残った鍵（端末鍵など）があれば、残っていることと消し方を表示する。残ったかは、同じ要求をもう一度送り、`locked` で
+断られるかで見分ける（断るときは何も変えない）。
+
+残った鍵は、次の手順で消す。
+
+- **user モードのエージェント**：`serk agent forget <識別子> --user-mode`。鍵が残っていれば Windows Hello で解錠して消し、
+  ロックに戻す。サービスが登録された端末でも、`account.json` を消したあとでも使える（識別子を省くと、`account.json` の
+  アカウント）。消せたら `account.json` の `agent.user_mode_keys` を `false` にする（サービスの無い端末では、ログアウトしたあとだけ）
+- **サービス**：`serk logout` のあとは、`serk login` でログインし直して（サービスも解錠する）から `serk logout`。`serk purge` の
+  あとは、`serk login --server <URL>`、`serk agent forget <識別子>` の順（アカウントを削除したあとは、別のアカウントでログインする）。`serk agent forget <識別子>` は解錠を求めないので、
+  ロック中は端末鍵などを残して失敗で終わる
 
 ```text
 → {"v":1,"id":1,"cmd":"forget_keys","key_prefix":"0a1b2c3d4e5f:","declared_caller":{...}}
@@ -99,9 +107,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
   対象だった鍵だけ（承認のあいだに同じ前置きの鍵が預けられても、それは消さない）。消す鍵に高機密 Vault の鍵が
   含まれ、その Vault の書き込みの時間付き許可が無いときは、承認ダイアログを 1 回出す（文面に高機密 Vault・消す鍵の数・
   申告・接続元が出る。時間付き許可は提示しない）。`via` は `session`（承認なし）か `prompt`。拒否されたら `denied` で、何も消さない
-- **ロック中**：`keys.json` から対象のエントリを消すだけで、承認は求めない（`via` は `locked`）。メモリには鍵が無く、
-  ポリシーの MAC も確かめられない。消すことは鍵を明かさず、同じ Windows ユーザーなら `keys.json` を直接消せるので、
-  削除の承認は守りの境界ではなく、解錠中に高機密 Vault の鍵を誤って失わないための確認として置いている
+- **ロック中**：承認を求めずに、`keys.json` から承認の要らない Vault の鍵だけを消す（`via` は `locked`）。承認の要る鍵
+  （高機密 Vault の鍵、端末鍵、WebUI から預けた鍵、Windows Hello で作った鍵）は残す。対象が承認の要る鍵だけなら、何も変えずに
+  `locked` で断る
 - ファイルを書けなかったら `internal` で、メモリの鍵も消さない。承認のあいだにロックされたら、ファイルからだけ消す
 - ロック中の削除と解錠は互いを待つ（解錠が `keys.json` を読んでからメモリに載せ終えるまで）。消した鍵が、並んで進んだ解錠で
   戻ることはない
@@ -258,15 +266,17 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
 
 ### ブラウザ拡張（サービスモードだけ。ADR 0014 の 6、#112）
 
-- ポリシーの Vault ごとの `expose_to_extension: true`（既定は `false`）で、その Vault の鍵をブラウザ拡張に渡してよいことにする。
-  高機密の Vault（`require_prompt_every_time`）は真でも渡さない。`default_vault` には書けない。`set_policy` の承認の
-  画面に、拡張に出す Vault を全件出すので、`set_policy` で設定できるのは 20 件まで（超えると `bad_request`。ポリシーの形の上限は
+- ポリシーの Vault ごとの `extension_accounts`（`[{"origin": "https://serk.example.com", "account_id": "…"}]`、既定は空）で、
+  そのサーバとアカウントのブラウザ拡張に、Vault の鍵を渡してよいことにする。前の `expose_to_extension` は読めるが、許可として
+  数えない（#368）。高機密の Vault（`require_prompt_every_time`）は、書いてあっても渡さない。`default_vault` には書けない。`set_policy` の承認の
+  画面に、拡張に出す Vault を全件出すので、`set_policy` で設定できるのは、相手ごとに数えて 20 件まで（超えると `bad_request`。ポリシーの形の上限は
   拡張用のセッションの範囲と同じ 100 件）
-- `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_vaults`（承認なし）
+- `extension_status`：`locked`・`lock_epoch`・`unlock_generation`・`policy_version`・`extension_permissions`（`vault_id`・`origin`・`account_id`
+  の一覧）・`transfer_formats`（承認なし）
 - `extension_unlock`：`recipient`（拡張の使い捨ての X25519 の公開鍵、base64）・`request_nonce`（小文字の 16 進 32 桁）・`vaults`
   （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）・`transfer_origin` と `transfer_account_id`（拡張のログイン中の
   サーバの origin とアカウント ID。無いか正規の形でなければ `bad_request`）。相手の 2 つは承認の画面と署名の対象に入り、包んだ鍵の
-  AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。拡張に出さない Vault を含めば `denied`。承認の要求の形は
+  AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。この相手の拡張に出さない Vault を含めば、承認を求めずに `denied`。承認の要求の形は
   `serk-extension-unlock-request/v2`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
   `vaults[].wrapped` に返す（鍵が無い世代は `null`）。ロック中なら、同じ承認で常駐エージェントも解錠する（`agent_unlocked`）
 - ホストは `serk-native-host.exe`。MSI が `%ProgramFiles%\serk\serk-native-host.json` を置き、
@@ -341,7 +351,7 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
 - user モードのエージェントに鍵を預けたことのあるアカウントでは（`account.json` の `agent.user_mode_keys`。#42 より前の
   アカウントと、サービスモードで再ログインしたアカウントも含む）、サービスモードで話していても、`serk lock`・`serk logout`・
   `serk purge` は user モードのエージェントにもロックと鍵の削除（鍵や平文を含まない要求）を送る。サービスと user モードの
-  削除は、片方が失敗しても両方を試し、失敗したほうを知らせる。`serk logout` で両方から消せたら記録を消す
+  削除は、片方が失敗しても両方を試し、失敗したほうを知らせる。`serk logout` で user モードの側に鍵が残っていないと確かめたら記録を消す
 - 移行（#45）：`serk agent migrate` は、user モードのエージェントに預けた鍵とポリシーをサービスへ移す。サービスの接続で `ping` し、
   サービスがこの利用者を登録していると答えたときだけ進む（移行のあいだは user モードに切り替えない）。サービスに何か送る前に、
   user モードの `policy.json` の形を確かめ、マスターパスワードと Secret Key（user モードの端末鍵で戻し、戻せなければ聞く）から

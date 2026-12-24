@@ -9,7 +9,7 @@ import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, use
 import { Button as M3Button } from "@/components/m3e/button";
 import { Card } from "@/components/m3e/card";
 import { cn } from "@/lib/m3e/cn";
-import type { BodyRow } from "./body";
+import { type BodyRow, isVaultRow, VAULT_ITEM, vaultLabels } from "./body";
 import {
   ArrowIcon,
   ChevronIcon,
@@ -23,7 +23,7 @@ import {
 } from "./icons";
 import { KeyGate } from "./keys";
 import { type Bridge, type Button, parseIncoming } from "./protocol";
-import { type DetailRow, screenOf } from "./screen";
+import { type DetailRow, isLongPeer, isPeerLabel, screenOf, type Segment } from "./screen";
 
 /** 本人確認のあいだの見出し。 */
 export const VERIFYING_HEADING = "Windows Hello で本人確認しています";
@@ -219,6 +219,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
     return <main className="min-h-screen" aria-busy="true" />;
   }
   const shape = screenOf(view);
+  const longPeer = shape.kind === "flow" && isLongPeer(shape.peer);
   const heading = verifying ? VERIFYING_HEADING : shape.heading;
   const described =
     shape.kind === "flow"
@@ -241,6 +242,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       aria-labelledby={shape.sensitive ? "approval-chip approval-heading" : "approval-heading"}
       aria-describedby={described}
       data-open={open ? "" : undefined}
+      data-long-peer={longPeer ? "" : undefined}
       className="approval"
     >
       <header className="approval-head">
@@ -282,29 +284,19 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
             tabIndex={0}
             data-scroll=""
           >
-            {shape.sentence.map((s, i) =>
-              s.mark ? (
-                <mark key={i}>{s.text}</mark>
-              ) : s.strong ? (
-                <b key={i} className={cn(s.code && "approval-mono")}>
-                  {s.text}
-                </b>
-              ) : (
-                <Fragment key={i}>{s.text}</Fragment>
-              ),
-            )}
+            <Segments of={shape.sentence} />
           </p>
           {shape.notice !== null && (
             <p id="approval-notice" className="approval-notice">
               <VaultIcon />
               {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
               <span tabIndex={0} data-scroll="">
-                {shape.notice}
+                <Segments of={shape.notice} />
               </span>
             </p>
           )}
           {/* 似た名前のサーバを見分けられるよう、省略せずに折り返す */}
-          {shape.peer !== null && <Details id="approval-peer" className="approval-peer" rows={shape.peer} />}
+          {shape.peer !== null && <Details id="approval-peer" className={longPeer ? "approval-peer approval-dense" : "approval-peer"} rows={shape.peer} dense={longPeer} />}
           <div className="approval-mid">
             {shape.details.length > 0 && (
               <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
@@ -325,7 +317,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         </>
       ) : (
         shape.groups.length > 0 && (
-          <Body groups={shape.groups} framed={shape.groups.some((g) => g.some((r) => r.kind === "field"))} sensitive={shape.sensitive} />
+          <Body groups={shape.groups} framed={shape.groups.some((g) => g.some((r) => r.kind === "field"))} sensitive={shape.sensitive} dense={shape.dense} />
         )
       )}
       {/* 受取先の指紋・時間付きの範囲・ボタンは、窓の下に一緒に貼り付ける。窓が小さくページがスクロールする
@@ -374,12 +366,46 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 }
 
+/** 1 文と、畳まずに出す結果。 */
+function Segments({ of }: { of: Segment[] }) {
+  return of.map((s, i) => {
+    const text = s.vaults ? <VaultLabels value={s.text} /> : s.text;
+    if (s.mark) return <mark key={i}>{text}</mark>;
+    if (s.strong) {
+      return (
+        <b key={i} className={cn(s.code && "approval-mono")}>
+          {text}
+        </b>
+      );
+    }
+    return <Fragment key={i}>{text}</Fragment>;
+  });
+}
+
+/**
+ * Vault の ID と名前の並び。名前には別の Vault の ID も、太字や等幅に見える文字も書けるので、ID だけを枠で囲む。
+ * 名前の中の右から左へ書く文字が、隣の ID や区切りの並びを変えないよう、`bdi` で分ける（#397）。
+ */
+function VaultLabels({ value }: { value: string }) {
+  return vaultLabels(value).map(({ id, rest }, i) => (
+    <Fragment key={i}>
+      {i > 0 && "、"}
+      {id !== null && (
+        <bdi dir="ltr" className="approval-mono approval-vault-id">
+          {id}
+        </bdi>
+      )}
+      {rest !== "" && <bdi dir="ltr">{rest}</bdi>}
+    </Fragment>
+  ));
+}
+
 /** 名前と値の行（［詳細］の中身と、拡張の解錠の相手）。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
-function Details({ id, className, rows }: { id: string; className?: string; rows: DetailRow[] }) {
+function Details({ id, className, rows, dense = false }: { id: string; className?: string; rows: DetailRow[]; dense?: boolean }) {
   return (
     <dl id={id} className={className}>
       {rows.map((r, i) => (
-        <div key={i} className="contents">
+        <div key={i} className={dense ? undefined : "contents"}>
           {/* 出どころの印は項目名に付ける（値が長く折り返しても、読み始めで申告か確かめた値かが分かる） */}
           <dt>
             {r.label}
@@ -388,7 +414,7 @@ function Details({ id, className, rows }: { id: string; className?: string; rows
             )}
           </dt>
           <dd>
-            <span className={cn(r.code && "approval-mono")}>{r.value}</span>
+            <span className={cn(r.code && "approval-mono")}>{r.vaults ? <VaultLabels value={r.value} /> : r.value}</span>
           </dd>
         </div>
       ))}
@@ -401,39 +427,55 @@ function Body({
   groups,
   framed,
   sensitive,
+  dense,
 }: {
   groups: BodyRow[][];
   framed: boolean;
   sensitive: boolean;
+  dense: boolean;
 }) {
   const content = groups.map((rows, i) => (
     <div
       key={i}
       className={cn(
-        "flex flex-col gap-2",
-        i > 0 && (framed ? "border-t border-outline-variant pt-3" : "pt-1"),
+        "flex flex-col",
+        dense ? "gap-0.5" : "gap-2",
+        i > 0 && (framed ? cn("border-t border-outline-variant", dense ? "pt-1.5" : "pt-3") : "pt-1"),
       )}
     >
       {runs(rows).map((run, j) =>
         run.kind === "text" ? (
-          <p key={j} className="text-body-large wrap-anywhere text-on-surface-variant">
-            {run.text}
+          <p key={j} className={cn("wrap-anywhere text-on-surface-variant", dense ? "text-[12px] leading-4" : "text-body-large")}>
+            {run.text.startsWith(VAULT_ITEM) ? (
+              <>
+                {VAULT_ITEM}
+                <VaultLabels value={run.text.slice(VAULT_ITEM.length)} />
+              </>
+            ) : (
+              run.text
+            )}
           </p>
         ) : (
           <dl
             key={j}
-            className="grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-medium max-[26rem]:grid-cols-1 max-[26rem]:gap-y-0.5"
+            className={
+              dense
+                ? "approval-dense"
+                : "grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-medium max-[26rem]:grid-cols-1 max-[26rem]:gap-y-0.5"
+            }
           >
             {run.fields.map((f, k) => (
-              <div key={k} className="contents">
-                <dt className="max-w-52 text-on-surface-variant max-[26rem]:mt-1.5 max-[26rem]:max-w-none max-[26rem]:text-label-medium">
+              <div key={k} className={dense ? undefined : "contents"}>
+                <dt className={cn("text-on-surface-variant", !dense && "max-w-52 max-[26rem]:mt-1.5 max-[26rem]:max-w-none max-[26rem]:text-label-medium")}>
                   {f.label}
                 </dt>
-                <dd className="m-0 wrap-anywhere text-on-surface">
+                <dd className={cn("wrap-anywhere text-on-surface", !dense && "m-0", dense && isPeerLabel(f.label) && "approval-mono")}>
                   {sensitive && f.label === "Vault" ? (
                     <mark className="rounded-xs bg-sensitive-container px-1.5 py-0.5 text-on-sensitive-container [box-decoration-break:clone]">
-                      {f.value}
+                      <VaultLabels value={f.value} />
                     </mark>
+                  ) : isVaultRow(f.label) ? (
+                    <VaultLabels value={f.value} />
                   ) : (
                     f.value
                   )}
@@ -461,9 +503,9 @@ function Body({
       aria-label="詳細"
       variant="filled"
       size="sm"
-      className="min-h-0 shrink overflow-y-auto px-4"
+      className={cn("min-h-0 shrink overflow-y-auto px-4", dense && "py-2")}
     >
-      <div id="approval-body" className="flex flex-col gap-3">
+      <div id="approval-body" className={cn("flex flex-col", dense ? "gap-1.5" : "gap-3")}>
         {content}
       </div>
     </Card>

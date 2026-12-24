@@ -23,6 +23,7 @@ import {
 } from "../vault/session";
 import { ApiError } from "../api/client";
 import { ErrorMessage, MIN_PASSWORD_LENGTH, PasswordInput, SecretKeyInput } from "./AuthScreen";
+import { CopyButton } from "./CopyButton";
 import { KIT_OUTDATED, printAccountKit } from "./accountKit";
 import { PrintCancelledError } from "./EmergencyKit";
 import { ExtensionApproval } from "./ExtensionApproval";
@@ -208,6 +209,9 @@ export function AccountRows({ session }: { session: VaultSession }) {
           </Button>
         </SettingsRow>
       )}
+      <SettingsRow label="アカウント ID" note={session.accountId}>
+        <CopyButton value={session.accountId} label="アカウント ID をコピー" keep />
+      </SettingsRow>
       {session.acceptsCreatorCheckpoint && <CreatorCheckpointRow session={session} />}
       {form === "password" ? (
         <PasswordForm

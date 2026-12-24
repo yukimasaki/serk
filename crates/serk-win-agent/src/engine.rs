@@ -421,8 +421,8 @@ impl ConfirmText {
             timed_label: None,
         }
     }
-    /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault（ポリシーの
-    /// `display_name` と ID）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
+    /// ブラウザ拡張に鍵を渡すときの文面（ADR 0014 の 6）。`names` は渡す Vault
+    /// （[`vault_label`]）。`unlock_agent` なら、常駐エージェントも解錠することを書く。
     ///
     /// `peer` は拡張が申告した相手（サーバの origin とアカウント ID）。確かめた値ではないので、
     /// 「要求された」と書く（#368）。`fingerprint` は受取先（拡張の使い捨ての公開鍵）の指紋（`serk_core::transfer::recipient_fingerprint`）。
@@ -439,7 +439,7 @@ impl ConfirmText {
              {EXTENSION_ACCOUNT_LABEL}: {}\n\
              {EXTENSION_FINGERPRINT_LABEL}: {fingerprint}",
             names.len(),
-            names.join("、"),
+            names.join(VAULT_SEPARATOR),
             peer.origin(),
             peer.account_id(),
         );
@@ -1125,44 +1125,6 @@ impl AgentCore {
         }))
     }
 
-    /// `target` に渡すと決めた `key` と値の違う鍵が、同じ ID の Vault の鍵としてほかに残っているか
-    /// （ADR 0014 の 9-3）。値を比べられない、復元できていない鍵も含む。
-    ///
-    /// 拡張に出す設定は Vault の ID だけで持つので、別のサーバやアカウントの鍵、前の形の ID の鍵も見る。
-    /// 同じサーバ・アカウントの前の世代の鍵は数えない。ローテーションのあとも残り、値が必ず違うため。
-    /// 識別子は申告なので、同じ識別子というだけでは除かない。
-    pub fn has_conflicting_key(
-        &mut self,
-        now: Instant,
-        generation: u64,
-        target: KeyTarget<'_>,
-        key: &SymmetricKey,
-    ) -> Result<bool, EngineError> {
-        let session = self.session_for(now, generation)?;
-        let vault_id = &target.vault.vault_id;
-        let mut others = session
-            .keys
-            .iter()
-            .filter(|(_, k)| {
-                k.vault_id == *vault_id && !ct_eq_bytes(k.key.as_bytes(), key.as_bytes())
-            })
-            .map(|(id, _)| id)
-            .chain(
-                session
-                    .unrestored
-                    .iter()
-                    .filter(|(_, e)| e.vault_id == *vault_id)
-                    .map(|(id, _)| id),
-            )
-            .peekable();
-        if others.peek().is_none() {
-            return Ok(false);
-        }
-        let previous = target.previous_digests();
-        Ok(others
-            .any(|id| extension_key_digest(id).is_none_or(|digest| !previous.contains(digest))))
-    }
-
     /// 拡張に渡せる `:c:` の鍵（[`select_creator_extension_key`]）があれば、その記録。
     pub fn creator_record_for_extension(
         &mut self,
@@ -1745,7 +1707,7 @@ impl AgentCore {
             format!("ポリシーの版: {current_version} → {new_version}"),
         );
         lines.extend(timed_grant_lines(new)?);
-        lines.push(extension_line(new)?);
+        lines.push(extension_lines(new)?);
         Ok(lines.join("\n"))
     }
 
@@ -1799,10 +1761,7 @@ impl AgentCore {
             .iter()
             .filter(|(id, _)| !is_device_vault(id))
             .map(|(id, p)| {
-                let label = match &p.display_name {
-                    Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
-                    None => id.clone(),
-                };
+                let label = vault_label(id, p.display_name.as_deref(), 32);
                 (
                     id.as_str(),
                     (p.require_prompt_every_time, Zeroizing::new(label)),
@@ -1823,16 +1782,9 @@ impl AgentCore {
             if vaults.contains_key(id) {
                 continue;
             }
-            let name = declared_names
-                .get(*id)
-                .map(|n| Zeroizing::new(sanitize_for_prompt(n, 32)));
-            let label = match name {
-                Some(n) if !n.is_empty() => {
-                    declared_shown = true;
-                    Zeroizing::new(format!("{id}（申告: {}）", n.as_str()))
-                }
-                _ => Zeroizing::new(id.to_string()),
-            };
+            let name = declared_names.get(*id).map(|n| n.as_str());
+            let label = Zeroizing::new(declared_vault_label(id, name, 32));
+            declared_shown |= label.as_str() != *id;
             by_default += 1;
             vaults.insert(id, (c.default_vault.require_prompt_every_time, label));
         }
@@ -1843,14 +1795,14 @@ impl AgentCore {
             if !is_valid_id(id) || is_device_vault(id) || vaults.contains_key(id) {
                 continue;
             }
-            let name = v
-                .name
-                .as_deref()
-                .map(|n| Zeroizing::new(sanitize_for_prompt(n, 32)));
-            let label = match name {
-                Some(n) if !n.is_empty() => Zeroizing::new(format!("{id}（申告: {}）", n.as_str())),
-                _ => Zeroizing::new(format!("{id}（申告）")),
-            };
+            let mut label = Zeroizing::new(declared_vault_label(
+                id,
+                v.name.as_ref().map(|n| n.as_str()),
+                32,
+            ));
+            if label.as_str() == id {
+                label.push_str("（申告）");
+            }
             declared_shown = true;
             upcoming_count += 1;
             vaults.insert(id, (c.default_vault.require_prompt_every_time, label));
@@ -1876,7 +1828,7 @@ impl AgentCore {
             if v.is_empty() {
                 "なし".to_string()
             } else {
-                v.join("、")
+                v.join(VAULT_SEPARATOR)
             }
         };
         let skip_list = Zeroizing::new(join(&skip));
@@ -1884,7 +1836,7 @@ impl AgentCore {
             Zeroizing::new(join(&prompt[..prompt.len().min(MAX_POLICY_SUMMARY_VAULTS)]));
         if prompt.len() > MAX_POLICY_SUMMARY_VAULTS {
             prompt_list.push_str(&format!(
-                " ほか {} 件",
+                "{VAULT_SEPARATOR}ほか {} 件",
                 prompt.len() - MAX_POLICY_SUMMARY_VAULTS
             ));
         }
@@ -1987,21 +1939,14 @@ pub struct KeyTarget<'a> {
     pub vault: &'a ExtensionVaultRef,
 }
 
-/// 前の世代の鍵とみなすのに、鍵の世代を遡る数。
-const MAX_PREVIOUS_EPOCHS: u64 = 1024;
-
 impl KeyTarget<'_> {
     /// `key_id` の末尾。
     fn digest(&self) -> String {
-        self.digest_at(self.vault.key_epoch)
-    }
-
-    fn digest_at(&self, key_epoch: u64) -> String {
         vault_key_digest(
             self.account,
             &self.vault.vault_id,
             self.vault.generation as i64,
-            key_epoch as i64,
+            self.vault.key_epoch as i64,
         )
     }
 
@@ -2012,14 +1957,6 @@ impl KeyTarget<'_> {
             self.vault.generation as i64,
             self.vault.key_epoch as i64,
         )
-    }
-
-    /// 同じサーバ・アカウントの、前の世代の鍵の末尾。
-    fn previous_digests(&self) -> BTreeSet<String> {
-        let current = self.vault.key_epoch;
-        (current.saturating_sub(MAX_PREVIOUS_EPOCHS)..current)
-            .map(|epoch| self.digest_at(epoch))
-            .collect()
     }
 
     /// 記録が、同じサーバ・同じアカウントのものか。
@@ -2422,10 +2359,7 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
         .vaults
         .iter()
         .filter(|(_, p)| timed(p))
-        .map(|(id, p)| match &p.display_name {
-            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
-            None => id.clone(),
-        })
+        .map(|(id, p)| vault_label(id, p.display_name.as_deref(), 32))
         .collect();
     if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
@@ -2439,7 +2373,7 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
         if listed.is_empty() {
             "なし".to_string()
         } else {
-            listed.join("、")
+            listed.join(VAULT_SEPARATOR)
         }
     )];
     if c.default_vault.require_prompt_every_time {
@@ -2455,35 +2389,78 @@ fn timed_grant_lines(c: &PolicyConfig) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// サービスモードで、ブラウザ拡張に鍵を渡してよい Vault（`expose_to_extension`）の行（ADR 0014 の 6）。
+/// サービスモードで、ブラウザ拡張に鍵を渡してよい Vault と相手（`extension_accounts`）の行（ADR 0014 の 6）。
 ///
-/// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。
-/// [`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-pub(crate) fn extension_line(c: &PolicyConfig) -> Result<String, String> {
-    let listed: Vec<String> = c
-        .extension_vaults()
-        .into_iter()
-        .map(|id| match &c.vault(id).display_name {
-            Some(n) => format!("{id}（{}）", sanitize_for_prompt(n, 32)),
-            None => id.to_string(),
-        })
-        .collect();
-    if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
+/// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grant_lines`] と同じく省略せずに全件出す。Vault と相手の組で
+/// 数え、[`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
+pub(crate) fn extension_lines(c: &PolicyConfig) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let count = c.extension_permissions().count();
+    if count > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
-            "ブラウザ拡張に出す Vault が {} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）",
-            listed.len()
+            "ブラウザ拡張に出す Vault が、サーバとアカウントごとに数えて {count} 件あり、承認画面に全件を出せません（{MAX_POLICY_SUMMARY_VAULTS} 件まで）"
         ));
     }
-    Ok(format!(
-        "ブラウザ拡張に出す Vault（全 {} 件）: {}",
-        listed.len(),
-        if listed.is_empty() {
-            "なし".to_string()
-        } else {
-            listed.join("、")
+    if count == 0 {
+        return Ok("ブラウザ拡張に出す Vault（全 0 件）: なし".to_string());
+    }
+    let mut by_account: Vec<(&ServerAccount, Vec<String>)> = Vec::new();
+    for (id, account) in c.extension_permissions() {
+        let label = vault_label(id, c.vault(id).display_name.as_deref(), 32);
+        match by_account.iter_mut().find(|(a, _)| *a == account) {
+            Some((_, labels)) => labels.push(label),
+            None => by_account.push((account, vec![label])),
         }
-    ))
+    }
+    let mut lines = format!("ブラウザ拡張に出す Vault（全 {count} 件）:");
+    for (account, labels) in by_account {
+        let _ = write!(
+            lines,
+            "\n{}\nVault（{} 件）: {}",
+            account_lines(account),
+            labels.len(),
+            labels.join(VAULT_SEPARATOR)
+        );
+    }
+    Ok(lines)
 }
+
+/// 拡張に出す相手の 2 行。origin とアカウント ID は検査済みなので、改行などは入らない。
+pub(crate) fn account_lines(account: &ServerAccount) -> String {
+    format!(
+        "サーバ: {}\nアカウント ID: {}",
+        account.origin(),
+        account.account_id()
+    )
+}
+
+/// 承認の画面で、Vault の ID と名前を並べる形（`<Vault ID>（名前）`）。
+///
+/// 名前には、別の Vault の ID を書ける。取り違えないよう、ID を必ず先に出す。ID に使えるのは
+/// [`is_valid_id`] の文字だけなので、画面の側（web/src/approval/body.ts）は、先頭から「（」までを ID とみなせる。
+pub(crate) fn vault_label(id: &str, name: Option<&str>, max_chars: usize) -> String {
+    labeled_vault(id, "", name, max_chars)
+}
+
+/// [`vault_label`] の、CLI が申告した名前の形（`<Vault ID>（申告: 名前）`）。
+fn declared_vault_label(id: &str, name: Option<&str>, max_chars: usize) -> String {
+    labeled_vault(id, "申告: ", name, max_chars)
+}
+
+fn labeled_vault(id: &str, source: &str, name: Option<&str>, max_chars: usize) -> String {
+    let name = Zeroizing::new(name.map_or_else(String::new, |n| sanitize_for_prompt(n, max_chars)));
+    if name.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{id}（{source}{}）", name.as_str())
+    }
+}
+
+/// 1 行に並べる [`vault_label`] の区切り。
+///
+/// 名前には「）、<別の ID>（」も書ける。幅の無い文字は [`sanitize_for_prompt`] が名前から除くので、
+/// 「、」のあとに置くと、画面の側が名前の中の「、」と取り違えずに分けられる。
+pub(crate) const VAULT_SEPARATOR: &str = "、\u{200B}";
 
 /// ダイアログに 1 行で出す文字列から、改行に当たる文字・制御文字・双方向の書式文字・幅の無い文字を
 /// 空白に置き換え、長さを切り詰める。
@@ -2526,10 +2503,13 @@ fn forget_prompt_text(
     guarded: &[&str],
 ) -> PromptText {
     let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
-    let name = |id: &str| match &policy.vault(id).display_name {
-        Some(n) => format!("{}（{}）", f(n), f(id)),
-        None if is_device_vault(id) => format!("端末鍵（{}）", f(id)),
-        None => f(id),
+    let name = |id: &str| {
+        let policy = policy.vault(id);
+        let name = match &policy.display_name {
+            Some(n) => Some(n.as_str()),
+            None => is_device_vault(id).then_some("端末鍵"),
+        };
+        vault_label(&f(id), name, MAX_PROMPT_FIELD_CHARS)
     };
     let mut list: Vec<String> = guarded
         .iter()
@@ -2549,7 +2529,7 @@ fn forget_prompt_text(
     };
     let mut lines = vec![
         "serk: 預けた鍵の削除を承認しますか".to_string(),
-        format!("承認が要る Vault: {}", list.join("、")),
+        format!("承認が要る Vault: {}", list.join(VAULT_SEPARATOR)),
         target,
         format!("消す鍵の数: {matched}"),
         format!("操作: {}（鍵の削除）", Operation::Write.label()),
@@ -2646,11 +2626,11 @@ fn prompt_text(
 
 /// Vault の操作の、見出しと対象の行。2 つ目は時間付き許可の範囲に書く対象。
 fn vault_lines(policy: &PolicyConfig, trusted: bool, req: &AccessRequest) -> (Vec<String>, String) {
-    let f = |s: &str| sanitize_for_prompt(s, MAX_PROMPT_FIELD_CHARS);
-    let vault = match &policy.vault(&req.vault_id).display_name {
-        Some(name) => format!("{}（{}）", f(name), req.vault_id),
-        None => req.vault_id.clone(),
-    };
+    let vault = vault_label(
+        &req.vault_id,
+        policy.vault(&req.vault_id).display_name.as_deref(),
+        MAX_PROMPT_FIELD_CHARS,
+    );
     // ポリシーが未承認なら、どの Vault も都度承認になる（高機密とは限らない）。
     // 承認の画面は、見出しが「高機密」で始まるかで琥珀の印を出し、本文の行を最初の「: 」で名前と値に
     // 分ける（web/src/approval/body.ts）。見出しと行の名前から短い見出しと 1 文を作る（web/src/approval/screen.ts）。
@@ -2738,6 +2718,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: Some("本番".into()),
                 allow_timed_grant: false,
+                extension_accounts: Vec::new(),
                 expose_to_extension: false,
             },
         );
@@ -2938,7 +2919,7 @@ mod tests {
         assert_eq!(c.heading, "高機密 Vault の読み取りを承認しますか");
         assert_eq!(c.approve_label, "承認");
         assert!(c.timed_label.is_none());
-        assert!(c.body.starts_with("Vault: 本番（prod）"));
+        assert!(c.body.starts_with("Vault: prod（本番）"));
         assert!(!c.body.contains("serk:"));
         assert_eq!(
             core.complete_prompt(now, &r, &p, false),
@@ -3359,7 +3340,7 @@ mod tests {
             panic!()
         };
         let m = p.text.message(false);
-        assert!(m.contains("Vault: 本番（prod）"));
+        assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム: db-password"));
         assert!(m.contains("鍵: prod-key"));
         assert!(m.contains("操作: 読み取り"));
@@ -4365,6 +4346,7 @@ mod tests {
                     require_prompt_every_time: true,
                     display_name: None,
                     allow_timed_grant: false,
+                    extension_accounts: Vec::new(),
                     expose_to_extension: false,
                 },
             );
@@ -4479,7 +4461,9 @@ mod tests {
             )
             .unwrap();
         assert!(
-            s.contains("解錠中は承認なしの Vault（全 2 件）: v1（申告: dev x）、v2（申告）\n"),
+            s.contains(
+                "解錠中は承認なしの Vault（全 2 件）: v1（申告: dev x）、\u{200B}v2（申告）\n"
+            ),
             "{s}"
         );
         assert!(s.contains("うちこのあと預ける Vault（申告）: 2 件"), "{s}");
@@ -4524,7 +4508,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains("都度承認の Vault（全 2 件）: dev、prod（本番）"),
+            s.contains("都度承認の Vault（全 2 件）: dev、\u{200B}prod（本番）"),
             "{s}"
         );
 
@@ -4553,6 +4537,7 @@ mod tests {
                 require_prompt_every_time: true,
                 display_name: None,
                 allow_timed_grant: false,
+                extension_accounts: Vec::new(),
                 expose_to_extension: false,
             },
         );
@@ -4632,6 +4617,57 @@ mod tests {
         assert_eq!(core.status(now).key_count, 1);
     }
 
+    /// Vault の ID は、名前に何を書かれても先頭に出る。並べた一覧の区切りは、名前では作れない（#397）。
+    #[test]
+    fn vault_ids_come_before_names_that_imitate_them() {
+        let name = "開発用（PVUtj5kGX1a5Wh4v5hy300）、x";
+        assert_eq!(vault_label("dev", Some(name), 64), format!("dev（{name}）"));
+        assert_eq!(vault_label("dev", None, 64), "dev");
+        assert_eq!(vault_label("dev", Some(" \u{200B}"), 64), "dev");
+        assert_eq!(
+            declared_vault_label("dev", Some("開発"), 64),
+            "dev（申告: 開発）"
+        );
+        let imitated = format!("x）{VAULT_SEPARATOR}prod（y");
+        let label = vault_label("dev", Some(&imitated), 64);
+        assert!(!label.contains(VAULT_SEPARATOR), "{label}");
+
+        let mut c = config();
+        for id in ["prod", "dev"] {
+            c.vaults.insert(
+                id.into(),
+                VaultPolicy {
+                    require_prompt_every_time: true,
+                    allow_timed_grant: true,
+                    display_name: Some(name.into()),
+                    ..VaultPolicy::default()
+                },
+            );
+        }
+        let read = prompt_text(&c, true, &req("prod", Operation::Read), None).confirm_text();
+        let forget = ForgetRequest {
+            selector: KeySelector::Prefix("acc:".into()),
+            declared_caller: None,
+            intent: None,
+            pipe_client_pid: 1,
+        };
+        let forget = forget_prompt_text(&c, true, &forget, 2, &["prod", "dev"]).confirm_text();
+        let list = format!("dev（{name}）{VAULT_SEPARATOR}prod（{name}）");
+        assert!(read.body.starts_with(&format!("Vault: prod（{name}）\n")));
+        assert!(forget.body.contains(&format!(
+            "承認が要る Vault: prod（{name}）{VAULT_SEPARATOR}dev（{name}）\n"
+        )));
+        let timed = timed_grant_lines(&c).unwrap().join("\n");
+        assert!(timed.contains(&list), "{timed}");
+        c.vaults.values_mut().for_each(|p| {
+            // 毎回の承認の Vault は、拡張に出す一覧に入らない
+            p.require_prompt_every_time = false;
+            p.extension_accounts = vec![test_account().clone()];
+        });
+        let exposed = extension_lines(&c).unwrap();
+        assert!(exposed.ends_with(&list), "{exposed}");
+    }
+
     /// 承認の画面（web/src/approval）が受け取る文面の見本。画面は見出しと「名前: 値」の行から、短い見出し・
     /// 1 文・［詳細］を組み立てる（web/src/approval/screen.ts）ので、Rust の書き方を変えたら見本が変わり、
     /// このテストが落ちる。見本を書き直すときは `SERK_UPDATE_APPROVAL_FIXTURE=1` を付けて流し、画面の
@@ -4685,7 +4721,7 @@ mod tests {
             (
                 "extension",
                 ConfirmText::extension_unlock(
-                    &["dev".to_string(), "personal".to_string()],
+                    &["dev（開発用）".to_string(), "personal".to_string()],
                     &ServerAccount::from_origin(
                         "https://serk.example.com",
                         test_account().account_id(),

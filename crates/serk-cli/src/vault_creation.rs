@@ -407,6 +407,7 @@ fn current_registry(
         "受取先の公開鍵が登録時と一致しません"
     );
     let registry = registry.context("署名鍵一覧がありません")?;
+    crate::account::ensure_revocations_kept(&ctx.home, &registry)?;
     anyhow::ensure!(
         registry.checkpoint()? == setup.checkpoint
             && registry
