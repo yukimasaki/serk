@@ -952,6 +952,32 @@ describe("候補と入力（ADR 0014 の 4）", () => {
   });
 });
 
+describe("ログイン情報のコピー（#414）", () => {
+  it("求めた 1 つの値だけを応答に入れ、表示の状態にはパスワードを入れない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const target = { vaultId: loginVault().id, itemId: loginVault().items[0]!.id };
+    const password = await call(c, { type: "getLoginField", ...target, field: "password" });
+    expect(password).toMatchObject({ ok: true, value: "site-password-1" });
+    expect(JSON.stringify(password.view)).not.toContain("site-password-1");
+    expect(password.view.items.find((i) => i.id === target.itemId)).toMatchObject({ username: "alice", hasPassword: true });
+    const username = await call(c, { type: "getLoginField", ...target, field: "username" });
+    expect(username).toMatchObject({ ok: true, value: "alice" });
+    expect(JSON.stringify(username)).not.toContain("site-password-1");
+  });
+
+  it("無いアイテムと、ロック中は断る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const target = { vaultId: loginVault().id, itemId: loginVault().items[0]!.id };
+    expect(await call(c, { type: "getLoginField", ...target, itemId: "missing", field: "password" })).toMatchObject({ ok: false });
+    await call(c, { type: "lock" });
+    const locked = await call(c, { type: "getLoginField", ...target, field: "password" });
+    expect(locked).toMatchObject({ ok: false, error: "ロックされています。" });
+    expect(JSON.stringify(locked)).not.toContain("alice");
+  });
+});
+
 describe("ワンタイムパスワード（#273）", () => {
   // RFC 6238 の例のセットアップキー（"12345678901234567890" の Base32）。59 秒の時点で 6 桁は 287082。
   const SETUP_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

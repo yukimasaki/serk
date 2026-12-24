@@ -107,7 +107,7 @@ import {
   type NativePort,
 } from "./agentLink";
 import { Autofill, type FillableItem, type ItemSource, type Pages } from "./autofill/autofill";
-import { loginValues } from "./autofill/match";
+import { loginFields, loginValues } from "./autofill/match";
 import { ChromeKnownStorage, WriteQueue } from "./knownStore";
 import { ROLLBACK, type AgentPasskeyPending, type CandidateView, type ConfirmRestoreRequest, type ItemView, type LoginRequest, type Request, type Response, type Status, type VaultView, type View } from "./messages";
 import { openSymmetricVault, restoreKeyring } from "./restoreKeyring";
@@ -285,6 +285,8 @@ export const NO_VAULT = "開ける Vault がありません。";
 export const ITEM_NOT_FOUND = "アイテムが見つかりません。";
 /** `getTotp` の対象のアイテムに、ワンタイムパスワードのフィールドが無い。 */
 export const TOTP_NOT_FOUND = "ワンタイムパスワードが登録されていません。";
+/** `getLoginField` の対象のアイテムに、そのフィールドの値が無い。 */
+export const LOGIN_FIELD_NOT_FOUND = "コピーする値がありません。";
 export const LOCKED_AGENT = "常駐エージェントがロックされたため、ロックしました。";
 export const AGENT_DISCONNECTED = "常駐エージェントとの接続が切れたため、ロックしました。";
 export const AGENT_POLICY_CHANGED = "常駐エージェントのポリシーで、拡張に出す Vault が変わりました。";
@@ -984,6 +986,14 @@ export class Controller {
           // 読めなかった理由の文は serk-core の固定の文だけで、セットアップキーを含まない。
           if (!totp.ok) throw new UserError(totp.reason);
           return { ok: true, view: this.view(), totp: { code: totp.code, remaining: totp.remaining, period: totp.period } };
+        }
+        case "getLoginField": {
+          if (!this.keyring) throw new UserError("ロックされています。");
+          const item = this.items.get(itemKey(req.vaultId, req.itemId));
+          if (!item || item.trashed || !this.keyring.has_vault(item.vaultId)) throw new UserError(ITEM_NOT_FOUND);
+          const value = loginFields(item.payload)?.[req.field];
+          if (!value) throw new UserError(LOGIN_FIELD_NOT_FOUND);
+          return { ok: true, view: this.view(), value };
         }
         case "agentPasskeyStart": {
           const started = await this.enqueue(() => this.startAgentPasskeyLogin(req.serverUrl, req.email, req.extensionId));
@@ -2781,12 +2791,15 @@ export class Controller {
       if (item.trashed) continue;
       counts.set(item.vaultId, (counts.get(item.vaultId) ?? 0) + 1);
       const options = this.optionsOf(item.vaultId, item.id);
+      const login = loginFields(item.payload);
       items.push({
         vaultId: item.vaultId,
         id: item.id,
         title: item.payload.title,
         kind: item.payload.kind,
         ...options,
+        ...(login?.username && { username: login.username }),
+        ...(login?.password && { hasPassword: true as const }),
         ...(totpField(item.payload) ? { hasTotp: true } : {}),
       });
     }
@@ -2807,6 +2820,7 @@ export class Controller {
     const approving = this.approving;
     const recovery = this.currentRecoveryNotice();
     const agentSwitch = this.agentSwitchView();
+    const page = this.keyring ? this.autofill.page() : null;
     return {
       status: this.status(),
       approval: approving
@@ -2830,6 +2844,7 @@ export class Controller {
       recoveryNotice: recovery ? { id: recoveryId(recovery), text: recoveryNotice(recovery.event) } : null,
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
+      ...(page && { page }),
       agent: account?.agent ? (this.link?.connected ? "connected" : "disconnected") : null,
       agentFingerprint: this.agentFingerprint,
       accountChanged: this.accountChanged

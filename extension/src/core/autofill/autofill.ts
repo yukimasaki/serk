@@ -14,7 +14,7 @@
  * ページの DOM のフォームの値で、照合に合うかを確かめる対象にする。
  */
 import { UserError } from "@web/vault/kdfState";
-import type { MatchView } from "../messages";
+import type { MatchView, PageView } from "../messages";
 import {
   asciiHost,
   frameChain,
@@ -127,6 +127,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 export class Autofill {
   private bindings = new Map<string, Binding>();
   private lastMatches: MatchView[] = [];
+  private lastPage: PageView | null = null;
 
   constructor(
     private readonly pages: Pages,
@@ -140,10 +141,16 @@ export class Autofill {
     return this.lastMatches;
   }
 
+  /** 候補を求めたページ（http・https でなければ `null`）。表示だけに使う。 */
+  page(): PageView | null {
+    return this.lastPage;
+  }
+
   /** ロック・ログアウトで、控えた候補を捨てる。 */
   clear(): void {
     this.bindings.clear();
     this.lastMatches = [];
+    this.lastPage = null;
   }
 
   private async sendTo(tabId: number, f: { frameId: number; documentId: string }, message: ContentMessage): Promise<unknown> {
@@ -158,6 +165,7 @@ export class Autofill {
     const epoch = source.epoch();
     const frames = (await this.pages.getAllFrames(tabId)) ?? [];
     const active = frames.filter((f) => f.documentLifecycle === undefined || f.documentLifecycle === "active");
+    const top = active.find((f) => f.frameId === 0);
     const scans = new Map<number, ScanResult>();
     await Promise.all(
       active
@@ -197,12 +205,15 @@ export class Autofill {
           createdAt: this.now(),
         });
         // 入力欄のフレームがトップと別のホストなら、トップのホストも並べて出す。
-        const top = asciiHost(chain[0]!.url);
+        const topHost = asciiHost(chain[0]!.url);
         const host = asciiHost(frame.url);
         out.push({
           id,
+          vaultId: item.vaultId,
+          itemId: item.id,
           title: item.title,
-          host: top === host ? host : `${top} › ${host}`,
+          username: item.login.username,
+          host: topHost === host ? host : `${topHost} › ${host}`,
           insecure: isInsecure([...urls, field.destination]),
           // https のページから http の送り先へは送らない（入れる直前の判定と同じ）。
           submit:
@@ -215,7 +226,22 @@ export class Autofill {
       }
     }
     out.sort((a, b) => a.rank - b.rank || a.title.localeCompare(b.title, "ja"));
-    this.lastMatches = out.map((m) => ({ id: m.id, title: m.title, host: m.host, insecure: m.insecure, submit: m.submit }));
+    this.lastMatches = out.map((m) => ({
+      id: m.id,
+      vaultId: m.vaultId,
+      itemId: m.itemId,
+      title: m.title,
+      username: m.username,
+      host: m.host,
+      insecure: m.insecure,
+      submit: m.submit,
+    }));
+    if (top && httpOrigin(top.url) !== null) {
+      this.lastPage = {
+        host: asciiHost(top.url),
+        urlMatched: items.some((i) => this.match(i.login.urls, i.hostOnly, [top.url]) !== undefined),
+      };
+    }
     return this.lastMatches;
   }
 

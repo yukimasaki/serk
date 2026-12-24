@@ -122,8 +122,15 @@ describe("Autofill.candidates", () => {
   it("入力欄の無いページ・ロック中は候補を出さない", async () => {
     const { autofill, pages } = setup();
     expect(await autofill.candidates(7, source(null))).toEqual([]);
+    expect(autofill.page()).toBeNull();
     pages.docs.set("doc-0", { field: null });
     expect(await autofill.candidates(7, source([item()]))).toEqual([]);
+    // 候補が無い理由（URL が一致しないのか、フィールドが無いのか）は分ける。
+    expect(autofill.page()).toEqual({ host: "login.example.com", urlMatched: true });
+    await autofill.candidates(7, source([item({}, ["https://example.org/"])]));
+    expect(autofill.page()).toEqual({ host: "login.example.com", urlMatched: false });
+    autofill.clear();
+    expect(autofill.page()).toBeNull();
   });
 
   it("トップと別 origin のフレームを挟むと、すべてのフレームのホストがアイテムに無ければ出さない", async () => {
