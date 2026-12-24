@@ -62,10 +62,17 @@ fn content_height(text: &ConfirmText) -> i32 {
     let mut height = 66 + 84;
     let shown: Vec<_> = text.vaults.iter().filter(|g| !g.folded).collect();
     if single {
-        height += 188 + items(&text.items);
+        height += 188 + items(&text.items) + items(&text.lead_items);
     } else if !shown.is_empty() || !text.items.is_empty() {
-        height += 16 + items(&text.items);
-        let sections = shown.len() + usize::from(!text.items.is_empty());
+        height += 16 + items(&text.items) + items(&text.lead_items);
+        height += if shown.iter().map(|g| g.vaults.len()).sum::<usize>() >= 5 {
+            32
+        } else {
+            0
+        };
+        let sections = shown.len()
+            + usize::from(!text.items.is_empty())
+            + usize::from(!text.lead_items.is_empty());
         height += 9 * (sections.max(1) as i32 - 1);
     }
     if !single {
@@ -92,8 +99,11 @@ fn content_height(text: &ConfirmText) -> i32 {
     }
     height += if text.code.is_some() { 126 } else { 0 };
     if let Some(c) = &text.command {
-        height += 22 + 26 * c.command.as_deref().map_or(1, |s| rows(s, 18));
-        height += c.reason.as_deref().map_or(0, |s| 4 + 22 * rows(s, 34));
+        height += 22 + 26 * c.command.as_deref().map_or(1, |s| rows(s, 18)).min(3);
+        height += c
+            .reason
+            .as_deref()
+            .map_or(0, |s| 6 + 22 * rows(s, 27).min(3));
     }
     height += if text.timed.is_some() { 54 } else { 0 };
     height += 36 * text.notices.len() as i32;
@@ -292,15 +302,15 @@ mod tests {
             ("deposit", 431),
             ("created_deposit", 476),
             ("pairing", 390),
-            ("normal", 567),
+            ("normal", 569),
             ("extension", 514),
-            ("forget", 548),
-            ("sensitive", 576),
+            ("forget", 550),
+            ("sensitive", 578),
             ("store", 509),
-            ("policy_enable", 599),
+            ("policy_enable", 626),
             ("marks", 393),
-            ("policy", 760),
-            ("policy_extension", 985),
+            ("policy", 787),
+            ("policy_extension", 1012),
         ] {
             let height = content_height(&fixture[name]);
             assert!((-4..=24).contains(&(height - measured)), "{name}: {height}");

@@ -6,7 +6,7 @@
 // どの種類の承認も、同じ部品を同じ順で並べる：見出し → Vault → 見比べるもの → 要求元 → ボタン。
 // Vault の名前には何でも書けるので、ID は必ず VaultId の枠の中に、名前と別の行で出す（ADR 0014 の 9-3）。
 
-import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { VaultDock, type VaultMarkState, VaultId, VerificationCodeBand } from "../brand";
 import { KeyGate } from "./keys";
 import type { Peer, Prompt, PromptItem, PromptVault, VaultChange, VaultGroup } from "./prompt";
@@ -68,6 +68,24 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
     timed.current = next;
     setLong(next);
   }, []);
+  // 一覧が欄に収まらないと分かったら、件数を出す。出したことで収まっても、次の要求まで消さない
+  const deckRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const deck = deckRef.current;
+    if (deck === null) {
+      return;
+    }
+    const measure = () => {
+      if (deck.scrollHeight > deck.clientHeight + 1) {
+        setOverflows(true);
+      }
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [shown, open]);
+
   // キーとクリックのハンドラーが読む、今の表示と状態（知らせを受けたときに、state と一緒に書く）
   const current = useRef<{ view: Prompt | null; verifying: boolean }>({ view: null, verifying: false });
 
@@ -99,6 +117,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           // 許可する時間は、毎回［今回のみ］から選び直す
           timed.current = false;
           setLong(false);
+          setOverflows(false);
           setVerifying(false);
           setOpen(false);
           toggleKeys.current.clear();
@@ -216,8 +235,11 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   // 相手が 1 つなら、要求元の帯に 1 回だけ出す
   const shared = view.requester?.peer ?? (groups.length === 1 ? (groups[0]?.peer ?? null) : null);
   const inDeck = single === null ? view.items : [];
-  const hasDeck = groups.length > 0 || inDeck.length > 0;
+  const hasDeck = groups.length > 0 || inDeck.length > 0 || view.lead_items.length > 0;
+  const listed = groups.reduce((n, g) => n + g.vaults.length, 0);
+  const counts = single === null && listed > 0 && (listed >= MANY_VAULTS || overflows) ? countsOf(groups) : [];
   const described = [
+    ...(counts.length > 0 ? ["approval-counts"] : []),
     ...(hasDeck ? ["approval-deck"] : []),
     ...(view.code !== null ? ["approval-code"] : []),
     ...(view.command !== null ? ["approval-command"] : []),
@@ -236,8 +258,25 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       className="brand-root approval"
     >
       <h1 id="approval-heading">{view.heading}</h1>
+      {counts.length > 0 && (
+        <p id="approval-counts" className="approval-counts">
+          {counts.map((c) => (
+            <span key={c}>{c}</span>
+          ))}
+        </p>
+      )}
       {hasDeck && (
-        <div id="approval-deck" className="approval-deck" tabIndex={0} data-scroll="" role="group" aria-label="対象">
+        <div
+          id="approval-deck"
+          ref={deckRef}
+          className="approval-deck"
+          data-single={single !== null ? "" : undefined}
+          tabIndex={0}
+          data-scroll=""
+          role="group"
+          aria-label="対象"
+        >
+          {view.lead_items.length > 0 && <Items items={view.lead_items} />}
           {single !== null ? (
             <SingleVault vault={single} ring={view.operation === "vault_access"} long={long} />
           ) : (
@@ -252,19 +291,26 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
           <p className="approval-check">一致しない場合は拒否</p>
         </div>
       )}
-      <div className="approval-rest" tabIndex={0} data-scroll="" role="group" aria-label="要求">
+      <div
+        className="approval-rest"
+        data-declared={view.command !== null ? "" : undefined}
+        tabIndex={0}
+        data-scroll=""
+        role="group"
+        aria-label="要求"
+      >
         {view.command !== null && (
           <div id="approval-command" className="approval-command">
-            <div>
-              <code className="brand-mono">
-                <bdi>{view.command.command ?? "コマンド不明"}</bdi>
-              </code>
+            <div data-row="">
+              <Clamp className="approval-command-line brand-mono">{view.command.command ?? "コマンド不明"}</Clamp>
               <Tag />
             </div>
             {view.command.reason !== null && (
-              <p>
-                <bdi>{view.command.reason}</bdi>
-              </p>
+              <div data-row="">
+                <span className="approval-reason-label">理由</span>
+                <Clamp className="approval-reason">{view.command.reason}</Clamp>
+                <Tag />
+              </div>
             )}
           </div>
         )}
@@ -279,13 +325,13 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
         </div>
         {view.requester !== null && (
           <div id="approval-requester" className="approval-requester">
-            <p>
+            <p data-row="">
               {view.requester.label}
               <Tag />
             </p>
             {shared !== null && <PeerLine peer={shared} />}
             {view.requester.verified_pid !== null && (
-              <p>
+              <p data-row="">
                 接続元プロセス {view.requester.verified_pid}
                 <Tag verified />
               </p>
@@ -325,6 +371,50 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       <p className="brand-sr-only" role="status">
         {verifying ? VERIFYING_STATUS : ""}
       </p>
+    </div>
+  );
+}
+
+/** 一覧がこの件数以上なら、収まっていても件数を出す。 */
+const MANY_VAULTS = 5;
+
+/** 一覧の件数。スクロールしない所に出し、欄の下に続きがあることに気づけるようにする。 */
+function countsOf(groups: VaultGroup[]): string[] {
+  const vaults = groups.flatMap((g) => g.vaults);
+  if (groups.some((g) => g.label !== null)) {
+    // 見出しに件数が入っている一覧（ポリシー、鍵の削除）
+    return groups.flatMap((g) => (g.label !== null && g.vaults.length > 0 ? [g.label] : []));
+  }
+  if (vaults.every((v) => v.change === null)) {
+    return [`Vault ${vaults.length} 件`];
+  }
+  return (Object.keys(CHANGES) as VaultChange[]).flatMap((change) => {
+    const n = vaults.filter((v) => v.change === change).length;
+    return n > 0 ? [`${CHANGES[change].label} ${n}`] : [];
+  });
+}
+
+/** 申告の値や名前。長ければ 3 行で切り、その中でスクロールする（ほかの値を画面の外へ押し出させない）。 */
+function Clamp({ className, children }: { className?: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el === null) {
+      return;
+    }
+    // 書体を読み終えると行数が変わる
+    const measure = () => setScrolls(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    void document.fonts?.ready.then(measure);
+  }, [children]);
+  return (
+    <div
+      ref={ref}
+      className={`approval-clamp ${className ?? ""}`}
+      {...(scrolls && { tabIndex: 0, "data-scroll": "" })}
+    >
+      <bdi>{children}</bdi>
     </div>
   );
 }
@@ -369,10 +459,10 @@ function VaultText({ vault }: { vault: PromptVault }) {
   return (
     <div className="approval-vault-text">
       {vault.sensitive && <p className="approval-sensitive">高機密</p>}
-      <p className="approval-name" data-missing={vault.name === null ? "" : undefined}>
-        <bdi>{vault.name ?? "名前を確認できません"}</bdi>
+      <div className="approval-name" data-row="" data-missing={vault.name === null ? "" : undefined}>
+        <Clamp>{vault.name ?? "名前を確認できません"}</Clamp>
         {vault.name_unverified && <Tag />}
-      </p>
+      </div>
       <VaultId vaultId={vault.id} />
       {vault.name_alert && <p className="approval-alert">名前に ID のような文字列があります</p>}
       {vault.effects.length > 0 && (
@@ -391,10 +481,7 @@ function Group({ group, showPeer }: { group: VaultGroup; showPeer: boolean }) {
     <section className="approval-group">
       {group.label !== null && <h2>{group.label}</h2>}
       {showPeer && group.peer !== null && (
-        <div className="approval-group-peer">
-          <PeerLine peer={group.peer} />
-          <Tag />
-        </div>
+        <PeerLine peer={group.peer} />
       )}
       {group.vaults.length === 0 && group.more === 0 ? (
         <p className="approval-none">なし</p>
@@ -421,7 +508,7 @@ function Group({ group, showPeer }: { group: VaultGroup; showPeer: boolean }) {
 /** サーバとアカウント ID。似た名前のサーバを見分けられるよう、省略せずに折り返す。 */
 function PeerLine({ peer }: { peer: Peer }) {
   return (
-    <p className="approval-peer brand-mono">
+    <p className="approval-peer brand-mono" data-row="">
       {peer.origin !== null && (
         <span>
           <span className="brand-sr-only">サーバ </span>
@@ -432,16 +519,20 @@ function PeerLine({ peer }: { peer: Peer }) {
         <span className="brand-sr-only">アカウント ID </span>
         {peer.account_id}
       </span>
+      <Tag />
     </p>
   );
 }
 
-function Items({ items }: { items: PromptItem[] }) {
+function Items({ items }: { items: (PromptItem & { unverified?: boolean })[] }) {
   return (
     <dl className="approval-items">
       {items.map((i) => (
-        <div key={i.label}>
-          <dt>{i.label}</dt>
+        <div key={i.label} data-row="">
+          <dt>
+            {i.label}
+            {i.unverified && <Tag />}
+          </dt>
           <dd className={i.mono ? "brand-mono" : undefined}>
             <bdi>{i.value}</bdi>
           </dd>
@@ -492,10 +583,10 @@ function Duration({
 function Details({ view, open, onToggle }: { view: Prompt; open: boolean; onToggle: () => void }) {
   const pid = view.command?.pid ?? null;
   const folded = view.vaults.filter((g) => g.folded);
-  const items: PromptItem[] = [
+  const items: (PromptItem & { unverified?: boolean })[] = [
     ...view.details,
     ...(view.timed !== null ? [{ label: `${view.timed.label}の範囲`, value: view.timed.scope, mono: false }] : []),
-    ...(pid !== null ? [{ label: `CLI のプロセス ID（${UNVERIFIED}）`, value: String(pid), mono: true }] : []),
+    ...(pid !== null ? [{ label: "CLI のプロセス ID", value: String(pid), mono: true, unverified: true }] : []),
   ];
   if (items.length === 0 && folded.length === 0) {
     return null;

@@ -2362,7 +2362,7 @@ impl<P: Platform> Service<P> {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
-                "ロック中は高機密 Vault・デバイスの鍵・保存した鍵を削除できません。ロックを解除してから削除してください",
+                "ロック中は高機密の Vault の鍵、デバイスの鍵、WebUI から保存した鍵、Windows Hello で作った Vault の鍵を削除できません。ロックを解除してから削除してください",
             )));
         }
         let before = file.keys.len();
@@ -3339,7 +3339,7 @@ mod tests {
         assert!(p[0].message(false).contains("鍵の ID: prod-key"));
         assert!(p[0].message(false).contains("コマンド（未確認）: 不明"));
         let m = p[1].message(false).to_string();
-        assert!(m.starts_with("serk: Vault の読み取り"));
+        assert!(m.starts_with("serk: アイテムの読み取り"));
         assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム ID: db"));
         assert!(m.contains("鍵の ID: prod-key"));

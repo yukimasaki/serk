@@ -32,6 +32,8 @@ export type PromptItem = { label: string; value: string; mono: boolean };
 export type Prompt = {
   operation: string;
   heading: string;
+  /** Vault の一覧より上に出す項目。 */
+  lead_items: PromptItem[];
   vaults: VaultGroup[];
   code: string | null;
   /** CLI の申告（未確認）。 */
@@ -80,6 +82,7 @@ const vault = shape({
 const prompt = shape({
   operation: text,
   heading: text,
+  lead_items: list(item),
   vaults: list(shape({ label: optional(text), peer: optional(peer), vaults: list(vault), more: count, folded: flag })),
   code: optional(text),
   command: optional(shape({ command: optional(text), reason: optional(text), pid: optional(count) })),
