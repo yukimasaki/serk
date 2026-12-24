@@ -367,9 +367,9 @@ pub enum AgentCommand {
         #[arg(long, requires = "from_marks")]
         allow_downgrade: bool,
     },
-    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk purge` で消せなかったとき）。
+    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk logout` か `serk purge` で残ったとき）。
     Forget {
-        /// `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとログイン中のアカウント。
+        /// `serk logout` か `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとこの端末のアカウント。
         tag: Option<String>,
         /// サービスではなく、サービスモードに移る前の user モードのエージェントから消す。
         #[arg(long)]

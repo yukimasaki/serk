@@ -279,7 +279,9 @@ fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
     let mut f = Fixture::new(Mode::Keyring);
     f.create_vault("dev");
     let fake = f.use_fake_agent();
+    // ロック中は、残った鍵を見分けるために同じ要求をもう一度送るので、解錠中にして数える
     fake.flag("unlocked-user", true);
+    fake.flag("unlocked-svc", true);
     let ctx = f.ctx(Scripted::new(&[]));
     // 代わりのブリッジは --service を見ないので、同じブリッジがサービスと user モードの両方を務める
     crate::agent::test_mode::set(crate::agent::AgentMode::Service {
@@ -310,6 +312,7 @@ fn keys_deposited_before_the_service_are_also_forgotten_in_user_mode() {
     session::logout(&ctx).unwrap();
     let account = f.home.account().unwrap();
     assert!(!account.agent.as_ref().unwrap().user_mode_keys);
+    fake.flag("unlocked-svc", true);
     let before = forgets(&fake.log());
     session::forget_agent_keys(&ctx, &account);
     assert_eq!(forgets(&fake.log()), before + 1);
