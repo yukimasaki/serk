@@ -1695,8 +1695,9 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     poll_secret: "poll-secret-1",
     user_code: "ABCD-EFGH",
     device_name: "Chrome 拡張",
-    verification_uri: `${BASE}/login/approve`,
-    verification_uri_complete: `${BASE}/login/approve`,
+    // サーバが実際に返す形（crates/serk-server/tests/extension_approval.rs と同じ。#415）
+    verification_uri: `${BASE}/login/approve?flow=extension`,
+    verification_uri_complete: `${BASE}/login/approve?flow=extension#code=ABCD-EFGH`,
     // 控えを読むときに期限切れと見なされないよう、実際の現在時刻から先にする。
     expires_at: Date.now() + 60 * 60 * 1000,
     interval: 5,
@@ -1914,7 +1915,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       pendingLoginId: "pending-1",
       pollSecret: "poll-secret-1",
       userCode: "ABCD-EFGH",
-      verificationUri: `${BASE}/login/approve`,
+      verificationUri: `${BASE}/login/approve?flow=extension`,
       expiresAt: STARTED.expires_at,
       interval: 5,
     });
@@ -1984,8 +1985,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       pendingLoginId: "pending-1",
       pollSecret: "poll-secret-1",
       userCode: "ABCD-EFGH",
-      verificationUri: `${BASE}/login/approve`,
-      verificationUriComplete: `${BASE}/login/approve`,
+      verificationUri: `${BASE}/login/approve?flow=extension`,
+      verificationUriComplete: `${BASE}/login/approve?flow=extension#code=ABCD-EFGH`,
       expiresAt: STARTED.expires_at,
       interval: 5,
     });
