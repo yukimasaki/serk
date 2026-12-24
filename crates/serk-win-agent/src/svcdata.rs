@@ -351,7 +351,7 @@ pub fn unlock_key_unavailable_guide(reason: &str) -> String {
     format!(
         "{reason}。フォルダ: %ProgramData%\\{ROOT_DIR}\\{AGENT_DIR}\\<SID>（利用者の SID）。\
          管理者が {UNLOCK_KEY_FILE} をバックアップから戻せば、鍵を保存し直す必要はありません。\
-         {UNLOCK_KEY_FILE}・{SEALED_FILE}・{KEY_RECORDS_FILE} を退避してロックを解除すると作り直します。\
+         戻せないときは、{UNLOCK_KEY_FILE}・{SEALED_FILE}・{KEY_RECORDS_FILE} を退避してロックを解除すると作り直します。\
          `serk agent deposit-vault <Vault ID>` か `serk unlock --rekey` で鍵を保存し直してください"
     )
 }
