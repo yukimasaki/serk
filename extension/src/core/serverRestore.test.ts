@@ -9,7 +9,7 @@ import { ApiClient, type CreatorRegistry } from "@web/api/client";
 import { fromBase64Url, toBase64Url, utf8 } from "@web/lib/encoding";
 import { FakeServer } from "@web/test/fakeServer";
 import { upgradeAccountToV2 } from "@web/test/keyHierarchy";
-import { addPublicVaultWrap } from "@web/test/publicVault";
+import { addPublicVaultWrap, checkpointOf } from "@web/test/publicVault";
 import { backupServer } from "@web/test/serverBackup";
 import { COST_LOWERED, KEY_SETTINGS_ROLLED_BACK } from "@web/vault/kdfState";
 import {
@@ -21,7 +21,7 @@ import {
   type RestoreScope,
 } from "@web/vault/serverRestore";
 import { KdfFirstStage, Keyring, format_secret_key, generate_master_kdf_salt, generate_secret_key, parse_secret_key } from "@web/wasm";
-import { creatorPinPrefix } from "@web/wasm/creatorPin";
+import { LOST_REVOCATIONS, creatorPinPrefix, creatorRegistryKey } from "@web/wasm/creatorPin";
 import { FakeAgent } from "../test/fakeAgent";
 import { fakePlatform, type FakePlatform } from "../test/fakeChrome";
 import { loginPayload, seedAccount, type Seeded } from "../test/seed";
@@ -475,7 +475,7 @@ describe("署名鍵の一覧が戻ったとき", () => {
     await platform.local.set({ [pinName()]: JSON.stringify(pin) });
     const c = new Controller(platform);
     await signIn(c);
-    return { c, pin, newer: revocations[0]!, older: server.creatorRegistries.get(EMAIL)! };
+    return { c, pin, next: revocations, newer: revocations[0]!, older: server.creatorRegistries.get(EMAIL)! };
   }
   const pinVersion = () => (JSON.parse(platform.local.read(pinName()) as string) as { version: number }).version;
   /** 新しい一覧を確かめてから、前の一覧に戻す。 */
@@ -502,6 +502,78 @@ describe("署名鍵の一覧が戻ったとき", () => {
     expect(pinVersion()).toBe(1);
     await call(c, { type: "lock" });
     expect((await unlock(c)).ok).toBe(true);
+  });
+
+  describe("版は新しいのに、前に確かめた失効が消えているとき（#401）", () => {
+    const copyName = () => creatorRegistryKey(user().accountId, user().accountKeyId!);
+    const copy = () => JSON.parse(platform.local.read(copyName()) as string) as CreatorRegistry;
+    const serve = (registry: CreatorRegistry) => {
+      server.creatorRegistries.set(EMAIL, registry);
+      server.creatorCheckpoints.set(EMAIL, checkpointOf(registry));
+    };
+    /** 失効させた一覧（版 2）まで確かめてから、失効が消えた版 3 に替える。 */
+    async function lost(registry = 1) {
+      const p = await publicVault();
+      serve(p.newer);
+      await call(p.c, loginRequest());
+      await call(p.c, { type: "cancelSelect" });
+      expect(copy()).toEqual(p.newer);
+      serve(p.next[registry]!);
+      return p;
+    }
+
+    it.each([["有効に戻った", 1], ["一覧から消えた", 4]])("%s一覧を受け入れず、何度ログインしても止まる", async (_, registry) => {
+      const { c, newer } = await lost(registry);
+      for (let i = 0; i < 2; i += 1) {
+        const { view } = await call(c, loginRequest());
+        expect(view).toMatchObject({ status: "selecting", restore: { scope } });
+        expect(view.notices).toContain(LOST_REVOCATIONS);
+        // 公開鍵ラップの Vault を選ばずにログインを終えても、写しは残る。
+        await call(c, { type: "select", vaultIds: [other().id] });
+        expect(c.holdsVaultKey(chosen().id)).toBe(false);
+        expect(pinVersion()).toBe(2);
+        expect(copy()).toEqual(newer);
+      }
+    });
+
+    it("CLI で一覧を戻せば、確認しなくても通る", async () => {
+      const { c, next } = await lost();
+      await call(c, loginRequest());
+      await call(c, { type: "cancelSelect" });
+      serve(next[3]!);
+      const { view } = await call(c, loginRequest());
+      expect(view.restore).toBeUndefined();
+      expect(view.notices).not.toContain(LOST_REVOCATIONS);
+      expect(pinVersion()).toBe(4);
+      expect(copy()).toEqual(next[3]);
+    });
+
+    it("復元を確認すると開け、有効に戻った署名鍵の数を知らせる", async () => {
+      const { c, next } = await lost();
+      await call(c, loginRequest());
+      const { view } = await confirm(c);
+      expect(view).toMatchObject({ status: "unlocked", restored: { confirmed: true, signers: 1 } });
+      expect(titles(c)).toEqual(["古い"]);
+      expect(copy()).toEqual(next[1]);
+      // service worker が止まっても、案内は残る。
+      const again = new Controller(platform);
+      await call(again, { type: "sync" });
+      expect(again.view().restored).toMatchObject({ signers: 1 });
+      await call(again, { type: "lock" });
+      expect((await unlock(again)).ok).toBe(true);
+    });
+
+    it("ふつうの登録では止まらない。写しの無い拡張は、版とダイジェストだけで比べる", async () => {
+      const { c, pin, next } = await lost(2);
+      expect((await call(c, loginRequest())).view.restore).toBeUndefined();
+      expect(copy()).toEqual(next[2]);
+      await call(c, { type: "cancelSelect" });
+      await platform.local.remove([copyName()]);
+      await platform.local.set({ [pinName()]: JSON.stringify(pin) });
+      serve(next[1]!);
+      expect((await call(c, loginRequest())).view.restore).toBeUndefined();
+      expect(copy()).toEqual(next[1]);
+    });
   });
 
   it("MAC の合わない一覧には、確認値を合わせない", async () => {

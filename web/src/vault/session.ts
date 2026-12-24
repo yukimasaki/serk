@@ -122,7 +122,8 @@ import {
 import { RotationBatcher } from "./rotationBatch";
 import { searchableText } from "./search";
 import {
-  browserCreatorPin, clearBrowserCreatorPins, parseCreatorPin, resetBrowserCreatorPin, sameCreatorPin, saveBrowserCreatorPin,
+  LOST_REVOCATIONS, stillValid, browserCreatorPin, browserCreatorRegistry, clearBrowserCreatorPins, parseCreatorPin, resetBrowserCreatorPin,
+  resetBrowserCreatorRegistry, sameCreatorPin, saveBrowserCreatorPin, saveBrowserCreatorRegistry,
 } from "../wasm/creatorPin";
 import { createdVaultSubject, isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import { isSensitiveVault, type ItemPayload, type VaultMetadata } from "./types";
@@ -182,7 +183,12 @@ export type Snapshot = {
   items: ItemEntry[];
 };
 
-export type RolledBack = { vaults: number; items: number };
+export type RolledBack = {
+  vaults: number;
+  items: number;
+  /** 前に失効させた署名鍵が、サーバの一覧で有効に戻っているか消えている（#401）。 */
+  lostRevocations?: true;
+};
 
 export type Restored = {
   /** このセッションで復元を確認した。マスターパスワードも戻っていることを、閉じるまで知らせる。 */
@@ -191,6 +197,8 @@ export type Restored = {
   accountKey: boolean;
   /** 今の鍵が、復元で戻った古い世代の Vault の ID。ローテーションするまで出す。 */
   vaults: string[];
+  /** 確認した一覧で有効に戻った、失効した署名鍵の数。閉じるまで知らせる。 */
+  signers?: number;
 };
 
 /** ほかのタブがサーバの復元を確認したので、前の控えで開いた鍵を捨てたときの理由。 */
@@ -350,7 +358,7 @@ function keyChangedFrom(prev: { server: ServerVault } | undefined, v: ServerVaul
 }
 
 function sameRolledBack(a: RolledBack | null, b: RolledBack | null): boolean {
-  return a?.vaults === b?.vaults && a?.items === b?.items;
+  return a?.vaults === b?.vaults && a?.items === b?.items && a?.lostRevocations === b?.lostRevocations;
 }
 
 function isRollback(known: Known | undefined, next: ServerItem): boolean {
@@ -535,7 +543,7 @@ function rotationCreatorPinKey(accountId: string, pending: string): string {
  * `null`）。控えに無い ID への巻き戻しと、変える前のマスターパスワードへの巻き戻しは、これと比べて見つける。世代は
  * サーバの申告で、ラップの AAD に入っていないので、世代だけに頼らない。
  * `authenticated` は、パスワードをほかの方法で確かめてあるか（開くものが 1 つも無いときに要る）。`beforeWrite` は、
- * 書く直前に呼ぶ（取り消されていれば例外を投げる）。
+ * 書く直前に呼ぶ（取り消されていれば例外を投げる）。確認した一覧で有効に戻った、失効した署名鍵の ID を返す。
  */
 async function confirmServerState(
   api: ApiClient,
@@ -547,7 +555,7 @@ async function confirmServerState(
   opened: { master: MasterState; passwordChanged: boolean } | null,
   authenticated: boolean,
   beforeWrite: () => void = () => undefined,
-): Promise<void> {
+): Promise<string[]> {
   const local = () => ({ accountKeys: accountKeys.read(), revisions: knownRevisions.snapshot() });
   const before = local();
   const master = await readMasterState(api);
@@ -562,7 +570,8 @@ async function confirmServerState(
     }
     const currentPin = () => (accountId === null || account === null ? null : browserCreatorPin(accountId, account.id));
     const knownPin = currentPin();
-    const { server, pin } = await readServer(api, keyring, master, accountId, knownPin !== null);
+    const copy = accountId === null || account === null ? null : browserCreatorRegistry(accountId, account.id);
+    const { server, pin, registry, lost } = await readServer(api, keyring, master, accountId, knownPin !== null, copy);
     if (!authenticated && account === null && server.vaults.size === 0) {
       throw new UserError(server.returnedVaults === 0 ? RESTORE_VAULTS_MISSING : RESTORE_WRONG_PASSWORD);
     }
@@ -571,7 +580,7 @@ async function confirmServerState(
     const now = local();
     const next = rebuildRecords(before, now, server);
     if (pin !== null && !sameCreatorPin(knownPin, currentPin())) throw new UserError(RESTORE_CONFLICT);
-    const found = rolledBackScope(now, server, isOlderCreatorPin(pin, knownPin));
+    const found = rolledBackScope(now, server, isOlderCreatorPin(pin, knownPin) || lost.length > 0);
     const olderMaster = opened !== null && (opened.passwordChanged || isKeySettingsRollback(opened.master, master));
     ensureScopeShown(shown, { ...found, accountKey: found.accountKey || olderMaster });
     const used = opened?.master.account ? [opened.master.account.id, opened.master.pending?.id] : null;
@@ -582,6 +591,8 @@ async function confirmServerState(
     const undo: (() => void)[] = [];
     try {
       if (accountId !== null && pin !== null) undo.push(resetBrowserCreatorPin(pin));
+      // 前の写しを残すと、確認したあとも、失効が消えたとして止まり続ける。
+      if (registry !== null) undo.push(resetBrowserCreatorRegistry(registry));
       if (accountId !== null && pending) {
         // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
         undo.push(clearBrowserCreatorPins(accountId, pending.id));
@@ -606,6 +617,7 @@ async function confirmServerState(
       }
       throw new UserError(RESTORE_NOT_SAVED);
     }
+    return lost;
   } finally {
     keyring.free();
   }
@@ -1252,9 +1264,13 @@ export class VaultSession {
   private resets: number;
   /** このセッションで復元を確認し、まだ案内を閉じていない。 */
   private restoreConfirmed = false;
+  /** 復元の確認で有効に戻った、失効した署名鍵の ID。 */
+  private returnedSigners: string[] = [];
   private rolledBack: RolledBack | null = null;
   /** 届いた署名鍵の一覧が、確かめた一覧より古い（公開鍵ラップの Vault を開けない）。 */
   private creatorRolledBack = false;
+  /** 前に失効させた署名鍵が、サーバの一覧で失効になっていない（#401）。 */
+  private lostRevocations = false;
   /** 作り直しの確定を送り、まだ結果を確かめていない保留の Account Key の ID。 */
   private finalizingAccountKey: string | null = null;
   /** 作り直しを進めている（このセッションで 1 つずつにする）。 */
@@ -1379,10 +1395,11 @@ export class VaultSession {
       try {
         account = await resolveAccount(api, email);
         const { accountKeys, knownRevisions } = openRecords(account);
+        let returnedSigners: string[] = [];
         if (confirmRestore) {
           // パスワードを確かめたのはサーバの申告だが、これが効くのは、控えにもサーバにも Vault の無い版 1（開いて
           // 確かめるものも、守るものも無い）のときだけ。それ以外は、鍵を開けることで確かめる。
-          await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, confirmRestore, null, true);
+          returnedSigners = await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, confirmRestore, null, true);
         }
         const state = await readCheckedMasterState(api, accountKeys);
         const { generation, kdf: masterKdf, account: accountKey, pending } = state;
@@ -1393,6 +1410,7 @@ export class VaultSession {
         accountKeys.advance(state, { account: true, pending: true });
         session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest, accountKeys, knownRevisions, state.seen.resets);
         session.restoreConfirmed = confirmRestore !== null;
+        session.returnedSigners = returnedSigners;
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -1902,7 +1920,9 @@ export class VaultSession {
     const reverted = [...this.vaults.values()].filter((v) => v.server.key_epoch <= (vaults[v.id] ?? 0)).map((v) => v.id);
     const accountKey = account !== null && account === this.master.account?.id;
     if (!this.restoreConfirmed && !accountKey && reverted.length === 0) return null;
-    return { confirmed: this.restoreConfirmed, accountKey, vaults: reverted.sort() };
+    // 確認のあとに失効し直した（CLI で一覧を戻した）ものは数えない。
+    const signers = this.restoreConfirmed ? stillValid(this.returnedSigners, this.creatorRegistry) : 0;
+    return { confirmed: this.restoreConfirmed, accountKey, vaults: reverted.sort(), ...(signers > 0 && { signers }) };
   }
 
   /** 復元を確認したあとの、マスターパスワードの案内を閉じる（鍵の作り直しの案内は、作り直すまで残る）。 */
@@ -1948,9 +1968,10 @@ export class VaultSession {
     const epoch = this.epoch;
     const stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
     let digest: string;
+    let returnedSigners: string[];
     try {
       ({ digest } = await takeAuthKey(stage));
-      await confirmServerState(
+      returnedSigners = await confirmServerState(
         this.api, stage, this.accountId, this.accountKeys, this.knownRevisions, shown,
         { master: this.master, passwordChanged: this.authDigest !== null && digest !== this.authDigest },
         digest === this.authDigest,
@@ -1967,6 +1988,7 @@ export class VaultSession {
     // サーバの鍵を開けたパスワードなので、このあとの確かめはこれと比べる。
     this.authDigest = digest;
     this.restoreConfirmed = true;
+    this.returnedSigners = returnedSigners;
     this.lock();
     await this.unlock(password, secretKey);
   }
@@ -2035,6 +2057,7 @@ export class VaultSession {
     this.openedCreator.clear();
     this.rolledBack = null;
     this.creatorRolledBack = false;
+    this.lostRevocations = false;
     this.cursor = 0;
     this.continuation = null;
     this.syncing = null;
@@ -2312,6 +2335,7 @@ export class VaultSession {
     const registry = await this.api.creatorRegistry();
     const recipient = publicVaultRecipient(vault, this.accountId, this.accountEncryption);
     if (!registry || !recipient) throw new UserError("この Vault の鍵は WebUI から預けられません。");
+    if (await this.losesRevocations(keyring, registry)) throw new UserError(LOST_REVOCATIONS);
     if (keyring !== this.keyring) throw new UserError("登録中に解錠状態か Vault が変更されました。");
     return keyring.sealLocalCreatedVault(
       JSON.stringify(offer), JSON.stringify(expected), sealed, vault.wrapped_key, recipient.key, registry, pin,
@@ -2721,8 +2745,26 @@ export class VaultSession {
     if (existing && (existing.version > pin.version || (existing.version === pin.version && !sameCreatorPin(existing, pin)))) {
       throw new UserError("署名鍵の確認値を更新できません。");
     }
+    // 確認値には一覧の中身が無い。写しがあれば、サーバの一覧で確かめてから進める。取れなければ、写しを残した
+    // まま進め、次の同期で比べる。
+    if (browserCreatorRegistry(pin.account_id, pin.account_key_id)) {
+      const keyring = this.requireKeyring();
+      const registry = await this.api.creatorRegistry().catch(() => null);
+      const verified = registry && await keyring.verifyCreatorRegistry(pin.account_id, registry, pin);
+      if (verified && await this.losesRevocations(keyring, registry)) throw new UserError(LOST_REVOCATIONS);
+      if (keyring !== this.keyring) throw new UserError(KEY_SETTINGS_CHANGED);
+    }
     if (!saveBrowserCreatorPin(pin)) throw new UserError("署名鍵の確認値を更新できません。");
     await this.refreshCreatorVaults();
+  }
+
+  /**
+   * MAC を確かめた `registry` で、このブラウザで前に確かめた失効が消えているか。写しが無ければ `false`（版と
+   * ダイジェストだけで比べる）。一覧を受け入れて確認値を進める前に、どの経路でも通す（#401）。
+   */
+  private async losesRevocations(keyring: RemoteKeyring, registry: CreatorRegistry): Promise<boolean> {
+    const copy = browserCreatorRegistry(registry.account_id, registry.account_key_id);
+    return copy !== null && (await keyring.lostCreatorRevocations(registry.account_id, copy, registry)).length > 0;
   }
 
   private async refreshCreatorVaults(): Promise<void> {
@@ -2769,6 +2811,7 @@ export class VaultSession {
     if (!previous && (!subject.initialize || known)) {
       throw new UserError("信頼済みの署名鍵一覧を確認できません。");
     }
+    if (previous && await this.losesRevocations(keyring, previous)) throw new UserError(LOST_REVOCATIONS);
     const [registry, pin] = JSON.parse(await keyring.prepareLocalCreatorRegistry(
       offerJson, scopeJson, pairing,
       previous ? JSON.stringify(previous) : undefined,
@@ -2782,6 +2825,7 @@ export class VaultSession {
         || !saveBrowserCreatorPin(pin)) {
       throw new UserError("署名鍵の登録を確認できません。");
     }
+    saveBrowserCreatorRegistry(confirmed);
     localStorage.removeItem(journal);
     const capabilities = await this.api.vaultCreationCapabilities();
     if (keyring !== this.keyring) throw new UserError(KEY_SETTINGS_CHANGED);
@@ -2829,6 +2873,7 @@ export class VaultSession {
     if (this.master.pending) throw new UserError(KEY_SETTINGS_CHANGED);
     const registry = await this.api.creatorRegistry();
     const next = registry && parseCreatorPin(await keyring.verifyCreatorRegistry(pin.account_id, registry, pin));
+    if (next && await this.losesRevocations(keyring, registry)) throw new UserError(LOST_REVOCATIONS);
     const current = browserCreatorPin(pin.account_id, pin.account_key_id);
     if (epoch !== this.epoch || this.keyring !== keyring || this.master.account?.id !== pin.account_key_id
         || this.master.pending || !next
@@ -2836,6 +2881,7 @@ export class VaultSession {
         || !saveBrowserCreatorPin(next)) {
       throw new UserError("署名鍵の確認値を検証できません。");
     }
+    saveBrowserCreatorRegistry(registry!);
     if (!sameCreatorPin(pin, next)) await this.refreshCreatorVaults();
     return next;
   }
@@ -2983,7 +3029,7 @@ export class VaultSession {
       if (creator || (known && server.key_epoch < known.revision)) vaults += 1;
     }
     for (const [key, { server }] of this.items) if (isRollback(this.knownRevisions.get(key), server)) items += 1;
-    return vaults + items > 0 ? { vaults, items } : null;
+    return vaults + items > 0 ? { vaults, items, ...(this.lostRevocations && { lostRevocations: true as const }) } : null;
   }
 
   /**
@@ -3088,6 +3134,7 @@ export class VaultSession {
     if (this.keyring !== keyring) return () => undefined;
     let registry: CreatorRegistry | null = null;
     let creatorRolledBack = false;
+    let lostRevocations = false;
     const accountId = this.accountId;
     const accountKeyId = this.master.account?.id;
     if (candidate && accountId && accountKeyId) {
@@ -3107,14 +3154,20 @@ export class VaultSession {
       if (pin?.account_key_id === accountKeyId && pin.account_id === accountId) {
         const next = parseCreatorPin(await keyring.verifyCreatorRegistry(accountId, candidate, pin));
         if (this.keyring !== keyring) return () => undefined;
-        creatorRolledBack = next === null && candidate.version <= pin.version;
-        if (next && (!(this.master.pending || this.accountKeyStarting) || sameCreatorPin(pin, next))
-            && saveBrowserCreatorPin(next)) registry = candidate;
+        lostRevocations = next !== null && await this.losesRevocations(keyring, candidate);
+        if (this.keyring !== keyring) return () => undefined;
+        creatorRolledBack = lostRevocations || (next === null && candidate.version <= pin.version);
+        if (next && !lostRevocations && (!(this.master.pending || this.accountKeyStarting) || sameCreatorPin(pin, next))
+            && saveBrowserCreatorPin(next)) {
+          registry = candidate;
+          saveBrowserCreatorRegistry(candidate);
+        }
       }
     }
     const changedCreator = JSON.stringify(registry) !== JSON.stringify(this.creatorRegistry);
     this.creatorRegistry = registry;
     this.creatorRolledBack = creatorRolledBack;
+    this.lostRevocations = lostRevocations;
     const deletedVaults = new Set(page.deleted.filter((d) => d.item_id === null).map((d) => d.vault_id));
     const deletedItems = new Set(
       page.deleted.filter((d) => d.item_id !== null).map((d) => itemKey(d.vault_id, d.item_id!)),
@@ -4849,6 +4902,7 @@ export class VaultSession {
       CreatorRegistry, CreatorRegistryPin,
     ];
     if (!saveBrowserCreatorPin(pin)) throw new UserError("署名鍵の確認値を更新できません。");
+    saveBrowserCreatorRegistry(registry);
     return { key, registry };
   }
 

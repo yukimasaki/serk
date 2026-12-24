@@ -5,7 +5,17 @@ import { AccountEncryptionBinding, KdfFirstStage, generate_key_id, parse_secret_
 import { saveBrowserCreatorPin } from "../wasm/creatorPin";
 import type { FakeServer } from "./fakeServer";
 
-/** 版 2 の Vault の鍵を保ったまま、テストサーバへ公開鍵ラップを置く。 */
+const checkpoints = new Map<string, CreatorRegistryPin>();
+
+/** `addPublicVaultWrap` の `revocations` に入れた一覧の確認値。 */
+export const checkpointOf = (registry: CreatorRegistry): CreatorRegistryPin => checkpoints.get(registry.mac)!;
+
+/**
+ * 版 2 の Vault の鍵を保ったまま、テストサーバへ公開鍵ラップを置く。
+ *
+ * `revocations` には、そのあとの一覧を順に足す：署名鍵を失効させた版 2、失効が消えて別の署名鍵が登録された版 3、
+ * 失効したまま別の署名鍵が登録された版 3、版 3 で消えた失効を戻した版 4、失効した署名鍵が一覧から消えた版 3。
+ */
 export async function addPublicVaultWrap(
   server: FakeServer, baseUrl: string, email: string, password: string, secretKey: string, vaultId: string,
   revocations?: CreatorRegistry[],
@@ -58,9 +68,17 @@ export async function addPublicVaultWrap(
         };
         const [registry, pin] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(draft))) as [CreatorRegistry, CreatorRegistryPin];
         if (revocations) {
-          const revoked = { ...draft, version: 2, signers: draft.signers.map((signer) => ({ ...signer, revoked: true })) };
-          const [updated] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(revoked))) as [CreatorRegistry, CreatorRegistryPin];
-          revocations.push(updated);
+          const signer = draft.signers[0]!;
+          const revoked = { ...signer, revoked: true };
+          const other = {
+            ...signer, signer_id: generate_key_id(), public_key: generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x!,
+          };
+          for (const [version, signers] of [[2, [revoked]], [3, [signer, other]], [3, [revoked, other]], [4, [revoked, other]], [3, [other]]] as const) {
+            const next = { ...draft, version, signers: [...signers].sort((a, b) => (a.signer_id < b.signer_id ? -1 : 1)) };
+            const [updated, checkpoint] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(next))) as [CreatorRegistry, CreatorRegistryPin];
+            checkpoints.set(updated.mac, checkpoint);
+            revocations.push(updated);
+          }
         }
         const hpke = ring.wrap_vault_key_for_account(binding, vault.id, BigInt(vault.key_epoch), record.public_key, record.public_key_mac);
         const prefix = "v1:creator-signed:ed25519:";

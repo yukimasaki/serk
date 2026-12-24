@@ -87,7 +87,9 @@ import {
 import { isSensitiveVault, type Field, type ItemPayload, type VaultMetadata } from "@web/vault/types";
 import { KdfFirstStage, Keyring, parse_secret_key } from "@web/wasm";
 import { isSymmetricVaultWrap, openPublicVault, publicVaultRecipient, publicVaultWrapMarker } from "@web/wasm/publicVaultWrap";
-import { creatorPinPrefix, parseCreatorPin, sameCreatorPin } from "@web/wasm/creatorPin";
+import {
+  LOST_REVOCATIONS, creatorPinPrefix, creatorRegistryKey, lostCreatorRevocations, parseCreatorPin, parseCreatorRegistry, sameCreatorPin, stillValid,
+} from "@web/wasm/creatorPin";
 import { TransferKeypair, match_item } from "@web/wasm/pkg/serk_wasm.js";
 import {
   AgentError,
@@ -434,6 +436,15 @@ type RestoreOffer = Pick<StoredAccount, "serverUrl" | "email"> & {
 
 type Identity = Pick<StoredAccount, "serverUrl" | "email" | "accountId">;
 
+/** 復元を確認したアカウントと、確認した一覧で有効に戻った、失効した署名鍵の ID。 */
+type RestoreConfirmed = Identity & { signers?: string[] };
+
+function parseRestoreConfirmed(value: unknown): RestoreConfirmed | null {
+  const identity = parseIdentity(value);
+  const { signers } = (value ?? {}) as { signers?: unknown };
+  return identity && Array.isArray(signers) && signers.every((id) => typeof id === "string") ? { ...identity, signers } : identity;
+}
+
 /** 復元の確認で比べる、前に開いて確かめた鍵の状態。Secret Key・鍵・トークンは入れない。 */
 type OpenedKeys = Identity & Pick<StoredAccount, "masterKdf"> & AccountKeyIds;
 
@@ -635,7 +646,7 @@ export class Controller {
    */
   private openedKeys: OpenedKeys[] = [];
   /** 復元を確認したあとの、マスターパスワードの案内をまだ閉じていないアカウント（session にも置く）。 */
-  private restoreConfirmed: Identity | null = null;
+  private restoreConfirmed: RestoreConfirmed | null = null;
   /** 解錠しているあいだに、控えより古くて捨てたアイテム（`itemKey`）。 */
   private olderItems = new Set<string>();
   /** 解錠しているあいだに、サーバの署名鍵の一覧が確認値より古いと分かった。 */
@@ -741,7 +752,7 @@ export class Controller {
       this.api = this.makeApi(this.account);
     }
     const s = await session.get([SESSION_UNLOCK, SESSION_ACCESS_TOKEN, SESSION_LAST_ACTIVE, SESSION_APPROVAL, SESSION_AGENT_APPROVAL, SESSION_RESTORE_CONFIRMED]);
-    this.restoreConfirmed = parseIdentity(s[SESSION_RESTORE_CONFIRMED]);
+    this.restoreConfirmed = parseRestoreConfirmed(s[SESSION_RESTORE_CONFIRMED]);
     // 承認を待っているあいだに service worker が止まった。導出した鍵は持ち越せないので、取りやめたと知らせる。
     if (s[SESSION_APPROVAL] !== undefined) {
       await session.remove([SESSION_APPROVAL]);
@@ -3020,9 +3031,15 @@ export class Controller {
         ? await this.creatorTrust(creatorRegistry, account.accountId, recipientState?.key?.account_key_id)
         : null;
       this.check(epoch);
-      const olderCreators = creatorTrust !== null && isOlderRegistry(creatorTrust.registry, creatorTrust.pin);
-      if (creatorTrust && !await this.verifyCreatorTrust(keyring, creatorTrust)) {
-        creatorTrust = null;
+      let olderCreators = creatorTrust !== null && isOlderRegistry(creatorTrust.registry, creatorTrust.pin);
+      if (creatorTrust) {
+        const verified = await this.verifyCreatorTrust(keyring, creatorTrust);
+        this.notices = this.notices.filter((text) => text !== LOST_REVOCATIONS);
+        if (verified === "lost") {
+          olderCreators = true;
+          this.addNotice(LOST_REVOCATIONS);
+        }
+        if (verified !== "ok") creatorTrust = null;
       }
       const olderPublic = (encryption !== null && recipientState === null) || (olderCreators && creatorTrust === null);
       const olderVaults = vaults.filter((v) => isKeyRollback(known, v) || (olderPublic && !isSymmetricVaultWrap(v))).length;
@@ -3139,11 +3156,12 @@ export class Controller {
     const accountKey = accountKeyId !== null && (account.agent ? older > 0 : accountKeyId === account.accountKeyId);
     const confirmed = sameAccount(account, this.restoreConfirmed ?? { serverUrl: "", email: "" }) !== null;
     if (!confirmed && !accountKey && older === 0) return undefined;
-    return { confirmed, accountKey, vaults: older };
+    const signers = confirmed ? stillValid(this.restoreConfirmed?.signers ?? [], account.creatorRegistry) : 0;
+    return { confirmed, accountKey, vaults: older, ...(signers > 0 && { signers }) };
   }
 
   /** service worker が止まっても案内が残るように、session にも置く（置けなければメモリだけ）。 */
-  private async setRestoreConfirmed(confirmed: Identity | null): Promise<void> {
+  private async setRestoreConfirmed(confirmed: RestoreConfirmed | null): Promise<void> {
     this.restoreConfirmed = confirmed;
     const { session } = this.platform;
     await (confirmed ? session.set({ [SESSION_RESTORE_CONFIRMED]: confirmed }) : session.remove([SESSION_RESTORE_CONFIRMED])).catch(() => undefined);
@@ -3185,16 +3203,17 @@ export class Controller {
     const accountKeyId = master.account?.id ?? null;
     const readPin = async () => (typeof accountId === "string" && accountKeyId !== null ? this.creatorPin(accountId, accountKeyId) : null);
     const knownPin = await readPin();
+    const copy = typeof accountId === "string" && accountKeyId !== null ? await this.creatorCopy(accountId, accountKeyId) : null;
     const keyring = buildKeyring(stage, master.kdf);
     let read: Awaited<ReturnType<typeof readServer>>;
     try {
       if (!openAccountKey(keyring, master)) throw new UserError(RESTORE_WRONG_PASSWORD);
-      read = await readServer(api, restoreKeyring(keyring, before.revisions), master, accountId ?? null, knownPin !== null);
+      read = await readServer(api, restoreKeyring(keyring, before.revisions), master, accountId ?? null, knownPin !== null, copy);
     } finally {
       keyring.clear();
       keyring.free();
     }
-    const { server, pin } = read;
+    const { server, pin, registry, lost } = read;
     // 控えた公開鍵の世代も、ログインで下限として比べる（`afterSignIn`）。古ければ、公開鍵ラップの Vault の巻き戻しに数える。
     const recipientFloor = record()?.accountEncryption?.last_generation ?? 0;
     const recipient = recipientFloor > 0 ? await api.accountEncryptionKey() : null;
@@ -3214,7 +3233,7 @@ export class Controller {
       this.check(epoch);
       const rebuilt = rebuildRecords(before, now, server);
       if (pin !== null && !sameCreatorPin(knownPin, nowPin)) throw new UserError(RESTORE_CONFLICT);
-      const found = rolledBackScope(now, server, isOlderCreatorPin(pin, knownPin));
+      const found = rolledBackScope(now, server, isOlderCreatorPin(pin, knownPin) || lost.length > 0);
       ensureScopeShown(shown, {
         ...found,
         accountKey: found.accountKey || masterChanged || replaced,
@@ -3234,6 +3253,10 @@ export class Controller {
       };
       const pins = {
         ...(pin !== null && { [creatorPinPrefix(pin.account_id, pin.account_key_id)]: JSON.stringify(pin) }),
+        // 前の写しを残すと、確認したあとも、失効が消えたとして止まり続ける。
+        ...(registry !== null && {
+          [creatorRegistryKey(registry.account_id, registry.account_key_id)]: JSON.stringify(registry),
+        }),
         // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
         ...(pendingPin !== null && pendingPinSet && { [pendingPin]: null }),
       };
@@ -3247,7 +3270,7 @@ export class Controller {
       });
     }));
     if (next !== epoch) await session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
-    await this.setRestoreConfirmed(this.restoreConfirmed);
+    await this.setRestoreConfirmed(this.restoreConfirmed && { ...this.restoreConfirmed, signers: lost });
     this.check(next);
     return { epoch: next, masterKdf: master.kdf };
   }
@@ -3851,7 +3874,7 @@ export class Controller {
       if (creatorTrust) {
         const checkpoint = await api.creatorCheckpoint();
         this.check(epoch);
-        if (!sameCreatorPin(creatorTrust.pin, checkpoint) || !await this.verifyCreatorTrust(temp, creatorTrust)) {
+        if (!sameCreatorPin(creatorTrust.pin, checkpoint) || await this.verifyCreatorTrust(temp, creatorTrust) !== "ok") {
           if (isOlderCreatorPin(checkpoint, creatorTrust.pin)) this.offerRestore(account, { ...NO_SCOPE, creators: true });
           throw new UserError("ログインし直してください。");
         }
@@ -3973,19 +3996,36 @@ export class Controller {
     return pin?.account_id === accountId && pin.account_key_id === accountKeyId ? pin : null;
   }
 
-  private async verifyCreatorTrust(keyring: Keyring, trust: CreatorTrust): Promise<boolean> {
+  /** この拡張で最後に確かめた一覧の写し（#401）。アカウントの記録の一覧は、受け入れなかったログインなどで消えるので別に置く。 */
+  private async creatorCopy(accountId: string, accountKeyId: string): Promise<CreatorRegistry | null> {
+    const key = creatorRegistryKey(accountId, accountKeyId);
+    return parseCreatorRegistry((await this.platform.local.get([key]))[key], accountId, accountKeyId);
+  }
+
+  /**
+   * 一覧を確かめ、確認値と写しを進める。`lost` は、版と MAC は合うが、前に確かめた失効が消えている。
+   */
+  private async verifyCreatorTrust(keyring: Keyring, trust: CreatorTrust): Promise<"ok" | "invalid" | "lost"> {
     let pin: CreatorRegistryPin | null;
     try {
       pin = parseCreatorPin(keyring.verify_creator_registry(
         trust.pin.account_id, JSON.stringify(trust.registry), JSON.stringify(trust.pin),
       ));
     } catch {
-      return false;
+      return "invalid";
     }
-    if (!pin) return false;
+    if (!pin) return "invalid";
+    const { registry } = trust;
+    const copy = await this.creatorCopy(pin.account_id, pin.account_key_id);
+    if (copy && lostCreatorRevocations(keyring, pin.account_id, copy, registry).length > 0) return "lost";
     await this.saveCreatorPin(pin);
     trust.pin = pin;
-    return true;
+    if (!copy || copy.version <= registry.version) {
+      // 写しが無くても、版とダイジェストは確認値で比べるので、残せなくても続ける。
+      await this.platform.local.set({ [creatorRegistryKey(pin.account_id, pin.account_key_id)]: JSON.stringify(registry) })
+        .catch(() => undefined);
+    }
+    return "ok";
   }
 
   /** 読んでから書くまでを排他にしていない。必ず `enqueue` の中から呼ぶ（復元の確認も同じキューの中で書く）。 */
