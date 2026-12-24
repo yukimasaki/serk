@@ -64,12 +64,12 @@ cargo install wasm-bindgen-cli --version "$version" --locked
 
 ### 3. ブラウザで登録し、アイテムを作る
 
-1. <http://127.0.0.1:8080> を開き、「新規登録」を押す
+1. <http://127.0.0.1:8080> を開き、「アカウントを作成」を押す
 2. メールアドレス（例：`dev@example.com`）と 12 文字以上のマスターパスワードを入力して「次へ」を押す
-3. 表示された **Secret Key を控える**（あとから表示できません。CLI のログインにも使います）。「Secret Key を保管しました」にチェックして「登録」を押す
+3. 表示された **Secret Key を控える**（あとから表示できません。CLI のログインにも使います）。「Secret Key を保管しました」にチェックして「アカウントを作成」を押す
 4. メールアドレス、マスターパスワード、Secret Key でログインする
 5. 「新規 Vault」で、名前を `dev` にして作成する
-6. 「新規アイテム」で、タイトルを `api`、フィールド名を `token` にし、値に適当な文字列を入れて「保存」を押す
+6. 検索の横の「＋」（アイテムを追加）で、タイトルを `api`、フィールド名を `token` にし、値に適当な文字列を入れて「保存」を押す
 
 ### 4. CLI で読む
 
@@ -199,7 +199,7 @@ WSL2 で Windows サービスを使い、WebUI と CLI で同じサーバ・バ�
    WebUI の 3 つの候補から選び、Windows Hello で承認します。Chrome 拡張機能を使えないときだけ、
    `serk agent pair-web --manual` で、WebUI の `?pair-local=` の画面のコードを CLI に打ち込みます。
 2. `serk agent deposit-vault <Vault ID>` を実行し、表示された WebUI で対象を確認して
-   ［鍵を預ける］を押します。Windows Hello で承認すると、その Vault を CLI で使えます。
+   ［保存］を押します。Windows Hello で承認すると、その Vault を CLI で使えます。
 
 登録を更新するときは `serk agent pair-web --replace` を使います（アカウントの鍵を再生成したあとなど）。
 `--manual` のペアリングコードは、その画面を閉じても、同じブラウザから同じコードで再開できます。
