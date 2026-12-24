@@ -26,6 +26,9 @@ type Step =
 
 const SOURCE = "Chrome 拡張機能";
 
+/** スクロールさせずにフォーカスを置く。低い窓で、一覧の先頭の「追加」が隠れたまま承認されるのを防ぐ。 */
+const focusInPlace = (el: HTMLElement | null) => el?.focus({ preventScroll: true });
+
 /**
  * 拡張機能のログインと、拡張機能で使う Vault の変更を、パスキーで承認するページ（ADR 0014 の 9-4）。
  * ロックを解除したセッションを渡す（ログインしていなければ、`App` が先にログインさせる）。確認コードは、URL からも読まず、利用者に入力させる。
@@ -221,7 +224,7 @@ export function ExtensionApproval({
               <Button className="w-full" disabled={busy || namesMissing} onClick={approve}>
                 {busy ? "処理中…" : scopeChange ? "変更" : "承認"}
               </Button>
-              <Button variant="outlined" className="w-full" autoFocus data-first-focus disabled={busy} onClick={deny}>
+              <Button variant="outlined" className="w-full" ref={focusInPlace} data-first-focus disabled={busy} onClick={deny}>
                 拒否
               </Button>
             </div>
