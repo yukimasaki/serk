@@ -306,6 +306,7 @@ fn list_vault_creators_stops_when_the_registry_is_gone() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("署名鍵一覧がサーバにありません"), "{err}");
+    assert!(err.contains("restore-vault-creators"), "{err}");
 }
 
 /// 端末の名前はサーバの応答なので、制御文字（タブを含む）を落として 1 行に収める（レビュー R7）。

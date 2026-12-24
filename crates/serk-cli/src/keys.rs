@@ -362,7 +362,12 @@ fn open_with_registry(
         .creator_registry
         .as_deref()
         .context("署名鍵一覧がありません")?;
-    let verified = registry.verify(account, &state.account_id, &recipient.account_key_id, pin)?;
+    let verified = registry
+        .verify(account, &state.account_id, &recipient.account_key_id, pin)
+        .map_err(|e| {
+            crate::account::restored_registry_error(registry, account, pin)
+                .unwrap_or_else(|| e.into())
+        })?;
     on_verified(registry, &verified.pin)?;
     let signed = serk_core::creator::SignedVaultWrap::parse(&vault.wrapped_key)?;
     let vault_binding = PublicVaultKeyBinding {

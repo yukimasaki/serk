@@ -3655,7 +3655,9 @@ impl Device<'_> {
 
 const AFTER_RESTORE: &str = "「サーバを復元したあとに失効し直す」";
 
-/// サーバを復元したあとの失効は、止まった理由と手順を示す。Windows Hello で作った Vault だけでも同じ。
+const RESTORE_COMMAND: &str = "`serk account restore-vault-creators`";
+
+/// サーバを復元したあとの失効は、止まった理由と、一覧を戻すコマンドを示す。Windows Hello で作った Vault だけでも同じ。
 #[test]
 fn a_revocation_stopped_after_a_restore_shows_the_guide() {
     for only_created in [false, true] {
@@ -3679,20 +3681,17 @@ fn a_revocation_stopped_after_a_restore_shows_the_guide() {
                 && error.contains("サーバを復元した場合は"),
             "{error}"
         );
-        assert!(
-            error.contains("docs/agents/creator-key-revocation.md")
-                && error.contains(AFTER_RESTORE),
-            "{error}"
-        );
+        assert!(error.contains("署名鍵を失効していません"), "{error}");
+        assert!(error.contains(RESTORE_COMMAND), "{error}");
         assert!(!error.contains("復号に失敗しました"), "{error}");
     }
-    // 案内する節が、手順書にある。
+    // 一覧の写しが無い端末に案内する節が、手順書にある。
     let guide = include_str!("../../../../../docs/agents/creator-key-revocation.md");
     let heading = AFTER_RESTORE.trim_matches(['「', '」']);
     assert!(guide.lines().any(|line| line == format!("## {heading}")));
 }
 
-/// 改ざんされた一覧と、同じ版で内容の違う一覧は、復元の案内を出さない。
+/// 改ざんされた一覧は、復元の案内を出さない。復元のあとに別の変更をして、版だけが同じになった一覧は出す。
 #[test]
 fn a_broken_registry_is_not_explained_as_a_restore() {
     let world = World::new();
@@ -3710,7 +3709,13 @@ fn a_broken_registry_is_not_explained_as_a_restore() {
     same_version.authenticate(&world.keys.account_key).unwrap();
     let mut newer = current.clone();
     newer.version += 1;
-    for registry in [forged, same_version, newer] {
+    world.serve_registry(&same_version);
+    let error = device.revocation_error(&id);
+    assert!(
+        error.contains("一致しません") && error.contains(RESTORE_COMMAND),
+        "{error}"
+    );
+    for registry in [forged, newer] {
         world.serve_registry(&registry);
         let error = device.revocation_error(&id);
         assert!(

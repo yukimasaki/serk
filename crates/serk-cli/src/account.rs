@@ -349,27 +349,33 @@ pub(crate) fn registry_update_error(e: anyhow::Error, forced: bool) -> anyhow::E
     }
 }
 
-/// 検証を断られた一覧が、確認値より前に、このアカウントの鍵で認証したものか（サーバの復元か、サーバが古い
-/// 一覧を返した）。エラーの文を選ぶためだけに使う。
-fn is_older_registry(
+/// サーバを復元したときにすること。
+const AFTER_RESTORE: &str = "サーバを復元した場合は、`serk account restore-vault-creators` を実行してください。\n\
+     復元していない場合は、サーバの管理者に連絡してください";
+
+/// 検証を断られた一覧が、このアカウントの鍵で認証した、確認値より前（か、復元のあとに別の変更をした
+/// 同じ版）のものなら、その理由とすることを示すエラー。エラーの文を選ぶためだけに使う。
+///
+/// サーバが古い一覧を偽って返したときも、同じ文になる。
+pub(crate) fn restored_registry_error(
     registry: &serk_core::creator::CreatorRegistry,
     key: &serk_core::AccountKey,
     pin: &serk_core::creator::CreatorRegistryPin,
-) -> bool {
-    registry.version < pin.version
-        && registry.checkpoint().is_ok_and(|own| {
-            registry
-                .verify(key, &pin.account_id, &pin.account_key_id, &own)
-                .is_ok()
-        })
-}
-
-fn older_registry_error(served: u64, known: u64) -> anyhow::Error {
-    anyhow::anyhow!(
-        "サーバの署名鍵一覧（版 {served}）が、この端末の確認値（版 {known}）より古いため、署名鍵を失効していません。\n\
-         サーバを復元した場合は、docs/agents/creator-key-revocation.md の「サーバを復元したあとに失効し直す」の手順で失効してください。\n\
-         復元していない場合は、サーバの管理者に連絡してください"
-    )
+) -> Option<anyhow::Error> {
+    let own = registry.checkpoint().ok()?;
+    registry
+        .verify(key, &pin.account_id, &pin.account_key_id, &own)
+        .ok()?;
+    let reason = match own.version.cmp(&pin.version) {
+        std::cmp::Ordering::Less => "より古くなっています",
+        std::cmp::Ordering::Equal if own.digest != pin.digest => "と一致しません",
+        _ => return None,
+    };
+    Some(anyhow::anyhow!(
+        "サーバの署名鍵一覧（版 {}）が、この端末の確認値（版 {}）{reason}。\n{AFTER_RESTORE}",
+        own.version,
+        pin.version
+    ))
 }
 
 fn update_creator_registry(
@@ -418,10 +424,12 @@ fn update_creator_registry(
             let verified = registry
                 .verify(key, account_id, id, &pin)
                 .map_err(|e| {
-                    if revoke.is_some() && is_older_registry(&registry, key, &pin) {
-                        older_registry_error(registry.version, pin.version)
+                    let e =
+                        restored_registry_error(&registry, key, &pin).unwrap_or_else(|| e.into());
+                    if revoke.is_some() {
+                        e.context("署名鍵を失効していません")
                     } else {
-                        e.into()
+                        e
                     }
                 })?
                 .pin;
@@ -436,7 +444,7 @@ fn update_creator_registry(
                     && old
                         .as_ref()
                         .is_none_or(|pin| pin.account_id == account_id && pin.account_key_id != id),
-                "署名鍵一覧が見つかりません"
+                "サーバに署名鍵一覧がありません。{AFTER_RESTORE}"
             );
             CreatorRegistry {
                 account_id: account_id.to_owned(),
@@ -575,20 +583,20 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
     // （ADR 0020：既知の版より古い一覧は断る）。
     anyhow::ensure!(
         registry.is_some() || pin.is_none(),
-        "署名鍵一覧がサーバにありません。確認値（版 {}）より前の状態に戻されている可能性があります",
+        "署名鍵一覧がサーバにありません。確認値（版 {}）より前の状態に戻されている可能性があります。\n{AFTER_RESTORE}",
         pin.as_ref().map_or(0, |pin| pin.version)
     );
     if let (Some(registry), Some(pin)) = (&registry, &pin) {
         anyhow::ensure!(
             registry.version >= pin.version,
-            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。一覧を使わずに、失効のコマンドで確かめてください",
+            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。\n{AFTER_RESTORE}",
             pin.version,
             registry.version
         );
         if registry.version == pin.version {
             anyhow::ensure!(
                 registry.checkpoint()?.digest == pin.digest,
-                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください"
+                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
             );
         }
     }

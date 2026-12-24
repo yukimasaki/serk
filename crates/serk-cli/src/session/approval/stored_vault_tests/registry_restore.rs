@@ -148,7 +148,15 @@ fn the_registry_returns_to_the_state_before_the_restore() {
         let before = device.state();
         assert_eq!(before.0.version - backup.version, changes * 2 - 1);
         world.serve_registry(&backup);
-        assert_eq!(device.login_with_password().is_err(), only_created);
+        let login = device.login_with_password();
+        assert_eq!(login.is_err(), only_created);
+        if let Err(error) = login {
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("サーバを復元した場合は") && error.contains(RESTORE_COMMAND),
+                "{error}"
+            );
+        }
 
         let (result, shown) = device.restore_while(Some("y"), &[], false, None);
         result.unwrap();
