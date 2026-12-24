@@ -83,13 +83,13 @@ pub enum AgentError {
     Spawn { exe: String, reason: String },
     #[error("ブリッジが終了しました（終了コード {code:?}）: {message}")]
     Bridge { code: Option<i32>, message: String },
-    #[error("Windows サービスがロックされています。`serk unlock` を実行してください")]
+    #[error("ロックされています。`serk unlock` を実行してください")]
     Locked,
     /// `detail` は、エージェントが理由（`reason`）を添えたときの文（古いエージェントは添えない）。
-    #[error("Windows サービスで承認されませんでした{}", denied_detail(.detail))]
+    #[error("承認されませんでした{}", denied_detail(.detail))]
     Denied { detail: Option<String> },
     #[error(
-        "Windows サービスにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で保存してください\
+        "この Vault の鍵が保存されていません。`serk agent deposit-vault <Vault ID>` で保存してください\
          （パスワードで保存した Vault は、`serk unlock --rekey` でも保存し直せます）"
     )]
     KeyNotFound,
@@ -101,21 +101,21 @@ pub enum AgentError {
     UnlockKeyUnavailable,
     #[error("Windows Hello を使えません: {0}")]
     HelloUnavailable(String),
-    #[error(
-        "Windows サービスで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
-    )]
+    #[error("暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）")]
     CryptoFailed,
     #[error(
-        "Windows サービスに保存した鍵で、Vault の今の名前を開けません\
+        "保存した鍵で、Vault の今の名前を開けません\
          （鍵が入れ替わったか、サーバが別の暗号文を返した疑いがあります）"
     )]
     VaultKeyMismatch,
-    #[error("Windows サービスがエラーを返しました（{code}）: {message}")]
+    #[error(
+        "Windows サービスか user モードのエージェントがエラーを返しました（{code}）: {message}"
+    )]
     Other { code: String, message: String },
     /// エージェントが、利用者に伝える理由を付けて断った。
     #[error("{0}")]
     Refused(String),
-    #[error("Windows サービスの応答の形式が不正です")]
+    #[error("Windows サービスか user モードのエージェントの応答の形式が不正です")]
     Malformed,
     #[error("暗号化する中身が大きすぎます（Windows サービス経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
@@ -127,13 +127,13 @@ pub enum AgentError {
     )]
     TooLargeWithMetadata,
     #[error(
-        "要求が Windows サービスの 1 行の上限を超えました。Windows サービス（serk-win-agent.exe）か\
-         ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じバージョンに入れ替えてください"
+        "要求が 1 行の上限を超えました。Windows サービスか user モードのエージェント（serk-win-agent.exe）、\
+         またはブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じバージョンに入れ替えてください"
     )]
     LineTooLong,
     #[error(
-        "Windows サービス（serk-win-agent.exe）が古く、この操作（{0}）に対応していません。\
-         serk と同じバージョンの Windows サービスに入れ替えてください"
+        "Windows サービスか user モードのエージェント（serk-win-agent.exe）が古く、\
+         この操作（{0}）に対応していません。serk と同じバージョンの serk-win-agent.exe に入れ替えてください"
     )]
     Unsupported(&'static str),
     /// サービスが承認を求めたが、送り直せる署名が無い（ブリッジが承認ヘルパーを使えない・古い）か、
@@ -2115,7 +2115,7 @@ mod tests {
         assert!(matches!(e("denied"), AgentError::Denied { detail: None }));
         assert_eq!(
             e("denied").to_string(),
-            "Windows サービスで承認されませんでした（取り消されたか、拒否されました）"
+            "承認されませんでした（取り消されたか、拒否されました）"
         );
         // 理由が付いていれば、エージェントの文を出す（制御文字は除く）
         let d = map_error(ErrorBody {
@@ -2126,7 +2126,7 @@ mod tests {
         });
         assert_eq!(
             d.to_string(),
-            "Windows サービスで承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
+            "承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
         );
         assert!(matches!(e("not_found"), AgentError::KeyNotFound));
         assert!(matches!(

@@ -478,7 +478,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         let reply = loop {
             anyhow::ensure!(
                 (crate::api::now_ms().max(0) as u64) < request.expires_at_ms,
-                "保存の有効期限が切れました"
+                "保存の承認の有効期限が切れました。もう一度実行してください"
             );
             if let Some(reply) = session::with_api(&ctx.home, &account, |api| {
                 api.poll_local_transfer(request_id)

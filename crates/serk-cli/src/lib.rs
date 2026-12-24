@@ -159,7 +159,7 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginOpts {
-    /// メールアドレス（省略時はデバイスで入力する）。
+    /// メールアドレス（省略時はターミナルで入力する）。
     #[arg(long)]
     pub email: Option<String>,
     /// サーバに登録するデバイスの名前。
@@ -171,7 +171,7 @@ pub struct LoginOpts {
     /// 鍵束でロックを解除したときの有効時間（秒）。
     #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
     pub timeout: u64,
-    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードはデバイスで入力する）。
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードはターミナルで入力する）。
     #[arg(long)]
     pub recovery_code: bool,
 }
@@ -350,9 +350,9 @@ pub enum AgentCommand {
         /// WebUI で保存する Vault の ID。
         vault_id: String,
     },
-    /// Windows サービスが動いているかを確認する。
+    /// Windows サービスか user モードのエージェントが動いているかを確認する。
     Ping,
-    /// Windows サービスの状態を表示する。
+    /// Windows サービスか user モードのエージェントの状態を表示する。
     Status,
     /// user モードのエージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
     ApprovePolicy,
@@ -409,10 +409,10 @@ pub enum AgentCommand {
     /// Chrome 拡張機能に鍵を渡す Vault を変える（サービスモードだけ。承認ウィンドウで要約を確認し、
     /// Windows Hello で承認する）。
     ExtensionVaults {
-        /// 拡張機能で使う Vault（名前または ID）。ログイン中のサーバとアカウントの 拡張機能だけで使える。複数回指定できる。
+        /// 拡張機能で使う Vault（名前または ID）。ログイン中のサーバとアカウントの拡張機能だけで使える。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         add: Vec<String>,
-        /// 拡張機能で使わない Vault（名前または ID）。どのサーバとアカウントの 拡張機能でも使えなくなる。複数回指定できる。
+        /// 拡張機能で使わない Vault（名前または ID）。どのサーバとアカウントの拡張機能でも使えなくなる。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         remove: Vec<String>,
         /// 結果を JSON で出す。
@@ -455,7 +455,7 @@ pub enum ItemCommand {
         #[arg(long)]
         json: bool,
     },
-    /// アイテムを作成する（値はデバイスで入力するか、標準入力から読む）。
+    /// アイテムを作成する（値はターミナルで入力するか、標準入力から読む）。
     Create {
         #[command(flatten)]
         target: ItemRef,
@@ -587,7 +587,7 @@ pub struct ItemRef {
 
 #[derive(Debug, Args)]
 pub struct EditArgs {
-    /// 値を入力するフィールド（`NAME` か `NAME:TYPE`。型の既定は hidden）。値はデバイスで入力するか、標準入力から読む。
+    /// 値を入力するフィールド（`NAME` か `NAME:TYPE`。型の既定は hidden）。値はターミナルで入力するか、標準入力から読む。
     #[arg(long = "field", value_name = "NAME[:TYPE]")]
     pub fields: Vec<FieldSpec>,
     /// ランダムな値を生成して保存するフィールド（`NAME` か `NAME:LEN`。既定 32 文字）。

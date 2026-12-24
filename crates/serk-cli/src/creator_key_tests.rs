@@ -440,10 +440,7 @@ fn denied_windows_hello_explains_the_locked_agent() {
     let fake = p.agent();
     fake.flag("deny-after-lock", true);
     let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
-    assert!(
-        err.contains("Windows サービスはロックされています"),
-        "{err}"
-    );
+    assert!(err.contains("ロックされています。`serk unlock`"), "{err}");
     assert!(err.contains("serk unlock"), "{err}");
     p.assert_not_revoked();
 }

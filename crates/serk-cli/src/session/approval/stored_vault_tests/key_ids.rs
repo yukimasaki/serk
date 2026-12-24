@@ -138,7 +138,7 @@ fn an_agent_without_scoped_key_ids_gets_no_vault_keys() {
     for result in tried {
         let error = format!("{:#}", result.unwrap_err());
         assert!(
-            error.contains("同じバージョンの Windows サービス"),
+            error.contains("同じバージョンの serk-win-agent.exe"),
             "{error}"
         );
     }

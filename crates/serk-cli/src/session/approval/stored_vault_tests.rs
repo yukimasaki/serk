@@ -2896,7 +2896,7 @@ fn a_vault_edited_before_the_creation_finished_can_be_deposited_as_guided() {
     let error = device.create("made").unwrap_err().to_string();
     assert!(
         error.contains(&format!("`serk agent deposit-vault {id}`"))
-            && !error.contains("ロック解除"),
+            && !error.contains("ロックを解除"),
         "{error}"
     );
     device.deposit(&id).unwrap();

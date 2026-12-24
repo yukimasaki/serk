@@ -3517,10 +3517,16 @@ fn lock_agents(ctx: &Ctx, account: &Account) -> Vec<String> {
     let mut problems = Vec::new();
     let mut link = match link_for(ctx, account) {
         Ok(link) => link,
-        Err(e) => return vec![format!("Windows サービスをロックできませんでした: {e:#}")],
+        Err(e) => {
+            return vec![format!(
+                "Windows サービスか user モードのエージェントをロックできませんでした: {e:#}"
+            )];
+        }
     };
     if let Err(e) = link.lock() {
-        problems.push(format!("Windows サービスをロックできませんでした: {e}"));
+        problems.push(format!(
+            "Windows サービスか user モードのエージェントをロックできませんでした: {e}"
+        ));
     }
     if let Some(mut old) = legacy_user_link(account, &link) {
         match old.lock() {
@@ -3547,10 +3553,10 @@ fn forget_error(e: AgentError) -> String {
                 .to_owned()
         }
         AgentError::Denied { detail } => format!(
-            "Windows サービスで鍵の削除が承認されなかったので、保存した鍵は残っています{}",
+            "鍵の削除が承認されなかったので、保存した鍵は残っています{}",
             detail.map(|d| format!("（{d}）")).unwrap_or_default()
         ),
-        e => format!("Windows サービスに保存した鍵を削除できませんでした（{e}）"),
+        e => format!("保存した鍵を削除できませんでした（{e}）"),
     }
 }
 
@@ -4369,7 +4375,7 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             );
         }
         UnlockState::Agent(status) => {
-            println!("ロック解除:   Windows サービス");
+            println!("ロック解除:   Windows Hello（Windows サービスか user モードのエージェント）");
             match status {
                 Ok(s) => {
                     println!(
@@ -4389,7 +4395,9 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                         }
                     );
                 }
-                Err(e) => println!("状態:         Windows サービスに接続できません（{e}）"),
+                Err(e) => println!(
+                    "状態:         Windows サービスか user モードのエージェントに接続できません（{e}）"
+                ),
             }
         }
     }
@@ -4594,7 +4602,7 @@ pub fn agent_set_policy_from_marks(
     anyhow::ensure!(
         downgrades.is_empty() || allow_downgrade,
         "毎回の承認をやめる Vault が {} 個あります（上の一覧）。高機密の設定が意図せず解除されていないかを確認し、\
-         解除されていれば `serk vault edit <vault> --sensitive` で設定し直してください。解除してよければ \
+         解除されていれば `serk vault edit <vault> --sensitive` で設定し直してください。毎回の承認をやめてよければ \
          --allow-downgrade を付けて、もう一度実行してください。送っていません",
         downgrades.len()
     );
@@ -4982,7 +4990,14 @@ pub fn agent_command(ctx: &Ctx, what: &str) -> anyhow::Result<()> {
     match what {
         "ping" => {
             link.ping()?;
-            println!("Windows サービスは動いています。");
+            println!(
+                "{}は動いています。",
+                if link.is_service() {
+                    "Windows サービス"
+                } else {
+                    "user モードのエージェント"
+                }
+            );
             println!("{}", mode_line(&link));
         }
         "status" => {

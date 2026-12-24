@@ -253,7 +253,7 @@ fn approve_registry_change(
         let unlocked = link.unlock().with_context(|| {
             format!(
                 "{not_approved}。\
-                 Windows サービスはロックされています。`serk unlock` でロックを解除してください"
+                 ロックされています。`serk unlock` でロックを解除してください"
             )
         })?;
         anyhow::ensure!(!unlocked.already_unlocked, "{not_approved}");
@@ -1397,7 +1397,7 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
             session::DEFAULT_UNLOCK_SECS,
         )?,
         Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache, None).context(
-            "アカウントの鍵は作り直しましたが、Windows サービスに鍵を保存していません。もう一度 `serk account rotate-key` を実行してください",
+            "アカウントの鍵は再生成しましたが、Windows サービスに鍵を保存していません。もう一度 `serk account rotate-key` を実行してください",
         )?,
     }
     // 終えたので、確定の控えは要らない（ここまでに止まれば、次の実行で続きを済ませる）。
