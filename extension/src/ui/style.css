@@ -515,7 +515,6 @@ body {
     line-height: 1.4;
     white-space: nowrap;
     translate: 0 -50%;
-    pointer-events: none;
   }
 
   /* アイテムの一覧 */
