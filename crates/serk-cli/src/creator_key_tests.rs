@@ -924,3 +924,102 @@ fn existing_public_vault_works_after_the_server_disables_creation() {
     assert_eq!(p.tags("api").unwrap(), ["second"]);
     assert_eq!(p.tags("added").unwrap(), ["new"]);
 }
+
+// ---------------------------------------------------------------------------
+// 復元の前の一覧を戻すときの承認（#390）
+// ---------------------------------------------------------------------------
+
+impl Public {
+    /// 署名鍵を失効させたあと、サーバの一覧だけを失効の前に戻す。失効させた一覧を返す。
+    fn restore_server(&self) -> CreatorRegistry {
+        let backup = serde_json::to_string(&self.registry()).unwrap();
+        self.revoke(&[PASSWORD, PASSWORD], true).unwrap();
+        let revoked = self.registry();
+        self.serve(1, &backup);
+        revoked
+    }
+
+    fn serve(&self, version: u64, json: &str) {
+        self.f.server.exec(
+            &format!("UPDATE creator_registries SET version = {version}, registry_json = ?"),
+            &[json],
+        );
+    }
+
+    fn restore(&self, answers: &[&str]) -> anyhow::Result<()> {
+        account::restore_vault_creators(&self.ctx(answers), &[], true)
+    }
+
+    /// サーバの一覧は失効の前のまま、確認値は失効のあとのまま。
+    fn assert_not_restored(&self) {
+        let registry = self.registry();
+        assert_eq!(registry.version, 1);
+        assert!(!registry.signers[0].revoked);
+        assert_eq!(self.f.home.creator_pin().unwrap().unwrap().version, 2);
+    }
+}
+
+/// 6・7：`--force` でも、承認されなければ戻さない。マスターパスワードが違っても戻さない。
+#[test]
+fn a_forced_restore_needs_the_password_again() {
+    let Some(p) = Public::new() else { return };
+    let revoked = p.restore_server();
+    for answers in [
+        &["wrong password"][..],
+        &[PASSWORD, "y"],
+        &[PASSWORD, "y", "wrong password"],
+    ] {
+        p.restore(answers).unwrap_err();
+        p.assert_not_restored();
+    }
+    p.restore(&[PASSWORD, "y", PASSWORD]).unwrap();
+    assert_eq!(p.registry(), revoked);
+}
+
+/// パスキーのあるアカウントでは、1 回の承認で最後の版まで戻す。承認しなければ戻さない。
+#[test]
+fn one_passkey_approval_restores_every_version() {
+    let Some(p) = Public::new() else { return };
+    let backup = serde_json::to_string(&p.registry()).unwrap();
+    p.revoke(&[PASSWORD, PASSWORD], true).unwrap();
+    let account = p.f.home.account().unwrap();
+    // 版の差を 3 にする。
+    let mut last = p.registry();
+    for _ in 0..2 {
+        last.version += 1;
+        let pin = last.authenticate(&p.keys.account_key).unwrap();
+        session::with_api(&p.f.home, &account, |api| {
+            api.put_creator_registry(&last, &p.auth(), &[])
+        })
+        .unwrap();
+        p.f.home.save_creator_pin(&pin, false).unwrap();
+        p.f.home.remember_creator_registry(&last);
+    }
+    p.serve(1, &backup);
+    p.with_passkey();
+    on_approval_wait(&p, "DELETE FROM pending_logins");
+    p.restore(&[PASSWORD, "y"]).unwrap_err();
+    assert_eq!(p.registry().version, 1);
+    on_approval_wait(&p, APPROVE);
+    p.restore(&[PASSWORD, "y"]).unwrap();
+    assert_eq!(p.registry(), last);
+}
+
+/// 7：アカウントの鍵の作り直しの途中では戻さない。
+#[test]
+fn a_restore_waits_for_the_account_key_rotation() {
+    let Some(p) = Public::new() else { return };
+    p.restore_server();
+    // WebUI が作り直しを始めた状態。
+    let id = serk_core::generate_key_id().unwrap();
+    let key = serk_core::generate_account_key().unwrap();
+    let pending = crate::masterkdf::rewrap_account_key(&p.keys.master, &id, &key).unwrap();
+    p.f.server.exec(
+        "UPDATE users SET pending_account_key_id = ?, pending_wrapped_account_key = ?,
+             pending_account_key_generation = 1",
+        &[&id, &pending.wrapped_account_key],
+    );
+    let error = format!("{:#}", p.restore(&[PASSWORD, "y", PASSWORD]).unwrap_err());
+    assert!(error.contains("作り直しが途中"), "{error}");
+    p.assert_not_restored();
+}

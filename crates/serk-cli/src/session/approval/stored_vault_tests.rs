@@ -24,6 +24,7 @@ use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
 mod policy_marks;
+mod registry_restore;
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
