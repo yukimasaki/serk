@@ -1078,7 +1078,7 @@ fn a_device_key_left_by_a_logout_or_a_purge_is_told() {
         let told = leave(&device, purge);
         let case = format!("purge={purge} service={service}: {told}");
         assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
-        assert!(told.contains("端末鍵などが残っています"), "{case}");
+        assert!(told.contains("デバイスの鍵などが残っています"), "{case}");
         let log = world.agent.log().split_off(before);
         assert!(!log.iter().any(|line| line.contains("unlock")), "{log:?}");
         assert!(world.agent.take_approvals().is_empty());
@@ -1179,7 +1179,7 @@ fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
         assert!(left.contains(&format!("{tag}:local")), "{left:?}");
         assert!(left.len() > 1, "{left:?}");
         assert!(
-            told.contains("サービスに、端末鍵などが残っています"),
+            told.contains("サービスに、デバイスの鍵などが残っています"),
             "{told}"
         );
         assert!(!notes.contains("Vault の鍵と控えも"), "{notes}");
@@ -1308,7 +1308,7 @@ fn a_refused_removal_followed_by_a_lock_tells_the_left_device_key() {
         world.agent.take_approvals();
         world.agent.refuse_once("user forget_keys".into());
         let told = leave(&device, purge);
-        assert!(told.contains("端末鍵などが残っています"), "{told}");
+        assert!(told.contains("デバイスの鍵などが残っています"), "{told}");
         assert!(told.contains("--user-mode"), "{told}");
         assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
         assert!(world.agent.take_approvals().is_empty());
@@ -2741,10 +2741,10 @@ fn notices(run: impl FnOnce()) -> Vec<String> {
 fn assert_removal_notice(notices: &[String], made: &[&str], others: &[&str]) {
     let about: Vec<_> = notices
         .iter()
-        .filter(|text| text.contains("WebUI からの預け直しが要ります"))
+        .filter(|text| text.contains("WebUI から保存し直してください"))
         .collect();
     assert_eq!(about.len(), 1, "{notices:?}");
-    assert!(about[0].contains("パスワードでは預けられません"));
+    assert!(about[0].contains("パスワードでは保存できません"));
     assert!(made.iter().all(|id| about[0].contains(id)), "{about:?}");
     assert!(!others.iter().any(|id| about[0].contains(id)), "{about:?}");
 }
@@ -2818,7 +2818,7 @@ fn removal_without_created_vaults_says_nothing() {
     let device = world.password_device("password");
     let told = notices(|| device.without_password(session::logout).unwrap());
     assert!(
-        !told.iter().any(|text| text.contains("預け直し")),
+        !told.iter().any(|text| text.contains("保存し直し")),
         "{told:?}"
     );
     device.login_with_password().unwrap();
@@ -2828,7 +2828,7 @@ fn removal_without_created_vaults_says_nothing() {
             .unwrap();
     });
     assert!(
-        !told.iter().any(|text| text.contains("預け直し")),
+        !told.iter().any(|text| text.contains("保存し直し")),
         "{told:?}"
     );
 }
@@ -2895,7 +2895,8 @@ fn a_vault_edited_before_the_creation_finished_can_be_deposited_as_guided() {
     world.edit_in_webui(&id, Some("renamed"), None);
     let error = device.create("made").unwrap_err().to_string();
     assert!(
-        error.contains(&format!("`serk agent deposit-vault {id}`")) && !error.contains("解錠"),
+        error.contains(&format!("`serk agent deposit-vault {id}`"))
+            && !error.contains("ロック解除"),
         "{error}"
     );
     device.deposit(&id).unwrap();
@@ -3721,7 +3722,7 @@ impl World {
 fn keys_are_not_deposited_until_the_account_is_confirmed() {
     type Run = fn(&Device<'_>) -> anyhow::Result<()>;
     let cases: [(&str, Run); 4] = [
-        ("解錠", |device| device.unlock_with_password()),
+        ("ロック解除", |device| device.unlock_with_password()),
         ("同期しない解錠", |device| {
             device.rekey_without_sync()
         }),
@@ -3752,7 +3753,7 @@ fn keys_are_not_deposited_until_the_account_is_confirmed() {
         let error = format!("{:#}", result.unwrap_err());
         assert_eq!(stored, [""; 0], "{name}");
         assert!(
-            error.contains("アカウントを確かめられないので、鍵を預けませんでした"),
+            error.contains("アカウントを確認できないので、鍵を保存しませんでした"),
             "{name}: {error}"
         );
 
@@ -3873,7 +3874,7 @@ fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let error = format!("{:#}", result.unwrap_err());
     assert_eq!(stored, [""; 0]);
     assert!(
-        error.contains("解錠はしました") && error.contains("前に預けた鍵は使えます"),
+        error.contains("ロックは解除しました") && error.contains("前に保存した鍵は使えます"),
         "{error}"
     );
     hang.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3993,8 +3994,8 @@ fn a_revocation_stopped_after_a_restore_shows_the_guide() {
 
         let error = device.revocation_error(&id);
         assert!(
-            error.contains("版 2")
-                && error.contains("版 3")
+            error.contains("バージョン 2")
+                && error.contains("バージョン 3")
                 && error.contains("サーバを復元した場合は"),
             "{error}"
         );

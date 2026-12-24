@@ -44,7 +44,7 @@ fn reauthentication_error(e: anyhow::Error) -> anyhow::Error {
             anyhow::anyhow!("マスターパスワードか Secret Key が違います")
         }
         Some((409, code)) if code == "credentials_changed" => anyhow::anyhow!(
-            "ほかの端末でマスターパスワードが変わりました。新しいパスワードでもう一度実行してください"
+            "ほかのデバイスでマスターパスワードが変わりました。新しいパスワードでもう一度実行してください"
         ),
         _ => e,
     }
@@ -60,7 +60,7 @@ fn uncertain(e: &anyhow::Error) -> bool {
 }
 
 fn ensure_online(ctx: &Ctx) -> anyhow::Result<()> {
-    anyhow::ensure!(!ctx.no_sync, "この操作にはサーバへの接続が要ります");
+    anyhow::ensure!(!ctx.no_sync, "この操作にはサーバへの接続が必要です");
     Ok(())
 }
 
@@ -253,14 +253,14 @@ fn approve_registry_change(
         let unlocked = link.unlock().with_context(|| {
             format!(
                 "{not_approved}。\
-                 エージェントはロックされています。`serk unlock` で解錠してください"
+                 Windows サービスはロックされています。`serk unlock` でロックを解除してください"
             )
         })?;
         anyhow::ensure!(!unlocked.already_unlocked, "{not_approved}");
     }
     if passkeys > 0 {
         notice(&format!(
-            "{action}を続けるには、承認の画面でパスキーを使って承認してください。"
+            "{action}を続けるには、承認ページでパスキーを使って承認してください。"
         ));
         return session::approve_with_passkey(ctx, account, first)
             .context(not_approved)
@@ -372,7 +372,7 @@ pub(crate) fn restored_registry_error(
         _ => return None,
     };
     Some(anyhow::anyhow!(
-        "サーバの署名鍵一覧（版 {}）が、この端末の確認値（版 {}）{reason}。\n{AFTER_RESTORE}",
+        "サーバの署名鍵一覧（バージョン {}）が、このデバイスのチェックポイント（バージョン {}）{reason}。\n{AFTER_RESTORE}",
         own.version,
         pin.version
     ))
@@ -405,7 +405,7 @@ pub(crate) fn ensure_revocations_kept(
     let lost = copy.lost_revocations(registry);
     anyhow::ensure!(
         lost.is_empty(),
-        "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
+        "サーバの署名鍵一覧（バージョン {}）で、このデバイスで失効を確認した署名鍵が、失効になっていません（{}）。\n{AFTER_RESTORE}",
         registry.version,
         lost.join("、")
     );
@@ -462,7 +462,7 @@ fn update_creator_registry(
             }
             let pin = home
                 .creator_pin()?
-                .context("署名鍵一覧の確認値をインポートしてください")?;
+                .context("署名鍵一覧のチェックポイントをインポートしてください")?;
             // 常駐サービスの控えが端末の確認値より新しければ、そちらとも照らす。
             if let Some(service) = session::service_creator_checkpoint(ctx, current)? {
                 registry
@@ -541,7 +541,7 @@ fn update_creator_registry(
     } else {
         anyhow::ensure!(
             current.mode == Mode::Agent,
-            "署名鍵の登録は Windows 常駐サービスで行います"
+            "署名鍵の登録は Windows サービスで行います"
         );
         let mut link = session::link_for(ctx, current)?;
         let mut nonce = [0; 32];
@@ -563,7 +563,7 @@ fn update_creator_registry(
     registry.version = registry
         .version
         .checked_add(1)
-        .context("署名鍵一覧の版が上限に達しました")?;
+        .context("署名鍵一覧のバージョンが上限に達しました")?;
     let pin = registry.authenticate(key)?;
     let auth = session::auth_key_b64(first)?;
     if initialize == Some(true) {
@@ -610,7 +610,7 @@ pub fn list_creator_keys(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     // 署名鍵の ID・公開鍵・状態は MAC で認証する一覧の内容だが、名前と日時はサーバの記録。
     eprintln!(
-        "端末の名前と日時はサーバの記録で、認証されていません。失効のコマンドは署名鍵一覧の MAC を確かめます。"
+        "デバイスの名前と日時はサーバの記録で、認証されていません。失効のコマンドは署名鍵一覧の MAC を確認します。"
     );
     Ok(())
 }
@@ -648,20 +648,20 @@ pub(crate) fn creator_signer_rows(ctx: &Ctx) -> anyhow::Result<Vec<crate::api::C
     // （ADR 0020：既知の版より古い一覧は断る）。
     anyhow::ensure!(
         registry.is_some() || pin.is_none(),
-        "署名鍵一覧がサーバにありません。確認値（版 {}）より前の状態に戻されている可能性があります。\n{AFTER_RESTORE}",
+        "署名鍵一覧がサーバにありません。チェックポイント（バージョン {}）より前の状態に戻されている可能性があります。\n{AFTER_RESTORE}",
         pin.as_ref().map_or(0, |pin| pin.version)
     );
     if let (Some(registry), Some(pin)) = (&registry, &pin) {
         anyhow::ensure!(
             registry.version >= pin.version,
-            "署名鍵一覧が、この端末の確認値（版 {}）より古い版（{}）です。\n{AFTER_RESTORE}",
+            "署名鍵一覧が、このデバイスのチェックポイント（バージョン {}）より古いバージョン（{}）です。\n{AFTER_RESTORE}",
             pin.version,
             registry.version
         );
         if registry.version == pin.version {
             anyhow::ensure!(
                 registry.checkpoint()?.digest == pin.digest,
-                "署名鍵一覧の内容が、この端末の確認値と一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
+                "署名鍵一覧の内容が、このデバイスのチェックポイントと一致しません。登録や失効をしないでください。\n{AFTER_RESTORE}"
             );
         }
     }
@@ -833,7 +833,7 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
                 Some((409, code)) if code == "rotation_pending" => {
                     session::refresh_master_kdf(home)?;
                     return Err(anyhow::anyhow!(
-                        "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、パスワードを変えてください"
+                        "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で中止してから、パスワードを変えてください"
                     ));
                 }
                 Some((400..=499, _)) => {
@@ -844,14 +844,14 @@ pub fn password(ctx: &Ctx) -> anyhow::Result<()> {
                 _ => {
                     // 結果が分からない。候補は残す（次のログインと解錠で、サーバの値と比べて片付ける）。
                     return Err(e.context(
-                        "パスワードの変更が済んだか確かめられませんでした。新しいパスワードで `serk login` し、通らなければ変更する前のパスワードでログインしてください",
+                        "パスワードの変更が済んだか確認できませんでした。新しいパスワードで `serk login` し、通らなければ変更する前のパスワードでログインしてください",
                     ));
                 }
             },
         }
     }
     anyhow::bail!(
-        "ほかの端末の変更が続いたので、パスワードを変えられませんでした。もう一度実行してください"
+        "ほかのデバイスの変更が続いたので、パスワードを変えられませんでした。もう一度実行してください"
     )
 }
 
@@ -919,7 +919,7 @@ fn finish_password(
             e.root_cause()
         ),
         Err(e) => eprintln!(
-            "警告: サーバではパスワードを変えました。この端末のキャッシュは、次の同期で新しくなります。それまでオフラインでは変更する前のパスワードで開きます（{}）",
+            "警告: サーバではパスワードを変えました。このデバイスのキャッシュは、次の同期で新しくなります。それまでオフラインでは変更する前のパスワードで開きます（{}）",
             e.root_cause()
         ),
     }
@@ -979,10 +979,10 @@ pub fn delete(ctx: &Ctx) -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) if uncertain(&e) => Err(e.context(
-            "アカウントの削除が済んだか確かめられませんでした。消えていなければ、もう一度 `serk account delete` を実行できます。\
-             ログインやこの操作が 401 で断られても、削除が済んだ根拠にはなりません。\
-             この端末のセッションと鍵だけを消すには `serk logout` を実行してください（データの巻き戻しを見つける記録は残ります。\
-             `serk purge` はその記録も消します）",
+            "アカウントの削除が済んだか確認できませんでした。消えていなければ、もう一度 `serk account delete` を実行できます。\
+             ログインやこの操作が 401 で拒否されても、削除が済んだ根拠にはなりません。\
+             このデバイスのセッションと鍵だけを削除するには `serk logout` を実行してください（データの巻き戻しを見つける記録は残ります。\
+             `serk purge` はその記録も削除します）",
         )),
         Err(e) => Err(reauthentication_error(e)),
     }
@@ -1037,11 +1037,11 @@ pub(crate) fn confirm_account_id(home: &Home, account: &Account) -> anyhow::Resu
         if matches!(status_code(&e), Some((404, _))) {
             // API の共通のヒント（ほかの端末で削除された、など）は当てはまらないので、付けない
             return anyhow::anyhow!("GET /account が 404 を返しました").context(Unconfirmed(
-                "サーバでアカウントを確かめられないので、鍵を預けませんでした。サーバの serk を更新してください",
+                "サーバでアカウントを確認できないので、鍵を保存しませんでした。サーバの serk を更新してください",
             ));
         }
         e.context(Unconfirmed(
-            "アカウントを確かめられないので、鍵を預けませんでした。サーバへの接続を確かめてください",
+            "アカウントを確認できないので、鍵を保存しませんでした。サーバへの接続を確認してください",
         ))
     })?;
     note_account(home, info, false, Some(account))
@@ -1051,7 +1051,7 @@ pub(crate) fn confirm_account_id(home: &Home, account: &Account) -> anyhow::Resu
 fn ensure_unchanged(disk: &Account, account: &Account) -> anyhow::Result<()> {
     anyhow::ensure!(
         disk.tag == account.tag && disk.server == account.server && !disk.logged_out,
-        "端末の設定が変わったので、鍵を預けませんでした。もう一度実行してください"
+        "デバイスの設定が変わったので、鍵を保存しませんでした。もう一度実行してください"
     );
     Ok(())
 }
@@ -1072,8 +1072,8 @@ fn note_account(
             Some(id) if !fresh && *id != info.account_id => anyhow::bail!(
                 "このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）。同期を止めました。\
                  アカウントを作り直したのなら、もう一度 `serk login` を実行してください。\
-                 心当たりが無ければ、ログインし直す前に、サーバの管理者に確かめてください\
-                 （違うアカウントにログインすると、この端末に預けた前のアカウントの鍵を引き継ぎません）"
+                 心当たりが無ければ、ログインし直す前に、サーバの管理者に確認してください\
+                 （違うアカウントにログインすると、このデバイスに保存した前のアカウントの鍵を引き継ぎません）"
             ),
             _ => a.set_account_id(info.account_id.clone()),
         }
@@ -1143,16 +1143,16 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let state = session::with_api(home, &account, |api| api.master_kdf())?;
     anyhow::ensure!(
         state.key_hierarchy == Some(2),
-        "このアカウントはまだ Account Key を使っていません"
+        "このアカウントはまだアカウントの鍵を使っていません"
     );
     if abort {
         let id = state
             .pending_account_key_id
-            .context("Account Key の作り直しは途中ではありません")?;
+            .context("アカウントの鍵の再生成は途中ではありません")?;
         session::with_api(home, &account, |api| api.abort_account_key_rotation(&id)).map_err(
             |e| match status_code(&e) {
                 Some((409, code)) if code == "account_key_rotation_started" => anyhow::anyhow!(
-                    "Vault の切り替えが始まっているので取りやめられません。`serk account rotate-key` で最後まで進めてください"
+                    "Vault の切り替えが始まっているので中止できません。`serk account rotate-key` で最後まで進めてください"
                 ),
                 _ => e,
             },
@@ -1161,7 +1161,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         // 直しても受け付けない）。
         home.update_master_kdf(|a| a.discard_account_key(&id))?;
         session::refresh_master_kdf(home)?;
-        println!("Account Key の作り直しを取りやめました。");
+        println!("アカウントの鍵の再生成を中止しました。");
         return Ok(());
     }
     let finalizing = account.finalizing_account_key_id.clone();
@@ -1177,7 +1177,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
         })?;
         anyhow::ensure!(
             !webui,
-            "WebUI の［アカウントの鍵］から作り直しを開始・再開してください"
+            "WebUI の［アカウントの鍵］から再生成を開始・再開してください"
         );
     }
     let (first, _, _, _) = current_keys(ctx, &account, home.load_cache()?)?;
@@ -1188,7 +1188,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     if finalizing.is_some() {
         if state.account_key_id == finalizing {
             finish_rotation(ctx, &first)?;
-            println!("Account Key を作り直しました。");
+            println!("アカウントの鍵を再生成しました。");
             return Ok(());
         }
         home.update_master_kdf(|a| {
@@ -1207,7 +1207,7 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let mut approved = None;
     let state = match state.pending_account_key_id {
         Some(_) => {
-            eprintln!("途中で止まった Account Key の作り直しを続けます。");
+            eprintln!("途中で止まったアカウントの鍵の再生成を続けます。");
             state
         }
         None => {
@@ -1226,14 +1226,14 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
     let pending = state
         .pending_account_key_id
         .clone()
-        .context("サーバに保留の Account Key がありません")?;
+        .context("サーバに保留のアカウントの鍵がありません")?;
     let generation = state.master_key_generation;
     // 保留の Account Key は、今の世代の控え（`account.json`）から開く。
     let masters = Masters::derive(&first, &home.account()?)?;
     let wrap = masters
         .pending_key(generation)
         .filter(|w| matches!(w, WrapKey::Account { id, .. } if *id == pending))
-        .context("保留の Account Key を開けません")?;
+        .context("保留のアカウントの鍵を開けません")?;
     let mut done = None;
     #[cfg(test)]
     let mut rotated = 0usize;
@@ -1298,35 +1298,35 @@ pub fn rotate_key(ctx: &Ctx, abort: bool) -> anyhow::Result<()> {
                 let s = session::refresh_master_kdf_with(home, Some(&verify)).map_err(|_| e)?;
                 anyhow::ensure!(
                     s.account_key_id.as_deref() == Some(pending.as_str()),
-                    "Account Key の作り直しを確定できませんでした。もう一度実行してください"
+                    "アカウントの鍵の再生成を確定できませんでした。もう一度実行してください"
                 );
                 done = Some(s.master_key_generation);
                 break;
             }
             Err(e) if matches!(status_code(&e), Some((409, c)) if c == "account_encryption_rotation_unsupported") =>
             {
-                anyhow::bail!("WebUI の［アカウントの鍵］から作り直しを再開してください");
+                anyhow::bail!("WebUI の［アカウントの鍵］から再生成を再開してください");
             }
             Err(e) => return Err(e),
         }
     }
     done.context(
-        "ほかの端末の変更が続いたので、Account Key の作り直しを確定できませんでした。もう一度実行してください（続きから行います）",
+        "ほかのデバイスの変更が続いたので、アカウントの鍵の再生成を確定できませんでした。もう一度実行してください（続きから行います）",
     )?;
     finish_rotation(ctx, &first)?;
-    println!("Account Key を作り直しました。");
+    println!("アカウントの鍵を再生成しました。");
     Ok(())
 }
 
 /// 作り直しを始める前に、起きることを示して確かめる。
 fn confirm_rotation(ctx: &Ctx) -> anyhow::Result<()> {
     eprintln!(
-        "作り直しを始めると、ほかの端末はログアウトし、パスキーでのロック解除と復旧キーは使えなくなります。"
+        "再生成を始めると、ほかのデバイスはログアウトし、パスキーでのロック解除と復旧キーは使えなくなります。"
     );
     let answer = ctx.prompter.visible("続けますか？ (y/N): ")?;
     anyhow::ensure!(
         matches!(answer.trim(), "y" | "Y" | "yes"),
-        "作り直しを始めませんでした"
+        "再生成を始めませんでした"
     );
     Ok(())
 }
@@ -1344,11 +1344,11 @@ fn begin_rotation(
     let current = state
         .account_key_id
         .as_deref()
-        .context("サーバの応答に Account Key の ID がありません")?;
+        .context("サーバの応答にアカウントの鍵の ID がありません")?;
     let masters = Masters::derive(first, &home.account()?)?;
     let master = masters
         .get(generation)
-        .context("今の世代の鍵がありません。`serk unlock` で解錠し直してください")?;
+        .context("今の世代の鍵がありません。`serk unlock` でロックを解除し直してください")?;
     let key = serk_core::generate_account_key().map_err(|e| anyhow::anyhow!("{e}"))?;
     let id = serk_core::generate_key_id().map_err(|e| anyhow::anyhow!("{e}"))?;
     let pending = masterkdf::rewrap_account_key(master, &id, &key)?;
@@ -1360,13 +1360,13 @@ fn begin_rotation(
     })
     .map_err(|e| match status_code(&e) {
         Some((409, code)) if code == "account_encryption_rotation_unsupported" => anyhow::anyhow!(
-            "公開鍵ラップを確認できる WebUI の［アカウントの鍵］から作り直しを開始してください"
+            "公開鍵ラップを確認できる WebUI の［アカウントの鍵］から再生成を開始してください"
         ),
         Some((409, code)) if code == "rotation_pending" => anyhow::anyhow!(
-            "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で取りやめてから、もう一度実行してください"
+            "Vault の鍵のローテーションが途中です。`serk vault rotate-key <vault>` で終えるか `--abort` で中止してから、もう一度実行してください"
         ),
         _ if uncertain(&e) => e.context(
-            "作り直しを始められたか確かめられませんでした。`serk login` でログインし直してから、もう一度実行してください（続きから行います）",
+            "再生成を始められたか確認できませんでした。`serk login` でログインし直してから、もう一度実行してください（続きから行います）",
         ),
         _ => reauthentication_error(e),
     })?;
@@ -1374,9 +1374,9 @@ fn begin_rotation(
     home.save_session(&started.session)?;
     anyhow::ensure!(
         started.pending_account_key_id == id,
-        "サーバの応答の保留の Account Key の ID が、送ったものと違います"
+        "サーバの応答の保留のアカウントの鍵の ID が、送ったものと違います"
     );
-    eprintln!("Account Key の作り直しを始めました。ほかの端末はログインし直しになります。");
+    eprintln!("アカウントの鍵の再生成を始めました。ほかのデバイスはログインし直しになります。");
     session::refresh_master_kdf(home)
 }
 
@@ -1397,7 +1397,7 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
             session::DEFAULT_UNLOCK_SECS,
         )?,
         Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache, None).context(
-            "Account Key は作り直しましたが、エージェントに鍵を預けていません。もう一度 `serk account rotate-key` を実行してください",
+            "アカウントの鍵は作り直しましたが、Windows サービスに鍵を保存していません。もう一度 `serk account rotate-key` を実行してください",
         )?,
     }
     // 終えたので、確定の控えは要らない（ここまでに止まれば、次の実行で続きを済ませる）。

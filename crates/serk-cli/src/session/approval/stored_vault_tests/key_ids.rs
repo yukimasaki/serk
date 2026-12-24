@@ -92,7 +92,7 @@ fn an_unlock_that_cannot_deposit_does_not_promise_former_keys() {
     };
     broken.store(true, std::sync::atomic::Ordering::Relaxed);
     let error = format!("{:#}", unlock().unwrap_err());
-    assert!(error.contains("解錠はしました"), "{error}");
+    assert!(error.contains("ロックは解除しました"), "{error}");
     assert!(!error.contains("使えます"), "{error}");
     device.write(&id, "during").unwrap_err();
 
@@ -137,7 +137,10 @@ fn an_agent_without_scoped_key_ids_gets_no_vault_keys() {
     ];
     for result in tried {
         let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("同じ版のエージェント"), "{error}");
+        assert!(
+            error.contains("同じバージョンの Windows サービス"),
+            "{error}"
+        );
     }
     let log = world.agent.log().split_off(sent);
     for cmd in [

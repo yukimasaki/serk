@@ -440,7 +440,10 @@ fn denied_windows_hello_explains_the_locked_agent() {
     let fake = p.agent();
     fake.flag("deny-after-lock", true);
     let err = format!("{:#}", p.revoke(&[PASSWORD], true).unwrap_err());
-    assert!(err.contains("エージェントはロックされています"), "{err}");
+    assert!(
+        err.contains("Windows サービスはロックされています"),
+        "{err}"
+    );
     assert!(err.contains("serk unlock"), "{err}");
     p.assert_not_revoked();
 }
@@ -781,7 +784,7 @@ fn new_device_without_a_checkpoint_does_not_open_public_vaults() {
             .find(|id| *id != p.id)
             .unwrap();
     let err = format!("{:#}", read(&p.id).unwrap_err());
-    assert!(err.contains("確認済みの版がありません"), "{err}");
+    assert!(err.contains("確認済みのバージョンがありません"), "{err}");
     assert_eq!(read(&legacy).unwrap().0, "legacy");
     // 同期で受け取った一覧を、信頼の起点にしない。
     assert!(home.creator_pin().unwrap().is_none());
@@ -1021,6 +1024,6 @@ fn a_restore_waits_for_the_account_key_rotation() {
         &[&id, &pending.wrapped_account_key],
     );
     let error = format!("{:#}", p.restore(&[PASSWORD, "y", PASSWORD]).unwrap_err());
-    assert!(error.contains("作り直しが途中"), "{error}");
+    assert!(error.contains("再生成が途中"), "{error}");
     p.assert_not_restored();
 }

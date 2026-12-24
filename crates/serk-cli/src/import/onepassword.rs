@@ -1946,7 +1946,7 @@ fn select(vaults: &[SourceVault], maps: &[VaultMap]) -> anyhow::Result<Vec<usize
         let i = match found.as_slice() {
             [i] => *i,
             [] => anyhow::bail!(
-                "1Password の保管庫 {} が見つかりません（`--list` で確かめてください）",
+                "1Password の保管庫 {} が見つかりません（`--list` で確認してください）",
                 super::shown(&m.from)
             ),
             _ => anyhow::bail!(
@@ -2284,7 +2284,7 @@ pub fn onepassword(
     let unread: usize = report.groups.iter().map(|g| g.unread).sum();
     anyhow::ensure!(
         unread == 0,
-        "{unread} 件のアイテムを読めなかったので、取り込んでいません（取り込めなかったアイテムの一覧を見てください）。原因を直してから流し直すと、取り込んだアイテムは飛ばして残りを取り込みます"
+        "{unread} 件のアイテムを読めなかったので、取り込んでいません（取り込めなかったアイテムの一覧を見てください）。原因を直してから再実行すると、取り込んだアイテムはスキップして残りを取り込みます"
     );
     if let Some(path) = file {
         super::after_file(path, clean);

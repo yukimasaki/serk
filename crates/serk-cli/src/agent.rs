@@ -65,82 +65,82 @@ pub struct Caller {
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error(
-        "Windows の常駐エージェント（serk-win-agent.exe）が動いていません。\
+        "user モードのエージェント（serk-win-agent.exe）が動いていません。\
          Windows 側でエージェントを起動してから、もう一度実行してください"
     )]
     NotRunning,
     #[error(
-        "エージェントのパイプの所有者が、いまの Windows のユーザーではありません。\
+        "user モードのエージェントのパイプの所有者が、現在の Windows のユーザーではありません。\
          別のユーザーか別のプログラムが同じ名前のパイプを作っている可能性があるので、何も送らずに止めました。\
          Windows を再起動するか、正しいエージェントを起動してから実行してください"
     )]
     OwnerMismatch,
     #[error(
         "ブリッジ（{exe}）を起動できません（{reason}）。WSL から Windows の実行ファイルを起動できない状態です。\
-         WSL の interop が無効になっていないか、Smart App Control がブロックしていないかを確かめてください。\
+         WSL の interop が無効になっていないか、Smart App Control がブロックしていないかを確認してください。\
          一時的な失敗（WSL のメモリの断片化など）なら、少し待ってからやり直すと通ることがあります"
     )]
     Spawn { exe: String, reason: String },
     #[error("ブリッジが終了しました（終了コード {code:?}）: {message}")]
     Bridge { code: Option<i32>, message: String },
-    #[error("エージェントがロックされています。`serk unlock` を実行してください")]
+    #[error("Windows サービスがロックされています。`serk unlock` を実行してください")]
     Locked,
     /// `detail` は、エージェントが理由（`reason`）を添えたときの文（古いエージェントは添えない）。
-    #[error("エージェントで承認されませんでした{}", denied_detail(.detail))]
+    #[error("Windows サービスで承認されませんでした{}", denied_detail(.detail))]
     Denied { detail: Option<String> },
     #[error(
-        "エージェントにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で預けてください\
-         （パスワードで預けた Vault は、`serk unlock --rekey` でも預け直せます）"
+        "Windows サービスにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で保存してください\
+         （パスワードで保存した Vault は、`serk unlock --rekey` でも保存し直せます）"
     )]
     KeyNotFound,
     #[error(
-        "エージェントのアンロック鍵を取り出せません。エージェントのデータのフォルダ\
-         （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を消してエージェントを起動し直し、\
-         `serk unlock --rekey` で鍵を預け直してください"
+        "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
+         （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
+         `serk unlock --rekey` で鍵を保存し直してください"
     )]
     UnlockKeyUnavailable,
     #[error("Windows Hello を使えません: {0}")]
     HelloUnavailable(String),
     #[error(
-        "エージェントで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
+        "Windows サービスで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
     )]
     CryptoFailed,
     #[error(
-        "エージェントに預けた鍵で、Vault の今の名前を開けません\
+        "Windows サービスに保存した鍵で、Vault の今の名前を開けません\
          （鍵が入れ替わったか、サーバが別の暗号文を返した疑いがあります）"
     )]
     VaultKeyMismatch,
-    #[error("エージェントがエラーを返しました（{code}）: {message}")]
+    #[error("Windows サービスがエラーを返しました（{code}）: {message}")]
     Other { code: String, message: String },
     /// エージェントが、利用者に伝える理由を付けて断った。
     #[error("{0}")]
     Refused(String),
-    #[error("エージェントの応答の形式が不正です")]
+    #[error("Windows サービスの応答の形式が不正です")]
     Malformed,
-    #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
+    #[error("暗号化する中身が大きすぎます（Windows サービス経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
-    #[error("Vault のメタデータがエージェントのサイズ上限を超えています")]
+    #[error("Vault のメタデータが Windows サービスのサイズ上限を超えています")]
     VaultMetadataTooLarge,
     #[error(
-        "暗号化する中身と、Vault の今の名前と説明を合わせた大きさが、エージェントの上限を超えています。\
+        "暗号化する中身と、Vault の今の名前と説明を合わせた大きさが、Windows サービスの上限を超えています。\
          Vault の説明を短くしてから、もう一度実行してください"
     )]
     TooLargeWithMetadata,
     #[error(
-        "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
-         ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
+        "要求が Windows サービスの 1 行の上限を超えました。Windows サービス（serk-win-agent.exe）か\
+         ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じバージョンに入れ替えてください"
     )]
     LineTooLong,
     #[error(
-        "Windows のエージェント（serk-win-agent.exe）が古く、この操作（{0}）に対応していません。\
-         serk と同じ版のエージェントに入れ替えてください"
+        "Windows サービス（serk-win-agent.exe）が古く、この操作（{0}）に対応していません。\
+         serk と同じバージョンの Windows サービスに入れ替えてください"
     )]
     Unsupported(&'static str),
     /// サービスが承認を求めたが、送り直せる署名が無い（ブリッジが承認ヘルパーを使えない・古い）か、
     /// 送り直したあとにも承認を求められた。
     #[error(
         "サービスが承認を求めましたが、承認ヘルパー（serk-approver.exe）の署名を得られませんでした。\
-         serk-wsl-bridge.exe と serk-approver.exe が、サービスと同じフォルダの同じ版か確かめてください"
+         serk-wsl-bridge.exe と serk-approver.exe が、サービスと同じフォルダの同じバージョンか確認してください"
     )]
     ApprovalRequired(Option<ApprovalProof>),
     #[error(
@@ -149,7 +149,7 @@ pub enum AgentError {
     )]
     NotEnrolled,
     #[error(
-        "Windows のサービス（serk-agent）が動いていません。サービスが登録された端末では、\
+        "Windows サービス（serk-agent）が動いていません。サービスが登録されたデバイスでは、\
          user モードのエージェントには切り替えません。サービスを起動してから、もう一度実行してください"
     )]
     ServiceNotRunning,
@@ -162,13 +162,13 @@ pub enum AgentError {
     /// サービスモードのブリッジが、自分の置き場所かサービスの登録を確かめられなかった。
     #[error(
         "サービスモードのブリッジを使えません（{0}）。serk-wsl-bridge.exe が、サービスと同じ \
-         %ProgramFiles%\\serk のフォルダにあるか確かめてください"
+         %ProgramFiles%\\serk のフォルダにあるか確認してください"
     )]
     ServiceBridge(String),
     /// サービスモードでしか使えない操作を、user モードで頼んだ。
     #[error(
-        "{0}は、Windows のサービス（サービスモード）でしか使えません。この端末にはサービスが登録されていないか、\
-         この Windows ユーザーがサービスに登録されていません。user モードのポリシーは、エージェントのフォルダの \
+        "{0}は、Windows サービス（サービスモード）でしか使えません。このデバイスにはサービスが登録されていないか、\
+         この Windows ユーザーがサービスに登録されていません。user モードのポリシーは、user モードのエージェントのフォルダの \
          policy.json を書き換え、`serk agent approve-policy` で承認します"
     )]
     ServiceModeOnly(&'static str),
@@ -658,7 +658,7 @@ impl Link {
         self.checks_current_metadata = false;
         self.scoped_key_ids = false;
         eprintln!(
-            "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
+            "注意: Windows サービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
         );
     }
@@ -690,7 +690,7 @@ impl Link {
             let _ = child.kill();
             return Err(AgentError::Spawn {
                 exe: self.bridge.display().to_string(),
-                reason: "標準入出力をつなげません".into(),
+                reason: "標準入出力を接続できません".into(),
             });
         };
         Ok(Proc {
@@ -1121,7 +1121,7 @@ impl Link {
     ) -> Result<AppliedPolicyMarks, AgentError> {
         const CMD: &str = "set_policy_from_marks";
         if !self.service {
-            return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
+            return Err(AgentError::ServiceModeOnly("高機密の設定の反映"));
         }
         let mut req = Req::new(CMD);
         req.transfer_origin = Some(account.origin());
@@ -1153,7 +1153,7 @@ impl Link {
     ) -> Result<AppliedExtensionVaults, AgentError> {
         const CMD: &str = "set_extension_vaults";
         if !self.service {
-            return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
+            return Err(AgentError::ServiceModeOnly("拡張機能で使う Vault の変更"));
         }
         let mut req = Req::new(CMD);
         req.transfer_origin = account.map(|a| a.origin());
@@ -1512,11 +1512,11 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref code,
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
-            "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
-            "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
+            "forget_keys" => AgentError::Unsupported("保存した鍵の削除"),
+            "check_keys" => AgentError::Unsupported("保存した鍵の確認"),
             "vault_key_ids" => AgentError::Unsupported("Vault を指定した鍵の削除"),
-            "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
-            "set_extension_vaults" => AgentError::Unsupported("拡張に出す Vault の変更"),
+            "set_policy_from_marks" => AgentError::Unsupported("高機密の設定の反映"),
+            "set_extension_vaults" => AgentError::Unsupported("拡張機能で使う Vault の変更"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,
@@ -1576,7 +1576,7 @@ pub fn open_link(
         AgentMode::Service { bridge } => {
             if std::env::var_os("SERK_AGENT_BRIDGE").is_some_and(|v| !v.is_empty()) {
                 eprintln!(
-                    "注意: Windows のサービス（serk-agent）が登録されているので、SERK_AGENT_BRIDGE の指定を使わず、\
+                    "注意: Windows サービス（serk-agent）が登録されているので、SERK_AGENT_BRIDGE の指定を使わず、\
                      サービスのフォルダのブリッジ（{}）を使います",
                     bridge.display()
                 );
@@ -1610,7 +1610,7 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
         let out = run_system_tool(&mounts, "reg.exe", &["query", &key])?;
         anyhow::ensure!(
             out.status.code() == Some(1) && out.stdout.trim_ascii().is_empty(),
-            "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe と reg.exe の結果が合いません）"
+            "サービス（{SERVICE_NAME}）の登録を確認できません（sc.exe と reg.exe の結果が合いません）"
         );
         return Ok(AgentMode::User);
     };
@@ -1621,7 +1621,7 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
     let out = run_system_tool(&mounts, "reg.exe", &["query", key, "/v", "ProgramFilesDir"])?;
     anyhow::ensure!(
         out.status.success(),
-        "%ProgramFiles% の場所（ProgramFilesDir）を読めないので、サービスのフォルダを確かめられません"
+        "%ProgramFiles% の場所（ProgramFilesDir）を読めないので、サービスのフォルダを確認できません"
     );
     let pf = reg_sz_value(&out.stdout, "ProgramFilesDir")?;
     check_service_dir(&dir, &pf)?;
@@ -1635,7 +1635,7 @@ fn run_system_tool(mounts: &str, exe: &str, args: &[&str]) -> anyhow::Result<std
     let path = drvfs_path(mounts, &format!(r"C:\Windows\System32\{exe}"))?;
     anyhow::ensure!(
         path.is_file(),
-        "Windows のシステムのフォルダに {exe} が見つからないので、サービスの登録を確かめられません"
+        "Windows のシステムのフォルダに {exe} が見つからないので、サービスの登録を確認できません"
     );
     Command::new(&path)
         .args(args)
@@ -1784,7 +1784,7 @@ fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<S
     let not_found = matches!(code, Some(36) | Some(1060));
     anyhow::ensure!(
         not_found,
-        "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe の終了コード {code:?}）"
+        "サービス（{SERVICE_NAME}）の登録を確認できません（sc.exe の終了コード {code:?}）"
     );
     Ok(None)
 }
@@ -2115,7 +2115,7 @@ mod tests {
         assert!(matches!(e("denied"), AgentError::Denied { detail: None }));
         assert_eq!(
             e("denied").to_string(),
-            "エージェントで承認されませんでした（取り消されたか、拒否されました）"
+            "Windows サービスで承認されませんでした（取り消されたか、拒否されました）"
         );
         // 理由が付いていれば、エージェントの文を出す（制御文字は除く）
         let d = map_error(ErrorBody {
@@ -2126,7 +2126,7 @@ mod tests {
         });
         assert_eq!(
             d.to_string(),
-            "エージェントで承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
+            "Windows サービスで承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
         );
         assert!(matches!(e("not_found"), AgentError::KeyNotFound));
         assert!(matches!(

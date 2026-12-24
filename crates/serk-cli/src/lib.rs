@@ -74,10 +74,10 @@ use crate::state::Home;
 #[derive(Debug, Parser)]
 #[command(name = "serk", version, about, long_about = None)]
 pub struct Cli {
-    /// 承認画面に出す、この操作の理由（Windows のエージェントを使うとき）。
+    /// 承認ウィンドウに出す、この操作の理由（Windows サービスを使うとき）。
     #[arg(long, global = true, value_name = "TEXT")]
     pub intent: Option<String>,
-    /// 承認画面で「時間付きで許可」を選べるようにする秒数（Windows のエージェントを使うとき）。
+    /// 承認ウィンドウで「時間付きで許可」を選べるようにする秒数（Windows サービスを使うとき）。
     #[arg(long, global = true, value_name = "SECS")]
     pub grant: Option<u64>,
     /// 読み取りの前に同期しない（ローカルのキャッシュだけを使う）。
@@ -99,24 +99,24 @@ pub enum Command {
     },
     /// サーバにログインする。
     Login {
-        /// サーバの URL（省略時はこの端末で前に使ったサーバ）。
+        /// サーバの URL（省略時はこのデバイスで前に使ったサーバ）。
         #[arg(long)]
         server: Option<String>,
         #[command(flatten)]
         options: LoginOpts,
-        /// WebUI でログインを承認する（WSL2 の Windows 常駐エージェント方式）。
+        /// WebUI でログインを承認する（WSL2 の Windows サービス方式）。
         #[arg(long, conflicts_with_all = ["no_agent", "recovery_code"])]
         approval: bool,
     },
-    /// サーバのセッションを失効させ、この端末をロックする。ログインし直すまで解錠できない。
+    /// サーバのセッションを失効させ、このデバイスをロックする。ログインし直すまでロックを解除できない。
     Logout,
-    /// 解錠する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows のエージェントで解錠する）。
+    /// ロックを解除する（Linux は鍵束に期限付きで鍵を置く、WSL2 は Windows サービスでロックを解除する）。
     Unlock(UnlockArgs),
     /// ロックする。
     Lock,
     /// サーバとローカルの暗号化キャッシュを同期する。
     Sync,
-    /// ログイン・解錠・キャッシュの状態を表示する。
+    /// ログイン・ロック解除・キャッシュの状態を表示する。
     Status(JsonArgs),
     /// Vault を一覧・作成する。
     #[command(subcommand)]
@@ -130,27 +130,27 @@ pub enum Command {
     Run(RunArgs),
     /// テンプレート中の参照を展開して出力する。
     Inject(InjectArgs),
-    /// マニフェスト（`serk.toml`）の必須キーがそろっているかを、値を出さずに確かめる。
+    /// マニフェスト（`serk.toml`）の必須キーがそろっているかを、値を出さずに確認する。
     Check(CheckArgs),
     /// マニフェスト（`serk.toml`）のターゲットへ配布する。
     Apply(ApplyArgs),
     /// ほかのパスワードマネージャーの書き出しから、アイテムをまとめて作成する。
     #[command(subcommand)]
     Import(ImportCommand),
-    /// Windows のエージェントの状態を見る・ポリシーを承認する。
+    /// Windows サービスの状態を見る・ポリシーを承認する。
     #[command(subcommand)]
     Agent(AgentCommand),
-    /// 信頼済み端末から受け取った署名鍵一覧の確認値を取り込む。
+    /// 信頼済みデバイスから受け取った署名鍵一覧のチェックポイントを取り込む。
     TrustCreatorCheckpoint {
         #[arg(required_unless_present = "local", conflicts_with = "local")]
         file: Option<std::path::PathBuf>,
-        /// この端末の WebUI から Windows サービス経由で取り込む。
+        /// このデバイスの WebUI から Windows サービス経由で取り込む。
         #[arg(long)]
         local: bool,
     },
-    /// 確認済みの署名鍵一覧の版を出力する。
+    /// 確認済みの署名鍵一覧のバージョンを出力する。
     ShowCreatorCheckpoint,
-    /// この端末のローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
+    /// このデバイスのローカルキャッシュ・設定・セッションと、保存した鍵を消去する。
     Purge(PurgeArgs),
     /// アカウント（マスターパスワード・メールアドレス・削除）
     #[command(subcommand)]
@@ -159,29 +159,29 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginOpts {
-    /// メールアドレス（省略時は端末で聞く）。
+    /// メールアドレス（省略時はデバイスで入力する）。
     #[arg(long)]
     pub email: Option<String>,
-    /// サーバに登録する端末の名前。
+    /// サーバに登録するデバイスの名前。
     #[arg(long)]
     pub device_name: Option<String>,
-    /// WSL2 でも Windows のエージェントを使わず、この端末の鍵束で解錠する。
+    /// WSL2 でも Windows サービスを使わず、このデバイスの鍵束でロックを解除する。
     #[arg(long)]
     pub no_agent: bool,
-    /// 鍵束で解錠したときの有効時間（秒）。
+    /// 鍵束でロックを解除したときの有効時間（秒）。
     #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
     pub timeout: u64,
-    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードは端末で聞く）。
+    /// 2 段階認証を、パスキーの代わりに復旧コードで通す（コードはデバイスで入力する）。
     #[arg(long)]
     pub recovery_code: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct UnlockArgs {
-    /// 鍵束で解錠したときの有効時間（秒）。
+    /// 鍵束でロックを解除したときの有効時間（秒）。
     #[arg(long, default_value_t = DEFAULT_UNLOCK_SECS)]
     pub timeout: u64,
-    /// Secret Key も聞き直し、エージェントにすべての Vault の鍵を預け直す。
+    /// Secret Key も聞き直し、Windows サービスにすべての Vault の鍵を保存し直す。
     #[arg(long)]
     pub rekey: bool,
 }
@@ -204,7 +204,7 @@ pub enum AccountCommand {
     },
     /// アカウントとすべてのデータを削除
     Delete,
-    /// Windows 常駐サービスの署名公開鍵を登録
+    /// Windows サービスの署名公開鍵を登録
     RegisterCreatorKey {
         /// 最初の署名鍵一覧を作成
         #[arg(long)]
@@ -232,11 +232,11 @@ pub enum AccountCommand {
         #[arg(long)]
         force: bool,
     },
-    /// 登録済みの署名鍵を、端末の名前・日時・Vault の数と一緒に一覧する
+    /// 登録済みの署名鍵を、デバイスの名前・日時・Vault の数と一緒に一覧する
     ListVaultCreators(JsonArgs),
-    /// Account Key を作り直す
+    /// アカウントの鍵を再生成する
     RotateKey {
-        /// 途中の作り直しを取りやめる
+        /// 途中の再生成を中止する
         #[arg(long)]
         abort: bool,
     },
@@ -253,28 +253,28 @@ pub enum VaultCommand {
         /// 説明。
         #[arg(long, default_value = "")]
         description: String,
-        /// 高機密の印を付ける（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
+        /// 高機密に設定する（表示と、`serk agent set-policy --from-marks` でポリシーを作る元）。
         #[arg(long)]
         sensitive: bool,
         /// Windows Hello による作成が使えなければ終了する。
         #[arg(long)]
         require_windows_hello: bool,
     },
-    /// Vault の名前と高機密の印を変える。
+    /// Vault の名前と高機密の設定を変える。
     Edit {
         /// Vault の ID か名前。
         vault: String,
         /// 新しい名前。
         #[arg(long)]
         name: Option<String>,
-        /// 高機密の印を付ける。
+        /// 高機密に設定する。
         #[arg(long, conflicts_with = "no_sensitive")]
         sensitive: bool,
-        /// 高機密の印を外す。
+        /// 高機密の設定を解除する。
         #[arg(long)]
         no_sensitive: bool,
     },
-    /// Vault の名前と高機密の印を確認し直す（CLI が Vault を名前で見つけられないとき）。
+    /// Vault の名前と高機密の設定を確認し直す（CLI が Vault を名前で見つけられないとき）。
     Refresh {
         /// Vault の ID か名前。
         vault: String,
@@ -285,13 +285,13 @@ pub enum VaultCommand {
     RotateKey {
         /// Vault の ID か名前。
         vault: String,
-        /// 途中で止まったローテーションを取りやめる。
+        /// 途中で止まったローテーションを中止する。
         #[arg(long)]
         abort: bool,
     },
     /// ある Vault のアイテムを、まとめて別の Vault へコピーする。
     ///
-    /// 元の Vault は変えない。アイテムは元と同じ ID で作るので、流し直すと移し済みのものは飛ばす
+    /// 元の Vault は変えない。アイテムは元と同じ ID で作るので、再実行すると移し済みのものはスキップする
     /// （途中で止まっても続きから）。
     CopyItems {
         /// コピー元の Vault の ID か名前。
@@ -310,8 +310,8 @@ pub enum VaultCommand {
     },
     /// ある Vault のアイテムを、まとめて別の Vault へ移す（コピーしてから元をゴミ箱へ）。
     ///
-    /// 移行先にあることを確かめられたアイテムだけ、元のアイテムをゴミ箱へ移す
-    /// （完全削除はしない。移せなかったものは元に残る）。途中で止まっても、流し直せば続きから移す。
+    /// 移行先にあることを確認できたアイテムだけ、元のアイテムをゴミ箱へ移す
+    /// （完全削除はしない。移せなかったものは元に残る）。途中で止まっても、再実行すれば続きから移す。
     MoveItems {
         /// 移す元の Vault の ID か名前。
         from: String,
@@ -341,22 +341,22 @@ pub enum AgentCommand {
         /// 結果を JSON（`{"paired":true}`）で標準出力に出す。URL と案内は標準エラーに出す。
         #[arg(long, conflicts_with = "manual")]
         json: bool,
-        /// ペアリングコードを打つ今の形で行う（Chrome 拡張を使えないとき）。
+        /// ペアリングコードを打つ今の形で行う（Chrome 拡張機能を使えないとき）。
         #[arg(long, conflicts_with = "json")]
         manual: bool,
     },
-    /// WebUI で開いた Vault の鍵をこの Windows サービスに預ける。
+    /// WebUI で開いた Vault の鍵をこの Windows サービスに保存する。
     DepositVault {
-        /// WebUI で預ける Vault の ID。
+        /// WebUI で保存する Vault の ID。
         vault_id: String,
     },
-    /// エージェントが動いているかを確かめる。
+    /// Windows サービスが動いているかを確認する。
     Ping,
-    /// エージェントの状態を表示する。
+    /// Windows サービスの状態を表示する。
     Status,
-    /// エージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
+    /// user モードのエージェントのポリシー（policy.json）の承認を求める（承認のダイアログが出る）。
     ApprovePolicy,
-    /// サービスモードのエージェントのポリシーを、指定した policy.json に変える（承認の画面で要約を確かめ、
+    /// Windows サービスのポリシーを、指定した policy.json に変える（承認ウィンドウで要約を確認し、
     /// Windows Hello で承認する）。
     ///
     /// `--from-marks` だけなら、サービスの現行ポリシーで高機密の Vault を毎回の承認にする。
@@ -368,35 +368,35 @@ pub enum AgentCommand {
         /// 現行ポリシーに反映する Vault の名前または ID。複数指定できる。
         #[arg(long, requires = "from_marks", conflicts_with = "path")]
         vault: Vec<String>,
-        /// 新しい版番号。省略すると、いまの版 + 1。
+        /// 新しいバージョン番号。省略すると、現在のバージョン + 1。
         #[arg(long)]
         version: Option<u64>,
-        /// このアカウントの Vault の毎回の承認を、高機密の印から作る。
+        /// このアカウントの Vault の毎回の承認を、高機密の設定から作る。
         #[arg(long)]
         from_marks: bool,
         /// `--from-marks` で作ったポリシーを標準出力に出すだけで、送らない。
         #[arg(long, requires = "from_marks")]
         dry_run: bool,
-        /// `--from-marks` で、印の無い Vault の毎回の承認を外す変更も送る（付けなければ、外す変更があれば送らない）。
+        /// `--from-marks` で、高機密に設定していない Vault の毎回の承認を外す変更も送る（付けなければ、外す変更があれば送らない）。
         #[arg(long, requires = "from_marks")]
         allow_downgrade: bool,
     },
-    /// 指定した識別子のアカウントの鍵を、エージェントから消す（`serk logout` か `serk purge` で残ったとき）。
+    /// 指定した識別子のアカウントの鍵を、Windows サービスから削除する（`serk logout` か `serk purge` で残ったとき）。
     Forget {
-        /// `serk logout` か `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとこの端末のアカウント。
+        /// `serk logout` か `serk purge` が表示したアカウントの識別子。`--user-mode` では、省略するとこのデバイスのアカウント。
         tag: Option<String>,
-        /// サービスではなく、サービスモードに移る前の user モードのエージェントから消す。
+        /// サービスではなく、サービスモードに移る前の user モードのエージェントから削除する。
         #[arg(long)]
         user_mode: bool,
-        /// この ID の Vault の鍵だけを、サービスから消す。どの WebUI や CLI の設定で預けた鍵かは問わない。
-        /// 消したあとは `serk agent deposit-vault` で預け直す。
+        /// この ID の Vault の鍵だけを、サービスから削除する。どの WebUI や CLI の設定で保存した鍵かは問わない。
+        /// 削除したあとは `serk agent deposit-vault` で保存し直す。
         #[arg(long, value_name = "VAULT_ID", conflicts_with_all = ["tag", "user_mode"])]
         vault: Option<String>,
     },
-    /// user モードのエージェントに預けた鍵とポリシーを、Windows のサービス（サービスモード）へ移す。
+    /// user モードのエージェントに保存した鍵とポリシーを、Windows サービス（サービスモード）へ移す。
     ///
-    /// 鍵はマスターパスワードと Secret Key から作り直してサービスに預け、サービスが持っていることを
-    /// 確かめてから、user モードのエージェントの鍵を消す。
+    /// 鍵はマスターパスワードと Secret Key から作り直してサービスに保存し、サービスが持っていることを
+    /// 確認してから、user モードのエージェントの鍵を削除する。
     Migrate {
         /// 移すポリシー（policy.json）のパス。省略すると、user モードのエージェントのもの
         /// （%LOCALAPPDATA%\serk\agent\policy.json）を、サービスにまだポリシーが無いときだけ移す。
@@ -406,13 +406,13 @@ pub enum AgentCommand {
         #[arg(long)]
         no_policy: bool,
     },
-    /// ブラウザ拡張に鍵を渡す Vault を変える（サービスモードだけ。承認の画面で要約を確かめ、
+    /// Chrome 拡張機能に鍵を渡す Vault を変える（サービスモードだけ。承認ウィンドウで要約を確認し、
     /// Windows Hello で承認する）。
     ExtensionVaults {
-        /// 拡張に出す Vault（名前または ID）。ログイン中のサーバとアカウントの拡張だけに出す。複数回指定できる。
+        /// 拡張機能で使う Vault（名前または ID）。ログイン中のサーバとアカウントの 拡張機能だけで使える。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         add: Vec<String>,
-        /// 拡張に出さない Vault（名前または ID）。どのサーバとアカウントの拡張にも出さなくなる。複数回指定できる。
+        /// 拡張機能で使わない Vault（名前または ID）。どのサーバとアカウントの 拡張機能でも使えなくなる。複数回指定できる。
         #[arg(long, value_name = "VAULT")]
         remove: Vec<String>,
         /// 結果を JSON で出す。
@@ -455,7 +455,7 @@ pub enum ItemCommand {
         #[arg(long)]
         json: bool,
     },
-    /// アイテムを作成する（値は端末で聞くか、標準入力から読む）。
+    /// アイテムを作成する（値はデバイスで入力するか、標準入力から読む）。
     Create {
         #[command(flatten)]
         target: ItemRef,
@@ -468,7 +468,7 @@ pub enum ItemCommand {
         target: ItemRef,
         #[command(flatten)]
         edit: EditArgs,
-        /// フィールドを消す。
+        /// フィールドを削除する。
         #[arg(long, value_name = "NAME")]
         remove: Vec<String>,
         /// タイトルを変える。
@@ -483,13 +483,13 @@ pub enum ItemCommand {
         #[arg(long)]
         purge: bool,
     },
-    /// アイテムの履歴（過去の版）を一覧する。値は表示しない。
+    /// アイテムの履歴（過去のバージョン）を一覧する。値は表示しない。
     History(ItemRef),
-    /// ゴミ箱から戻す。--revision を付けると、その版の中身に戻す。
+    /// ゴミ箱から戻す。--revision を付けると、そのバージョンの中身に戻す。
     Restore {
         #[command(flatten)]
         target: ItemRef,
-        /// 戻す版の番号（`serk item history` で確かめる）。
+        /// 戻すバージョンの番号（`serk item history` で確認する）。
         #[arg(long)]
         revision: Option<i64>,
     },
@@ -587,13 +587,13 @@ pub struct ItemRef {
 
 #[derive(Debug, Args)]
 pub struct EditArgs {
-    /// 値を入力するフィールド（`NAME` か `NAME:TYPE`。型の既定は hidden）。値は端末で聞くか、標準入力から読む。
+    /// 値を入力するフィールド（`NAME` か `NAME:TYPE`。型の既定は hidden）。値はデバイスで入力するか、標準入力から読む。
     #[arg(long = "field", value_name = "NAME[:TYPE]")]
     pub fields: Vec<FieldSpec>,
     /// ランダムな値を生成して保存するフィールド（`NAME` か `NAME:LEN`。既定 32 文字）。
     #[arg(long, value_name = "NAME[:LEN]")]
     pub generate: Vec<GenerateSpec>,
-    /// アイテムの種別（既定 secret_bundle。サイトのログイン情報は login。`item create` を端末で実行し、--field と --generate のどちらも付けないと、ユーザー名・パスワード・URL を聞く）。
+    /// アイテムの種別（既定 secret_bundle。サイトのログイン情報は login。`item create` をターミナルで実行し、--field と --generate のどちらも付けないと、ユーザー名・パスワード・URL を聞く）。
     #[arg(long)]
     pub kind: Option<String>,
     /// タグ（カンマ区切り）。
@@ -642,7 +642,7 @@ pub struct CheckArgs {
     /// マニフェストのパス。
     #[arg(long, default_value = "serk.toml")]
     pub config: PathBuf,
-    /// 確かめるターゲット。
+    /// 確認するターゲット。
     #[arg(long)]
     pub target: Option<String>,
 }
@@ -1101,7 +1101,7 @@ fn print_transfer(summary: transfer::TransferSummary, json: bool) -> anyhow::Res
     }
     anyhow::ensure!(
         failed == 0,
-        "{failed} 件を移せませんでした。流し直すと、移したものは飛ばして残りを移します"
+        "{failed} 件を移せませんでした。再実行すると、移したものはスキップして残りを移します"
     );
     Ok(())
 }

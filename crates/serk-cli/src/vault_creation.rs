@@ -143,10 +143,10 @@ pub(crate) fn create_if_supported(
             "Vault 作成用の公開鍵を `serk account register-vault-creator` で登録してください",
         )?,
     };
-    let master = master.context("Account Key の現在の状態を確認できません")?;
+    let master = master.context("アカウントの鍵の現在の状態を確認できません")?;
     anyhow::ensure!(
         master.key_hierarchy == Some(2) && master.pending_account_key_id.is_none(),
-        "Account Key の現在の状態では Vault を作成できません"
+        "アカウントの鍵の現在の状態では Vault を作成できません"
     );
     anyhow::ensure!(
         setup.service_account() == identity
@@ -169,7 +169,7 @@ pub(crate) fn create_if_supported(
     if !config.sealed_by_service && !config.has_no_keys() {
         anyhow::ensure!(
             config.only_created_vaults(),
-            "先に `serk agent migrate` でエージェントの鍵をサービスへ移行してください"
+            "先に `serk agent migrate` で user モードのエージェントの鍵を Windows サービスへ移行してください"
         );
         session::adopt_service_keys(ctx, account, &mut link)?;
     }
@@ -286,7 +286,7 @@ pub(crate) fn create_if_supported(
         .with_context(|| {
             format!(
                 "Vault {0} はサーバに作成済みです。ログアウトしていれば、ログインし直してから \
-                 `serk agent deposit-vault {0}` で鍵を預けてください。ログインしたままなら、\
+                 `serk agent deposit-vault {0}` で鍵を保存してください。ログインしたままなら、\
                  同じ名前と説明で再実行してください",
                 draft.id
             )
@@ -296,7 +296,7 @@ pub(crate) fn create_if_supported(
     println!("Vault を作りました: {name}（{}）", draft.id);
     if !recorded {
         eprintln!(
-            "ブラウザ拡張で使うには、`serk agent deposit-vault {}` で WebUI から鍵を預け直してください",
+            "Chrome 拡張機能で使うには、`serk agent deposit-vault {}` で WebUI から鍵を保存し直してください",
             draft.id
         );
     }
@@ -384,7 +384,7 @@ fn already_created(
             anyhow::bail!(edited_guide(&vault.id))
         }
         None => anyhow::bail!(
-            "Vault {} はサーバに作成済みです。`serk agent deposit-vault {0}` で鍵を預け直してください",
+            "Vault {} はサーバに作成済みです。`serk agent deposit-vault {0}` で鍵を保存し直してください",
             vault.id
         ),
     }
@@ -419,10 +419,10 @@ fn current_registry(
     let pin = ctx
         .home
         .creator_pin()?
-        .context("署名鍵一覧の確認値を取得してください")?;
+        .context("署名鍵一覧のチェックポイントを取得してください")?;
     anyhow::ensure!(
         pin == setup.checkpoint,
-        "署名鍵一覧の確認値が登録時と一致しません"
+        "署名鍵一覧のチェックポイントが登録時と一致しません"
     );
     Ok(registry)
 }
@@ -526,7 +526,7 @@ enum Recovery {
 /// 作成を終える前に編集された Vault の案内。Windows Hello で作った Vault の鍵は、解錠では預け直せない。
 fn edited_guide(vault_id: &str) -> String {
     format!(
-        "Vault {vault_id} は作成後に編集されました。`serk agent deposit-vault {vault_id}` で鍵を預けてください"
+        "Vault {vault_id} は作成後に編集されました。`serk agent deposit-vault {vault_id}` で鍵を保存してください"
     )
 }
 
