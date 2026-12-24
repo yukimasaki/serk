@@ -38,7 +38,7 @@ describe("コピーした値のままかの照合（#430）", () => {
     expect(parseDigest({ ...a, salt: "" })).toBeNull();
   });
 
-  it("コピーした値のままなら空にする。読むのは 1 回だけ", async () => {
+  it("コピーした値のままなら空にする。1 回の確認で読むのは 1 回だけ", async () => {
     const clipboard = fakeClipboard("secret");
     expect(await clearIfMatches([await digestOf("previous"), await digestOf("secret")])).toBe("cleared");
     expect(clipboard).toEqual({ text: "", reads: 1 });
@@ -55,6 +55,9 @@ describe("コピーした値のままかの照合（#430）", () => {
     const unreadable = fakeClipboard(null);
     expect(await clearIfMatches([digest])).toBe("failed");
     expect(unreadable.text).toBeNull();
+    // 端末のロック中などに空で返っても、消し終えたとみなさない
+    fakeClipboard("");
+    expect(await clearIfMatches([digest])).toBe("failed");
     fakeClipboard("secret", false);
     expect(await clearIfMatches([digest])).toBe("failed");
   });

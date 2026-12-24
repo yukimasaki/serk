@@ -1,5 +1,5 @@
 /**
- * クリップボードの中身を 1 回だけ読み、コピーした値のままなら空にする（#430）。
+ * クリップボードの中身を読み、コピーした値のままなら空にする（#430）。
  *
  * service worker からはクリップボードを読めないので、offscreen document の中で行う。offscreen document は
  * フォーカスを持てず `navigator.clipboard` を使えないので、`document.execCommand` を使う（`clipboardRead` と
@@ -11,7 +11,7 @@ import { matchesDigest, parseDigest, type ClipboardDigest } from "./clipboardDig
 const PAGE = "offscreen.html";
 const REQUEST = "serk-clear-clipboard";
 
-/** `kept`：コピーした値とは違うので残した。`failed`：読めないか、書き込めない（消していない）。 */
+/** `kept`：コピーした値とは違うので残した。`failed`：読めないか、空か、書き込めない（消していない）。 */
 export type ClearResult = "cleared" | "kept" | "failed";
 
 /** service worker から呼ぶ。重ねて呼ばない（`ClipboardClearer` が 1 つずつ呼ぶ）。 */
@@ -57,10 +57,13 @@ function emptyClipboard(): boolean {
   return ok && written;
 }
 
-/** 読めなかったときは消さない。 */
+/**
+ * 読めなかったときは消さない。空のときも `failed` にして、あとでやり直させる。端末のロック中などに、中身があるのに
+ * 空で返る場合と見分けられないため（本当に空なら、やり直しても何も起きない）。
+ */
 export async function clearIfMatches(digests: ClipboardDigest[]): Promise<ClearResult> {
   const text = readClipboard();
-  if (text === null) return "failed";
+  if (!text) return "failed";
   if (!(await matchesDigest(text, digests))) return "kept";
   return emptyClipboard() ? "cleared" : "failed";
 }

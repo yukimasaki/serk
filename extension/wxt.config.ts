@@ -22,7 +22,7 @@ export default defineConfig({
     // content script の申告ではなくブラウザから取る（ADR 0014 の 4）。
     // nativeMessaging：Windows の常駐エージェントのホスト（serk.agent）につなぎ、Windows Hello で解錠する（ADR 0014 の 6）。
     // offscreen・clipboardRead・clipboardWrite：コピーした値を、ポップアップを閉じたあとにクリップボードから消す。
-    // 読むのは、消す前に、中身がコピーした値のままかを確かめる 1 回だけ（ADR 0014 の 5、#430）。
+    // 読むのは、消す前に、中身がコピーした値のままかを確かめるときだけ（ADR 0014 の 5、#430）。
     permissions: ["storage", "alarms", "idle", "webNavigation", "nativeMessaging", "offscreen", "clipboardRead", "clipboardWrite"],
     // ポップアップ（候補）をキーボードで開く。ページの DOM の外で選ばせる（ADR 0014 の 4）。
     commands: {

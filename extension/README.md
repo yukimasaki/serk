@@ -39,7 +39,7 @@ Windows に serk の Windows サービス（サービスモード）を入れ、
 | `idle` | デバイスがロックされたら、拡張機能もロックする |
 | `webNavigation` | 候補を出すフレームの URL とドキュメントの ID を、ブラウザから取る |
 | `nativeMessaging` | Windows サービスに接続する |
-| `offscreen`・`clipboardRead`・`clipboardWrite` | コピーした値を、30 秒あとかロックしたときにクリップボードから消す（#430）。読むのは、中身がコピーした値のままかを確かめる 1 回だけ |
+| `offscreen`・`clipboardRead`・`clipboardWrite` | コピーした値を、30 秒あとかロックしたときにクリップボードから消す（#430）。読むのは、中身がコピーした値のままかを確かめるときだけ |
 
 サーバへのアクセスは、ログインのときにそのサーバの分だけを求める。
 
