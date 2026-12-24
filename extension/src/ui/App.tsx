@@ -101,6 +101,25 @@ export function App({ bridge }: { bridge: Bridge }) {
     if (res) setView(res.view);
   }, []);
 
+  // 範囲の変更と切り替えの承認は、どの画面を開いていても問い合わせを続ける。
+  const pendingScope = view?.agentPasskeyPending;
+  usePasskeyPoll(bridge, pendingScope?.scopeChange ? pendingScope : null, onScopePolled);
+
+  // 利用者が操作したか。操作したあとは、遅れて届いた候補にフォーカスを移さない。ショートカットで開いたときに
+  // 押したままの修飾キーは、操作に数えない。
+  const touched = useRef(false);
+  useEffect(() => {
+    const touch = (e: Event) => {
+      if (e instanceof KeyboardEvent && ["Alt", "Control", "Meta", "Shift"].includes(e.key)) return;
+      touched.current = true;
+    };
+    const events = ["keydown", "pointerdown", "input"] as const;
+    for (const name of events) window.addEventListener(name, touch, true);
+    return () => {
+      for (const name of events) window.removeEventListener(name, touch, true);
+    };
+  }, []);
+
   // 解錠しているあいだ、開いているタブの候補を求める（ポップアップを開いたとき・解錠したとき）。
   const unlocked = view?.status === "unlocked";
   // アイテムの設定を変えると、service worker は候補を捨てるので、出し直す。
@@ -284,7 +303,7 @@ export function App({ bridge }: { bridge: Bridge }) {
   const checkpoint = view.agent === null && !busy && (
     <CheckpointImport onError={setError} onImport={(contents) => send({ type: "trustCreatorCheckpoint", contents })} />
   );
-  const scopeProps = { bridge, busy, onCancel: () => void send({ type: "scopeChangeCancel" }), onPolled: onScopePolled };
+  const scopeProps = { busy, onCancel: () => void send({ type: "scopeChangeCancel" }) };
 
   if (restoring && restore) {
     return (
@@ -421,6 +440,7 @@ export function App({ bridge }: { bridge: Bridge }) {
       busy={busy}
       checked={checked}
       used={used}
+      touched={touched}
       sendFull={sendFull}
       notes={notes}
       prompts={
@@ -609,9 +629,8 @@ function PasskeyWait(props: { pending: AgentPasskeyPending; cover: boolean; canc
   );
 }
 
-/** 拡張機能で使う Vault の変更（ADR 0014 の 9-4）。 */
+/** 拡張機能で使う Vault の変更（ADR 0014 の 9-4）。承認の問い合わせは `App` が続ける。 */
 function ScopeChange(props: {
-  bridge: Bridge;
   /** 蓋の中に出す。 */
   cover: boolean;
   busy: boolean;
@@ -621,10 +640,8 @@ function ScopeChange(props: {
   /** 出す Vault が無く、承認を始められなければ `null`。 */
   onStart: (() => void) | null;
   onCancel: () => void;
-  onPolled: (res: Response | null) => void;
 }) {
   const { pending, busy } = props;
-  usePasskeyPoll(props.bridge, pending, props.onPolled);
   const cancelLabel = props.signsOut ? "キャンセルしてログアウト" : "キャンセル";
   return (
     <section aria-labelledby="scope-change-title">

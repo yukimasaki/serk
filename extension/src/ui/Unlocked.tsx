@@ -1,5 +1,5 @@
 /** ロックを解除したあとの画面：開いているページのログイン情報とアイテムの一覧、アイテムの詳細、設定。 */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { VaultBackdrop, VaultMark, vaultMaterialStyle } from "@web/brand";
 import type { ItemView, LoginField, MatchView, PageView, Request, Response, VaultView, View } from "../core/messages";
 import { Icon, IconButton, SensitiveMark, Shell, link, subtle } from "./parts";
@@ -11,6 +11,7 @@ export type Used = { id: string; matches: MatchView[]; page: PageView | null; fi
 
 const FIELD_LABEL: Record<LoginField, string> = { username: "ユーザー名", password: "パスワード" };
 const COPIED_MS = 1300;
+const FAILED_MS = 5000;
 
 /**
  * クリップボードに書き込む。service worker に消す期限を先に決めてもらい、決まらなければ書き込まない（#430）。
@@ -35,17 +36,17 @@ function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, fiel
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = async () => {
+    clearTimeout(timer.current);
     setCopied(false);
     setFailed(false);
     const res = await send({ type: "getLoginField", vaultId: item.vaultId, itemId: item.itemId, field });
     // 渡せなかった理由は、App がエラーとして出す。
-    if (!res?.ok || res.value === undefined) return;
-    if (!(await copySecret(send, res.value))) {
+    if (!res?.ok || res.value === undefined || !(await copySecret(send, res.value))) {
       setFailed(true);
+      timer.current = setTimeout(() => setFailed(false), FAILED_MS);
       return;
     }
     setCopied(true);
-    clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), COPIED_MS);
   };
   return { copied, failed, copy };
@@ -53,10 +54,10 @@ function useCopy(send: SendFull, item: { vaultId: string; itemId: string }, fiel
 
 type CopyProps = { send: SendFull; vaultId: string; itemId: string; title: string; field: LoginField; disabled?: boolean };
 
-/** コピーの結果の読み上げ。入れ物は常に置く。 */
-function CopyResult({ copied, failed }: { copied: boolean; failed: boolean }) {
+/** コピーの結果。成功はアイコンと読み上げで、失敗は文字でも出す。入れ物は常に置く。 */
+function CopyResult({ copied, failed, className }: { copied: boolean; failed: boolean; className: string }) {
   return (
-    <span className="brand-sr-only" aria-live="polite">
+    <span className={failed ? className : "brand-sr-only"} aria-live="polite">
       {copied ? "コピーしました" : failed ? "コピーできませんでした" : ""}
     </span>
   );
@@ -74,8 +75,8 @@ function CopyButton(props: CopyProps) {
       onClick={() => void copy()}
     >
       <Icon name={copied ? "done" : failed ? "warning" : "copy"} />
-      {FIELD_LABEL[props.field]}
-      <CopyResult copied={copied} failed={failed} />
+      {!failed && FIELD_LABEL[props.field]}
+      <CopyResult copied={copied} failed={failed} className="pop-warning text-xs" />
     </button>
   );
 }
@@ -83,20 +84,20 @@ function CopyButton(props: CopyProps) {
 function CopyIcon(props: CopyProps & { icon: "copy" | "user" | "key" }) {
   const { copied, failed, copy } = useCopy(props.send, props, props.field);
   return (
-    <span>
+    <span className="relative">
       <IconButton
         icon={copied ? "done" : failed ? "warning" : props.icon}
         label={`${props.title}の${FIELD_LABEL[props.field]}をコピー`}
         disabled={props.disabled}
         onClick={() => void copy()}
       />
-      <CopyResult copied={copied} failed={failed} />
+      <CopyResult copied={copied} failed={failed} className="pop-copy-failed" />
     </span>
   );
 }
 
 /** 選ぶと入力する、ログイン情報のカード。 */
-function MatchCard(props: { match: MatchView; page: PageView | null; disabled: boolean; filled: boolean; autoFocus: boolean; onFill: () => void }) {
+function MatchCard(props: { match: MatchView; page: PageView | null; disabled: boolean; filled: boolean; onFill: () => void }) {
   const { match: m } = props;
   const action = m.submit ? "自動入力して送信" : "自動入力";
   return (
@@ -105,22 +106,20 @@ function MatchCard(props: { match: MatchView; page: PageView | null; disabled: b
       className="pop-card brand-lift"
       style={vaultMaterialStyle(m.vaultId)}
       disabled={props.disabled}
-      // 最初の候補にフォーカスを置き、ショートカットで開いたあと Enter で入れられるようにする。
-      autoFocus={props.autoFocus}
-      aria-label={`${m.title} を${action}`}
       onClick={props.onFill}
     >
       <VaultBackdrop vaultId={m.vaultId} />
-      <span className="pop-card-title">{m.title}</span>
-      {m.username && <span className="pop-card-sub">{m.username}</span>}
+      {/* ボタンの名前は、中の文字をつなげたもの。続けて読まれないよう、あいだに空白を置く。 */}
+      <span className="pop-card-title">{m.title}</span>{" "}
+      {m.username && <span className="pop-card-sub">{m.username}</span>}{" "}
       {/* 見出しのホストと違う（別のサイトのフレームに入力する）ときだけ、入力先のホストも出す。 */}
-      {m.host !== props.page?.host && <span className="pop-card-sub brand-mono">{m.host}</span>}
+      {m.host !== props.page?.host && <span className="pop-card-host brand-mono">{m.host}</span>}{" "}
       {m.insecure && (
         <span className="pop-card-warning">
           <Icon name="warning" />
           暗号化されていない接続
         </span>
-      )}
+      )}{" "}
       <span className="pop-card-action">
         {props.filled ? "入力しました" : action}
         {props.filled && <Icon name="done" />}
@@ -135,13 +134,22 @@ function Site(props: {
   checked: boolean;
   used: Used | null;
   busy: boolean;
-  autoFocus: boolean;
+  /** 利用者が、ポップアップで何か操作したか。 */
+  touched: RefObject<boolean>;
   send: SendFull;
   onFill: (id: string) => void;
 }) {
-  const { view, used, busy } = props;
+  const { view, used, busy, touched } = props;
   const page = used ? used.page : (view.page ?? null);
   const matches = used ? used.matches : view.matches;
+  // 最初の候補にフォーカスを置き、ショートカットで開いたあと Enter で入れられるようにする。候補は遅れて届くので、
+  // 利用者がもう操作していたら（検索やパスワードの入力中など）、フォーカスを移さない（Enter で送信が始まるため）。
+  const candidates = useRef<HTMLUListElement>(null);
+  const firstId = props.checked && !used ? matches[0]?.id : undefined;
+  useEffect(() => {
+    if (firstId === undefined || touched.current || document.activeElement !== document.body) return;
+    candidates.current?.querySelector("button")?.focus();
+  }, [firstId, touched]);
   if (!props.checked) {
     return (
       <>
@@ -156,13 +164,12 @@ function Site(props: {
       </>
     );
   }
-  const card = (m: MatchView, i: number) => (
+  const card = (m: MatchView) => (
     <MatchCard
       match={m}
       page={page}
       disabled={busy || used !== null}
       filled={used !== null && used.filled && used.id === m.id}
-      autoFocus={props.autoFocus && i === 0}
       onFill={() => props.onFill(m.id)}
     />
   );
@@ -173,10 +180,10 @@ function Site(props: {
       {page && <h2 className="pop-site">{page.host}</h2>}
       {only && matches.length === 1 ? (
         <>
-          <ul aria-label="候補" className="pop-slot">
+          <ul ref={candidates} aria-label="候補" className="pop-slot">
             <li>
               <div className="pop-hole" />
-              {card(only, 0)}
+              {card(only)}
             </li>
           </ul>
           <div className="pop-copies">
@@ -185,10 +192,10 @@ function Site(props: {
           </div>
         </>
       ) : only ? (
-        <ul aria-label="候補" className="pop-cards">
-          {matches.map((m, i) => (
+        <ul ref={candidates} aria-label="候補" className="pop-cards">
+          {matches.map((m) => (
             <li key={m.id}>
-              {card(m, i)}
+              {card(m)}
               <CopyIcon {...target(m)} field="username" icon="user" disabled={!m.username} />
               <CopyIcon {...target(m)} field="password" icon="key" />
             </li>
@@ -220,8 +227,17 @@ function Site(props: {
 
 const itemKey = (i: { vaultId: string; id: string }) => `${i.vaultId}/${i.id}`;
 
-function Items(props: { items: ItemView[]; returnTo: string | null; send: SendFull; onOpen: (item: ItemView) => void }) {
+function Items(props: { items: ItemView[]; returnTo: string | null; onReturned: () => void; send: SendFull; onOpen: (item: ItemView) => void }) {
+  const { returnTo, onReturned } = props;
   const [query, setQuery] = useState("");
+  // 詳細から戻ったときだけ、開いていた行の見える所に戻す。フォーカスは一覧に置き、行には置かない。
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    if (returnTo === null) return;
+    list.current?.focus({ preventScroll: true });
+    list.current?.querySelector(`[data-key="${CSS.escape(returnTo)}"]`)?.scrollIntoView?.({ block: "nearest" });
+    onReturned();
+  }, [returnTo, onReturned]);
   const q = query.trim().toLowerCase();
   const items = q === "" ? props.items : props.items.filter((i) => `${i.title}\n${i.username ?? ""}`.toLowerCase().includes(q));
   return (
@@ -243,13 +259,13 @@ function Items(props: { items: ItemView[]; returnTo: string | null; send: SendFu
           該当なし
         </p>
       )}
-      <ul className="pop-items" aria-label="アイテム">
+      <ul ref={list} tabIndex={-1} className="pop-items" aria-label="アイテム">
         {items.map((i) => (
-          <li key={itemKey(i)}>
-            <button type="button" className="pop-item" autoFocus={props.returnTo === itemKey(i)} onClick={() => props.onOpen(i)}>
+          <li key={itemKey(i)} data-key={itemKey(i)}>
+            <button type="button" className="pop-item" onClick={() => props.onOpen(i)}>
               <VaultMark vaultId={i.vaultId} size={24} />
               <span className="min-w-0">
-                <b>{i.title}</b>
+                <b>{i.title}</b>{" "}
                 {i.username && <small>{i.username}</small>}
               </span>
             </button>
@@ -480,6 +496,7 @@ export function Unlocked(props: {
   busy: boolean;
   checked: boolean;
   used: Used | null;
+  touched: RefObject<boolean>;
   sendFull: SendFull;
   /** 通知・エラー・確認の案内。どの画面でも上に出す。 */
   notes: ReactNode;
@@ -493,14 +510,17 @@ export function Unlocked(props: {
 }) {
   const { view, busy, sendFull } = props;
   const [screen, setScreen] = useState<Screen>({ name: "main" });
-  // 戻ったときに、開いた行かボタンへフォーカスを戻す。
+  // 詳細から戻ったときに、一覧で見せるアイテム。設定から戻ったら、［設定］にフォーカスを戻す。
   const [returnTo, setReturnTo] = useState<string | null>(null);
+  const [fromSettings, setFromSettings] = useState(false);
+  const onReturned = useCallback(() => setReturnTo(null), []);
   // 開いているあいだにアイテムが無くなったら、メインの画面に戻す。
   const item = screen.name === "item" ? view.items.find((i) => itemKey(i) === screen.key) : undefined;
 
   if (screen.name === "settings" || item) {
     const back = () => {
-      setReturnTo(item ? itemKey(item) : "settings");
+      setReturnTo(item ? itemKey(item) : null);
+      setFromSettings(!item);
       setScreen({ name: "main" });
     };
     return (
@@ -519,7 +539,7 @@ export function Unlocked(props: {
       key="main"
       actions={
         <>
-          <IconButton icon="settings" label="設定" autoFocus={returnTo === "settings"} onClick={() => setScreen({ name: "settings" })} />
+          <IconButton icon="settings" label="設定" autoFocus={fromSettings} onClick={() => setScreen({ name: "settings" })} />
           <IconButton icon="sync" label="同期" disabled={busy || view.syncing} onClick={() => void sendFull({ type: "sync" })} />
           <IconButton icon="lock" label="ロック" disabled={busy} onClick={() => void sendFull({ type: "lock" })} />
         </>
@@ -532,11 +552,11 @@ export function Unlocked(props: {
         checked={props.checked}
         used={props.used}
         busy={busy}
-        autoFocus={returnTo === null}
+        touched={props.touched}
         send={sendFull}
         onFill={props.onFill}
       />
-      <Items items={view.items} returnTo={returnTo} send={sendFull} onOpen={(i) => setScreen({ name: "item", key: itemKey(i) })} />
+      <Items items={view.items} returnTo={returnTo} onReturned={onReturned} send={sendFull} onOpen={(i) => setScreen({ name: "item", key: itemKey(i) })} />
     </Shell>
   );
 }

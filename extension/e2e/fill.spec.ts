@@ -97,7 +97,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await expect(candidates).toContainText("暗号化されていない接続");
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       const sent = site.posted[before]!;
@@ -119,7 +119,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await page.goto(site.url(HOST, "/other-action"));
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await expect(popup.getByRole("alert")).toContainText("送信先がログイン情報の URL と一致しないため、入力しませんでした。");
       await popup.close();
       expect(await page.inputValue("[name=password]")).toBe("");
@@ -134,7 +134,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       // 同じ URL を読み込み直す（ドキュメントが替わる）。
       await page.reload();
       const before = site.posted.length;
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await expect(popup.getByRole("alert")).toContainText("ページが移動したため、入力しませんでした。");
       await popup.close();
       expect(await page.inputValue("[name=password]")).toBe("");
@@ -150,7 +150,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await expect(candidates).not.toContainText("Example");
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Framed を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Framed .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -169,7 +169,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -180,7 +180,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -193,7 +193,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       const popup = await openPopupFor(b, page);
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
       await closed;
       await expect.poll(() => site.posted.length).toBe(before + 1);
       expect(site.posted[before]).toMatchObject({ host: HOST, path: "/session" });
@@ -209,7 +209,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
         await page.goto(site.url(HOST, path));
         const popup = await openPopupFor(b, page);
         const before = site.posted.length;
-        await popup.getByRole("button", { name: "Example を自動入力して送信" }).click();
+        await popup.getByRole("button", { name: /^Example .*自動入力して送信$/ }).click();
         await expect(popup.getByRole("status")).toContainText("入力しました。送信先が変わったため、送信していません。");
         await popup.close();
         expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
@@ -222,7 +222,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
         await page.goto(site.url(HOST, path));
         const popup = await openPopupFor(b, page);
         const before = site.posted.length;
-        await popup.getByRole("button", { name: "Example を自動入力", exact: true }).click();
+        await popup.getByRole("button", { name: /^Example .*自動入力$/ }).click();
         await expect(popup.getByRole("status")).toContainText("入力しました。サイトのボタンで送信してください。");
         await popup.close();
         expect(await page.inputValue("[name=username]")).toBe("alice");
@@ -241,7 +241,7 @@ test("候補が出る・入る・送られる、合わないページでは入�
       await popup.getByRole("button", { name: "戻る" }).click();
       const before = site.posted.length;
       const closed = popup.waitForEvent("close");
-      await popup.getByRole("button", { name: "Example を自動入力", exact: true }).click();
+      await popup.getByRole("button", { name: /^Example .*自動入力$/ }).click();
       await closed;
       expect(await page.inputValue("[name=username]")).toBe("alice");
       expect(await page.inputValue("[name=password]")).toBe(SITE_PASSWORD);
