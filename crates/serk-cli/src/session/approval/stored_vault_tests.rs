@@ -1170,7 +1170,6 @@ fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
             told.contains("サービスに、端末鍵などが残っています"),
             "{told}"
         );
-        assert!(told.contains("`serk login`"), "{told}");
         assert!(!notes.contains("Vault の鍵と控えも"), "{notes}");
         let log = world.agent.log().split_off(before);
         assert!(!log.iter().any(|line| line.contains("unlock")), "{log:?}");
@@ -1178,6 +1177,7 @@ fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
         assert_eq!(world.agent.service.policy(), policy);
 
         if purge {
+            assert!(told.contains("`serk login --server <"), "{told}");
             assert!(
                 told.contains(&format!("`serk agent forget {tag}`")),
                 "{told}"
@@ -1187,6 +1187,7 @@ fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
                 .without_password(|ctx| session::agent_forget(ctx, Some(&tag), false))
                 .unwrap();
         } else {
+            assert!(told.contains("`serk login`"), "{told}");
             assert!(told.contains("`serk logout`"), "{told}");
             device.login_with_password().unwrap();
         }

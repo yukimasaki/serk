@@ -95,7 +95,7 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
   ロックに戻す。サービスが登録された端末でも、`account.json` を消したあとでも使える（識別子を省くと、`account.json` の
   アカウント）。消せたら `account.json` の `agent.user_mode_keys` を `false` にする（サービスの無い端末では、ログアウトしたあとだけ）
 - **サービス**：`serk logout` のあとは、`serk login` でログインし直して（サービスも解錠する）から `serk logout`。`serk purge` の
-  あとは、`serk login`、`serk agent forget <識別子>`、`serk purge` の順。`serk agent forget <識別子>` は解錠を求めないので、
+  あとは、`serk login --server <URL>`、`serk agent forget <識別子>` の順（アカウントを削除したあとは、別のアカウントでログインする）。`serk agent forget <識別子>` は解錠を求めないので、
   ロック中は端末鍵などを残して失敗で終わる
 
 ```text

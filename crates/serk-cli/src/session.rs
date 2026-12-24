@@ -3149,9 +3149,11 @@ impl After {
                 "消すには、`serk login` でログインし直してから、`serk logout` を実行してください"
                     .to_owned()
             }
-            // メールアドレスを変えたことのあるアカウントは、ログインし直すと識別子が変わる
+            // `account.json` が無いので `--server` が要る。メールアドレスを変えたことのあるアカウントは、ログイン
+            // し直すと識別子が変わる。`serk account delete` のあとは、同じアカウントではログインできない
             Self::Purge => format!(
-                "消すには、`serk login` でログインし直してから、`serk agent forget {tag}` と `serk purge` を順に実行してください"
+                "消すには、`serk login --server <サーバの URL>` でログインしてから（アカウントを削除したあとは、別のアカウントで）、\
+                 `serk agent forget {tag}` を実行してください。端末の設定も消すなら、続けて `serk purge` を実行してください"
             ),
             Self::Forget => format!(
                 "消すには、`serk unlock`（ログインしていなければ `serk login`）で解錠してから、もう一度 `serk agent forget {tag}` を実行してください"
