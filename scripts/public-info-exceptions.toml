@@ -1,0 +1,45 @@
+# scripts/check-public-info.py が見逃すもの。公開してよい理由を必ず書く。
+#
+# path は git のパス（* は / も含む）、rule は検査の種類、value は値の全体に合う正規表現（省略すると、その
+# ファイルの同じ種類をすべて見逃す）。使われていない例外があると、検査は失敗する。
+
+[[exception]]
+path = "crates/serk-core/data/public_suffix_list.dat"
+rule = "email"
+reason = "第三者の公開データ（Public Suffix List）。登録者の連絡先が、元のファイルに公開されている"
+
+[[exception]]
+path = "crates/serk-core/src/test_vectors.rs"
+rule = "private-address"
+value = '192\.168\.0\.1[01]'
+reason = "URL の照合のテスト。IP アドレスのホストの例"
+
+[[exception]]
+path = "crates/serk-server/src/source.rs"
+rule = "private-address"
+value = '10\.0\.0\.1|192\.168\.1\.\d+|172\.16\.0\.\d+'
+reason = "接続元の判定のテスト。プロキシのアドレスの例"
+
+[[exception]]
+path = "crates/serk-server/tests/source_limit.rs"
+rule = "private-address"
+value = '10\.9\.9\.9'
+reason = "接続元の制限のテスト。プロキシのアドレスの例"
+
+[[exception]]
+path = "crates/serk-cli/src/agent.rs"
+rule = "home-path"
+value = 'u|山田|x8eR'
+reason = "Windows のパスの変換のテスト。日本語のユーザー名の例（架空）と、その Shift_JIS のバイト列"
+
+[[exception]]
+path = "crates/serk-win-agent/src/*.rs"
+rule = "home-path"
+value = 'u'
+reason = "フォルダの判定のテスト。ユーザー名の例"
+
+[[exception]]
+path = "crates/serk-win-probe/src/report.rs"
+rule = "home-path"
+value = 'Some|Other'
+reason = "報告からユーザー名を伏せる処理のテスト。ユーザー名の例"

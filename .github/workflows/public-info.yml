@@ -1,0 +1,42 @@
+name: 公開できない情報
+
+# メールアドレス、個人のホームのパス、マシンの名前などの形が、ファイル・コミット・PR のタイトルと本文に
+# 無いかを調べる（#406）。値はログに出さない（ログも公開されるため）。何を見るかと限界は docs/ci.md にある。
+#
+# CI と分けているのは、次の 2 つのため。
+# - main への push が続いても、前の実行を取り消さない。見るのは push した範囲だけなので、取り消すと、
+#   その範囲をだれも見ないままになる
+# - PR のタイトルか本文を直したときに、重い検査を流さずにやり直す
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  # 手で流すと、そのブランチの全部のコミットを見る
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR は新しい実行だけを残す。ほかは実行ごとに別のグループにして、取り消さない。
+  group: public-info-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  public-info:
+    name: 公開できない情報の検査
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # コミットを 1 つずつ見る
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 検査のテスト
+        run: python3 scripts/test_check_public_info.py
+      - name: ファイル・コミット・PR のタイトルと本文
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-public-info.py ci
