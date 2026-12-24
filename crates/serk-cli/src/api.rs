@@ -43,11 +43,11 @@ pub enum ApiError {
     /// サーバがセッションを失効させた理由と時刻（401 `session_revoked`、ADR 0018 の 6）。
     #[error("セッションが切れました。`serk login` でログインし直してください")]
     SessionRevoked { reason: RevokedReason, at: i64 },
-    #[error("この端末のセッションのファイルを更新できません: {0}")]
+    #[error("このデバイスのセッションのファイルを更新できません: {0}")]
     Local(String),
     #[error(
-        "サーバが、手元で見た版より古い版のアイテムを返しました（Vault {vault_id} のアイテム {item_id}、\
-         手元は版 {known}、受け取ったのは版 {received}）。巻き戻しの疑いがあるので、同期を止めました"
+        "サーバが、手元で見たバージョンより古いバージョンのアイテムを返しました（Vault {vault_id} のアイテム {item_id}、\
+         手元はバージョン {known}、受け取ったのはバージョン {received}）。巻き戻しの疑いがあるので、同期を止めました"
     )]
     RolledBack {
         vault_id: String,
@@ -58,11 +58,11 @@ pub enum ApiError {
     #[error("同期が決まった時間で終わりませんでした")]
     Deadline,
     #[error(
-        "サーバが全件の取り直しを {0} 回続けて断ったので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
+        "サーバが全件の再取得を {0} 回続けて拒否したので、同期を止めました。しばらくしてから `serk sync` をやり直してください"
     )]
     ResyncLimit(usize),
     #[error(
-        "サーバが、手元で確かめた世代より古い Vault Key を返しました（Vault {vault_id}、\
+        "サーバが、手元で確認した世代より古い Vault Key を返しました（Vault {vault_id}、\
          手元は世代 {known}、受け取ったのは世代 {received}）。鍵の巻き戻しの疑いがあるので、同期を止めました"
     )]
     KeyRolledBack {
