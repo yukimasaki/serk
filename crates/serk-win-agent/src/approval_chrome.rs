@@ -1,25 +1,25 @@
 //! 承認の窓の枠（タイトルバーの配色とアイコン）を、OS に依らずに組み立てる部分（#289）。
 //!
 //! `win::confirm_webview` が、ここで作った画素を `HICON` にして窓に付け、色を DWM の属性に渡す。
-//! 色は承認の画面の見た目（`web/src/approval/approval.css` の M3E のトークン）に合わせる。
+//! 色は承認の画面の見た目（`web/src/brand/tokens.css`）に合わせる。
 //!
-//! - タイトルバーの地の色：画面の背景（`--md-sys-color-surface-container-low`）
-//! - タイトルバーの文字の色：本文（`--md-sys-color-on-surface`）
-//! - 枠の色：カードの縁（`--md-sys-color-outline-variant`）
+//! - タイトルバーの地の色：窓の面（`--brand-window`）
+//! - タイトルバーの文字の色：本文（`--brand-ink`）
+//! - 枠の色：溝（明るいテーマは `--brand-well`、暗いテーマは `--brand-button-2`）
 //! - アイコン：青のグラデーションの角丸の四角に、白の鍵穴（serk は秘密を預かる道具なので）
 
-/// タイトルバーの地の色（明るいテーマ。`--md-sys-color-surface-container-low` = `#f1f4fa`）。
-pub const CAPTION_LIGHT: u32 = 0xf1f4fa;
-/// タイトルバーの地の色（暗いテーマ。`#181c21`）。
-pub const CAPTION_DARK: u32 = 0x181c21;
-/// タイトルバーの文字の色（明るいテーマ。`--md-sys-color-on-surface` = `#181c21`）。
-pub const TEXT_LIGHT: u32 = 0x181c21;
-/// タイトルバーの文字の色（暗いテーマ。`#e0e2e9`）。
-pub const TEXT_DARK: u32 = 0xe0e2e9;
-/// 枠の色（明るいテーマ。`--md-sys-color-outline-variant` = `#c0c7d2`）。
-pub const BORDER_LIGHT: u32 = 0xc0c7d2;
-/// 枠の色（暗いテーマ。`#404751`）。
-pub const BORDER_DARK: u32 = 0x404751;
+/// タイトルバーの地の色（明るいテーマ。`--brand-window` = `#ebeff1`）。
+pub const CAPTION_LIGHT: u32 = 0xebeff1;
+/// タイトルバーの地の色（暗いテーマ。`#363430`）。
+pub const CAPTION_DARK: u32 = 0x363430;
+/// タイトルバーの文字の色（明るいテーマ。`--brand-ink` = `#13191d`）。
+pub const TEXT_LIGHT: u32 = 0x13191d;
+/// タイトルバーの文字の色（暗いテーマ。`#f6f3ef`）。
+pub const TEXT_DARK: u32 = 0xf6f3ef;
+/// 枠の色（明るいテーマ。`--brand-well` = `#acb4b8`）。
+pub const BORDER_LIGHT: u32 = 0xacb4b8;
+/// 枠の色（暗いテーマ。`#5b5753`）。
+pub const BORDER_DARK: u32 = 0x5b5753;
 
 /// アイコンの大きさ（大・小。タイトルバーとタスクバーが使う）。
 pub const ICON_SIZES: [u32; 2] = [32, 16];
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn colorref_swaps_red_and_blue() {
         assert_eq!(colorref(0x1b86d1), 0xd1861b);
-        assert_eq!(colorref(0xf1f4fa), 0xfaf4f1);
+        assert_eq!(colorref(0xebeff1), 0xfaf4f1);
         assert_eq!(colorref(0x181c21), 0x211c18);
     }
 

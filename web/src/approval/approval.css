@@ -1,543 +1,530 @@
 /*
- * 承認と解錠の画面の CSS（#67）。WebUI（#93）と同じ M3E の色・形・動きのトークンと部品を使う。
+ * 承認ウィンドウの CSS（#67、#414）。色・影・図形は共通の部品（../brand）を使う。
  *
- * - WebUI と同じシステムフォントを使う。書体のファイルは読み込まない（設計書の 5-1、5-3）
- * - クラスを探すのは、承認の画面と、使う M3E の部品だけ（WebUI の画面のクラスを出さない）
- * - インラインのスタイル・data: の埋め込みを出さない（CSP の style-src 'self'・img-src）
+ * - インラインのスタイルの属性・data: の埋め込みを出さない（CSP の style-src 'self'・img-src）
+ * - 見出し・確認コード・ボタンは常に見せ、Vault の一覧（.approval-deck）と、その下（.approval-rest）だけを
+ *   スクロールする。窓がさらに小さいときは、ページ全体をスクロールする
  */
-@layer theme, base, components, utilities;
+@layer base, components;
 
-@import "tailwindcss" source(none);
-@source "./";
-@source "../components/m3e";
-@source not "./**/*.test.{ts,tsx}";
-@import "../styles/m3e.css";
+@import "../brand/brand.css";
 
 @layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
   html {
     color-scheme: light dark;
-    -webkit-font-smoothing: antialiased;
-    /* 窓が作業領域に収まるよう小さくされたときも、下端のボタンまでスクロールで届くように */
     overflow-y: auto;
   }
 
-  body {
+  body,
+  h1,
+  h2,
+  p,
+  ul,
+  dl,
+  dd {
     margin: 0;
-    background-color: var(--md-sys-color-surface-container-low);
-    color: var(--md-sys-color-on-surface);
+  }
+
+  ul {
+    padding: 0;
+    list-style: none;
+  }
+
+  button,
+  input {
+    color: inherit;
+    font: inherit;
   }
 }
 
-/*
- * 承認の画面の形（#149 の案 B）。見出し、呼び出し元から Vault へのつながり、1 文、畳んだ［詳細］、ボタン。
- * 窓の表示域（幅 544・高さ 441 ほど）にスクロール無しで収める。［詳細］を開いたら、つながりのアイコンを
- * 小さくして縦を空ける。
- */
 @layer components {
   .approval {
-    --approval-tile-caller-a: #2b3138;
-    --approval-tile-caller-b: #151a20;
-    --approval-tile-target-a: #1b86d1;
-    --approval-tile-target-b: #00578c;
-    --approval-sensitive: #8a5a00;
-    --approval-card: var(--md-sys-color-surface-container-lowest);
-    --approval-shadow: 0 1px 2px rgb(0 0 0 / 0.08), 0 4px 12px rgb(0 30 60 / 0.1);
-
     display: flex;
     flex-direction: column;
-    /* 窓の高さに合わせ、［詳細］が収まらないときは中段だけをスクロールする。窓がさらに小さいときは、
-       中段を潰さずにページ全体をスクロールする（受取先の指紋が消えない） */
     height: 100dvh;
-    min-height: 22rem;
-    padding: 18px 24px 16px;
-    color: var(--md-sys-color-on-surface);
-  }
-
-  @media (prefers-color-scheme: dark) {
-    .approval {
-      --approval-tile-caller-a: #3a424c;
-      --approval-tile-caller-b: #242a31;
-      --approval-tile-target-a: #2a95e0;
-      --approval-tile-target-b: #00609b;
-      --approval-sensitive: #ffb94a;
-      --approval-card: var(--md-sys-color-surface-container);
-      --approval-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 4px 14px rgb(0 0 0 / 0.35);
-    }
-  }
-
-  .approval-head {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-  }
-
-  .approval-head h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 600;
-    line-height: 28px;
-    text-align: center;
+    min-height: 20rem;
     overflow-wrap: anywhere;
+    background: var(--brand-window);
   }
 
-  .approval-chip {
-    display: inline-flex;
-    flex-shrink: 0;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    margin: 0;
-    padding: 0 10px 0 7px;
-    border-radius: 6px;
-    font-size: 12.5px;
-    font-weight: 600;
+  .approval h1 {
+    flex: none;
+    padding: 16px 32px 20px;
+    font-size: 25px;
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: 0.01em;
+    text-wrap: balance;
   }
 
-  .approval-chip svg {
-    width: 15px;
-    height: 15px;
+  .approval h2 {
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.5;
   }
 
-  /* 呼び出し元 → 対象 */
-  .approval-flow {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    margin-top: 14px;
-  }
-
-  .approval-tile {
+  /* Vault を載せる面 */
+  .approval-deck {
     position: relative;
-    display: grid;
-    width: 52px;
-    height: 52px;
-    place-items: center;
-    border-radius: 16px;
-    box-shadow: var(--approval-shadow);
-    color: #fff;
-  }
-
-  .approval-tile > svg {
-    width: 28px;
-    height: 28px;
-  }
-
-  .approval-tile-caller {
-    background: linear-gradient(160deg, var(--approval-tile-caller-a), var(--approval-tile-caller-b));
-    color: #e6edf5;
-  }
-
-  .approval-tile-target {
-    background: linear-gradient(160deg, var(--approval-tile-target-a), var(--approval-tile-target-b));
-  }
-
-  .approval-tile-sensitive {
+    flex: 0 100 auto;
+    min-height: 112px;
+    overflow: auto;
+    padding: 8px 32px;
+    scrollbar-width: thin;
+    background: var(--brand-deck);
     box-shadow:
-      0 0 0 2.5px var(--md-sys-color-surface-container-low),
-      0 0 0 5px var(--approval-sensitive),
-      var(--approval-shadow);
+      inset 0 1px 0 var(--brand-rim),
+      0 -0.5px 0 var(--brand-edge),
+      0 0.5px 0 var(--brand-edge),
+      0 5.4px 9px -2.4px var(--brand-shade);
   }
 
-  .approval-badge {
-    position: absolute;
-    right: -6px;
-    bottom: -6px;
+  .approval-deck:focus-visible,
+  .approval-rest:focus-visible {
+    outline-offset: -3px;
+  }
+
+  .approval-vaults > li {
     display: grid;
-    width: 22px;
-    height: 22px;
-    place-items: center;
-    border-radius: 50%;
-    background: var(--serk-color-sensitive-container);
-    box-shadow: 0 0 0 2px var(--md-sys-color-surface-container-low);
-    color: var(--serk-color-on-sensitive-container);
+    grid-template-columns: 66px minmax(0, 1fr) auto;
+    gap: 16px;
+    align-items: center;
+    min-height: 72px;
+    padding: 8px 0;
   }
 
-  .approval-badge svg {
-    width: 13px;
-    height: 13px;
-  }
-
-  .approval-link {
-    position: relative;
-    display: grid;
-    width: 92px;
-    height: 52px;
-    place-items: center;
-  }
-
-  .approval-link::before {
-    position: absolute;
-    top: 50%;
-    right: 10px;
-    left: 10px;
-    border-top: 2px dashed var(--md-sys-color-outline-variant);
-    content: "";
-  }
-
-  .approval-link > span {
-    position: relative;
-    display: grid;
-    width: 26px;
-    height: 26px;
-    place-items: center;
-    border: 1.5px solid var(--md-sys-color-outline-variant);
-    border-radius: 50%;
-    background: var(--md-sys-color-surface-container-lowest);
-    color: var(--md-sys-color-on-surface-variant);
-  }
-
-  .approval-link svg {
-    width: 14px;
-    height: 14px;
-  }
-
-  .approval[data-open] .approval-flow {
-    margin-top: 10px;
-  }
-
-  .approval[data-open] .approval-tile {
-    width: 36px;
-    height: 36px;
-    border-radius: 11px;
-  }
-
-  .approval[data-open] .approval-tile > svg {
-    width: 20px;
-    height: 20px;
-  }
-
-  .approval[data-open] .approval-badge {
-    right: -5px;
-    bottom: -5px;
-    width: 18px;
-    height: 18px;
-  }
-
-  .approval[data-open] .approval-link {
-    width: 72px;
-    height: 36px;
-  }
-
-  /* 何が起きるかの 1 文 */
-  .approval-say {
-    flex-shrink: 0;
-    margin: 10px 0 0;
-    color: var(--md-sys-color-on-surface-variant);
-    font-size: 14.5px;
-    line-height: 22px;
-    text-align: center;
-    overflow-wrap: anywhere;
-  }
-
-  /* 拡張の解錠で渡す Vault が多いときは、見出しとボタンを押し出さず、この中だけをスクロールする（件数は先頭） */
-  .approval-say-list {
-    max-height: 66px;
-    overflow-y: auto;
-    scrollbar-width: thin;
-  }
-
-  .approval-say:focus {
-    outline: none;
-  }
-
-  .approval-say:focus-visible {
-    border-radius: 4px;
-    outline: 2px solid var(--md-sys-color-primary);
-    outline-offset: 2px;
-  }
-
-  .approval[data-open] .approval-say {
-    margin-top: 8px;
-  }
-
-  .approval-say b {
-    color: var(--md-sys-color-on-surface);
-    font-weight: 600;
-  }
-
-  .approval-say mark {
-    padding: 1px 6px;
-    border-radius: 4px;
-    background: var(--serk-color-sensitive-container);
-    color: var(--serk-color-on-sensitive-container);
-    box-decoration-break: clone;
-  }
-
-  /* 中段：指紋と畳んだ行 */
-  .approval-mid {
+  .approval-name {
     display: flex;
-    min-height: 48px;
-    flex: 1 1 auto;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 14px;
-    overflow-y: auto;
-    scrollbar-width: thin;
-  }
-
-  .approval[data-open] .approval-mid {
-    margin-top: 10px;
-  }
-
-  .approval-card {
-    flex-shrink: 0;
-    border: 1px solid var(--md-sys-color-outline-variant);
-    border-radius: 12px;
-    background: var(--approval-card);
-  }
-
-  .approval-mono {
-    font-family: var(--font-mono);
-  }
-
-  /* Vault の ID は、書体に加えて枠と地の色で名前と分ける。太字や等幅に見える文字は、名前にも書けるため（#397）。
-     高機密の印の中でも同じ見た目になるよう、色は印から引き継がない */
-  .approval-vault-id {
-    padding: 0 4px;
-    border: 1px solid var(--md-sys-color-outline);
-    border-radius: 4px;
-    background: var(--md-sys-color-surface-container-lowest);
-    color: var(--md-sys-color-on-surface);
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    align-items: center;
+    margin-bottom: 4px;
+    font-size: 15px;
     font-weight: 700;
     line-height: 1.3;
-    /* 「-」で改行して枠が 2 つに割れ、ID が 2 つに見えないように */
-    display: inline-block;
-    max-width: 100%;
-    overflow-wrap: anywhere;
   }
 
-  /* 受取先の指紋は、下の帯（ボタンの列の上）に置き、高さを縮めない */
-  .approval-fingerprint {
-    margin-top: 10px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 12px 16px;
+  .approval-name[data-missing] {
+    color: var(--brand-ink-2);
+    font-weight: 400;
   }
 
-  .approval-fingerprint > svg {
-    width: 22px;
-    height: 22px;
-    flex-shrink: 0;
-    color: var(--md-sys-color-primary);
+  .approval-sensitive,
+  .approval-alert,
+  .approval-caution {
+    color: var(--brand-warning);
+    font-weight: 700;
   }
 
-  .approval-fingerprint p {
-    margin: 0;
-    color: var(--md-sys-color-on-surface-variant);
-    font-size: 12px;
-  }
-
-  .approval-fingerprint p.approval-mono {
-    margin-top: 1px;
-    color: var(--md-sys-color-on-surface);
-    font-size: 19px;
-    letter-spacing: 0.06em;
-  }
-
-  .approval-more > button {
-    display: flex;
-    width: 100%;
-    height: 40px;
-    align-items: center;
-    gap: 10px;
-    padding: 0 14px;
-    border: 0;
-    border-radius: 12px;
-    background: transparent;
-    color: var(--md-sys-color-on-surface);
-    font: inherit;
+  .approval-sensitive {
     font-size: 14px;
-    cursor: pointer;
-    outline: none;
+    line-height: 1.5;
   }
 
-  .approval-more > button:focus-visible {
-    outline: 2px solid var(--md-sys-color-primary);
-    outline-offset: -2px;
-  }
-
-  .approval-more > button svg {
-    width: 16px;
-    height: 16px;
-    color: var(--md-sys-color-on-surface-variant);
-    transition: transform 0.18s;
-  }
-
-  .approval-more > button[aria-expanded="true"] svg {
-    transform: rotate(90deg);
-  }
-
-  /* 拡張の解錠の相手（サーバとアカウント ID）。畳まず、長くても省略しない */
-  .approval-peer {
-    flex-shrink: 0;
-    align-self: center;
-    padding: 0;
-    margin: 12px 0 0;
-  }
-
-  .approval-more dl {
-    padding: 0 14px 9px 40px;
-    margin: 0;
-  }
-
-  .approval-more dl,
-  .approval-peer {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: 5px 16px;
+  .approval-alert {
+    margin-top: 4px;
     font-size: 13px;
+    line-height: 1.5;
   }
 
-  .approval-more dt,
-  .approval-peer dt {
-    color: var(--md-sys-color-on-surface-variant);
+  .approval-effects {
+    margin-top: 6px;
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.6;
   }
 
-  .approval-more dd,
-  .approval-peer dd {
-    margin: 0;
-    color: var(--md-sys-color-on-surface);
-    overflow-wrap: anywhere;
-  }
-
-  /* 長い相手も、開いた直後に末尾まで見せる。省略はせず、飾りを外して、名前と値を続けて折り返す */
-  .approval[data-long-peer] .approval-flow {
-    display: none;
-  }
-
-  .approval[data-long-peer] .approval-say-list {
-    max-height: 44px;
-  }
-
-  .approval-peer.approval-dense {
-    display: block;
-    align-self: stretch;
-    margin-top: 8px;
-  }
-
-  .approval-dense {
-    font-size: 12px;
-    line-height: 16px;
-  }
-
-  .approval-dense > div + div {
-    margin-top: 2px;
-  }
-
-  .approval-dense :is(dt, dd) {
-    display: inline;
-  }
-
-  .approval-dense dd {
-    margin-left: 8px;
-  }
-
-  .approval-dense .approval-mono {
-    font-size: 11px;
-  }
-
-  .approval-tag {
-    margin-left: 6px;
-    color: var(--md-sys-color-on-surface-variant);
-    font-size: 12px;
+  .approval-change {
+    font-size: 14px;
+    font-weight: 700;
     white-space: nowrap;
   }
 
-  /* 拡張の解錠で、常駐エージェントも解錠すること */
-  .approval-notice {
-    display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    margin: 4px 0 0;
-    color: var(--md-sys-color-on-surface);
-    font-size: 13px;
-    font-weight: 600;
-    line-height: 20px;
+  .approval-change[data-change="unchanged"] {
+    color: var(--brand-ink-2);
+    font-weight: 400;
   }
 
-  .approval-notice span {
-    max-height: 40px;
-    overflow-y: auto;
-    overflow-wrap: anywhere;
-    scrollbar-width: thin;
+  .approval-group + .approval-group,
+  .approval-group + .approval-items {
+    margin-top: 8px;
+    border-top: 1px solid var(--brand-line);
   }
 
-  .approval-notice span:focus {
-    outline: none;
-  }
-
-  .approval-notice span:focus-visible {
-    border-radius: 4px;
-    outline: 2px solid var(--md-sys-color-primary);
-    outline-offset: 2px;
-  }
-
-  .approval-notice svg {
-    flex-shrink: 0;
-    width: 16px;
-    height: 16px;
-    color: var(--md-sys-color-primary);
-  }
-
-  /* 高機密：時間付きの承認の範囲 */
-  .approval-scope {
-    display: flex;
-    flex-shrink: 0;
-    align-items: flex-start;
-    gap: 8px;
-    margin: 10px 0 0;
-    color: var(--md-sys-color-on-surface-variant);
-    font-size: 12.5px;
-    line-height: 18px;
-    overflow-wrap: anywhere;
-  }
-
-  .approval-scope svg {
-    width: 16px;
-    height: 16px;
-    flex-shrink: 0;
-    margin-top: 1px;
-    color: var(--approval-sensitive);
-  }
-
-  /* 受取先の指紋・時間付きの範囲・ボタンの列。窓が小さくページがスクロールするときも、窓の下に見せる
-     （最初のフォーカスの［拒否］と、押す前に確かめる指紋と範囲） */
-  .approval-foot {
-    position: sticky;
-    bottom: 0;
-    z-index: 1;
-    display: flex;
-    flex-shrink: 0;
-    flex-direction: column;
-    margin-top: auto;
-    margin-bottom: -16px;
-    padding-bottom: 16px;
-    background: var(--md-sys-color-surface-container-low);
-  }
-
-  .approval-actions {
-    display: flex;
-    flex-shrink: 0;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 8px;
+  .approval-group > h2 {
     padding-top: 12px;
   }
 
-  .approval > section,
-  .approval > [role="region"] {
-    margin-top: 16px;
+  .approval-group-peer {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding-top: 8px;
+    color: var(--brand-ink-2);
+  }
+
+  .approval-group > h2 + .approval-group-peer {
+    padding-top: 2px;
+  }
+
+  .approval-none {
+    padding: 4px 0 12px;
+    color: var(--brand-ink-2);
+    font-size: 14px;
+  }
+
+  /* 1 つの Vault を大きく出す */
+  .approval-single {
+    display: flex;
+    gap: 32px;
+    align-items: center;
+    min-height: 172px;
+  }
+
+  .approval-single .approval-sensitive {
+    margin-bottom: 2px;
+  }
+
+  .approval-single .approval-name {
+    margin-bottom: 7px;
+    font-size: 25px;
+    line-height: 1.25;
+  }
+
+  .approval-single .approval-name[data-missing] {
+    font-size: 20px;
+  }
+
+  .approval-ring {
+    position: relative;
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 164px;
+    height: 164px;
+  }
+
+  .approval-ring > svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  .approval-ring line {
+    stroke: var(--brand-well);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    transition: stroke 0.3s;
+  }
+
+  .approval-ring[data-long] line {
+    stroke: var(--brand-warning);
+    stroke-width: 2.4;
+  }
+
+  /* 確認コード */
+  .approval-code {
+    position: relative;
+    z-index: 1;
+    flex: none;
+  }
+
+  .approval-check {
+    padding: 12px 32px 0;
+    font-weight: 700;
+  }
+
+  /* 要求 */
+  .approval-rest {
+    flex: 1 1 auto;
+    min-height: 72px;
+    overflow: auto;
+    padding: 0 32px;
+    scrollbar-width: thin;
+  }
+
+  .approval-command {
+    padding-top: 22px;
+  }
+
+  .approval-command > div {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+
+  .approval-command code {
+    font-size: 19px;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+
+  .approval-command p {
+    margin-top: 4px;
+  }
+
+  .approval-tag {
+    flex: none;
+    padding: 4px 7px;
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 1px var(--brand-well);
+    color: var(--brand-ink-2);
+    font: 400 12px/1 var(--brand-sans);
+    white-space: nowrap;
+  }
+
+  .approval-tag[data-verified] {
+    background: var(--brand-well);
+    box-shadow: none;
+    color: var(--brand-ink);
+  }
+
+  .approval-duration {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    align-items: center;
+    margin-top: 14px;
+  }
+
+  .approval-duration > div {
+    display: flex;
+    flex: none;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--brand-well);
+    box-shadow: inset 0.5px 1.5px 2px var(--brand-shade-2);
+  }
+
+  .approval-duration label {
+    position: relative;
+    display: block;
+  }
+
+  .approval-duration input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .approval-duration span {
+    display: block;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 5px;
+    line-height: 34px;
+  }
+
+  .approval-duration input:checked + span {
+    background: var(--brand-button-2);
+    box-shadow:
+      inset 0.6px 1px 0 var(--brand-rim),
+      1px 2px 4px var(--brand-shade-2);
+    font-weight: 700;
+  }
+
+  .approval-duration input:focus-visible + span {
+    outline: 2.5px solid var(--brand-ink);
+    outline-offset: 2px;
+  }
+
+  .approval-caution {
+    font-size: 13px;
+  }
+
+  .approval-notes > * {
+    padding-top: 14px;
+  }
+
+  .approval-items {
+    display: grid;
+    gap: 6px;
+    padding: 12px 0;
+  }
+
+  .approval-items > div {
+    display: grid;
+    grid-template-columns: minmax(0, 11fr) minmax(0, 13fr);
+    gap: 16px;
+  }
+
+  .approval-items dt {
+    color: var(--brand-ink-2);
+    font-size: 13px;
+    line-height: 21px;
+  }
+
+  .approval-items dd {
+    font-size: 14px;
+    line-height: 21px;
+  }
+
+  .approval-items dd.brand-mono {
+    font-size: 13px;
+  }
+
+  .approval-requester {
+    display: grid;
+    gap: 3px;
+    padding-top: 18px;
+    color: var(--brand-ink-2);
+    font-size: 13px;
+  }
+
+  /* 上に見比べるものや許可する時間があるときだけ、線で分ける */
+  .approval-code + .approval-rest > .approval-requester,
+  .approval-command ~ .approval-requester {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--brand-line);
+  }
+
+  .approval-requester > p:not(.approval-peer) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    align-items: center;
+  }
+
+  .approval-peer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 18px;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .approval-details {
+    padding: 10px 0 0;
+    font-size: 13px;
+  }
+
+  .approval-details > button {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--brand-ink-2);
+    cursor: pointer;
+  }
+
+  .approval-details > button svg {
+    width: 9px;
+    height: 9px;
+    fill: currentColor;
+  }
+
+  .approval-details > button[aria-expanded="true"] svg {
+    rotate: 90deg;
+  }
+
+  /* ボタン */
+  .approval-actions {
+    position: relative;
+    display: grid;
+    flex: none;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    padding: 20px 32px;
+  }
+
+  .approval-button {
+    height: 44px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 6px;
+    background: var(--brand-button-2);
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    transition:
+      --brand-h 0.25s,
+      translate 0.12s;
+  }
+
+  .approval-button-primary {
+    --brand-rim: var(--brand-button-rim);
+
+    background: var(--brand-button);
+    color: var(--brand-on-button);
+  }
+
+  .approval-button:hover {
+    --brand-h: 7;
+  }
+
+  .approval-button:active {
+    --brand-h: 0;
+
+    translate: 0.4px 1.6px;
+  }
+
+  .approval-button:disabled {
+    --brand-h: 0;
+
+    translate: none;
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .approval-hello {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    justify-content: center;
+    background: var(--brand-window);
+    font-weight: 700;
+  }
+
+  .approval-hello > i {
+    width: 18px;
+    height: 18px;
+    border: 2.5px solid var(--brand-line);
+    border-top-color: var(--brand-ink);
+    border-radius: 50%;
+    animation: approval-spin 0.8s linear infinite;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .approval-more > button svg {
+    .approval-hello > i {
+      animation: none;
+    }
+
+    .approval-button,
+    .approval-ring line {
       transition: none;
     }
+  }
+
+  @media (forced-colors: active) {
+    .approval-button,
+    .approval-tag,
+    .approval-duration input:checked + span {
+      border: 1px solid;
+    }
+  }
+}
+
+@keyframes approval-spin {
+  to {
+    rotate: 360deg;
   }
 }

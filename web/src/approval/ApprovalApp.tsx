@@ -1,44 +1,30 @@
-// 承認と解錠の画面（#67。#149 で、短い見出し・呼び出し元から Vault へのつながり・1 文・畳んだ［詳細］の
-// 形にした）。WebUI（#93）と同じ M3E の色と部品で描く。
+// 承認ウィンドウの画面（#67、#414）。
 //
-// 表示する文面は Rust の `show` から受け取り、押したボタンの種類だけを Rust へ送る。承認するか・
-// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）、画面の組み立ては screen.ts、
-// 知らない形の本文の表は body.ts。
+// 表示する中身は Rust の `show` から構造データで受け取り、押したボタンの種類だけを Rust へ送る。承認するか・
+// 窓を閉じるかは Rust が決める。キーの扱いは keys.ts（設計書の 7-1）。
+//
+// どの種類の承認も、同じ部品を同じ順で並べる：見出し → Vault → 見比べるもの → 要求元 → ボタン。
+// Vault の名前には何でも書けるので、ID は必ず VaultId の枠の中に、名前と別の行で出す（ADR 0014 の 9-3）。
 
-import { Fragment, type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Button as M3Button } from "@/components/m3e/button";
-import { Card } from "@/components/m3e/card";
-import { cn } from "@/lib/m3e/cn";
-import { type BodyRow, isVaultRow, VAULT_ITEM, vaultLabels } from "./body";
-import {
-  ArrowIcon,
-  ChevronIcon,
-  ClockIcon,
-  FingerprintIcon,
-  HelloIcon,
-  KeyIcon,
-  ShieldIcon,
-  TerminalIcon,
-  VaultIcon,
-} from "./icons";
+import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { VaultDock, type VaultMarkState, VaultId, VerificationCodeBand } from "../brand";
 import { KeyGate } from "./keys";
+import type { Peer, Prompt, PromptItem, PromptVault, VaultChange, VaultGroup } from "./prompt";
 import { type Bridge, type Button, parseIncoming } from "./protocol";
-import { type DetailRow, isLongPeer, isPeerLabel, screenOf, type Segment } from "./screen";
 
-/** 本人確認のあいだの見出し。 */
-export const VERIFYING_HEADING = "Windows Hello で本人確認しています";
-const DENY_LABEL = "拒否";
-const DETAILS_LABEL = "詳細";
-const DECLARED_TAG = "申告";
-const VERIFIED_TAG = "Windows で確認";
-/** 拡張の解錠の受取先の指紋の見出し。拡張のポップアップにも同じ値が出る（#135）。 */
-const FINGERPRINT_LABEL = "拡張のポップアップの指紋と照合";
+/** 本人確認のあいだの読み上げ。 */
+export const VERIFYING_STATUS = "Windows Hello で本人確認しています";
+const UNVERIFIED = "未確認";
+const VERIFIED = "確認済み";
+const CHANGES: Record<VaultChange, { label: string; mark: VaultMarkState }> = {
+  added: { label: "追加", mark: "adding" },
+  removed: { label: "解除", mark: "removing" },
+  unchanged: { label: "変更なし", mark: "seated" },
+};
 
-type View = { heading: string; lines: string[]; approve: string; timed: string | null };
-
-/** 長い 1 文などの、キーボードでスクロールする領域か。 */
-function isScrollRegion(el: Element | null): boolean {
-  return el instanceof HTMLElement && el.dataset.scroll !== undefined;
+/** キーボードでスクロールする領域か、許可する時間の選択か（スペースを既定の動きに任せる）。 */
+function keepsSpace(el: Element | null): boolean {
+  return el instanceof HTMLElement && (el.dataset.scroll !== undefined || el instanceof HTMLInputElement);
 }
 
 /** ［詳細］の開閉のボタンか。 */
@@ -49,11 +35,11 @@ function isToggle(el: Element | null): boolean {
 /** 要素の `data-button`（押したボタンの種類）。ボタンでなければ `null`。 */
 function buttonOf(el: Element | null): Button | null {
   const b = el instanceof HTMLElement ? el.dataset.button : undefined;
-  return b === "approve" || b === "timed" || b === "deny" ? b : null;
+  return b === "approve" || b === "deny" ? b : null;
 }
 
 export function ApprovalApp({ bridge }: { bridge: Bridge }) {
-  const [view, setView] = useState<View | null>(null);
+  const [view, setView] = useState<Prompt | null>(null);
   // show を受けるたびに増やし、［拒否］のフォーカスを置き直す
   const [shown, setShown] = useState(0);
   const [verifying, setVerifying] = useState(false);
@@ -75,8 +61,15 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
     document.scrollingElement?.scrollTo({ top: 0 });
   }, [shown]);
   const gate = useRef(new KeyGate());
+  // 許可する時間。`timed` はキーとクリックのハンドラーが読む
+  const [long, setLong] = useState(false);
+  const timed = useRef(false);
+  const onDuration = useCallback((next: boolean) => {
+    timed.current = next;
+    setLong(next);
+  }, []);
   // キーとクリックのハンドラーが読む、今の表示と状態（知らせを受けたときに、state と一緒に書く）
-  const current = useRef<{ view: View | null; verifying: boolean }>({ view: null, verifying: false });
+  const current = useRef<{ view: Prompt | null; verifying: boolean }>({ view: null, verifying: false });
 
   // ハンドラーからだけ呼ぶ（描画のあいだには呼ばない）
   const choose = useCallback(
@@ -85,11 +78,9 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       if (v === null || busy) {
         return;
       }
-      // 出していない［時間付き］は送らない（Rust も捨てる）
-      if (button === "timed" && v.timed === null) {
-        return;
-      }
-      bridge.post({ type: "choose", button, gen });
+      // 許可する時間を選べるのは、Rust が提示したときだけ（Rust も捨てる）
+      const chosen = button === "approve" && timed.current && v.timed !== null ? "timed" : button;
+      bridge.post({ type: "choose", button: chosen, gen });
     },
     [bridge],
   );
@@ -103,9 +94,11 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       switch (m.type) {
         case "show": {
           gate.current.show();
-          const next = { heading: m.heading, lines: m.lines, approve: m.approve, timed: m.timed };
-          current.current = { view: next, verifying: false };
-          setView(next);
+          current.current = { view: m.prompt, verifying: false };
+          setView(m.prompt);
+          // 許可する時間は、毎回［今回のみ］から選び直す
+          timed.current = false;
+          setLong(false);
           setVerifying(false);
           setOpen(false);
           toggleKeys.current.clear();
@@ -130,8 +123,8 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // スクロールの領域（長い 1 文など）では、スペースでのページ送りを通す（承認にも拒否にも関わらない）
-      if (e.key === " " && isScrollRegion(document.activeElement)) {
+      // スクロールの領域でのページ送りと、許可する時間の選択を通す（承認にも拒否にも関わらない）
+      if (e.key === " " && keepsSpace(document.activeElement)) {
         return;
       }
       // ［詳細］にフォーカスがあるときに押し始めたキーだけを、開閉に使う
@@ -143,7 +136,7 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === " " && isScrollRegion(document.activeElement)) {
+      if (e.key === " " && keepsSpace(document.activeElement)) {
         return;
       }
       const focused = buttonOf(document.activeElement);
@@ -216,205 +209,241 @@ export function ApprovalApp({ bridge }: { bridge: Bridge }) {
   );
 
   if (view === null) {
-    return <main className="min-h-screen" aria-busy="true" />;
+    return <main className="brand-root approval" aria-busy="true" />;
   }
-  const shape = screenOf(view);
-  const longPeer = shape.kind === "flow" && isLongPeer(shape.peer);
-  const heading = verifying ? VERIFYING_HEADING : shape.heading;
-  const described =
-    shape.kind === "flow"
-      ? [
-          "approval-sentence",
-          ...(shape.notice !== null ? ["approval-notice"] : []),
-          ...(shape.peer !== null ? ["approval-peer"] : []),
-          ...(shape.fingerprint !== null ? ["approval-fingerprint-label", "approval-fingerprint"] : []),
-          ...(shape.scope !== null ? ["approval-scope"] : []),
-        ].join(" ")
-      : shape.groups.length > 0
-        ? "approval-body"
-        : undefined;
+  const groups = view.vaults.filter((g) => !g.folded);
+  const single = singleVault(view, groups);
+  // 相手が 1 つなら、要求元の帯に 1 回だけ出す
+  const shared = view.requester?.peer ?? (groups.length === 1 ? (groups[0]?.peer ?? null) : null);
+  const inDeck = single === null ? view.items : [];
+  const hasDeck = groups.length > 0 || inDeck.length > 0;
+  const described = [
+    ...(hasDeck ? ["approval-deck"] : []),
+    ...(view.code !== null ? ["approval-code"] : []),
+    ...(view.command !== null ? ["approval-command"] : []),
+    ...(long ? ["approval-caution"] : []),
+    "approval-notes",
+    ...(view.requester !== null ? ["approval-requester"] : []),
+  ].join(" ");
   return (
-    // 見出しとボタンは常に見せる。［詳細］を開いて収まらないときは、中段だけをスクロールする（窓が小さい
-    // ときも、最初のフォーカスの［拒否］で見出しが隠れない）。さらに小さい窓では、ページ全体をスクロール
-    // してボタンに届く（approval.css）
+    // 見出し・確認コード・ボタンは常に見せる。収まらないときは、Vault の一覧と、その下だけをスクロールする
     <div
       role="alertdialog"
-      aria-labelledby={shape.sensitive ? "approval-chip approval-heading" : "approval-heading"}
+      aria-labelledby="approval-heading"
       aria-describedby={described}
-      data-open={open ? "" : undefined}
-      data-long-peer={longPeer ? "" : undefined}
-      className="approval"
+      aria-busy={verifying}
+      data-operation={view.operation}
+      className="brand-root approval"
     >
-      <header className="approval-head">
-        {shape.sensitive && (
-          <p id="approval-chip" className="approval-chip bg-sensitive-container text-on-sensitive-container">
-            <ShieldIcon />
-            高機密
-          </p>
-        )}
-        <h1 id="approval-heading" aria-live="polite">
-          {heading}
-        </h1>
-      </header>
-      {shape.kind === "flow" ? (
-        <>
-          <div className="approval-flow" aria-hidden="true">
-            <div className="approval-tile approval-tile-caller">
-              <TerminalIcon />
-            </div>
-            <div className="approval-link">
-              <span>
-                <ArrowIcon />
-              </span>
-            </div>
-            <div className={cn("approval-tile approval-tile-target", shape.sensitive && "approval-tile-sensitive")}>
-              {shape.flow.target === "key" ? <KeyIcon /> : <VaultIcon />}
-              {shape.sensitive && (
-                <span className="approval-badge">
-                  <ShieldIcon />
-                </span>
-              )}
-            </div>
-          </div>
-          {/* 拡張の解錠の長い Vault の一覧はこの中だけでスクロールするので、キーボードでもスクロールできるように
-              フォーカスを取れるようにする（スクロールの領域を自動で Tab の順に入れない WebView2 のため） */}
-          <p
-            id="approval-sentence"
-            className={cn("approval-say", shape.fingerprint !== null && "approval-say-list")}
-            tabIndex={0}
-            data-scroll=""
-          >
-            <Segments of={shape.sentence} />
-          </p>
-          {shape.notice !== null && (
-            <p id="approval-notice" className="approval-notice">
-              <VaultIcon />
-              {/* 長い一覧はこの中だけでスクロールする（1 文と同じく、キーボードでもスクロールできる） */}
-              <span tabIndex={0} data-scroll="">
-                <Segments of={shape.notice} />
-              </span>
-            </p>
+      <h1 id="approval-heading">{view.heading}</h1>
+      {hasDeck && (
+        <div id="approval-deck" className="approval-deck" tabIndex={0} data-scroll="" role="group" aria-label="対象">
+          {single !== null ? (
+            <SingleVault vault={single} ring={view.operation === "vault_access"} long={long} />
+          ) : (
+            groups.map((g, i) => <Group key={i} group={g} showPeer={g.peer !== shared} />)
           )}
-          {/* 似た名前のサーバを見分けられるよう、省略せずに折り返す */}
-          {shape.peer !== null && <Details id="approval-peer" className={longPeer ? "approval-peer approval-dense" : "approval-peer"} rows={shape.peer} dense={longPeer} />}
-          <div className="approval-mid">
-            {shape.details.length > 0 && (
-              <section className="approval-card approval-more" aria-label={DETAILS_LABEL}>
-                <button
-                  type="button"
-                  data-toggle="details"
-                  aria-expanded={open}
-                  aria-controls="approval-details"
-                  onClick={onToggle}
-                >
-                  <ChevronIcon />
-                  {DETAILS_LABEL}
-                </button>
-                {open && <Details id="approval-details" rows={shape.details} />}
-              </section>
+          {inDeck.length > 0 && <Items items={inDeck} />}
+        </div>
+      )}
+      {view.code !== null && (
+        <div id="approval-code" className="approval-code">
+          <VerificationCodeBand code={view.code} />
+          <p className="approval-check">一致しない場合は拒否</p>
+        </div>
+      )}
+      <div className="approval-rest" tabIndex={0} data-scroll="" role="group" aria-label="要求">
+        {view.command !== null && (
+          <div id="approval-command" className="approval-command">
+            <div>
+              <code className="brand-mono">
+                <bdi>{view.command.command ?? "コマンド不明"}</bdi>
+              </code>
+              <Tag />
+            </div>
+            {view.command.reason !== null && (
+              <p>
+                <bdi>{view.command.reason}</bdi>
+              </p>
             )}
           </div>
-        </>
-      ) : (
-        shape.groups.length > 0 && (
-          <Body groups={shape.groups} framed={shape.groups.some((g) => g.some((r) => r.kind === "field"))} sensitive={shape.sensitive} dense={shape.dense} />
-        )
-      )}
-      {/* 受取先の指紋・時間付きの範囲・ボタンは、窓の下に一緒に貼り付ける。窓が小さくページがスクロールする
-          ときも、押す前に指紋と範囲が見える（approval.css） */}
-      <div className="approval-foot">
-        {shape.kind === "flow" && shape.fingerprint !== null && (
-          <div className="approval-card approval-fingerprint">
-            <FingerprintIcon />
-            <div>
-              <p id="approval-fingerprint-label">{FINGERPRINT_LABEL}</p>
-              <p id="approval-fingerprint" className="approval-mono">
-                {shape.fingerprint}
+        )}
+        {view.timed !== null && (
+          <Duration key={shown} timed={view.timed} long={long} disabled={verifying} onChange={onDuration} />
+        )}
+        <div id="approval-notes" className="approval-notes">
+          {single !== null && view.items.length > 0 && <Items items={view.items} />}
+          {view.notices.map((n) => (
+            <p key={n}>{n}</p>
+          ))}
+        </div>
+        {view.requester !== null && (
+          <div id="approval-requester" className="approval-requester">
+            <p>
+              {view.requester.label}
+              <Tag />
+            </p>
+            {shared !== null && <PeerLine peer={shared} />}
+            {view.requester.verified_pid !== null && (
+              <p>
+                接続元プロセス {view.requester.verified_pid}
+                <Tag verified />
               </p>
-            </div>
+            )}
           </div>
         )}
-        {shape.kind === "flow" && shape.scope !== null && (
-          <p className="approval-scope">
-            <ClockIcon />
-            <span id="approval-scope">{shape.scope}</span>
-          </p>
-        )}
-        <div className="approval-actions">
-          <M3Button variant="filled" data-button="approve" disabled={verifying} onClick={onClick}>
-            <HelloIcon />
-            {view.approve}
-          </M3Button>
-          {view.timed !== null && (
-            <M3Button variant="tonal" data-button="timed" disabled={verifying} onClick={onClick}>
-        {view.timed}
-            </M3Button>
-          )}
-          <M3Button
-            key={shown}
-            ref={denyRef}
-            variant="outlined"
-            data-button="deny"
-            disabled={verifying}
-            onClick={onClick}
-          >
-            {DENY_LABEL}
-          </M3Button>
-        </div>
+        <Details view={view} open={open} onToggle={onToggle} />
       </div>
+      <div className="approval-actions">
+        <button
+          type="button"
+          className="approval-button approval-button-primary brand-lift"
+          data-button="approve"
+          disabled={verifying}
+          onClick={onClick}
+        >
+          {view.approve_label}
+        </button>
+        <button
+          key={shown}
+          ref={denyRef}
+          type="button"
+          className="approval-button brand-lift"
+          data-button="deny"
+          disabled={verifying}
+          onClick={onClick}
+        >
+          拒否
+        </button>
+        {verifying && (
+          <div className="approval-hello" aria-hidden="true">
+            <i />
+            Windows Hello
+          </div>
+        )}
+      </div>
+      <p className="brand-sr-only" role="status">
+        {verifying ? VERIFYING_STATUS : ""}
+      </p>
     </div>
   );
 }
 
-/** 1 文と、畳まずに出す結果。 */
-function Segments({ of }: { of: Segment[] }) {
-  return of.map((s, i) => {
-    const text = s.vaults ? <VaultLabels value={s.text} /> : s.text;
-    if (s.mark) return <mark key={i}>{text}</mark>;
-    if (s.strong) {
-      return (
-        <b key={i} className={cn(s.code && "approval-mono")}>
-          {text}
-        </b>
-      );
-    }
-    return <Fragment key={i}>{text}</Fragment>;
-  });
+/** 1 つの Vault だけを扱う承認なら、その Vault（大きく出す）。 */
+function singleVault(view: Prompt, groups: VaultGroup[]): PromptVault | null {
+  const [group] = groups;
+  const [vault] = group?.vaults ?? [];
+  const plain = view.operation === "vault_access" || view.operation === "vault_key_store";
+  return plain && groups.length === 1 && group?.vaults.length === 1 && vault !== undefined ? vault : null;
 }
 
-/**
- * Vault の ID と名前の並び。名前には別の Vault の ID も、太字や等幅に見える文字も書けるので、ID だけを枠で囲む。
- * 名前の中の右から左へ書く文字が、隣の ID や区切りの並びを変えないよう、`bdi` で分ける（#397）。
- */
-function VaultLabels({ value }: { value: string }) {
-  return vaultLabels(value).map(({ id, rest }, i) => (
-    <Fragment key={i}>
-      {i > 0 && "、"}
-      {id !== null && (
-        <bdi dir="ltr" className="approval-mono approval-vault-id">
-          {id}
-        </bdi>
-      )}
-      {rest !== "" && <bdi dir="ltr">{rest}</bdi>}
-    </Fragment>
-  ));
-}
-
-/** 名前と値の行（［詳細］の中身と、拡張の解錠の相手）。申告の項目には「申告」、Windows 側で確かめた項目には「Windows で確認」の印を付ける。 */
-function Details({ id, className, rows, dense = false }: { id: string; className?: string; rows: DetailRow[]; dense?: boolean }) {
+/** 値が、本物だと確認した値か。色だけで示さず、必ず文字で出す。 */
+function Tag({ verified = false }: { verified?: boolean }) {
   return (
-    <dl id={id} className={className}>
-      {rows.map((r, i) => (
-        <div key={i} className={dense ? undefined : "contents"}>
-          {/* 出どころの印は項目名に付ける（値が長く折り返しても、読み始めで申告か確かめた値かが分かる） */}
-          <dt>
-            {r.label}
-            {r.tag !== undefined && (
-              <span className="approval-tag">{r.tag === "declared" ? DECLARED_TAG : VERIFIED_TAG}</span>
-            )}
-          </dt>
-          <dd>
-            <span className={cn(r.code && "approval-mono")}>{r.vaults ? <VaultLabels value={r.value} /> : r.value}</span>
+    <em className="approval-tag" data-verified={verified ? "" : undefined}>
+      {verified ? VERIFIED : UNVERIFIED}
+    </em>
+  );
+}
+
+function SingleVault({ vault, ring, long }: { vault: PromptVault; ring: boolean; long: boolean }) {
+  return (
+    <div className="approval-single">
+      <div className="approval-ring" data-long={long ? "" : undefined}>
+        {ring && (
+          <svg viewBox="0 0 164 164" aria-hidden="true">
+            {Array.from({ length: 60 }, (_, i) => (
+              <line key={i} x1="82" y1="3" x2="82" y2={i % 12 === 0 ? 13 : 9} transform={`rotate(${i * 6} 82 82)`} />
+            ))}
+          </svg>
+        )}
+        <VaultDock vaultId={vault.id} size={96} state="raised" />
+      </div>
+      <VaultText vault={vault} />
+    </div>
+  );
+}
+
+/** 名前と、枠の中の Vault ID。名前の中の右から左へ書く文字が、ほかの並びを変えないよう `bdi` で分ける（#397）。 */
+function VaultText({ vault }: { vault: PromptVault }) {
+  return (
+    <div className="approval-vault-text">
+      {vault.sensitive && <p className="approval-sensitive">高機密</p>}
+      <p className="approval-name" data-missing={vault.name === null ? "" : undefined}>
+        <bdi>{vault.name ?? "名前を確認できません"}</bdi>
+        {vault.name_unverified && <Tag />}
+      </p>
+      <VaultId vaultId={vault.id} />
+      {vault.name_alert && <p className="approval-alert">名前に ID のような文字列があります</p>}
+      {vault.effects.length > 0 && (
+        <ul className="approval-effects">
+          {vault.effects.map((e) => (
+            <li key={e}>{e}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Group({ group, showPeer }: { group: VaultGroup; showPeer: boolean }) {
+  return (
+    <section className="approval-group">
+      {group.label !== null && <h2>{group.label}</h2>}
+      {showPeer && group.peer !== null && (
+        <div className="approval-group-peer">
+          <PeerLine peer={group.peer} />
+          <Tag />
+        </div>
+      )}
+      {group.vaults.length === 0 && group.more === 0 ? (
+        <p className="approval-none">なし</p>
+      ) : (
+        <ul className="approval-vaults">
+          {group.vaults.map((v) => (
+            <li key={v.id}>
+              <VaultDock vaultId={v.id} size={52} state={v.change === null ? "seated" : CHANGES[v.change].mark} />
+              <VaultText vault={v} />
+              {v.change !== null && (
+                <b className="approval-change" data-change={v.change}>
+                  {CHANGES[v.change].label}
+                </b>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {group.more > 0 && <p className="approval-none">ほか {group.more} 件</p>}
+    </section>
+  );
+}
+
+/** サーバとアカウント ID。似た名前のサーバを見分けられるよう、省略せずに折り返す。 */
+function PeerLine({ peer }: { peer: Peer }) {
+  return (
+    <p className="approval-peer brand-mono">
+      {peer.origin !== null && (
+        <span>
+          <span className="brand-sr-only">サーバ </span>
+          {peer.origin}
+        </span>
+      )}
+      <span>
+        <span className="brand-sr-only">アカウント ID </span>
+        {peer.account_id}
+      </span>
+    </p>
+  );
+}
+
+function Items({ items }: { items: PromptItem[] }) {
+  return (
+    <dl className="approval-items">
+      {items.map((i) => (
+        <div key={i.label}>
+          <dt>{i.label}</dt>
+          <dd className={i.mono ? "brand-mono" : undefined}>
+            <bdi>{i.value}</bdi>
           </dd>
         </div>
       ))}
@@ -422,114 +451,71 @@ function Details({ id, className, rows, dense = false }: { id: string; className
   );
 }
 
-/** 本文。「名前: 値」の行は表にし、空の行で区切ったまとまりは線で分ける。 */
-function Body({
-  groups,
-  framed,
-  sensitive,
-  dense,
+/** 許可する時間。既定は［今回のみ］。 */
+function Duration({
+  timed,
+  long,
+  disabled,
+  onChange,
 }: {
-  groups: BodyRow[][];
-  framed: boolean;
-  sensitive: boolean;
-  dense: boolean;
+  timed: NonNullable<Prompt["timed"]>;
+  long: boolean;
+  disabled: boolean;
+  onChange: (long: boolean) => void;
 }) {
-  const content = groups.map((rows, i) => (
-    <div
-      key={i}
-      className={cn(
-        "flex flex-col",
-        dense ? "gap-0.5" : "gap-2",
-        i > 0 && (framed ? cn("border-t border-outline-variant", dense ? "pt-1.5" : "pt-3") : "pt-1"),
-      )}
-    >
-      {runs(rows).map((run, j) =>
-        run.kind === "text" ? (
-          <p key={j} className={cn("wrap-anywhere text-on-surface-variant", dense ? "text-[12px] leading-4" : "text-body-large")}>
-            {run.text.startsWith(VAULT_ITEM) ? (
-              <>
-                {VAULT_ITEM}
-                <VaultLabels value={run.text.slice(VAULT_ITEM.length)} />
-              </>
-            ) : (
-              run.text
-            )}
-          </p>
-        ) : (
-          <dl
-            key={j}
-            className={
-              dense
-                ? "approval-dense"
-                : "grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-medium max-[26rem]:grid-cols-1 max-[26rem]:gap-y-0.5"
-            }
-          >
-            {run.fields.map((f, k) => (
-              <div key={k} className={dense ? undefined : "contents"}>
-                <dt className={cn("text-on-surface-variant", !dense && "max-w-52 max-[26rem]:mt-1.5 max-[26rem]:max-w-none max-[26rem]:text-label-medium")}>
-                  {f.label}
-                </dt>
-                <dd className={cn("wrap-anywhere text-on-surface", !dense && "m-0", dense && isPeerLabel(f.label) && "approval-mono")}>
-                  {sensitive && f.label === "Vault" ? (
-                    <mark className="rounded-xs bg-sensitive-container px-1.5 py-0.5 text-on-sensitive-container [box-decoration-break:clone]">
-                      <VaultLabels value={f.value} />
-                    </mark>
-                  ) : isVaultRow(f.label) ? (
-                    <VaultLabels value={f.value} />
-                  ) : (
-                    f.value
-                  )}
-                </dd>
-              </div>
-            ))}
-          </dl>
-        ),
-      )}
-    </div>
-  ));
-  if (!framed) {
-    return (
-      <section aria-label="詳細" className="flex min-h-0 flex-col overflow-y-auto">
-        {/* 説明（aria-describedby）が「詳細」にならないよう、名前の無い要素を指す */}
-        <div id="approval-body" className="flex flex-col gap-2">
-          {content}
-        </div>
-      </section>
-    );
-  }
   return (
-    <Card
-      role="region"
-      aria-label="詳細"
-      variant="filled"
-      size="sm"
-      className={cn("min-h-0 shrink overflow-y-auto px-4", dense && "py-2")}
-    >
-      <div id="approval-body" className={cn("flex flex-col", dense ? "gap-1.5" : "gap-3")}>
-        {content}
+    <div className="approval-duration">
+      <div role="radiogroup" aria-label="許可する時間">
+        {[
+          { label: "今回のみ", value: false },
+          { label: timed.label, value: true },
+        ].map((o) => (
+          <label key={o.label}>
+            <input
+              type="radio"
+              name="duration"
+              checked={long === o.value}
+              disabled={disabled}
+              onChange={() => onChange(o.value)}
+            />
+            <span>{o.label}</span>
+          </label>
+        ))}
       </div>
-    </Card>
+      <p id="approval-caution" className="approval-caution" hidden={!long}>
+        {timed.caution}
+      </p>
+    </div>
   );
 }
 
-type Run =
-  | { kind: "text"; text: string }
-  | { kind: "fields"; fields: { label: string; value: string }[] };
-
-/** 続く「名前: 値」の行を 1 つの表にまとめる。 */
-function runs(rows: BodyRow[]): Run[] {
-  const out: Run[] = [];
-  for (const row of rows) {
-    if (row.kind === "text") {
-      out.push({ kind: "text", text: row.text });
-      continue;
-    }
-    const last = out[out.length - 1];
-    if (last?.kind === "fields") {
-      last.fields.push({ label: row.label, value: row.value });
-    } else {
-      out.push({ kind: "fields", fields: [{ label: row.label, value: row.value }] });
-    }
+function Details({ view, open, onToggle }: { view: Prompt; open: boolean; onToggle: () => void }) {
+  const pid = view.command?.pid ?? null;
+  const folded = view.vaults.filter((g) => g.folded);
+  const items: PromptItem[] = [
+    ...view.details,
+    ...(view.timed !== null ? [{ label: `${view.timed.label}の範囲`, value: view.timed.scope, mono: false }] : []),
+    ...(pid !== null ? [{ label: `CLI のプロセス ID（${UNVERIFIED}）`, value: String(pid), mono: true }] : []),
+  ];
+  if (items.length === 0 && folded.length === 0) {
+    return null;
   }
-  return out;
+  return (
+    <section className="approval-details">
+      <button type="button" data-toggle="details" aria-expanded={open} aria-controls="approval-details" onClick={onToggle}>
+        <svg viewBox="0 0 10 10" aria-hidden="true">
+          <path d="M1 0l8 5-8 5z" />
+        </svg>
+        詳細
+      </button>
+      {open && (
+        <div id="approval-details">
+          {items.length > 0 && <Items items={items} />}
+          {folded.map((g, i) => (
+            <Group key={i} group={g} showPeer />
+          ))}
+        </div>
+      )}
+    </section>
+  );
 }
