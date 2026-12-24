@@ -345,7 +345,7 @@ describe("控えを読めない・使えないとき", () => {
 });
 
 describe("控えの範囲と削除", () => {
-  it("ログアウトでは消さず、アカウントの削除と［この端末から削除］で、そのアカウントの分だけ消す", async () => {
+  it("ログアウトでは消さず、アカウントの削除と［このデバイスから削除］で、そのアカウントの分だけ消す", async () => {
     const { secretKey, session } = await account();
     const other = webAccountKeysKey("other-account");
     localStorage.setItem(other, "other");

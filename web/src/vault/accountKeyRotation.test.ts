@@ -152,7 +152,7 @@ describe("版 2 への自動の切り替え", () => {
     expect(again.getSnapshot().kdfNotice).toBe(ROTATION_PENDING_NOTICE);
   });
 
-  it("ほかの端末が先に切り替えたら、自分の Account Key を捨て、勝った端末の Account Key を開く", async () => {
+  it("ほかのデバイスが先に切り替えたら、自分の Account Key を捨て、勝ったデバイスの Account Key を開く", async () => {
     const { secretKey, vaults } = await v1Account();
     server.keyHierarchyV2 = true;
     const release = server.hold((m, p) => m === "POST" && p === "/api/v1/account/key-hierarchy");
@@ -217,7 +217,7 @@ describe("版 2 への自動の切り替え", () => {
     expect(requests("POST", "/account/master-kdf")).toHaveLength(1);
   });
 
-  it("ほかの端末の版 2 への切り替えに追従するときも、第 2 段のコストの低下は受け付けない", async () => {
+  it("ほかのデバイスの版 2 への切り替えに追従するときも、第 2 段のコストの低下は受け付けない", async () => {
     server.kdfTarget = { memory_kib: 256, iterations: 1, parallelism: 1 };
     const { secretKey } = await v1Account();
     const syncs = requests("GET", /\/sync/).length;
@@ -282,7 +282,7 @@ describe("Account Key の作り直し", () => {
     expect(again.item(vaults[0]!.id, vaults[0]!.itemId)?.payload?.title).toBe("開発のアイテム");
   });
 
-  it("疑わしいパスキーを消すときは、パスキーで確かめてから始める", async () => {
+  it("疑わしいパスキーを消すときは、パスキーで確認してから始める", async () => {
     const { secretKey, session } = await v2Account();
     server.recoveryCodes.set(EMAIL, new Set(["c1"]));
     await expect(session.beginAccountKeyRotation(PASSWORD, secretKey, [1])).rejects.toThrow();
@@ -325,7 +325,7 @@ describe("Account Key の作り直し", () => {
     expect(session.item(vaults[1]!.id, vaults[1]!.itemId)?.payload?.title).toBe("個人のアイテム");
   });
 
-  it("作り直しの途中でログインした端末は、今と保留の Account Key を Vault ごとに選んで開き、続きを行える", async () => {
+  it("作り直しの途中でログインしたデバイスは、今と保留の Account Key を Vault ごとに選んで開き、続きを行える", async () => {
     const { secretKey, session } = await v2Account();
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     const pending = server.user(EMAIL).pendingAccountKeyId!;
@@ -421,7 +421,7 @@ describe("Account Key の作り直し", () => {
     expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: pending });
   });
 
-  it("確定の応答も状態も届かなかったあと、ほかの端末が次の作り直しを始めていても、それは進めない", async () => {
+  it("確定の応答も状態も届かなかったあと、ほかのデバイスが次の作り直しを始めていても、それは進めない", async () => {
     const { secretKey, session } = await v2Account();
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     const pending = server.user(EMAIL).pendingAccountKeyId!;
@@ -521,7 +521,7 @@ describe("Account Key の作り直し", () => {
     expect(session.api.signedIn).toBe(false);
   });
 
-  it("［続ける］の同期でほかの端末の確定に追従しても、キャンセル扱いにせずに完了とする", async () => {
+  it("［続ける］の同期でほかのデバイスの確定に追従しても、キャンセル扱いにせずに完了とする", async () => {
     const { secretKey, session } = await v2Account();
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     const pending = server.user(EMAIL).pendingAccountKeyId!;
@@ -535,7 +535,7 @@ describe("Account Key の作り直し", () => {
     expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: pending });
   });
 
-  it("ほかの端末が取りやめたら（世代は進まない）、同期で手元の保留の鍵を捨てる", async () => {
+  it("ほかのデバイスが取りやめたら（世代は進まない）、同期で手元の保留の鍵を捨てる", async () => {
     const { secretKey, session } = await v2Account();
     const current = server.user(EMAIL).accountKeyId!;
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
@@ -548,7 +548,7 @@ describe("Account Key の作り直し", () => {
     expect(requests("POST", "/vaults").at(-1)!.body).toMatchObject({ account_key_id: current });
   });
 
-  it("ほかの端末が取りやめたあとの書き込みが断られたら、取り直して保留の鍵を捨てる", async () => {
+  it("ほかのデバイスが取りやめたあとの書き込みが断られたら、取り直して保留の鍵を捨てる", async () => {
     const { secretKey, session } = await v2Account();
     const current = server.user(EMAIL).accountKeyId!;
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
@@ -598,7 +598,7 @@ describe("2 台で進める・ロックと重なる", () => {
     });
   }
 
-  it("一覧を作ったあとにほかの端末が作り直しを確定したら、もう暗号化し直さずに完了とする", async () => {
+  it("一覧を作ったあとにほかのデバイスが作り直しを確定したら、もう暗号化し直さずに完了とする", async () => {
     const { secretKey, session } = await v2Account();
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     const pending = server.user(EMAIL).pendingAccountKeyId!;
@@ -613,7 +613,7 @@ describe("2 台で進める・ロックと重なる", () => {
     expect(titles(other)).toEqual(["個人のアイテム", "開発のアイテム"]);
   });
 
-  it("一覧を作ったあとにほかの端末が切り替えた Vault は飛ばし、残りだけを進める", async () => {
+  it("一覧を作ったあとにほかのデバイスが切り替えた Vault は飛ばし、残りだけを進める", async () => {
     const { secretKey, vaults, session } = await v2Account();
     await session.beginAccountKeyRotation(PASSWORD, secretKey, []);
     const pending = server.user(EMAIL).pendingAccountKeyId!;

@@ -41,7 +41,7 @@ export function ForgotPassword({ api: given, onRecover }: { api?: ApiClient; onR
       }
     >
       <section aria-labelledby={titleId}>
-        <FormTitle id={titleId}>
+        <FormTitle id={titleId} longWords>
           <span className="inline-block max-w-full">マスターパスワードを</span><wbr /><span className="inline-block max-w-full">忘れた場合</span>
         </FormTitle>
         <div className="flex flex-col gap-4">
@@ -54,19 +54,19 @@ export function ForgotPassword({ api: given, onRecover }: { api?: ApiClient; onR
             </>
           )}
           <section aria-labelledby={kitId} className="flex flex-col gap-3">
-            <h2 id={kitId} className="text-title-medium">緊急キット</h2>
-            <a href="/" className={cn(buttonVariants({ variant: "outlined" }), actionClass)}>
+            <h2 id={kitId} className="text-[14px] font-bold">緊急キット</h2>
+            <a href="/" data-slot="button" data-variant="outlined" className={cn(buttonVariants({ variant: "outlined" }), actionClass)}>
               緊急キットでログイン
             </a>
           </section>
         </div>
         <section aria-labelledby={recreateId} className="mt-6 flex flex-col gap-3 border-t border-outline-variant pt-5">
-          <h2 id={recreateId} className="text-title-medium">
+          <h2 id={recreateId} className="text-[14px] font-bold">
             アカウントを作り直す<wbr /><span className="inline-block max-w-full">（すべてのデータを削除）</span>
           </h2>
           {signups === "closed" && <ErrorMessage>このサーバは登録を受け付けていません</ErrorMessage>}
           {signups === "invite" && <ErrorMessage>新しい招待コードが必要です</ErrorMessage>}
-          <code className="rounded-md bg-surface-container-highest px-4 py-3 font-mono text-body-small wrap-anywhere">
+          <code className="rounded-sm bg-surface-container-high px-4 py-3 font-mono text-body-small wrap-anywhere">
             serk-server account delete --email <span className="inline-block max-w-full">&lt;メールアドレス&gt;</span>
           </code>
         </section>

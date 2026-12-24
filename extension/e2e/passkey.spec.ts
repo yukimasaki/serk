@@ -74,7 +74,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       await page.getByLabel("マスターパスワード", { exact: true }).fill(PASSWORD);
       await page.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await page.getByRole("button", { name: "登録", exact: true }).click();
-      await page.getByRole("alertdialog", { name: "ほかの端末をログアウトしますか？" }).getByRole("button", { name: "登録してログアウト" }).click();
+      await page.getByRole("alertdialog", { name: "ほかのデバイスをログアウトしますか？" }).getByRole("button", { name: "登録してログアウト" }).click();
       const codes = page.getByRole("region", { name: "復旧コード" });
       await codes.getByRole("checkbox", { name: "復旧コードを保管しました" }).check();
       await codes.getByRole("button", { name: "完了" }).click();

@@ -63,7 +63,7 @@ export function ServerRestoreForm({
     if (!confirmed || busy) return;
     const key = keySaved ? savedSecretKey(email) : secretKey;
     if (key === null) {
-      setKeyError("この端末に保存した Secret Key を読めませんでした。");
+      setKeyError("このデバイスに保存した Secret Key を読めませんでした。");
       return;
     }
     setKeyError(null);

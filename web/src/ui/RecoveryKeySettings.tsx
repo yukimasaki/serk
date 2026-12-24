@@ -43,7 +43,7 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
     void recoveryKeyStatus(session.api, controller.signal).then((next) => {
       if (!controller.signal.aborted) {
         if (refresh > 0 && previousId.current !== null && next?.recovery_key_id === null) {
-          setInfo("復旧キーが無効になりました。作り直してください。");
+          setInfo("復旧キーが無効になりました。再生成してください。");
         }
         previousId.current = next?.recovery_key_id ?? null;
         setStatus(next);
@@ -126,7 +126,7 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
     } catch (err) {
       if (controller.signal.aborted) return;
       if (err instanceof ApiError && err.code === "recovery_key_changed") {
-        setError("別の端末で復旧キーが更新されました。");
+        setError("別のデバイスで復旧キーが更新されました。");
         if (modal?.kind === "draft") {
           dialog.current?.close();
           setModal(null);
@@ -239,14 +239,14 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
           {status?.recovery_created_at != null && (
             <p className="text-body-small text-on-surface-variant">
               作成日 {new Date(status.recovery_created_at).toLocaleDateString("ja-JP")}
-              {recoveryKeyNeedsResetup(status) && "・作り直しが必要"}
+              {recoveryKeyNeedsResetup(status) && "・再生成が必要"}
             </p>
           )}
         </div>
         {available && status && (
           <div className="flex flex-wrap gap-2">
             <Button type="button" variant="tonal" onClick={begin} disabled={disabled}>
-              {active ? "作り直す" : "復旧キーを作成"}
+              {active ? "再生成" : "復旧キーを作成"}
             </Button>
             {active && <Button type="button" variant="text" onClick={() => {
               setInfo(null);
@@ -262,11 +262,11 @@ export function RecoveryKeySettings({ session, refresh, focus, onFocused, onRelo
       </div>}
       {modal && (
         <dialog ref={dialog} aria-labelledby={dialogTitle}
-          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-3xl bg-surface-container-high p-6 text-on-surface shadow-xl backdrop:bg-black/45 print:hidden"
+          className="brand-lift m-auto w-[calc(100%-2rem)] max-w-md rounded-[18px] bg-surface-container p-8 text-on-surface [--brand-h:26] backdrop:bg-black/45 print:hidden"
           onCancel={(e) => { e.preventDefault(); close(); }}>
           <form className="flex flex-col gap-4" onSubmit={submit}>
-            <h2 id={dialogTitle} className="text-headline-small">
-              {modal.kind === "draft" ? "復旧キーを保管" : modal.kind === "delete" ? "復旧キーを無効にする" : active ? "復旧キーを作り直す" : "復旧キーを作成"}
+            <h2 id={dialogTitle} className="text-[20px] font-bold">
+              {modal.kind === "draft" ? "復旧キーを保管" : modal.kind === "delete" ? "復旧キーを無効にする" : active ? "復旧キーを再生成" : "復旧キーを作成"}
             </h2>
             {modal.kind === "draft" ? (
               <>

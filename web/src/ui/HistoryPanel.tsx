@@ -54,7 +54,7 @@ export function HistoryPanel({
   return (
     <article className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
       <PaneTopBar onBack={onClose} backAlways autoFocusBack title="履歴" />
-      <h2 id={titleId} className="px-4 pt-1 pb-3 text-title-large [overflow-wrap:anywhere] @min-[480px]:px-6">
+      <h2 id={titleId} className="px-6 pt-1 pb-4 text-[28px] leading-tight font-bold [overflow-wrap:anywhere] @min-[560px]:px-10">
         <span className="sr-only">履歴 · </span>
         {item.payload?.title}
       </h2>
@@ -68,8 +68,11 @@ export function HistoryPanel({
           履歴を読み込めませんでした。
         </Alert>
       )}
+      {state.kind === "ready" && state.revisions.length === 0 && (
+        <p className="px-6 text-body-medium text-on-surface-variant @min-[560px]:px-10">以前のバージョンはありません</p>
+      )}
       {state.kind === "ready" && state.revisions.length > 0 && (
-        <ol className="flex flex-col gap-0.5 px-2 pb-6 @min-[480px]:px-4" aria-label="バージョンの一覧">
+        <ol className="flex flex-col gap-0.5 px-3 pb-6 @min-[560px]:px-7" aria-label="バージョンの一覧">
           {state.revisions.map((r) => {
             const open = r.revisionNumber === selected;
             return (
@@ -82,11 +85,11 @@ export function HistoryPanel({
                   onClick={() => setSelected(open ? null : r.revisionNumber)}
                   className="state-layer grid min-h-11 w-full cursor-pointer grid-cols-[3rem_minmax(0,1fr)_auto_auto] items-center gap-3 rounded-md px-2 text-left focus-ring-inset"
                 >
-                  <span className="font-mono text-label-medium text-on-surface-variant">v{r.revisionNumber}</span>
-                  <span className="truncate text-body-large">
+                  <span className="text-[13px] tabular-nums text-on-surface-variant">v{r.revisionNumber}</span>
+                  <span className="truncate text-[14px] font-bold">
                     {r.payload ? r.payload.title || "（タイトルなし）" : "（復号できません）"}
                   </span>
-                  <span className="font-mono text-body-small tabular-nums text-on-surface-variant">
+                  <span className="text-[13px] tabular-nums text-on-surface-variant">
                     {formatTime(r.createdAt)} まで
                   </span>
                   <ChevronDownIcon
@@ -97,7 +100,7 @@ export function HistoryPanel({
                   <div id={bodyId} className="pb-3" aria-label={`v${r.revisionNumber} の内容`} role="group">
                     {r.payload ? (
                       // 版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す
-                      <PayloadView key={r.revisionNumber} payload={r.payload} showTags />
+                      <PayloadView key={r.revisionNumber} payload={r.payload} />
                     ) : (
                       <p className="px-4 text-body-medium text-on-surface-variant">このバージョンは復号できません。</p>
                     )}

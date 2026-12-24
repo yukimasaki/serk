@@ -63,7 +63,7 @@ export class WasmLoadError extends Error {
  */
 export class KdfUnavailableError extends Error {
   constructor() {
-    super("この端末のブラウザではメモリが足りず、このアカウントを開けません。");
+    super("このデバイスのブラウザではメモリが足りず、このアカウントを開けません。");
     this.name = "KdfUnavailableError";
   }
 }

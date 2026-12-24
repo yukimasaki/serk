@@ -62,11 +62,37 @@ function renderPane(over: Partial<Parameters<typeof ItemListPane>[0]> = {}) {
   return props;
 }
 
+describe("ItemListPane の種類の見出し", () => {
+  it("種類ごとに見出しを付けて決まった順に並べ、見出しは件数に数えない", () => {
+    const [a, b, c] = items as [ItemEntry, ItemEntry, ItemEntry];
+    const props = renderPane({
+      items: [
+        { ...a, payload: null },
+        { ...b, payload: { ...b.payload!, kind: "ssh_key" } },
+        { ...c, payload: { ...c.payload!, kind: "login" } },
+      ],
+    });
+    const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    expect(headings).toEqual(["ログイン", "SSH 鍵", "復号できないアイテム"]);
+    const rows = screen.getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(rows[2]).toHaveAttribute("aria-posinset", "3");
+    expect(rows[2]).toHaveAttribute("aria-setsize", "3");
+    // 見出しをまたいで、次のアイテムへ移る
+    const first = screen.getByRole("button", { name: "C" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "B" }));
+    fireEvent.click(document.activeElement!);
+    expect(props.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: "b" }));
+  });
+});
+
 describe("ItemListPane の列とタグ", () => {
   it("一覧の列を表示し、すべてのアイテムの表示では Vault 列を含む", () => {
     renderPane({ showVault: true });
     const headings = within(screen.getByRole("group", { name: "列の見出し" }));
-    for (const label of ["種類", "タイトル", "Vault", "タグ", "更新日"]) {
+    for (const label of ["タイトル", "Vault", "タグ", "更新日"]) {
       expect(headings.getByText(label)).toBeVisible();
     }
   });
@@ -86,7 +112,7 @@ describe("ItemListPane のキーボード操作", () => {
   it("/ で検索へ、検索の ↓ で一覧へ、↑↓ で行を移り、先頭の ↑ で検索に戻る", () => {
     renderPane();
     fireEvent.keyDown(window, { key: "/" });
-    const search = screen.getByRole("searchbox", { name: "検索" });
+    const search = screen.getByRole("searchbox", { name: "アイテムを検索" });
     expect(document.activeElement).toBe(search);
     fireEvent.keyDown(search, { key: "ArrowDown" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "A" }));
@@ -99,7 +125,7 @@ describe("ItemListPane のキーボード操作", () => {
 
   it("入力中は / を横取りしない", () => {
     renderPane();
-    const search = screen.getByRole("searchbox", { name: "検索" });
+    const search = screen.getByRole("searchbox", { name: "アイテムを検索" });
     search.focus();
     const ev = new KeyboardEvent("keydown", { key: "/", cancelable: true });
     window.dispatchEvent(ev);
@@ -117,7 +143,7 @@ describe("ItemListPane のキーボード操作", () => {
 
   it("検索で Enter を押すと、起点の行を開き、Esc で検索語を消す", () => {
     const props = renderPane({ query: "x" });
-    const search = screen.getByRole("searchbox", { name: "検索" });
+    const search = screen.getByRole("searchbox", { name: "アイテムを検索" });
     fireEvent.keyDown(search, { key: "Enter" });
     expect(props.onOpen).toHaveBeenCalledWith(items[0]);
     fireEvent.keyDown(search, { key: "Escape" });
@@ -126,7 +152,7 @@ describe("ItemListPane のキーボード操作", () => {
 
   it("IME の変換中の Enter・↓・Esc は横取りしない", () => {
     const props = renderPane({ query: "x" });
-    const search = screen.getByRole("searchbox", { name: "検索" });
+    const search = screen.getByRole("searchbox", { name: "アイテムを検索" });
     search.focus();
     fireEvent.keyDown(search, { key: "Enter", isComposing: true });
     fireEvent.keyDown(search, { key: "ArrowDown", keyCode: 229 });
@@ -148,7 +174,7 @@ describe("ItemListPane のキーボード操作", () => {
     renderPane({ inTrash: true, onNew: undefined });
     expect(screen.queryByRole("button", { name: /をコピー/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "タグでフィルター" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "新規アイテム" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "アイテムを追加" })).not.toBeInTheDocument();
   });
 });
 

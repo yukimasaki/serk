@@ -6,7 +6,7 @@ import { ApiClient } from "./api/client";
 import { resetSettingsForTest } from "./lib/settings";
 import { FakeServer } from "./test/fakeServer";
 import { printer } from "./ui/EmergencyKit";
-import { VaultSession } from "./vault/session";
+import { VaultSession, newSecretKey, registerAccount } from "./vault/session";
 import { emptyPayload } from "./vault/types";
 
 let server: FakeServer;
@@ -43,6 +43,12 @@ function chooseMenu(name: string) {
   fireEvent.click(screen.getByRole("menuitem", { name }));
 }
 
+/** 一覧の見出しの Vault の「⋮」を開き、項目を選ぶ。 */
+function chooseVaultMenu(name: string) {
+  fireEvent.click(screen.getByRole("button", { name: "Vault のメニュー" }));
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promise<string> {
   render(<App />);
   fireEvent.click(screen.getByRole("button", { name: "アカウントを作成" }));
@@ -68,6 +74,44 @@ async function registerAndLogin(beforeLogin?: () => Promise<void> | void): Promi
   await screen.findByRole("button", { name: "新規 Vault" });
   return secretKey;
 }
+
+describe("CLI や拡張機能から開いたログイン", () => {
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("ログインとロック解除の見出しに目的を出し、URL の文字は出さない", async () => {
+    window.history.replaceState(null, "", "/?local-transfer=injected-text");
+    const { container } = render(<App />);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Vault の鍵をこの PC に保存");
+    expect(screen.getByText("CLI")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("injected-text");
+  });
+
+  it("拡張機能の承認ページは、ログインするまで確認コードの入力を出さず、URL のコードも使わない", async () => {
+    window.history.replaceState(null, "", "/login/approve?flow=extension#code=ABCD-EFGH");
+    render(<App extensionApproval />);
+    expect(screen.getByRole("heading", { name: "拡張機能の承認" })).toBeInTheDocument();
+    expect(screen.getByLabelText("メールアドレス")).toHaveValue("");
+    expect(screen.queryByLabelText("確認コード")).toBeNull();
+    cleanup();
+
+    // ログインすると承認ページが開く
+    const api = new ApiClient();
+    const secretKey = newSecretKey();
+    await registerAccount(api, "user@example.com", "correct horse battery", secretKey);
+    render(<App extensionApproval />);
+    enterEmail("user@example.com");
+    type("マスターパスワード", "correct horse battery");
+    type("Secret Key", secretKey);
+    fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
+    expect(await screen.findByLabelText("確認コード")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    expect(await screen.findByRole("button", { name: "新規 Vault" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+    fireEvent.click(screen.getByRole("button", { name: "ロック" }));
+    // 閉じたあとは、目的を出さない
+    expect(await screen.findByRole("heading", { name: "ロック中" })).toBeInTheDocument();
+  });
+});
 
 describe("App", () => {
   it("パスワード変更で失効したら、ログイン画面に変更日時を表示する", async () => {
@@ -146,7 +190,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
     expect(await screen.findByRole("button", { name: "開発" })).toHaveAttribute("aria-current", "page");
 
-    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    fireEvent.click(screen.getByRole("button", { name: "アイテムを追加" }));
     type("タイトル", "GitHub トークン");
     type("フィールド 1 の名前", "token");
     type("フィールド 1 の値", "ghp_secret");
@@ -155,7 +199,7 @@ describe("App", () => {
     const detail = await screen.findByRole("article");
     expect(within(detail).getByRole("heading", { name: "GitHub トークン" })).toBeInTheDocument();
     expect(within(detail).queryByText("ghp_secret")).not.toBeInTheDocument();
-    expect(within(detail).getByText("••••••••")).toBeInTheDocument();
+    expect(within(detail).getByRole("button", { name: "tokenを表示" })).toBeInTheDocument();
 
     fireEvent.click(within(detail).getByRole("button", { name: "tokenを表示" }));
     expect(within(detail).getByText("ghp_secret")).toBeInTheDocument();
@@ -168,11 +212,11 @@ describe("App", () => {
     expect(writeText).toHaveBeenCalledWith("ghp_secret");
 
     const list = screen.getByRole("region", { name: "アイテム" });
-    type("検索", "github");
+    type("アイテムを検索", "github");
     expect(within(list).getByText("GitHub トークン")).toBeInTheDocument();
-    type("検索", "ghp_secret");
+    type("アイテムを検索", "ghp_secret");
     expect(within(list).getByText("一致するアイテムがありません")).toBeInTheDocument();
-    type("検索", "");
+    type("アイテムを検索", "");
 
     // ロックすると内容が消え、ロック解除で戻る。
     fireEvent.click(screen.getByRole("button", { name: "ロック" }));
@@ -189,8 +233,8 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "新規 Vault" }));
     type("Vault 名", "v");
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
-    await screen.findByRole("button", { name: "新規アイテム" });
-    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    await screen.findByRole("button", { name: "アイテムを追加" });
+    fireEvent.click(screen.getByRole("button", { name: "アイテムを追加" }));
     type("タイトル", "旧タイトル");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await screen.findByRole("heading", { name: "旧タイトル" });
@@ -216,18 +260,18 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: /旧タイトル/ })).toBeInTheDocument();
   });
 
-  it("ログインの「この端末に保存」は既定でオフで、選ばなければ Secret Key を保存しない", async () => {
+  it("ログインの「このデバイスに保存」は既定でオフで、選ばなければ Secret Key を保存しない", async () => {
     await registerAndLogin();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
   });
 
-  it("「この端末に保存」を選ぶと、次からマスターパスワードだけでログインとロックの解除ができ、設定から削除できる", async () => {
+  it("「このデバイスに保存」を選ぶと、次からマスターパスワードだけでログインとロックの解除ができ、設定から削除できる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
 
     enterEmail("user@example.com");
-    const remember = screen.getByRole("checkbox", { name: "この端末に保存" });
+    const remember = screen.getByRole("checkbox", { name: "このデバイスに保存" });
     expect(remember).not.toBeChecked();
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
@@ -289,7 +333,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
@@ -302,7 +346,7 @@ describe("App", () => {
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     type("マスターパスワード", "whatever password");
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
@@ -316,24 +360,24 @@ describe("App", () => {
     // もう一度開くと、「この端末に保存」は既定のオフに戻っている。
     chooseMenu("別のアカウントでログイン");
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
-    expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "このデバイスに保存" })).not.toBeChecked();
   });
 
-  it("ログインの画面からも、保存したアカウントをこの端末から削除できる", async () => {
+  it("ログインの画面からも、保存したアカウントをこのデバイスから削除できる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    chooseMenu("この端末から削除");
+    chooseMenu("このデバイスから削除");
     expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
     expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
@@ -360,7 +404,7 @@ describe("App", () => {
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
     expect(screen.getByRole("menuitem", { name: "別のアカウントでログイン" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "この端末から削除" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "このデバイスから削除" })).not.toBeInTheDocument();
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -379,7 +423,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("other@example.com"));
@@ -433,7 +477,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
@@ -456,7 +500,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
   });
 
-  it("この端末に保存できなかったときは、ログインしたうえで知らせる", async () => {
+  it("このデバイスに保存できなかったときは、ログインしたうえで知らせる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
@@ -466,10 +510,10 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
-    expect(screen.getByText("この端末に保存できませんでした。")).toBeInTheDocument();
+    expect(screen.getByText("このデバイスに保存できませんでした。")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
     vi.mocked(Storage.prototype.setItem).mockRestore();
     // ロックを解除しても出し直さない。
@@ -479,7 +523,7 @@ describe("App", () => {
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
     await screen.findByRole("button", { name: "新規 Vault" });
-    expect(screen.queryByText("この端末に保存できませんでした。")).not.toBeInTheDocument();
+    expect(screen.queryByText("このデバイスに保存できませんでした。")).not.toBeInTheDocument();
   });
 
   it("ログインに失敗したらエラーを表示する", async () => {
@@ -505,7 +549,7 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
   });
 
-  it("招待制のサーバでは、招待コードを確かめてから Secret Key を作り、同じコードで登録する", async () => {
+  it("招待制のサーバでは、招待コードを確認してから Secret Key を作り、同じコードで登録する", async () => {
     server.inviteOnly = true;
     server.invites.set("ABCDEFGHJKMNPQRS", { email: null, used: false });
     render(<App />);
@@ -705,11 +749,11 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "新規 Vault" }));
     type("Vault 名", name);
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
-    await screen.findByRole("button", { name: "新規アイテム" });
+    await screen.findByRole("button", { name: "アイテムを追加" });
   }
 
   async function createItem(title: string, secret: string) {
-    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    fireEvent.click(screen.getByRole("button", { name: "アイテムを追加" }));
     type("タイトル", title);
     type("フィールド 1 の名前", "password");
     type("フィールド 1 の値", secret);
@@ -747,7 +791,7 @@ describe("App", () => {
     expect(screen.queryByText("secret-b")).not.toBeInTheDocument();
   });
 
-  it("履歴を開いたあとにほかの端末で更新されたら、復元せずに知らせる", async () => {
+  it("履歴を開いたあとにほかのデバイスで更新されたら、復元せずに知らせる", async () => {
     await registerAndLogin();
     await createVault("v");
     await createItem("A", "s1");
@@ -765,7 +809,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(screen.getByRole("button", { name: "同期" })).toBeEnabled());
     const puts = server.requests.filter((r) => r.method === "PUT").length;
     fireEvent.click(screen.getByRole("button", { name: "このバージョンに復元" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更");
     expect(server.requests.filter((r) => r.method === "PUT")).toHaveLength(puts);
   });
 
@@ -797,7 +841,7 @@ describe("App", () => {
     await createVault("個人");
     await createItem("A", "secret-a");
     await createVault("仕事");
-    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    fireEvent.click(screen.getByRole("button", { name: "アイテムを追加" }));
     type("タイトル", "W");
     type("タグ", "db");
     fireEvent.keyDown(screen.getByLabelText("タグ"), { key: "Enter" });
@@ -810,7 +854,7 @@ describe("App", () => {
     const list = screen.getByRole("region", { name: "アイテム" });
     expect(within(list).getByRole("button", { name: "A" })).toBeInTheDocument();
     expect(within(list).getByRole("button", { name: "W" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "新規アイテム" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "アイテムを追加" })).toBeInTheDocument();
 
     // タグで絞り込む
     fireEvent.click(within(nav).getByRole("button", { name: "db" }));
@@ -851,7 +895,7 @@ describe("App", () => {
     // 検索欄で Esc（検索語が空のとき）を押すと詳細を閉じ、フォーカスは検索欄に残す
     fireEvent.click(within(list).getByRole("button", { name: "A" }));
     await screen.findByRole("heading", { name: "A" });
-    const search = screen.getByRole("searchbox", { name: "検索" });
+    const search = screen.getByRole("searchbox", { name: "アイテムを検索" });
     search.focus();
     // IME の変換の取り消しの Esc では閉じない
     fireEvent.keyDown(search, { key: "Escape", isComposing: true });
@@ -887,7 +931,7 @@ describe("App", () => {
   it("タグは 1 つずつ扱い、カンマを含むタグも分割しない", async () => {
     await registerAndLogin();
     await createVault("v");
-    fireEvent.click(screen.getByRole("button", { name: "新規アイテム" }));
+    fireEvent.click(screen.getByRole("button", { name: "アイテムを追加" }));
     type("タイトル", "T");
     type("タグ", "a,b");
     fireEvent.keyDown(screen.getByLabelText("タグ"), { key: "Enter" });
@@ -1046,22 +1090,23 @@ describe("App", () => {
     await createVault("残す");
 
     fireEvent.click(screen.getByRole("button", { name: "開発" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Vault を編集" }));
+    await screen.findByRole("button", { name: "Vault のメニュー" });
+    chooseVaultMenu("Vault を編集");
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     expect(await screen.findByRole("button", { name: "本番" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("status")).toHaveTextContent("Vault を更新しました。");
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
-    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    chooseVaultMenu("Vault を削除");
     await vi.waitFor(() =>
       expect(confirm).toHaveBeenCalledWith(expect.stringContaining("アイテム 2 件も削除され")),
     );
-    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Vault を削除" })).toBeEnabled());
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Vault のメニュー" })).toBeEnabled());
     expect(server.requests.some((r) => r.method === "DELETE")).toBe(false);
 
     confirm.mockReturnValueOnce(true);
-    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    chooseVaultMenu("Vault を削除");
     await screen.findByText("Vault を削除しました。", { exact: false });
     expect(screen.queryByRole("button", { name: "本番" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "残す" })).toHaveAttribute("aria-current", "page");
@@ -1075,7 +1120,7 @@ describe("App", () => {
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("checkbox", { name: "高機密" }));
     fireEvent.click(screen.getByRole("button", { name: "作成" }));
-    await screen.findByRole("button", { name: "新規アイテム" });
+    await screen.findByRole("button", { name: "アイテムを追加" });
     await createItem("DB", "s1");
     await createVault("開発");
 
@@ -1091,7 +1136,7 @@ describe("App", () => {
     expect(heading.parentElement).toHaveTextContent("高機密");
 
     // 編集で外す
-    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
+    chooseVaultMenu("Vault を編集");
     const box = screen.getByRole("checkbox", { name: "高機密" });
     expect(box).toBeChecked();
     fireEvent.click(box);
@@ -1109,15 +1154,15 @@ describe("App", () => {
     await createVault("v");
     const vaultId = [...server.vaults.keys()][0]!;
     const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
-    await other.createItem(vaultId, { ...emptyPayload(), title: "ほかの端末で足した" });
+    await other.createItem(vaultId, { ...emptyPayload(), title: "ほかのデバイスで足した" });
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
-    expect(screen.getByRole("button", { name: /ほかの端末で足した/ })).toBeInTheDocument();
+    chooseVaultMenu("Vault を削除");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更されたため、実行できませんでした。");
+    expect(screen.getByRole("button", { name: /ほかのデバイスで足した/ })).toBeInTheDocument();
     expect(server.vaults.has(vaultId)).toBe(true);
   });
-  it("選んでいた Vault がほかの端末で削除されたら、残っている Vault を表示する", async () => {
+  it("選んでいた Vault がほかのデバイスで削除されたら、残っている Vault を表示する", async () => {
     await registerAndLogin();
     await createVault("A");
     await createVault("B");
@@ -1136,14 +1181,14 @@ describe("App", () => {
     await createVault("開発");
     const vaultId = [...server.vaults.keys()][0]!;
     const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
-    await other.renameVault(vaultId, "ほかの端末の名前");
+    await other.renameVault(vaultId, "ほかのデバイスの名前");
 
-    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
+    chooseVaultMenu("Vault を編集");
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更されたため、実行できませんでした。");
     expect(screen.queryByLabelText("Vault 名")).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "ほかの端末の名前" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ほかのデバイスの名前" })).toBeInTheDocument();
     expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(2);
   });
 
@@ -1185,18 +1230,18 @@ describe("App", () => {
     await other.createItem(vaultId, { ...emptyPayload(), title: "足したアイテム" });
     // この端末の名前の変更は通るが、その後の同期が失敗する。そのあいだにほかの端末が名前を変える。
     server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
-    fireEvent.click(screen.getByRole("button", { name: "Vault を編集" }));
-    type("Vault 名", "この端末の名前");
+    chooseVaultMenu("Vault を編集");
+    type("Vault 名", "このデバイスの名前");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await screen.findByRole("heading", { name: "この端末の名前" });
+    await screen.findByRole("heading", { name: "このデバイスの名前" });
     await other.sync();
-    await other.renameVault(vaultId, "ほかの端末の名前");
+    await other.renameVault(vaultId, "ほかのデバイスの名前");
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    fireEvent.click(screen.getByRole("button", { name: "Vault を削除" }));
+    chooseVaultMenu("Vault を削除");
     await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(confirm).toHaveBeenCalledWith(
-      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件も削除され、元に戻せません。",
+      "Vault「ほかのデバイスの名前」を削除しますか？アイテム 1 件も削除され、元に戻せません。",
     );
   });
 });

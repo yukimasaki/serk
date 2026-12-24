@@ -154,7 +154,7 @@ describe("確認の画面に出した範囲との比較", () => {
   const scope = (accountKey: boolean, vaults: number, items: number, creators = false) => ({ accountKey, vaults, creators, items });
   const current = { account: id(3), vaults: new Map([["v", at(3, 40)]]), items: new Map([["v/a", at(5, 41)]]) };
 
-  it("控えと、開けて確かめたものから数える（開けなかったものは数えない）", () => {
+  it("控えと、開けて確認したものから数える（開けなかったものは数えない）", () => {
     expect(rolledBackScope(local(), server(), false)).toEqual(scope(true, 1, 1));
     expect(rolledBackScope(local(), server(current), false)).toEqual(scope(false, 0, 0));
     expect(rolledBackScope(local(), server(current), true)).toEqual(scope(false, 0, 0, true));

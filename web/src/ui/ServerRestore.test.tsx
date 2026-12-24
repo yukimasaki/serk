@@ -164,7 +164,7 @@ describe("ログインの画面", () => {
     await confirm();
     expect(await screen.findByText(ACCOUNT_CHANGED)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "ログイン" })).toBeInTheDocument();
-    expect(button("この端末から削除")).toBeInTheDocument();
+    expect(button("このデバイスから削除")).toBeInTheDocument();
   });
 
   it("保存していないアカウントでは、ログインの画面で入れた Secret Key を引き継ぐ", async () => {

@@ -58,11 +58,11 @@ export function ImportPanel({
   return (
     <section className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
       <PaneTopBar onBack={onClose} onClose={onClose} />
-      <h2 id={titleId} className="px-4 pt-1 pb-1 text-title-large @min-[480px]:px-6">
+      <h2 id={titleId} className="px-4 pt-1 pb-3 text-[28px] leading-tight font-bold @min-[480px]:px-6">
         インポート
       </h2>
       <div className="flex flex-col pb-6">
-        <CopyBlock title="エージェントに貼る" value={agentPrompt(serverUrl)} copyLabel="エージェントへの指示をコピー" wrap />
+        <CopyBlock title="AI エージェントに貼り付け" value={agentPrompt(serverUrl)} copyLabel="AI エージェントへの指示をコピー" wrap />
         <CopyBlock title="CLI でログイン" value={loginCommand(serverUrl, email)} copyLabel="ログインのコマンドをコピー" wrap={false} />
         <CopyBlock title="CLI でインポート" value={importCommands(vaultId)} copyLabel="インポートのコマンドをコピー" wrap={false} />
         <p className="px-4 py-2 text-body-medium @min-[480px]:px-6">

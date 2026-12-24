@@ -279,7 +279,7 @@ export function RecoveryFlow({ api, onBack, onRecovered }: {
             {step.completed ? "マスターパスワードを再設定しました" : "マスターパスワードを再設定"}
           </FormTitle>
           {step.changed && (
-            <ErrorWithAction action="この端末から削除" onAction={() => void forgetChanged(step.changed!)}>
+            <ErrorWithAction action="このデバイスから削除" onAction={() => void forgetChanged(step.changed!)}>
               <span className="block font-medium">{step.changed.email}</span>
               {ACCOUNT_CHANGED}
             </ErrorWithAction>

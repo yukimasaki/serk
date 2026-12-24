@@ -1,8 +1,8 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
-import { cn } from "@/lib/m3e/cn";
-import { LayersIcon, LockIcon, LogoutIcon, PlusIcon, SettingsIcon, TrashIcon, VaultIcon } from "../icons";
+import { VaultMark, VaultSlot } from "../../brand";
+import { LayersIcon, LockIcon, LogoutIcon, PlusIcon, SettingsIcon, TrashIcon } from "../icons";
 import { useShellNav } from "../shell/AppShell";
 import { SensitiveCheckbox, SensitiveMark } from "../SensitiveMark";
 
@@ -10,8 +10,8 @@ export const ALL = "__all__";
 export const TRASH = "__trash__";
 
 /**
- * 左の nav（ワイヤーフレームの「サイドバー」）：すべてのアイテム・Vault・タグ・ゴミ箱と、アカウントの操作。
- * M3 の navigation drawer の項目の形（高さ 40、角は丸く、選んだ項目は secondary-container）にする。
+ * 左の nav：Vault、すべてのアイテム・ゴミ箱、タグと、アカウントの操作。
+ * 選んだ Vault は溝だけを残し、図形は一覧の見出しに出す（#414）。
  */
 export function VaultNav({
   vaults,
@@ -46,44 +46,54 @@ export function VaultNav({
   onCreateVault: (name: string, sensitive: boolean) => Promise<boolean>;
 }) {
   return (
-    <div className="flex h-full min-h-0 flex-col px-3 pt-3 pb-2">
-      <div className="px-4 pt-2 pb-4 text-title-large-emphasized">serk</div>
-      <nav aria-label="Vault" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
-        <NavItem
-          icon={<LayersIcon />}
-          label="すべてのアイテム"
-          count={allCount}
-          current={selected === ALL && tag === null}
-          onClick={() => onSelect(ALL)}
-        />
-        <NavHeading>Vault</NavHeading>
-        <ul className="flex flex-col gap-0.5">
-          {vaults.map((v) => (
-            <li key={v.id}>
-              <NavItem
-                icon={<VaultIcon />}
-                label={v.name}
-                mark={v.sensitive ? <SensitiveMark variant="icon" /> : undefined}
-                count={v.count}
-                current={v.id === selected && tag === null}
-                onClick={() => onSelect(v.id)}
-              />
-            </li>
-          ))}
+    <div className="flex h-full min-h-0 flex-col pt-6 pr-3 pb-4 pl-5">
+      <div className="px-2 pb-[26px] text-[25px] leading-none font-extrabold tracking-[-0.045em]">serk</div>
+      <nav aria-label="Vault" className="-m-1 flex min-h-0 flex-1 flex-col overflow-y-auto p-1 [scrollbar-width:thin]">
+        <ul>
+          {vaults.map((v) => {
+            const current = v.id === selected && tag === null;
+            return (
+              <li key={v.id}>
+                <NavItem
+                  vault
+                  icon={
+                    current ? <VaultSlot vaultId={v.id} size={38} /> : <VaultMark vaultId={v.id} size={38} />
+                  }
+                  label={v.name}
+                  mark={v.sensitive ? <SensitiveMark inName className="block" /> : undefined}
+                  count={v.count}
+                  current={current}
+                  onClick={() => onSelect(v.id)}
+                />
+              </li>
+            );
+          })}
         </ul>
         <NewVaultForm onCreate={onCreateVault} />
+        <div className="mt-3 border-t border-outline-variant pt-3">
+          <NavItem
+            icon={<LayersIcon />}
+            label="すべてのアイテム"
+            count={allCount}
+            current={selected === ALL && tag === null}
+            onClick={() => onSelect(ALL)}
+          />
+          <NavItem
+            icon={<TrashIcon />}
+            label="ゴミ箱"
+            count={trashCount}
+            current={selected === TRASH}
+            onClick={() => onSelect(TRASH)}
+          />
+        </div>
         {tags.length > 0 && (
           <>
-            <NavHeading>タグ</NavHeading>
-            <ul className="flex flex-col gap-0.5">
+            <h2 className="px-2 pt-4 pb-1 text-[12px] font-bold text-on-surface-variant">タグ</h2>
+            <ul>
               {tags.map(([t, n]) => (
                 <li key={t}>
                   <NavItem
-                    icon={
-                      <span aria-hidden="true" className="w-6 text-center font-mono">
-                        #
-                      </span>
-                    }
+                    icon={<span aria-hidden="true">#</span>}
                     label={t}
                     count={n}
                     current={tag === t}
@@ -95,48 +105,45 @@ export function VaultNav({
           </>
         )}
       </nav>
-      <div className="flex flex-col gap-1 border-t border-outline-variant pt-2">
-        <NavItem
-          icon={<TrashIcon />}
-          label="ゴミ箱"
-          count={trashCount}
-          current={selected === TRASH}
-          onClick={() => onSelect(TRASH)}
-        />
-        <div className="flex items-center gap-3 px-4 pt-1">
-          <span
-            aria-hidden="true"
-            className="grid size-8 shrink-0 place-items-center rounded-full bg-primary-container text-label-large text-on-primary-container uppercase"
-          >
-            {email.slice(0, 1)}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-body-medium text-on-surface-variant">{email}</span>
-        </div>
-        <div className="flex items-center gap-1 px-2">
-          <Button
-            variant="ghost"
-            size="icon"
-            data-nav-pick
-            aria-label="設定"
-            aria-pressed={settingsOpen}
-            onClick={onSettings}
-          >
-            <SettingsIcon />
-          </Button>
-          <Button variant="ghost" size="icon" aria-label="ロック" onClick={onLock}>
-            <LockIcon />
-          </Button>
-          <Button variant="ghost" size="icon" aria-label="ログアウト" onClick={onLogout}>
-            <LogoutIcon />
-          </Button>
-        </div>
+      <div className="flex items-center pt-3 pl-2 text-[13px] text-on-surface-variant">
+        <span className="min-w-0 flex-1 truncate" title={email}>
+          {email}
+        </span>
+        <Button
+          variant="ghost"
+          size="icon"
+          data-nav-pick
+          className="w-8 max-[1099px]:w-10"
+          aria-label="設定"
+          title="設定"
+          aria-pressed={settingsOpen}
+          onClick={onSettings}
+        >
+          <SettingsIcon />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="w-8 max-[1099px]:w-10"
+          aria-label="ロック"
+          title="ロック"
+          onClick={onLock}
+        >
+          <LockIcon />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="w-8 max-[1099px]:w-10"
+          aria-label="ログアウト"
+          title="ログアウト"
+          onClick={onLogout}
+        >
+          <LogoutIcon />
+        </Button>
       </div>
     </div>
   );
-}
-
-function NavHeading({ children }: { children: ReactNode }) {
-  return <h2 className="px-4 pt-4 pb-1 text-title-small text-on-surface-variant">{children}</h2>;
 }
 
 function NavItem({
@@ -145,34 +152,37 @@ function NavItem({
   mark,
   count,
   current,
+  vault = false,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
-  /** 名前のあとに置く印（高機密の Vault） */
+  /** 名前の下に置く表示（高機密の Vault） */
   mark?: ReactNode;
   count?: number;
   current: boolean;
+  /** Vault の行（図形を置く高さにする） */
+  vault?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       data-slot="nav-item"
+      data-vault={vault || undefined}
       data-nav-pick
       aria-current={current ? "page" : undefined}
       onClick={onClick}
-      className={cn(
-        "state-layer flex h-10 w-full shrink-0 cursor-pointer items-center gap-3 rounded-full px-4 text-left text-label-large text-on-surface-variant focus-ring-inset transition-shape [&_svg]:size-5 [&_svg]:shrink-0",
-        current && "bg-secondary-container text-on-secondary-container",
-      )}
+      className="shelf-item"
     >
-      {icon}
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      {mark}
+      <span className={vault ? undefined : "grid place-items-center [&_svg]:size-5"}>{icon}</span>
+      <span className="min-w-0">
+        <span className="line-clamp-2 [overflow-wrap:anywhere]">{label}</span>
+        {mark}
+      </span>
       {count !== undefined && (
         // 件数は見た目の補足。ボタンの名前（Vault 名）には含めない
-        <span aria-hidden="true" className="font-mono text-label-medium tabular-nums">
+        <span aria-hidden="true" className="shelf-count">
           {count}
         </span>
       )}
@@ -190,7 +200,7 @@ function NewVaultForm({ onCreate }: { onCreate: (name: string, sensitive: boolea
 
   if (!open) {
     return (
-      <Button variant="ghost" size="sm" className="mt-1 justify-start self-start px-4" onClick={() => setOpen(true)}>
+      <Button variant="ghost" size="sm" className="mt-1 w-full justify-start gap-[23px] pl-[17px]!" onClick={() => setOpen(true)}>
         <PlusIcon data-icon="inline-start" />
         新規 Vault
       </Button>

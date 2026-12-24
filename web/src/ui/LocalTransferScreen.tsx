@@ -1,29 +1,56 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/m3e/button";
-import type { VaultSession } from "../vault/session";
+import { VaultDock, VaultId } from "../brand";
 import type { LocalTransferOffer } from "../vault/localTransfer";
-import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
+import type { VaultSession } from "../vault/session";
+import { ErrorMessage } from "./AuthScreen";
+import { DEPOSIT_TITLE } from "./depositTitle";
 
-type Received = { offer: LocalTransferOffer; vaultName: string; extension: boolean | null };
+type Received = { offer: LocalTransferOffer; vaultId: string; vaultName: string; extension: boolean | null };
 
-export function LocalTransferScreen({ session, requestId, onClose }: { session: VaultSession; requestId: string; onClose: () => void }) {
+/**
+ * CLI から開いて、Vault の鍵をこの PC の Windows サービスに保存する画面（ADR 0021）。開いたら要求を読み、
+ * 対象の Vault の名前と ID を出す。鍵は、［保存］を押すまで送らない。
+ */
+export function LocalTransferScreen({
+  session,
+  requestId,
+  onClose,
+}: {
+  session: VaultSession;
+  requestId: string;
+  onClose: () => void;
+}) {
   const [request, setRequest] = useState<Received | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const start = async () => {
-    setBusy(true);
-    setError(null);
+
+  const load = useCallback(async () => {
     try {
       setRequest(await session.localVaultOffer(requestId));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "登録できませんでした。");
+      setError(e instanceof Error ? e.message : "要求を読み込めませんでした。");
     } finally {
       setBusy(false);
     }
+  }, [session, requestId]);
+
+  // StrictMode で 2 回呼ばれても、読み込みは 1 回にする
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    void load();
+  }, [load]);
+
+  const retry = () => {
+    setBusy(true);
+    setError(null);
+    void load();
   };
 
-  const finish = async () => {
+  const save = async () => {
     if (!request) return;
     setBusy(true);
     setError(null);
@@ -31,32 +58,67 @@ export function LocalTransferScreen({ session, requestId, onClose }: { session: 
       await session.submitLocalVault(request.offer);
       setDone(true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "登録できませんでした。");
+      setError(e instanceof Error ? e.message : "鍵を保存できませんでした。");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <AuthLayout>
-      <section className="flex flex-col gap-4" aria-labelledby="local-transfer-title">
-        <FormTitle id="local-transfer-title">Vault の鍵を預ける</FormTitle>
-        {done ? (
-          <div role="status">Windows Hello で鍵の預託を承認してください。</div>
-        ) : request ? (
+    <main className="deposit-page">
+      <div className="deposit-dock">
+        {/* Windows Hello の承認の結果はここに届かないので、送ったあとも溝に収めない（収まった形は「使える」を表す） */}
+        {request && <VaultDock vaultId={request.vaultId} size={300} state="raised" />}
+      </div>
+      <section className="min-w-0" aria-labelledby="local-transfer-title">
+        <h1 id="local-transfer-title" className="text-[44px] leading-[1.25] font-bold max-[940px]:text-[32px]">
+          {DEPOSIT_TITLE}
+        </h1>
+        {request ? (
           <>
-            <p><strong>{request.vaultName}</strong></p>
+            <p className="mt-8 text-[25px] leading-[1.4] font-bold [overflow-wrap:anywhere]">{request.vaultName}</p>
+            <VaultId vaultId={request.vaultId} className="mt-1" />
             {request.extension !== null && (
-              <p>ブラウザ拡張：{request.extension ? "使用できます" : "使用できません"}</p>
+              <p className="mt-3 text-[14px] text-on-surface-variant">
+                拡張機能：{request.extension ? "使用できます" : "使用できません"}
+              </p>
             )}
-            <Button type="button" disabled={busy} onClick={() => void finish()}>鍵を預ける</Button>
           </>
         ) : (
-          <Button type="button" disabled={busy} onClick={() => void start()}>預託する Vault を確認</Button>
+          busy && (
+            <p role="status" className="mt-8 text-on-surface-variant">
+              読み込み中…
+            </p>
+          )
         )}
-        {error && <ErrorMessage>{error}</ErrorMessage>}
-        <Button type="button" variant="ghost" onClick={onClose}>{done ? "Vault に戻る" : "キャンセル"}</Button>
+        {done && (
+          <p role="status" className="mt-6 text-[16px] font-bold">
+            Windows Hello で承認してください
+          </p>
+        )}
+        {error && (
+          <div className="mt-6 max-w-[416px]">
+            <ErrorMessage>{error}</ErrorMessage>
+          </div>
+        )}
+        <div className="deposit-actions">
+          {!done &&
+            (request ? (
+              <Button type="button" disabled={busy} onClick={() => void save()}>
+                {busy ? "送信中…" : "保存"}
+              </Button>
+            ) : (
+              error && (
+                <Button type="button" onClick={retry}>
+                  再試行
+                </Button>
+              )
+            ))}
+          <Button type="button" variant="outlined" onClick={onClose}>
+            {done ? "Vault に戻る" : "キャンセル"}
+          </Button>
+        </div>
       </section>
-    </AuthLayout>
+    </main>
   );
 }

@@ -294,7 +294,7 @@ async function closeSettings(session: VaultSession) {
 describe("設定し直しの案内", () => {
   it.each([
     [true, false, "パスキーでのロック解除の再設定が必要です"],
-    [false, true, "復旧キーの作り直しが必要です"],
+    [false, true, "復旧キーの再生成が必要です"],
     [true, true, "パスキーでのロック解除と復旧キーの再設定が必要です"],
   ])("当たるものだけを書く（パスキー %s、復旧キー %s）", async (passkey, recoveryKey, text) => {
     const { session } = await legacyAccount();
@@ -313,7 +313,7 @@ describe("設定し直しの案内", () => {
     fireEvent.click(within(notice.parentElement!).getByRole("button", { name: "設定を開く" }));
     expect(screen.queryByText("パスキーでのロック解除と復旧キーの再設定が必要です")).not.toBeInTheDocument();
     const recovery = await screen.findByRole("region", { name: "復旧キー" });
-    expect(recovery).toHaveTextContent("作り直しが必要");
+    expect(recovery).toHaveTextContent("再生成が必要");
     expect(await screen.findByText("未使用・ロック解除の再設定が必要")).toBeInTheDocument();
 
     // Secret Key を保存していない端末なので、マスターパスワードと一緒に入れる。
@@ -329,13 +329,13 @@ describe("設定し直しの案内", () => {
     expect(server.recoveryKeys.get(EMAIL)).toMatchObject({ id, format: 2 });
     // 閉じたあとの取り直しが終わり、結果が画面に入ってから確かめる（取り直す前は、いつも案内が無い）。
     await closeSettings(session);
-    expect(screen.queryByText(/再設定が必要です|作り直しが必要です/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/再設定が必要です|再生成が必要です/)).not.toBeInTheDocument();
   });
 
   it("閉じると、そのセッションのあいだは出さず、設定の行には出し続ける", async () => {
     const { session } = await legacyAccount();
     await putLegacyRecovery();
-    const text = "復旧キーの作り直しが必要です";
+    const text = "復旧キーの再生成が必要です";
     const { unmount } = render(<Screen session={session} />);
     const notice = await screen.findByText(text);
     fireEvent.click(within(notice.parentElement!).getByRole("button", { name: "通知を閉じる" }));
@@ -347,7 +347,7 @@ describe("設定し直しの案内", () => {
     render(<Screen session={session} />);
     expect(check).not.toHaveBeenCalled();
     fireEvent.click(screen.getAllByRole("button", { name: "設定" })[0]!);
-    expect(await screen.findByRole("region", { name: "復旧キー" })).toHaveTextContent("作り直しが必要");
+    expect(await screen.findByRole("region", { name: "復旧キー" })).toHaveTextContent("再生成が必要");
 
     // 次のログインでは、また出す。
     cleanup();

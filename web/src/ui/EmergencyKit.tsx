@@ -50,7 +50,7 @@ export function discardEmergencyKits(): void {
 /** 印刷をやめたときの例外（呼び出し元は利用者に何も出さない）。 */
 export class PrintCancelledError extends Error {
   constructor() {
-    super("印刷を取りやめました");
+    super("印刷を中止しました");
     this.name = "PrintCancelledError";
   }
 }

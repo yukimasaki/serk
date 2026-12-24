@@ -189,7 +189,7 @@ describe("ログインで止まったとき", () => {
       expect(opened.getSnapshot().rolledBack).toBeNull();
     });
 
-    it("ほかの端末が続きから確定しても、その確認値を取り込める", async () => {
+    it("ほかのデバイスが続きから確定しても、その確認値を取り込める", async () => {
       const { secretKey, vaultId, title, id } = await restoredToPending();
       await (await confirmLogin(secretKey)).logout();
       const mine = stored();

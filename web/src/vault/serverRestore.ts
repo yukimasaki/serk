@@ -26,7 +26,7 @@ export const RESTORE_WRONG_PASSWORD =
 export const RESTORE_VAULTS_MISSING = "サーバに Vault がないため、復元を確認できません。サーバの管理者に連絡してください。";
 
 /** 確かめているあいだに、ほかのタブか端末が変えた。 */
-export const RESTORE_CONFLICT = "ほかの端末かタブの変更と重なりました。もう一度お試しください。";
+export const RESTORE_CONFLICT = "ほかのデバイスかタブの変更と重なりました。もう一度お試しください。";
 
 /** 画面に出して確認してもらった範囲より、重い巻き戻しが見つかった。 */
 export const RESTORE_SCOPE_WIDER = "表示した内容のほかにも、古いデータが見つかりました。内容を確認して、もう一度お試しください。";

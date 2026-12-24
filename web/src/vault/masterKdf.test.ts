@@ -154,13 +154,13 @@ describe("鍵導出の第 2 段", () => {
     await expect(login(secretKey)).resolves.toBeDefined();
   });
 
-  it("この端末で目標のコストを導出できなければ、アカウントを作らずに伝える", async () => {
+  it("このデバイスで目標のコストを導出できなければ、アカウントを作らずに伝える", async () => {
     server.kdfTarget = UNALLOCATABLE;
     const err = await registerAccount(new ApiClient(), EMAIL, PASSWORD, newSecretKey()).catch((e: unknown) => e);
     // 登録の要求を送る前の失敗なので、包んで投げる（元のエラーは `cause`）。
     expect(err).toBeInstanceOf(RegistrationNotSentError);
     expect((err as RegistrationNotSentError).cause).toBeInstanceOf(KdfUnavailableError);
-    expect(describeAuthError(err)).toContain("この端末");
+    expect(describeAuthError(err)).toContain("このデバイス");
     expect(server.users.size).toBe(0);
   });
 
@@ -213,7 +213,7 @@ describe("鍵導出の第 2 段", () => {
     expect(switches()).toHaveLength(1);
   });
 
-  it("ログインのあとでほかの端末が先に切り替えたら、同期で気づいてロックし、パスワードを聞き直して開く", async () => {
+  it("ログインのあとでほかのデバイスが先に切り替えたら、同期で気づいてロックし、パスワードを聞き直して開く", async () => {
     const { session, secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
     // ほかの端末がログインして切り替える。
@@ -235,7 +235,7 @@ describe("鍵導出の第 2 段", () => {
     expect(other.getSnapshot().items.map((i) => i.payload?.title).sort()).toEqual(["GitHub", "b"]);
     expect(switches()).toHaveLength(1);
   });
-  it("ロックのあいだにほかの端末が切り替えても、ロックを解除できる", async () => {
+  it("ロックのあいだにほかのデバイスが切り替えても、ロックを解除できる", async () => {
     const { session, secretKey, vaultId, itemId } = await v1Account();
     session.lock();
     server.kdfTarget = TARGET;
@@ -259,7 +259,7 @@ describe("鍵導出の第 2 段", () => {
     const other = await login(secretKey);
     expect(other.getSnapshot().vaults.find((v) => v.id === id)?.meta?.name).toBe("w");
   });
-  it("2 つの端末が同時に切り替えたら、後から送ったほうは追従し、新しいラップと版も取り込む", async () => {
+  it("2 つのデバイスが同時に切り替えたら、後から送ったほうは追従し、新しいラップと版も取り込む", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = TARGET;
     // 1 つ目の切り替えを止めておき、そのあいだに 2 つ目が先に切り替える。
@@ -353,7 +353,7 @@ describe("鍵導出の第 2 段", () => {
     expect(again.getSnapshot().vaults.map((v) => v.meta?.name).sort()).toEqual(["b", "c", "開発"]);
   });
 
-  it("この端末で目標のコストを導出できなければ、切り替えずに今の値のままログインする", async () => {
+  it("このデバイスで目標のコストを導出できなければ、切り替えずに今の値のままログインする", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     server.kdfTarget = UNALLOCATABLE;
     const session = await login(secretKey);
@@ -362,7 +362,7 @@ describe("鍵導出の第 2 段", () => {
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 
-  it("アカウントの第 2 段をこの端末で導出できなければ、ログインせずに伝える", async () => {
+  it("アカウントの第 2 段をこのデバイスで導出できなければ、ログインせずに伝える", async () => {
     const secretKey = newSecretKey();
     await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
     server.user(EMAIL).masterKdf = { ...UNALLOCATABLE, salt: "AAAAAAAAAAAAAAAAAAAAAA" };
@@ -499,7 +499,7 @@ describe("鍵導出の第 2 段", () => {
     expect(session.getSnapshot().vaults[0]?.meta?.name).toBe("開発");
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
-  it("ロック解除の導出で Worker が止まったら、この端末では開けないと伝え、次のロック解除で作り直す", async () => {
+  it("ロック解除の導出で Worker が止まったら、このデバイスでは開けないと伝え、次のロック解除で作り直す", async () => {
     const { secretKey, vaultId, itemId } = await v1Account();
     const { client } = crashingClient(derivesTarget);
     const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey, "WebUI", client);

@@ -547,7 +547,7 @@ function AddPasskeyForm({
       {confirming ? (
         <div role="alertdialog" aria-labelledby={confirmId} className="flex flex-wrap items-center justify-between gap-2">
           <span id={confirmId} className="text-body-large">
-            ほかの端末をログアウトしますか？
+            ほかのデバイスをログアウトしますか？
           </span>
           <span className="flex gap-2">
             <Button type="button" variant="text" onClick={() => setConfirming(false)}>

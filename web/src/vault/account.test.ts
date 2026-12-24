@@ -64,7 +64,7 @@ async function signUp() {
   return { session, secretKey, api };
 }
 
-describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", () => {
+describe("account_id によるデバイスの記録の判定（ADR 0016 の 3-3）", () => {
   const info = (id: string) => ({ account_id: id, email: EMAIL, master_key_generation: 0, passkeys: 0 });
 
   it("このサーバで初めてなら確かめずに始め、印のある ID はそのまま使う", () => {
@@ -120,7 +120,7 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(localStorage.getItem(WEB_MARKERS_KEY)).toContain(server.user(EMAIL).accountId);
   });
 
-  it("前と違うアカウントなら同期せずに止め、［この端末から削除］のあとはログインし直せる", async () => {
+  it("前と違うアカウントなら同期せずに止め、［このデバイスから削除］のあとはログインし直せる", async () => {
     const { session, secretKey } = await signUp();
     const before = server.user(EMAIL).accountId;
     await session.createVault("v");
@@ -143,7 +143,7 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
     expect(again.accountId).toBe("acct-recreated");
   });
 
-  it("［この端末から削除］は、ほかのメールアドレスで保存した Secret Key を消さない", async () => {
+  it("［このデバイスから削除］は、ほかのメールアドレスで保存した Secret Key を消さない", async () => {
     await loadWasm();
     recordAccount(localStorage, WEB_MARKERS_KEY, EMAIL, "a");
     await saveDeviceAccount("other@example.com", newSecretKey());
@@ -219,7 +219,7 @@ describe("account_id による端末の記録の判定（ADR 0016 の 3-3）", (
 });
 
 describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
-  it("Vault Key は変えずにラップし直し、新しいパスワードでどの端末からも読め、古いパスワードは断る", async () => {
+  it("Vault Key は変えずにラップし直し、新しいパスワードでどのデバイスからも読め、古いパスワードは断る", async () => {
     server.kdfTarget = TARGET;
     const { session, secretKey } = await signUp();
     const vaultId = await session.createVault("v");
@@ -301,7 +301,7 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
     expect(server.user(EMAIL).authKey).not.toBe("");
   });
 
-  it("ほかの端末の変更と重なったら、同期し直してやり直す", async () => {
+  it("ほかのデバイスの変更と重なったら、同期し直してやり直す", async () => {
     server.kdfTarget = TARGET;
     const { session, secretKey } = await signUp();
     const vaultId = await session.createVault("v");
@@ -378,7 +378,7 @@ describe("マスターパスワードの変更（ADR 0016 の 2）", () => {
 });
 
 describe("メールアドレスの変更（ADR 0016 の 3）", () => {
-  it("鍵は変えずにメールアドレスを変え、この端末の印と保存したアカウントを新しいアドレスに移す", async () => {
+  it("鍵は変えずにメールアドレスを変え、このデバイスの印と保存したアカウントを新しいアドレスに移す", async () => {
     const { session, secretKey } = await signUp();
     await loadWasm();
     await saveDeviceAccount(EMAIL, secretKey);
@@ -403,7 +403,7 @@ describe("メールアドレスの変更（ADR 0016 の 3）", () => {
 });
 
 describe("アカウントの削除（ADR 0016 の 5）", () => {
-  it("消したら、この端末のそのアカウントの記録を消してログアウトの状態にする", async () => {
+  it("消したら、このデバイスのそのアカウントの記録を消してログアウトの状態にする", async () => {
     const { session, secretKey, api } = await signUp();
     await loadWasm();
     await saveDeviceAccount(EMAIL, secretKey);

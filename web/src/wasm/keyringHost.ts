@@ -287,7 +287,7 @@ export class KeyringHost {
         return keyring.initialize_next_creator_registry(args[0] as string, args[1] as string);
       case "create_account_encryption_key": {
         const [accountId, accountKeyId, generation, next] = args as [string, string, number, boolean];
-        if (!next && keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
+        if (!next && keyring.account_key_id() !== accountKeyId) throw new Error("アカウントの鍵の ID が一致しません");
         const keyId = generate_key_id();
         const binding = new AccountEncryptionBinding(accountId, keyId, BigInt(generation));
         try {

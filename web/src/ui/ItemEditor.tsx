@@ -154,8 +154,8 @@ export function ItemEditor({
       noValidate
       aria-labelledby={headingId}
     >
-      <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 bg-surface px-3">
-        <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-title-large">
+      <div className="sticky top-0 z-10 flex h-16 shrink-0 items-center gap-2 bg-surface px-3">
+        <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-[20px] font-bold">
           {title}
         </h2>
         <Button type="button" variant="text" data-detail-back onClick={onCancel} disabled={isSubmitting}>
@@ -412,7 +412,7 @@ function FieldsEditor({
         return (
           <div
             key={field.id}
-            className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 rounded-md bg-surface p-2 @min-[480px]:grid-cols-[minmax(0,1fr)_10rem_auto]"
+            className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 rounded-md bg-surface p-3 @min-[480px]:grid-cols-[minmax(0,1fr)_10rem_auto]"
           >
             <TextField
               label="フィールド名"
@@ -440,7 +440,7 @@ function FieldsEditor({
               type="button"
               variant="ghost"
               size="icon"
-              className="self-center"
+              className="mb-1"
               aria-label={`フィールド ${fi + 1} を削除`}
               onClick={() => {
                 fields.remove(fi);

@@ -20,7 +20,7 @@ const stepUpRequired = () => new ApiError(403, { error: "step_up_required" });
 afterEach(() => getPasskey.mockReset());
 
 describe("withStepUp", () => {
-  it("step_up_required なら、パスキーで確かめてから 1 回だけやり直す", async () => {
+  it("step_up_required なら、パスキーで確認してから 1 回だけやり直す", async () => {
     const api = fakeApi();
     getPasskey.mockResolvedValueOnce({ id: "c" });
     const run = vi.fn().mockRejectedValueOnce(stepUpRequired()).mockResolvedValueOnce("done");

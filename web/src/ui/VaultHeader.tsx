@@ -3,12 +3,15 @@ import { Button } from "@/components/m3e/button";
 import { TextField } from "@/components/m3e/text-field";
 import type { VaultDeletionTarget, VaultEntry } from "../vault/session";
 import { isSensitiveVault } from "../vault/types";
+import { VaultDock, VaultId } from "../brand";
+import { PencilIcon, RotateKeyIcon, TrashIcon } from "./icons";
+import { MenuItem, MoreMenu } from "./MoreMenu";
 import { SensitiveCheckbox, SensitiveMark } from "./SensitiveMark";
 
-/** 編集の結果。`conflict` はほかの端末で変更されていた（最新の名前と印は取り直してある）。 */
+/** 編集の結果。`conflict` はほかのデバイスで変更されていた（最新の名前と設定は再取得してある）。 */
 export type RenameResult = "ok" | "conflict" | "error";
 
-/** 選んでいる Vault の名前と高機密の印と、編集（名前・高機密の印）・鍵のローテーション・削除。 */
+/** 選んでいる Vault の図形・名前・ID と、編集（名前・高機密の設定）・鍵のローテーション・削除。 */
 export function VaultHeader({
   vault,
   onEdit,
@@ -34,7 +37,7 @@ export function VaultHeader({
   if (editing) {
     const submit = async (e: FormEvent) => {
       e.preventDefault();
-      // 何も変えていなければ送らない（Vault の版を上げて、ほかの端末の編集と競合させない）
+      // 何も変えていなければ送らない（Vault の版を上げて、ほかのデバイスの編集と競合させない）
       if (editing.name.trim() === name && editing.sensitive === sensitive) {
         setEditing(null);
         return;
@@ -42,11 +45,11 @@ export function VaultHeader({
       setBusy(true);
       const result = await onEdit({ name: editing.name.trim(), sensitive: editing.sensitive }, editing.baseVersion);
       setBusy(false);
-      // 競合したとき（ほかの端末で変更された）も再送させずに閉じ、最新の名前を見せる。
+      // 競合したとき（ほかのデバイスで変更された）も再送させずに閉じ、最新の名前を見せる。
       if (result !== "error") setEditing(null);
     };
     return (
-      <form className="flex flex-wrap items-center gap-2 px-3 pb-2 min-[1100px]:px-5" onSubmit={submit}>
+      <form className="flex flex-wrap items-end gap-2 pr-5 pl-4" onSubmit={submit}>
         <TextField
           label="Vault 名"
           required
@@ -103,33 +106,38 @@ export function VaultHeader({
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-1 px-3 pb-2 min-[1100px]:px-5">
-      <div className="mr-auto flex min-w-0 items-center gap-2">
-        <h2 className="min-w-0 truncate px-1 text-title-large">{name ?? "（復号できません）"}</h2>
-        {sensitive && <SensitiveMark />}
+    <div className="flex items-center gap-5 pr-5 pl-4">
+      <VaultDock key={vault.id} vaultId={vault.id} size={72} />
+      <div className="min-w-0 flex-1">
+        <h1 className="line-clamp-2 text-[28px] leading-[1.2] font-bold tracking-[0.01em] [overflow-wrap:anywhere] @max-[380px]:text-[22px]">
+          {name ?? "（復号できません）"}
+        </h1>
+        {sensitive && <SensitiveMark className="block" />}
+        <VaultId vaultId={vault.id} size="small" className="mt-1.5" />
+        {progress && (
+          <p role="status" className="mt-1 text-[12px] text-on-surface-variant">
+            {progress.total > 0 ? `ローテーション中（${progress.done}/${progress.total}）` : "ローテーション中"}
+          </p>
+        )}
       </div>
-      {name !== null && (
-        <Button
-          variant="text"
-          size="sm"
-          disabled={busy}
-          onClick={() => setEditing({ name, sensitive, baseVersion: vault.server.version })}
-        >
-          Vault を編集
-        </Button>
-      )}
-      {name !== null && (
-        <Button variant="text" size="sm" disabled={busy} onClick={rotate}>
-          {progress
-            ? progress.total > 0
-              ? `ローテーション中（${progress.done}/${progress.total}）`
-              : "ローテーション中"
-            : "鍵をローテーション"}
-        </Button>
-      )}
-      <Button variant="text" size="sm" className="text-error" disabled={busy} onClick={remove}>
-        Vault を削除
-      </Button>
+      <MoreMenu label="Vault のメニュー" disabled={busy}>
+        {name !== null && (
+          <>
+            <MenuItem
+              icon={<PencilIcon />}
+              onSelect={() => setEditing({ name, sensitive, baseVersion: vault.server.version })}
+            >
+              Vault を編集
+            </MenuItem>
+            <MenuItem icon={<RotateKeyIcon />} onSelect={() => void rotate()}>
+              鍵をローテーション
+            </MenuItem>
+          </>
+        )}
+        <MenuItem icon={<TrashIcon />} onSelect={() => void remove()}>
+          Vault を削除
+        </MenuItem>
+      </MoreMenu>
     </div>
   );
 }

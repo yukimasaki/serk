@@ -201,7 +201,7 @@ describe("パスキーの PRF で開く", () => {
     expect(unlocked.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 
-  it("ほかの端末が世代だけを進めても、パスキーで開いたセッションは同期を続ける", async () => {
+  it("ほかのデバイスが世代だけを進めても、パスキーで開いたセッションは同期を続ける", async () => {
     const { secretKey, session, vaultId, itemId } = await v2Session();
     await session.enablePasskeyUnlock(1, secretKey, null);
     await session.logout();
