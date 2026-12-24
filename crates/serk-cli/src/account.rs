@@ -437,6 +437,15 @@ pub(crate) fn ensure_revocations_kept(
     Ok(())
 }
 
+/// 登録し終えた一覧をキャッシュに入れる。失敗しても、登録は済んでいるので知らせるだけにする。
+fn note_registered(home: &Home, registry: &serk_core::creator::CreatorRegistry) {
+    if let Err(e) = home.cache_creator_registry(registry) {
+        eprintln!(
+            "警告: 署名鍵一覧をキャッシュに保存できませんでした（{e:#}）。`serk sync` を実行してください"
+        );
+    }
+}
+
 fn update_creator_registry(
     ctx: &Ctx,
     initialize: Option<bool>,
@@ -479,6 +488,20 @@ fn update_creator_registry(
             let pin = home
                 .creator_pin()?
                 .context("署名鍵一覧の確認値をインポートしてください")?;
+            // 常駐サービスの控えが端末の確認値より新しければ、そちらとも照らす。
+            if let Some(service) = session::service_creator_checkpoint(ctx, current)? {
+                registry
+                    .verify(key, account_id, id, &service)
+                    .map_err(|e| {
+                        let e = restored_registry_error(&registry, key, &service)
+                            .unwrap_or_else(|| e.into());
+                        if revoke.is_some() {
+                            e.context("署名鍵を失効していません")
+                        } else {
+                            e
+                        }
+                    })?;
+            }
             // このあと止まっても、確かめた版は残す（前の一覧に戻されたことに気づけるように）。
             let verified = registry
                 .verify(key, account_id, id, &pin)
@@ -584,6 +607,7 @@ fn update_creator_registry(
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
     home.remember_creator_registry(&registry);
+    note_registered(home, &registry);
     if initialize == Some(true) {
         home.clear_creator_pending(&pin)?;
     }

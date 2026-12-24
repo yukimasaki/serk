@@ -280,7 +280,7 @@ fn an_unusable_copy_is_not_restored() {
     let mut forged = copy.clone();
     forged.mac.clone_from(&backup.mac);
     write(&forged);
-    device.refused(Some("y"), &[]);
+    assert_guided(device.refused(Some("y"), &[]));
 
     let mut other = copy.clone();
     other.account_key_id = "0".repeat(32);
@@ -438,7 +438,12 @@ fn a_change_made_meanwhile_is_kept_by_the_next_run() {
 
     // 13：版は確認値と同じで、内容だけが違う。
     assert_eq!(changed.version, before.1.version);
-    device.restore().unwrap();
+    let (result, shown) = device.restore_while(Some("y"), &[], false, None);
+    result.unwrap();
+    assert!(
+        shown.contains("一致しません") && !shown.contains("より前"),
+        "{shown}"
+    );
     let (registry, pin, ..) = device.state();
     assert_eq!(registry.version, before.0.version + 1);
     assert!(is_revoked(&registry, &id) && !is_revoked(&registry, &key.signer_id()));
@@ -716,4 +721,159 @@ fn ordinary_changes_and_a_forged_copy_do_not_stop() {
     kept(&world.registry(), Some(key)).unwrap();
     device.login_with_password().unwrap();
     assert_eq!(device.copy(), Some(world.registry()));
+}
+
+// ---------------------------------------------------------------------------
+// #390 のレビューの指摘
+// ---------------------------------------------------------------------------
+
+/// 常駐サービスの控えだけが、この端末の知らない失効まで進んでいれば、その失効が消えた一覧を登録しない。
+/// 失効のコマンドも、サーバが端末の確認値と同じ版まで戻っていても止まる。
+#[test]
+fn a_newer_service_checkpoint_stops_the_change() {
+    let world = World::new();
+    let device = prepared(&world, false);
+    let unknown = device.register_other();
+    let (backup, id) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let known = world.registry();
+    // 別の設定フォルダが `unknown` を失効させ、常駐サービスの控えだけが進んだ。
+    let mut newest = known.clone();
+    newest.version += 1;
+    for signer in &mut newest.signers {
+        signer.revoked |= signer.signer_id == unknown;
+    }
+    let service = newest.authenticate(&world.keys.account_key).unwrap();
+    device.install_setup(&service);
+
+    world.serve_registry(&backup);
+    for revoke in [&[][..], std::slice::from_ref(&id)] {
+        let error = device.refused(Some("y"), revoke);
+        assert!(error.contains(AFTER_RESTORE), "{error}");
+    }
+    world.serve_registry(&known);
+    let error = device.revocation_error(&unknown);
+    assert!(error.contains(RESTORE_COMMAND), "{error}");
+
+    // 控えと同じ一覧に戻れば、ふつうに使える。
+    world.serve_registry(&newest);
+    let (result, shown) = device.restore_while(Some("y"), &[], false, None);
+    result.unwrap();
+    assert_eq!(shown, "");
+    device.login_with_password().unwrap();
+    assert_eq!(device.home.creator_pin().unwrap().unwrap(), service);
+}
+
+/// 常駐サービスの控えが、端末の確認値より古いだけなら止めない。
+#[test]
+fn an_older_service_checkpoint_does_not_stop_the_restore() {
+    let world = World::new();
+    let device = prepared(&world, false);
+    let backup = world.registry();
+    device.revoke_after_backup();
+    device.register_other();
+    device.try_sync().unwrap();
+    let before = device.state();
+    assert!(before.3.version < before.1.version);
+    world.serve_registry(&backup);
+    assert!(backup.version < before.3.version);
+    device.restore().unwrap();
+    assert_eq!(device.state(), before);
+}
+
+/// 同じ版で中身の違う控えと、控えを読めないときも、無視せずに止まる。
+#[test]
+fn a_conflicting_or_unreadable_service_checkpoint_stops_the_change() {
+    let world = World::new();
+    let device = prepared(&world, false);
+    let unknown = device.register_other();
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let known = world.registry();
+
+    world.agent.refuse(Some("svc creator_checkpoint".into()));
+    let sk = world.f.sk_text();
+    let assert_unreadable = |result: anyhow::Result<()>| {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("確認値を読めません"), "{error}");
+    };
+    let (ctx, _) = device.ctx(&[PASSWORD, &sk]);
+    assert_unreadable(crate::account::revoke_creator(&ctx, &unknown, false));
+    assert_unreadable(device.restore());
+    assert_eq!(world.registry(), known);
+    world.serve_registry(&backup);
+    assert_unreadable(device.restore());
+    assert_eq!(world.registry(), backup);
+    world.agent.refuse(None);
+
+    // この端末の確認値と写しだけが、同じ版の別の一覧に替わった。
+    let mut fork = known.clone();
+    for signer in &mut fork.signers {
+        signer.revoked = false;
+    }
+    let pin = fork.authenticate(&world.keys.account_key).unwrap();
+    let folder = device.home.dir();
+    for (name, bytes) in [
+        ("creator-registry-pin.json", serde_json::to_vec(&pin)),
+        (COPY, serde_json::to_vec(&fork)),
+    ] {
+        std::fs::write(folder.join(name), bytes.unwrap()).unwrap();
+    }
+    assert_eq!(device.service_pin().version, pin.version);
+    world.serve_registry(&backup);
+    let error = device.refused(Some("y"), &[]);
+    assert!(error.contains(AFTER_RESTORE), "{error}");
+}
+
+/// MAC だけが違う写しは、正しい一覧を確かめたときに書き直す。
+#[test]
+fn a_copy_with_a_wrong_mac_is_replaced() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let mut forged = device.copy().unwrap();
+    forged.mac.clone_from(&backup.mac);
+    std::fs::write(
+        device.home.dir().join(COPY),
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
+}
+
+/// 一覧を戻した直後と失効の直後に、同期しなくても、Windows Hello で作った Vault を使える。
+#[test]
+fn a_created_vault_is_usable_right_after_the_registry_changes() {
+    let world = World::new();
+    let device = prepared(&world, true);
+    let vaults = device.home.load_cache().unwrap().vaults;
+    let made = vaults.keys().next().unwrap().clone();
+    device.write(&made, "api").unwrap();
+    let extra = device.register_other();
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    device.unlock().unwrap();
+    let read = || {
+        device.without_password(|ctx| {
+            let account = ctx.home.account()?;
+            let cache = ctx.home.load_cache()?;
+            let mut keys = session::open_keys(ctx, &account)?;
+            keys.vault_name(&cache.vaults[&made]).map(drop)
+        })
+    };
+    read().unwrap();
+
+    let sk = world.f.sk_text();
+    let (ctx, _) = device.ctx(&[PASSWORD, &sk]);
+    crate::account::revoke_creator(&ctx, &extra, false).unwrap();
+    device.read(&made, "api").unwrap();
+    read().unwrap();
+
+    world.serve_registry(&backup);
+    let _ = device.try_sync();
+    device.restore().unwrap();
+    device.read(&made, "api").unwrap();
+    read().unwrap();
 }

@@ -219,16 +219,15 @@ pub(crate) fn ensure_pin_keeps_revocations(
     }
 }
 
-/// 照合済みのローカルサービスから、サーバ・アカウント・Account Key の一致する控えを取得する。
-pub(crate) fn take_local_creator_checkpoint(
-    home: &Home,
+/// 照合済みのローカルサービスから、サーバ・アカウント・Account Key の一致する控えを読む。
+fn local_creator_checkpoint(
     account: &Account,
     link: &mut Link,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
     let current = account.newest_known();
     let (Some(account_id), Some(account_key_id)) = (&account.account_id, &current.account_key_id)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let peer = ServerAccount::from_server(&account.server, account_id)?;
     let scope = Scope {
@@ -239,13 +238,49 @@ pub(crate) fn take_local_creator_checkpoint(
     };
     scope.validate()?;
     let Some(pin) = link.creator_checkpoint(&scope, None)? else {
-        return Ok(());
+        return Ok(None);
     };
     pin.validate()?;
     anyhow::ensure!(
         pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
         "署名鍵一覧の確認値のアカウントが一致しません"
     );
+    Ok(Some(pin))
+}
+
+/// 一覧を変える前に見る、常駐サービスの控え。端末の確認値より新しいことがある（別の設定フォルダから
+/// 進めた、端末のファイルが前のものに替えられた）。控えを持たない user モードのエージェントと古い
+/// サービスでは `None`。読めなければ止める。
+pub(crate) fn service_creator_checkpoint(
+    ctx: &Ctx,
+    account: &Account,
+) -> anyhow::Result<Option<serk_core::creator::CreatorRegistryPin>> {
+    if account.mode != Mode::Agent {
+        return Ok(None);
+    }
+    let mut link = link_for(ctx, account)?;
+    match local_creator_checkpoint(account, &mut link) {
+        Err(e)
+            if matches!(
+                e.downcast_ref::<AgentError>(),
+                Some(AgentError::NotEnrolled | AgentError::Unsupported(_))
+            ) =>
+        {
+            Ok(None)
+        }
+        result => result.context("Windows サービスの署名鍵一覧の確認値を読めません"),
+    }
+}
+
+/// 常駐サービスの控えを、端末の確認値に取り込む。
+pub(crate) fn take_local_creator_checkpoint(
+    home: &Home,
+    account: &Account,
+    link: &mut Link,
+) -> anyhow::Result<()> {
+    let Some(pin) = local_creator_checkpoint(account, link)? else {
+        return Ok(());
+    };
     if home.creator_pin()?.is_some_and(|old| {
         old.account_id == pin.account_id
             && old.account_key_id == pin.account_key_id

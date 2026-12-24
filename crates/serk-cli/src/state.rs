@@ -398,7 +398,10 @@ impl Home {
             let Some(pin) = self.creator_pin()? else {
                 return Ok(());
             };
-            if registry.checkpoint()? != pin || self.creator_registry_copy(&pin).is_some() {
+            // ダイジェストは MAC を含まない。MAC だけが違う写しも、確かめた一覧で書き直す。
+            if registry.checkpoint()? != pin
+                || self.creator_registry_copy(&pin).as_ref() == Some(registry)
+            {
                 return Ok(());
             }
             self.write(CREATOR_REGISTRY, registry)
@@ -408,6 +411,23 @@ impl Home {
                 eprintln!("警告: 署名鍵一覧の写しを保存できませんでした（{e:#}）");
             });
         }
+    }
+
+    /// 登録し終えた一覧を、キャッシュにも入れる（一覧を持つときだけ）。次の同期まで、前の一覧と確認値が
+    /// 食い違って、公開鍵ラップの Vault を使えなくなるのを防ぐ。
+    pub(crate) fn cache_creator_registry(
+        &self,
+        registry: &serk_core::creator::CreatorRegistry,
+    ) -> anyhow::Result<()> {
+        let _guard = self.lock_cache()?;
+        let mut cache = self.load_cache()?;
+        if cache.creator_registry.as_ref().is_some_and(|cached| {
+            cached.account_id == registry.account_id && cached.version < registry.version
+        }) {
+            cache.creator_registry = Some(registry.clone());
+            self.save_cache(&cache)?;
+        }
+        Ok(())
     }
 
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {

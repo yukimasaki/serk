@@ -219,22 +219,30 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         "アカウントの鍵の作り直しが途中です。終えるか取りやめてから、もう一度実行してください"
     );
     let own = copy.checkpoint()?;
-    copy.verify(key, account_id, id, &own)
-        .context("この端末の署名鍵一覧を確認できません")?;
+    anyhow::ensure!(copy.verify(key, account_id, id, &own).is_ok(), NO_COPY);
     let server = session::with_api(home, current, |api| api.creator_registry())?;
     if let Some(server) = &server {
         server
             .verify(key, account_id, id, &server.checkpoint()?)
             .context("サーバの署名鍵一覧を確認できません")?;
     }
-    // サーバの一覧が確認値より前なら、確認値と同じ内容の写しが要る。確認値以上なら、写しが古くても、
-    // 消えた失効を戻せる。
-    let is_older = match &server {
-        None => true,
-        Some(server) if server.version == pin.version => server.checkpoint()? != pin,
-        Some(server) => server.version < pin.version,
-    };
-    anyhow::ensure!(!is_older || own == pin, NO_COPY);
+    let served = server
+        .as_ref()
+        .map(CreatorRegistry::checkpoint)
+        .transpose()?;
+    // 端末の確認値と常駐サービスの控えのどちらについても、手元の写しかサーバの一覧が、それと同じか
+    // 新しくなければ、戻さない。知らない失効が消えた一覧を、新しい版で広げるため。
+    let service = session::service_creator_checkpoint(ctx, current)?;
+    for known in std::iter::once(&pin).chain(&service) {
+        anyhow::ensure!(
+            own == *known
+                || own.version > known.version
+                || served
+                    .as_ref()
+                    .is_some_and(|served| served == known || served.version > known.version),
+            NO_COPY
+        );
+    }
     let Some(plan) = plan(&copy, server.as_ref(), revoke)? else {
         anyhow::ensure!(
             revoke.is_empty(),
@@ -262,16 +270,19 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     } else {
         format!("\n開けなくなる Vault:{list}")
     };
-    let state = if is_older {
-        format!(
+    let state = match plan.from.cmp(&pin.version) {
+        std::cmp::Ordering::Less => format!(
             "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。",
             plan.from, pin.version
-        )
-    } else {
-        format!(
+        ),
+        std::cmp::Ordering::Equal if served.as_ref() != Some(&pin) => format!(
+            "サーバの署名鍵一覧（版 {}）の内容が、この端末の確認値（版 {}）と一致しません。",
+            plan.from, pin.version
+        ),
+        _ => format!(
             "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません。",
             plan.from
-        )
+        ),
     };
     let answer = ctx.prompter.visible(&format!(
         "{state}\n\
@@ -315,8 +326,12 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     let next = restored.checkpoint()?;
     home.save_creator_pin(&next, false)?;
     home.remember_creator_registry(&restored);
-    println!("署名鍵一覧を戻しました（版 {}）。", next.version);
-    if next != pin && current.mode == Mode::Agent {
+    note_registered(home, &restored);
+    println!(
+        "署名鍵一覧を戻しました（版 {}）。失効した署名鍵は、`serk account list-vault-creators` で確認してください。",
+        next.version
+    );
+    if service.is_some_and(|service| service != next) {
         println!(
             "Windows サービスの確認値を更新するには、`serk trust-creator-checkpoint --local` を実行してください。"
         );
