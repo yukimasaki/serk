@@ -67,6 +67,53 @@ describe("ItemEditor の「ログイン」の種類", () => {
   });
 });
 
+describe("ItemEditor の URL の確認（#419）", () => {
+  const MESSAGE = "自動入力に使えない URL です（例：https://example.com）";
+
+  function renderLogin(onSave = vi.fn().mockResolvedValue(undefined)) {
+    renderEditor(onSave, "edit", { ...emptyPayload(), kind: "login", title: "T", sections: sectionsForKind("login") });
+    return onSave;
+  }
+
+  it.each(["", "https://example.com", "example.com", "example.com:8443/login", " example.com ", "192.0.2.10"])(
+    "使える URL（%j）では何も出さない",
+    (value) => {
+      renderLogin();
+      fireEvent.change(screen.getByLabelText("フィールド 3 の値"), { target: { value } });
+      expect(screen.queryByText(MESSAGE)).toBeNull();
+    },
+  );
+
+  it("https:// を省いた URL を、入力したまま保存する", async () => {
+    const onSave = renderLogin();
+    fireEvent.change(screen.getByLabelText("フィールド 3 の値"), { target: { value: "example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect((onSave.mock.calls[0]![0] as ItemPayload).sections[0]!.fields.at(-1)!.value).toBe("example.com");
+  });
+
+  it.each(["none", "user@example.com", "javascript:alert(1)", "exam ple.com", "/login", "androidapp://com.example.app"])(
+    "使えない値（%j）は入力した時点で知らせ、保存は止めない",
+    async (value) => {
+      const onSave = renderLogin();
+      const input = screen.getByLabelText("フィールド 3 の値");
+      fireEvent.change(input, { target: { value } });
+      expect(input).toHaveAccessibleDescription(MESSAGE);
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it("URL 以外の種類のフィールドと、ログイン以外のアイテムでは確かめない", () => {
+    renderLogin();
+    fireEvent.change(screen.getByLabelText("フィールド 1 の値"), { target: { value: "none" } });
+    fireEvent.change(screen.getByLabelText("フィールド 3 の値"), { target: { value: "none" } });
+    expect(screen.getAllByText(MESSAGE)).toHaveLength(1);
+    fireEvent.change(screen.getByLabelText("種類"), { target: { value: "api_credential" } });
+    expect(screen.queryByText(MESSAGE)).toBeNull();
+  });
+});
+
 describe("ItemEditor の「カード」の種類", () => {
   it("選ぶと、名義人・ブランド・番号・有効期限・セキュリティコードのフィールドが出て、番号とコードは伏せる", () => {
     renderEditor(vi.fn());

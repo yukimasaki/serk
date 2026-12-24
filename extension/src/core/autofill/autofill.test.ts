@@ -105,6 +105,20 @@ describe("Autofill.candidates", () => {
     expect(await autofill.candidates(7, source([item({ hostOnly: true }, ["https://www.example.com/"])]))).toEqual([]);
   });
 
+  it("https:// を省いた URL は、https のページにだけ候補を出し、送り先もそのドメインで照合する（#419）", async () => {
+    const { autofill, pages } = setup();
+    const omitted = item({}, [" example.com/login"]);
+    const [m] = await autofill.candidates(7, source([omitted]));
+    expect(m).toMatchObject({ title: "Example", host: "login.example.com", insecure: false });
+    pages.docs.set("doc-0", { field: { token: "t0", destination: "http://login.example.com/session" } });
+    await expect(autofill.fill(m!.id, source([omitted]))).rejects.toThrow(DESTINATION_MISMATCH);
+    expect(pages.fills()).toEqual([]);
+
+    expect(await autofill.candidates(7, source([item({}, ["user@example.com"])]))).toEqual([]);
+    pages.frames[0]!.url = "http://login.example.com/signin";
+    expect(await autofill.candidates(7, source([omitted]))).toEqual([]);
+  });
+
   it("入力欄の無いページ・ロック中は候補を出さない", async () => {
     const { autofill, pages } = setup();
     expect(await autofill.candidates(7, source(null))).toEqual([]);

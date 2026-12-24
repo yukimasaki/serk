@@ -35,7 +35,9 @@ pub use secret_key::{
 };
 pub use totp::totp_code;
 pub use transfer::TransferKeypair;
-pub use url_match::{match_item, match_url, public_suffix_list_version, registrable_domain};
+pub use url_match::{
+    is_item_url, match_item, match_url, public_suffix_list_version, registrable_domain,
+};
 
 use js_sys::Uint8Array;
 use serk_core::{Aad, Envelope, Plaintext, RecordKind, SymmetricKey};

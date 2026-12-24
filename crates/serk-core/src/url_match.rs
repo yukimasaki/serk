@@ -5,6 +5,8 @@
 //!
 //! - アイテムとページの URL は WHATWG URL の規則（`url` クレート）で解釈し、ホストを ASCII（Punycode）にして比べる。
 //!   パス・クエリ・フラグメント・ユーザー情報は比べない
+//! - アイテムの URL は `https://` を省ける（`example.com/login`）。省いた URL は `https` として扱う（#419）。
+//!   読む形は [`is_item_url`] にある。ページの URL では省略を認めない
 //! - アイテムが `https` なら `https` のページにだけ、`http` なら `http` と `https` のページに出す。
 //!   ページは `http` と `https` だけを扱う
 //! - 公開サフィックス一覧（ICANN と PRIVATE の両方）の登録可能ドメイン（eTLD+1）が同じなら候補にする。
@@ -112,9 +114,80 @@ impl Parsed {
         })
     }
 
+    /// アイテムの URL を解釈する。`http`・`https` の URL でなければ、`https://` を省いた URL として読む。
+    ///
+    /// ページの URL には使わない（ブラウザが渡す URL には必ずスキームがある）。
+    fn parse_item(raw: &str) -> Result<Self, UnsupportedUrl> {
+        Self::parse(raw).or_else(|_| Self::parse_without_scheme(raw))
+    }
+
+    /// `https://` を省いた URL（`ホスト[:ポート][/パス][?クエリ][#フラグメント]`）を `https` として解釈する。
+    ///
+    /// WHATWG URL は、改行を取り除く、`\` を `/` とみなす、`1.5` を IP アドレスとみなすなど、幅広い文字列を
+    /// URL として読む。省略した形でそれを認めると、URL ではない値が意図しないホストになるので、狭い形だけを読む。
+    fn parse_without_scheme(raw: &str) -> Result<Self, UnsupportedUrl> {
+        let value = raw.trim();
+        if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(UnsupportedUrl);
+        }
+        let authority = value.split(['/', '?', '#']).next().unwrap_or("");
+        let (host, port) = if authority.starts_with('[') {
+            let end = authority.find(']').ok_or(UnsupportedUrl)? + 1;
+            let (host, tail) = authority.split_at(end);
+            match tail.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None if tail.is_empty() => (host, None),
+                None => return Err(UnsupportedUrl),
+            }
+        } else {
+            let (host, port) = authority
+                .split_once(':')
+                .map_or((authority, None), |(h, p)| (h, Some(p)));
+            // 空のホスト（`//example.com`・`/example.com`）を断る。WHATWG URL は余分な `/` を読み飛ばし、
+            // パスの部分をホストとして読む。ユーザー情報（`@`）、`\`、`%`、`*`、`,` なども断る。
+            if host.is_empty() || !host.chars().all(is_host_char) {
+                return Err(UnsupportedUrl);
+            }
+            (host, port)
+        };
+        // `javascript:`・`https:` のように `:` のあとが数字でない値は、ポートではなくスキームとみなして断る。
+        if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(UnsupportedUrl);
+        }
+        let parsed = Self::parse(&format!("https://{value}"))?;
+        let accepted = match &parsed.host {
+            // `1.5` や `0x7f.1` を IP アドレスに直さない。
+            HostKind::Ip(ip) => host.starts_with('[') || ip == host,
+            // ドットの無い名前は、URL ではない語（`none` など）や `tel:110` と区別できないので、`localhost` だけを読む。
+            HostKind::Domain(d) => {
+                let name = d.strip_suffix('.').unwrap_or(d);
+                d == "localhost"
+                    || (name.contains('.')
+                        && name.split('.').all(|label| !label.is_empty())
+                        && name.chars().all(is_host_char))
+            }
+        };
+        accepted.then_some(parsed).ok_or(UnsupportedUrl)
+    }
+
     fn same_origin(&self, other: &Self) -> bool {
         self.https == other.https && self.host == other.host && self.port == other.port
     }
+}
+
+/// `https://` を省いた URL のホストに使える文字。ASCII 以外は、国際化ドメイン名として `url` クレートが確かめる。
+fn is_host_char(c: char) -> bool {
+    !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// アイテムの URL として照合に使える値か。WebUI が、候補に出ない URL を保存の前に知らせるために使う。
+///
+/// - `http`・`https` の URL
+/// - `https://` を省いた URL。ドットを含むホスト名、`localhost`、IPv4 アドレス（`192.0.2.10` の形）、
+///   `[ ]` で囲んだ IPv6 アドレスに、ポート・パス・クエリ・フラグメントを付けられる。
+///   ほかのスキーム、ユーザー情報（`a@b`）、空白・制御文字、パスだけの値、ドットの無い名前は読まない
+pub fn is_item_url(value: &str) -> bool {
+    Parsed::parse_item(value).is_ok()
 }
 
 /// 解釈済みの URL の元の文字列に、ポートが書かれていたか。
@@ -147,7 +220,7 @@ fn port_written_in(raw: &str) -> bool {
 /// `host_only` は、アイテムごとの「ホストが一致したときだけ」の設定。
 /// 解釈できない URL、`http`・`https` 以外のページは、候補にしない（`None`）。
 pub fn match_url(item_url: &str, host_only: bool, page_url: &str) -> Option<UrlMatch> {
-    let item = Parsed::parse(item_url).ok()?;
+    let item = Parsed::parse_item(item_url).ok()?;
     let page = Parsed::parse(page_url).ok()?;
     match_parsed(&item, host_only, &page)
 }
@@ -182,7 +255,7 @@ fn match_parsed(item: &Parsed, host_only: bool, page: &Parsed) -> Option<UrlMatc
 pub fn match_item(item_urls: &[&str], host_only: bool, chain: &[&str]) -> Option<UrlMatch> {
     let items: Vec<Parsed> = item_urls
         .iter()
-        .filter_map(|u| Parsed::parse(u).ok())
+        .filter_map(|u| Parsed::parse_item(u).ok())
         .collect();
     let frames: Vec<Parsed> = chain
         .iter()
@@ -281,7 +354,16 @@ fn rules() -> &'static Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_vectors::{FRAME_MATCH_VECTORS, REGISTRABLE_DOMAIN_VECTORS, URL_MATCH_VECTORS};
+    use crate::test_vectors::{
+        FRAME_MATCH_VECTORS, ITEM_URL_VECTORS, REGISTRABLE_DOMAIN_VECTORS, URL_MATCH_VECTORS,
+    };
+
+    #[test]
+    fn item_url_vectors() {
+        for (value, expected) in ITEM_URL_VECTORS {
+            assert_eq!(is_item_url(value), *expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn url_match_vectors() {

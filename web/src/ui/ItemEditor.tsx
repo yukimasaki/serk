@@ -13,6 +13,7 @@ import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { TextField } from "@/components/m3e/text-field";
+import { isUnusableItemUrl } from "../lib/itemUrl";
 import { FIELD_TYPES, ITEM_KINDS, isUntouched, sectionsForKind, type Field, type ItemPayload } from "../vault/types";
 import { CloseIcon, PlusIcon, TrashIcon } from "./icons";
 
@@ -250,7 +251,13 @@ export function ItemEditor({
                 </Button>
               )}
             </div>
-            <FieldsEditor control={control} register={register} setFocus={setFocus} sectionIndex={si} />
+            <FieldsEditor
+              control={control}
+              register={register}
+              setFocus={setFocus}
+              sectionIndex={si}
+              login={kind === "login"}
+            />
           </fieldset>
         ))}
         <Button
@@ -373,11 +380,14 @@ function FieldsEditor({
   register,
   setFocus,
   sectionIndex: si,
+  login,
 }: {
   control: Control<FormValues>;
   register: UseFormRegister<FormValues>;
   setFocus: UseFormSetFocus<FormValues>;
   sectionIndex: number;
+  /** ログインの種類か（URL を自動入力の照合に使うのは、この種類だけ） */
+  login: boolean;
 }) {
   const fields = useFieldArray({ control, name: `sections.${si}.fields` });
   // フィールドを削除したら、描画のあとで隣の行の名前の欄（無ければ［フィールドを追加］）へフォーカスを移す
@@ -397,6 +407,8 @@ function FieldsEditor({
         const type = values[fi]?.type ?? field.type;
         const secret = type === "hidden" || type === "totp";
         const multiline = type === "multiline" || type === "ssh_key";
+        // 保存は止めない。取り込んだアプリの URL などを持つアイテムも、ほかのフィールドを編集して保存できるようにする
+        const unusableUrl = login && type === "url" && isUnusableItemUrl(values[fi]?.value ?? field.value);
         return (
           <div
             key={field.id}
@@ -448,6 +460,8 @@ function FieldsEditor({
               rows={4}
               className="font-mono"
               containerClassName="order-4 col-span-full"
+              error={unusableUrl}
+              errorText="自動入力に使えない URL です（例：https://example.com）"
               {...register(`sections.${si}.fields.${fi}.value`)}
             />
           </div>

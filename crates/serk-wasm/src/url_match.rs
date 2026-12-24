@@ -1,4 +1,4 @@
-//! ブラウザ拡張の service worker から呼ぶ、URL の照合（ADR 0014 の 3）。
+//! ブラウザ拡張の service worker と WebUI から呼ぶ、URL の照合（ADR 0014 の 3）。
 //!
 //! 照合の規則は `serk_core::url_match` にだけあり、ここでは型の変換だけを行う。
 //! URL と一覧の版は秘密の値ではない。
@@ -28,6 +28,12 @@ pub fn match_item(
     let urls: Vec<&str> = item_urls.iter().map(String::as_str).collect();
     let chain: Vec<&str> = frame_urls.iter().map(String::as_str).collect();
     serk_core::match_item(&urls, host_only, &chain).map(|m| m.as_str().to_owned())
+}
+
+/// アイテムの URL として照合に使える値か（`http`・`https` の URL か、`https://` を省いた URL）。
+#[wasm_bindgen]
+pub fn is_item_url(value: &str) -> bool {
+    serk_core::is_item_url(value)
 }
 
 /// ホスト（ASCII の小文字）の登録可能ドメイン。求まらないときは `undefined`。
