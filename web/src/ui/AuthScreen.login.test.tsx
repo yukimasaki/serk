@@ -90,7 +90,7 @@ describe("ログインの画面（#227）", () => {
     expect(screen.queryByRole("button", { name: "パスキーでログイン" })).not.toBeInTheDocument();
     // まだ保存していないので、「⋮」に削除は無い。
     fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
-    expect(screen.queryByRole("menuitem", { name: "この端末から削除" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "このデバイスから削除" })).not.toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 
@@ -122,7 +122,7 @@ describe("ログインの画面（#227）", () => {
     expect(screen.getByRole("button", { name: "パスキーでログイン" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
     const first = await screen.findByRole("menuitem", { name: "別のアカウントでログイン" });
-    const second = screen.getByRole("menuitem", { name: "この端末から削除" });
+    const second = screen.getByRole("menuitem", { name: "このデバイスから削除" });
     // 矢印キーで項目を移る。
     act(() => first.focus());
     fireEvent.keyDown(first, { key: "ArrowDown" });
@@ -174,7 +174,7 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
     await screen.findByRole("button", { name: "新規 Vault" });
   });
 
-  it("聞かずに止めて文と［この端末から削除］を出し、削除のあとはログインし直せる", async () => {
+  it("聞かずに止めて文と［このデバイスから削除］を出し、削除のあとはログインし直せる", async () => {
     const secretKey = await register();
     await act(async () => {
       const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
@@ -191,7 +191,7 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
     expect(alert).toHaveTextContent(EMAIL);
     expect(screen.queryByRole("button", { name: "新規 Vault" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    fireEvent.click(screen.getByRole("button", { name: "このデバイスから削除" }));
     expect(await screen.findByLabelText("メールアドレス")).toHaveValue(EMAIL);
     expect(screen.queryByText(ACCOUNT_CHANGED, { exact: false })).not.toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
@@ -203,7 +203,7 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
     await screen.findByRole("button", { name: "新規 Vault" });
   });
 
-  it("削除が途中で失敗したら、対象と［この端末から削除］を残してエラーを出し、押し直せる", async () => {
+  it("削除が途中で失敗したら、対象と［このデバイスから削除］を残してエラーを出し、押し直せる", async () => {
     const secretKey = await register();
     await act(async () => {
       const session = await VaultSession.login(new ApiClient(), EMAIL, PASSWORD, secretKey);
@@ -225,14 +225,14 @@ describe("前と違うアカウント（ADR 0016 の 3-3、#226）", () => {
       }
       real.call(this, key);
     });
-    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
-    expect(await screen.findByText("この端末から削除できませんでした。")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "このデバイスから削除" }));
+    expect(await screen.findByText("このデバイスから削除できませんでした。")).toBeInTheDocument();
     expect(screen.getByText(ACCOUNT_CHANGED)).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).not.toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    fireEvent.click(screen.getByRole("button", { name: "このデバイスから削除" }));
     expect(await screen.findByLabelText("メールアドレス")).toHaveValue(EMAIL);
-    expect(screen.queryByText("この端末から削除できませんでした。")).not.toBeInTheDocument();
+    expect(screen.queryByText("このデバイスから削除できませんでした。")).not.toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
   });
 });

@@ -260,18 +260,18 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: /旧タイトル/ })).toBeInTheDocument();
   });
 
-  it("ログインの「この端末に保存」は既定でオフで、選ばなければ Secret Key を保存しない", async () => {
+  it("ログインの「このデバイスに保存」は既定でオフで、選ばなければ Secret Key を保存しない", async () => {
     await registerAndLogin();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
   });
 
-  it("「この端末に保存」を選ぶと、次からマスターパスワードだけでログインとロックの解除ができ、設定から削除できる", async () => {
+  it("「このデバイスに保存」を選ぶと、次からマスターパスワードだけでログインとロックの解除ができ、設定から削除できる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
 
     enterEmail("user@example.com");
-    const remember = screen.getByRole("checkbox", { name: "この端末に保存" });
+    const remember = screen.getByRole("checkbox", { name: "このデバイスに保存" });
     expect(remember).not.toBeChecked();
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
@@ -333,7 +333,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
@@ -346,7 +346,7 @@ describe("App", () => {
     expect(screen.getByLabelText("Secret Key")).toBeInTheDocument();
     type("マスターパスワード", "whatever password");
     type("Secret Key", "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA-A");
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("いずれかが正しくありません");
@@ -360,24 +360,24 @@ describe("App", () => {
     // もう一度開くと、「この端末に保存」は既定のオフに戻っている。
     chooseMenu("別のアカウントでログイン");
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
-    expect(screen.getByRole("checkbox", { name: "この端末に保存" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "このデバイスに保存" })).not.toBeChecked();
   });
 
-  it("ログインの画面からも、保存したアカウントをこの端末から削除できる", async () => {
+  it("ログインの画面からも、保存したアカウントをこのデバイスから削除できる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    chooseMenu("この端末から削除");
+    chooseMenu("このデバイスから削除");
     expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
     expect(screen.queryByRole("button", { name: "戻る" })).not.toBeInTheDocument();
@@ -404,7 +404,7 @@ describe("App", () => {
     expect(screen.getByText("user@example.com")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "アカウントのメニュー" }));
     expect(screen.getByRole("menuitem", { name: "別のアカウントでログイン" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "この端末から削除" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "このデバイスから削除" })).not.toBeInTheDocument();
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -423,7 +423,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining("other@example.com"));
@@ -477,7 +477,7 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
@@ -500,7 +500,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "戻る" })).toBeInTheDocument();
   });
 
-  it("この端末に保存できなかったときは、ログインしたうえで知らせる", async () => {
+  it("このデバイスに保存できなかったときは、ログインしたうえで知らせる", async () => {
     const secretKey = await registerAndLogin();
     fireEvent.click(screen.getByRole("button", { name: "ログアウト" }));
     await screen.findByRole("heading", { name: "ログイン" });
@@ -510,10 +510,10 @@ describe("App", () => {
     enterEmail("user@example.com");
     type("マスターパスワード", "correct horse battery");
     type("Secret Key", secretKey);
-    fireEvent.click(screen.getByRole("checkbox", { name: "この端末に保存" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "このデバイスに保存" }));
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
     await screen.findByRole("button", { name: "新規 Vault" });
-    expect(screen.getByText("この端末に保存できませんでした。")).toBeInTheDocument();
+    expect(screen.getByText("このデバイスに保存できませんでした。")).toBeInTheDocument();
     expect(localStorage.getItem("serk.deviceAccount")).toBeNull();
     vi.mocked(Storage.prototype.setItem).mockRestore();
     // ロックを解除しても出し直さない。
@@ -523,7 +523,7 @@ describe("App", () => {
     type("Secret Key", secretKey);
     fireEvent.click(screen.getByRole("button", { name: "ロックを解除" }));
     await screen.findByRole("button", { name: "新規 Vault" });
-    expect(screen.queryByText("この端末に保存できませんでした。")).not.toBeInTheDocument();
+    expect(screen.queryByText("このデバイスに保存できませんでした。")).not.toBeInTheDocument();
   });
 
   it("ログインに失敗したらエラーを表示する", async () => {
@@ -549,7 +549,7 @@ describe("App", () => {
     expect(await screen.findByRole("heading", { name: "ログイン" })).toBeInTheDocument();
   });
 
-  it("招待制のサーバでは、招待コードを確かめてから Secret Key を作り、同じコードで登録する", async () => {
+  it("招待制のサーバでは、招待コードを確認してから Secret Key を作り、同じコードで登録する", async () => {
     server.inviteOnly = true;
     server.invites.set("ABCDEFGHJKMNPQRS", { email: null, used: false });
     render(<App />);
@@ -791,7 +791,7 @@ describe("App", () => {
     expect(screen.queryByText("secret-b")).not.toBeInTheDocument();
   });
 
-  it("履歴を開いたあとにほかの端末で更新されたら、復元せずに知らせる", async () => {
+  it("履歴を開いたあとにほかのデバイスで更新されたら、復元せずに知らせる", async () => {
     await registerAndLogin();
     await createVault("v");
     await createItem("A", "s1");
@@ -809,7 +809,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(screen.getByRole("button", { name: "同期" })).toBeEnabled());
     const puts = server.requests.filter((r) => r.method === "PUT").length;
     fireEvent.click(screen.getByRole("button", { name: "このバージョンに復元" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更");
     expect(server.requests.filter((r) => r.method === "PUT")).toHaveLength(puts);
   });
 
@@ -1154,15 +1154,15 @@ describe("App", () => {
     await createVault("v");
     const vaultId = [...server.vaults.keys()][0]!;
     const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
-    await other.createItem(vaultId, { ...emptyPayload(), title: "ほかの端末で足した" });
+    await other.createItem(vaultId, { ...emptyPayload(), title: "ほかのデバイスで足した" });
 
     vi.spyOn(window, "confirm").mockReturnValue(true);
     chooseVaultMenu("Vault を削除");
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
-    expect(screen.getByRole("button", { name: /ほかの端末で足した/ })).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更されたため、実行できませんでした。");
+    expect(screen.getByRole("button", { name: /ほかのデバイスで足した/ })).toBeInTheDocument();
     expect(server.vaults.has(vaultId)).toBe(true);
   });
-  it("選んでいた Vault がほかの端末で削除されたら、残っている Vault を表示する", async () => {
+  it("選んでいた Vault がほかのデバイスで削除されたら、残っている Vault を表示する", async () => {
     await registerAndLogin();
     await createVault("A");
     await createVault("B");
@@ -1181,14 +1181,14 @@ describe("App", () => {
     await createVault("開発");
     const vaultId = [...server.vaults.keys()][0]!;
     const other = await VaultSession.login(new ApiClient(), "user@example.com", "correct horse battery", secretKey);
-    await other.renameVault(vaultId, "ほかの端末の名前");
+    await other.renameVault(vaultId, "ほかのデバイスの名前");
 
     chooseVaultMenu("Vault を編集");
     type("Vault 名", "本番");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ほかの端末で変更されたため、実行できませんでした。");
+    expect(await screen.findByRole("alert")).toHaveTextContent("ほかのデバイスで変更されたため、実行できませんでした。");
     expect(screen.queryByLabelText("Vault 名")).not.toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "ほかの端末の名前" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "ほかのデバイスの名前" })).toBeInTheDocument();
     expect(server.requests.filter((r) => r.method === "PATCH")).toHaveLength(2);
   });
 
@@ -1231,17 +1231,17 @@ describe("App", () => {
     // この端末の名前の変更は通るが、その後の同期が失敗する。そのあいだにほかの端末が名前を変える。
     server.failNext((m, p) => m === "GET" && p.endsWith("/sync"), "network");
     chooseVaultMenu("Vault を編集");
-    type("Vault 名", "この端末の名前");
+    type("Vault 名", "このデバイスの名前");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await screen.findByRole("heading", { name: "この端末の名前" });
+    await screen.findByRole("heading", { name: "このデバイスの名前" });
     await other.sync();
-    await other.renameVault(vaultId, "ほかの端末の名前");
+    await other.renameVault(vaultId, "ほかのデバイスの名前");
 
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     chooseVaultMenu("Vault を削除");
     await vi.waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(confirm).toHaveBeenCalledWith(
-      "Vault「ほかの端末の名前」を削除しますか？アイテム 1 件も削除され、元に戻せません。",
+      "Vault「ほかのデバイスの名前」を削除しますか？アイテム 1 件も削除され、元に戻せません。",
     );
   });
 });

@@ -128,7 +128,7 @@ describe("wipePrfResults", () => {
 });
 
 describe("defaultPasskeyName", () => {
-  it("端末の種類から名前を作る", () => {
+  it("デバイスの種類から名前を作る", () => {
     expect(defaultPasskeyName("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe("Windows Hello");
     expect(defaultPasskeyName("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)")).toBe("iPhone");
     expect(defaultPasskeyName("unknown")).toBe("パスキー");

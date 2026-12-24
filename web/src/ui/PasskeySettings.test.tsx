@@ -82,7 +82,7 @@ describe("PasskeySettings", () => {
     fireEvent.change(screen.getByLabelText("マスターパスワード"), { target: { value: "correct horse battery" } });
     fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: "AAAAA" } });
     fireEvent.click(screen.getByRole("button", { name: "登録" }));
-    const confirm = screen.getByRole("alertdialog", { name: "ほかの端末をログアウトしますか？" });
+    const confirm = screen.getByRole("alertdialog", { name: "ほかのデバイスをログアウトしますか？" });
     expect(session.reauthenticate).not.toHaveBeenCalled();
     fireEvent.click(within(confirm).getByRole("button", { name: "登録してログアウト" }));
 

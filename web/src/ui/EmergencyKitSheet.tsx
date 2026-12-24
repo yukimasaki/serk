@@ -38,7 +38,7 @@ export function EmergencyKitSheet({ data }: { data: EmergencyKitData }) {
 
       <ul className="flex flex-col gap-2 border-t border-black pt-4 text-[10pt]">
         <KitNote>マスターパスワードと Secret Key がそろうと、アカウントを開けます</KitNote>
-        <KitNote>パスキーを登録したアカウントは、パスキーか復旧コードも要ります</KitNote>
+        <KitNote>パスキーを登録したアカウントは、パスキーか復旧コードも必要です</KitNote>
         <KitNote>人目に触れない場所に保管してください</KitNote>
       </ul>
     </article>

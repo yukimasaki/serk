@@ -146,7 +146,7 @@ describe("ペアリングの画面", () => {
     const session = fakeSession();
     const group = await openWithReceipt(session);
     fireEvent.click(wrongOption(group));
-    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(await screen.findByText("登録を中止しました。AI エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
     expect(screen.queryByText(/［拒否］/)).toBeNull();
     expect(session.saveLocalPairing).not.toHaveBeenCalled();
     expect(session.clearWebuiPairing).toHaveBeenCalled();
@@ -158,7 +158,7 @@ describe("ペアリングの画面", () => {
     const session = fakeSession();
     await openWithReceipt(session);
     fireEvent.click(screen.getByRole("button", { name: "同じコードがない" }));
-    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(await screen.findByText("登録を中止しました。AI エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
     expect(screen.queryByText(/［拒否］/)).toBeNull();
     expect(session.saveLocalPairing).not.toHaveBeenCalled();
   });
@@ -168,7 +168,7 @@ describe("ペアリングの画面", () => {
     const session = fakeSession();
     await openWithReceipt(session);
     fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
-    expect(await screen.findByText("登録を中止しました。エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
+    expect(await screen.findByText("登録を中止しました。AI エージェントに登録の更新を頼んでください。")).toBeInTheDocument();
     expect(screen.queryByText(/［拒否］/)).toBeNull();
     expect(session.saveLocalPairing).not.toHaveBeenCalled();
   });
@@ -201,10 +201,10 @@ describe("ペアリングの画面", () => {
   });
 
   it("拡張にサーバの許可が無いときは、拡張で許可する操作を示し、開始の前に戻す", async () => {
-    stubChrome({ commit: { ok: false, error: { message: "このサーバを Chrome 拡張に登録してください。" } } });
+    stubChrome({ commit: { ok: false, error: { message: "このサーバを Chrome 拡張機能に登録してください。" } } });
     const session = fakeSession();
     await open(session, false);
-    expect(await screen.findByText("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。")).toBeInTheDocument();
+    expect(await screen.findByText("Chrome 拡張機能のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。")).toBeInTheDocument();
     // やり直せるよう、［登録を開始］が残る。
     expect(screen.getByRole("button", { name: "登録を開始" })).toBeInTheDocument();
     expect(session.clearWebuiPairing).toHaveBeenCalled();
@@ -215,7 +215,7 @@ describe("ペアリングの画面", () => {
     const sent = stubChrome({ reveal: { ok: false, error: { message: "denied" } } });
     const session = fakeSession();
     await open(session, false);
-    expect(await screen.findByText(/登録できませんでした。もう一度エージェントに頼んでください。/)).toBeInTheDocument();
+    expect(await screen.findByText(/登録できませんでした。もう一度 AI エージェントに頼んでください。/)).toBeInTheDocument();
     expect(session.saveLocalPairing).not.toHaveBeenCalled();
     expect(sent.filter((m) => m.type === "pair_cancel")).toHaveLength(1);
   });

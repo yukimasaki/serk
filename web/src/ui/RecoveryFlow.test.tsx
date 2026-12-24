@@ -147,7 +147,7 @@ it("再設定のあと、サーバが鍵の階層を版 1 と返したら、止�
   }
 });
 
-it("再設定のあと、前と違うアカウントなら同期せずに止め、［この端末から削除］を出す", async () => {
+it("再設定のあと、前と違うアカウントなら同期せずに止め、［このデバイスから削除］を出す", async () => {
   const fixture = recoveryFixture();
   localStorage.setItem(WEB_MARKERS_KEY, JSON.stringify({ v: 1, ids: ["previous"], pairs: { "recovery@example.com": "previous" } }));
   const fetchMock = recoveryFetch(fixture);
@@ -165,7 +165,7 @@ it("再設定のあと、前と違うアカウントなら同期せずに止め�
   expect(api.signedIn).toBe(false);
   expect(fetchMock.mock.calls.some(([path]) => path.includes("/sync"))).toBe(false);
 
-  fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+  fireEvent.click(screen.getByRole("button", { name: "このデバイスから削除" }));
   await vi.waitFor(() => expect(screen.queryByText(ACCOUNT_CHANGED)).not.toBeInTheDocument());
   expect(localStorage.getItem(WEB_MARKERS_KEY)).not.toContain("previous");
   expect(screen.getByRole("button", { name: "ログインに戻る" })).toBeEnabled();

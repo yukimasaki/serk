@@ -162,15 +162,18 @@ export function FormTitle({
   id,
   focusRef,
   source,
+  longWords = false,
   children,
 }: {
   id: string;
   focusRef?: Ref<HTMLHeadingElement>;
   source?: string;
+  /** 途中で改行できない長い語がある（文字を小さくして、語の途中で折り返さない） */
+  longWords?: boolean;
   children: ReactNode;
 }) {
   return (
-    <div className="brand-carved auth-title">
+    <div className="brand-carved auth-title" data-long-words={longWords || undefined}>
       {source && <p>{source}</p>}
       <h1 id={id} ref={focusRef} tabIndex={focusRef ? -1 : undefined} className="outline-none">
         {children}
@@ -376,7 +379,7 @@ function LoginForm({
     const expected = getDeviceAccount()?.email ?? null;
     // ほかのアカウントを保存していれば、置き換える前に確かめる（保存を消すのは利用者が選んだときだけ）。
     if (!quick && remember && expected !== null && !isDeviceAccount({ email: expected }, email)) {
-      if (!window.confirm(`${expected} の Secret Key をこの端末から削除し、${email.trim()} を保存しますか？`)) return;
+      if (!window.confirm(`${expected} の Secret Key をこのデバイスから削除し、${email.trim()} を保存しますか？`)) return;
     }
     replacing.current = expected;
     clearErrors();
@@ -416,7 +419,7 @@ function LoginForm({
     try {
       await loadWasm();
       const key = readKey();
-      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
+      if (key === null) throw new UserError("このデバイスに保存した Secret Key を読めませんでした。");
       // 初回の同期までがログイン。失敗したらセッションは失効し、鍵束も捨てられている。
       const session = await VaultSession.login(
         api,
@@ -435,9 +438,9 @@ function LoginForm({
       onLogin(
         session,
         stored === "failed"
-          ? "この端末に保存できませんでした。"
+          ? "このデバイスに保存できませんでした。"
           : stored === "changed"
-            ? "ほかのタブで別のアカウントが保存されたため、この端末に保存しませんでした。"
+            ? "ほかのタブで別のアカウントが保存されたため、このデバイスに保存しませんでした。"
             : undefined,
         viaRecoveryCode,
       );
@@ -553,7 +556,7 @@ function LoginForm({
         </ErrorWithAction>
       )}
       {changed !== null && (
-        <ErrorWithAction action="この端末から削除" onAction={() => void forgetChanged()}>
+        <ErrorWithAction action="このデバイスから削除" onAction={() => void forgetChanged()}>
           <span className="block font-medium">{changed.email}</span>
           {ACCOUNT_CHANGED}
         </ErrorWithAction>
@@ -635,7 +638,7 @@ function LoginForm({
                 </MenuItem>
                 {keySaved && (
                   <MenuItem icon={<TrashIcon />} onSelect={() => void forgetSaved()}>
-                    この端末から削除
+                    このデバイスから削除
                   </MenuItem>
                 )}
               </MoreMenu>
@@ -671,7 +674,7 @@ function LoginForm({
                   if (!busy) setRemember(checked);
                 }}
               />
-              この端末に保存
+              このデバイスに保存
             </label>
           )}
         </fieldset>
@@ -1173,7 +1176,7 @@ function RegisterFlow({
         <div className="flex flex-col gap-3">
           <code
             data-testid="secret-key"
-            className="rounded-md bg-surface-container-highest px-4 py-3.5 font-mono text-title-medium break-all text-on-surface"
+            className="rounded-sm bg-surface-container-high px-4 py-3.5 font-mono text-title-medium break-all text-on-surface"
           >
             {secretKey}
           </code>
@@ -1292,7 +1295,7 @@ export function UnlockScreen({
     try {
       await loadWasm();
       const key = keySaved ? savedSecretKey(session.email) : secretKey;
-      if (key === null) throw new UserError("この端末に保存した Secret Key を読めませんでした。");
+      if (key === null) throw new UserError("このデバイスに保存した Secret Key を読めませんでした。");
       await session.unlock(password, key);
     } catch (err) {
       setError(describeAuthError(err));

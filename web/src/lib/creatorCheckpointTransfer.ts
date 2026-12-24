@@ -9,12 +9,17 @@ type Runtime = {
 };
 
 /** 拡張が無い（またはこのページからはつながらない）。 */
-export const EXTENSION_MISSING = "Chrome 拡張をインストールしてください。";
+export const EXTENSION_MISSING = "Chrome 拡張機能をインストールしてください。";
 /** 拡張はあるが、この要求を知らない版。 */
-export const EXTENSION_OUTDATED = "Chrome 拡張を更新してください。";
+export const EXTENSION_OUTDATED = "Chrome 拡張機能を更新してください。";
 
 /** 拡張が、このサーバへの通信の許可を持っていない。 */
-export const EXTENSION_HOST_PERMISSION = "このサーバを Chrome 拡張に登録してください。";
+export const EXTENSION_HOST_PERMISSION = "このサーバを Chrome 拡張機能に登録してください。";
+/** 拡張機能が返す文。拡張機能は文だけを返すので、文で見分ける。用語をそろえる前の文も受け付ける。 */
+const HOST_PERMISSION_REPLIES: readonly string[] = [
+  EXTENSION_HOST_PERMISSION,
+  "このサーバを Chrome 拡張に登録してください。",
+];
 
 /** 拡張に、このサーバへの通信の許可が無い（拡張のポップアップで許可する）。 */
 export class ExtensionHostPermissionError extends Error {
@@ -50,7 +55,7 @@ async function exchange(message: unknown): Promise<unknown> {
   const result = response as { ok?: boolean; result?: unknown; error?: ExchangeError } | null;
   if (result?.ok !== true) {
     const message = result?.error?.message || "Windows サービスに接続できません。";
-    if (message === EXTENSION_HOST_PERMISSION) throw new ExtensionHostPermissionError(message);
+    if (HOST_PERMISSION_REPLIES.includes(message)) throw new ExtensionHostPermissionError(EXTENSION_HOST_PERMISSION);
     throw new Error(message);
   }
   return result.result;
@@ -76,7 +81,7 @@ export function localCheckpointTransport(registration = false): {
       const result = await exchange({ type: "checkpoint_finish", reply }) as {
         stored?: boolean;
       } | undefined;
-      if (result?.stored !== true) throw new Error("署名鍵の確認値を登録できません。");
+      if (result?.stored !== true) throw new Error("署名鍵のチェックポイントを登録できません。");
     },
   };
 }

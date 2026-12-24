@@ -240,7 +240,7 @@ function CreatorCheckpointRow({ session }: { session: VaultSession }) {
   const load = async (file: File) => {
     setBusy(true);
     try {
-      if (file.size > 4096) throw new Error("確認値のファイルが大きすぎます。");
+      if (file.size > 4096) throw new Error("チェックポイントのファイルが大きすぎます。");
       await session.importCreatorCheckpoint(await file.text());
       setStatus("インポートしました。");
     } catch (err) {
@@ -264,13 +264,13 @@ function CreatorCheckpointRow({ session }: { session: VaultSession }) {
         URL.revokeObjectURL(url);
       }
     } catch (err) {
-      setStatus(err instanceof UserError ? err.message : "署名鍵の確認値をエクスポートできませんでした。");
+      setStatus(err instanceof UserError ? err.message : "署名鍵のチェックポイントをエクスポートできませんでした。");
     } finally {
       setBusy(false);
     }
   };
   return (
-    <SettingsRow label="署名鍵の確認値" labelId={label} note="信頼済みの端末から受け取ったファイルを指定してください。">
+    <SettingsRow label="署名鍵のチェックポイント" labelId={label} note="信頼済みのデバイスから受け取ったファイルを指定してください。">
       <input
         type="file"
         spellCheck={false}

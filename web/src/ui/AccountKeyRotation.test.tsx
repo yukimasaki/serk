@@ -47,7 +47,7 @@ describe("アカウントの鍵の再生成の画面", () => {
     render(<AccountKeyRow session={session} />);
     fireEvent.click(screen.getByRole("button", { name: "再生成" }));
     const form = await screen.findByRole("form", { name: "アカウントの鍵を再生成しますか？" });
-    expect(within(form).getByText("ほかの端末はログアウトします")).toBeInTheDocument();
+    expect(within(form).getByText("ほかのデバイスはログアウトします")).toBeInTheDocument();
     expect(within(form).getByText("パスキーでのロック解除と復旧キーは使えなくなります")).toBeInTheDocument();
     await within(form).findByText("Windows Hello");
     fill("マスターパスワード", "current password!");

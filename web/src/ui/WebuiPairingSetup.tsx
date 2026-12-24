@@ -39,13 +39,13 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
   const unlock = useCallback(async () => {
     try {
       const next = await VaultSession.loginWithPasskey(api, async () => {
-        throw new UserError("このブラウザでパスキーによる解錠を設定してください。");
+        throw new UserError("このブラウザでパスキーのロック解除を設定してください。");
       });
       setSession(next);
       setPhase("ready");
     } catch (err) {
       if (!(err instanceof PasskeyCancelledError)) {
-        setError(err instanceof Error ? err.message : "解錠できませんでした。");
+        setError(err instanceof Error ? err.message : "ロックを解除できませんでした。");
       }
       setPhase("locked");
     }
@@ -91,11 +91,11 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
       setCode(null);
       setSealed(null);
       setPhase("ready");
-      setError("Chrome 拡張のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。");
+      setError("Chrome 拡張機能のアイコンを開き、ログイン画面で［このサーバを許可］を押してください。");
       return;
     }
     const detail = err instanceof Error ? err.message : "";
-    stop("failed", `登録できませんでした。もう一度エージェントに頼んでください。${detail ? `（${detail}）` : ""}`);
+    stop("failed", `登録できませんでした。もう一度 AI エージェントに頼んでください。${detail ? `（${detail}）` : ""}`);
   }, [session, stop, transport, requestId]);
 
   // ロックされたら、途中の状態を捨てて終わる。
@@ -103,7 +103,7 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
     if (!session) return;
     return session.subscribe(() => {
       if (session.getSnapshot().locked) {
-        stop("failed", "登録できませんでした。ロックされました。もう一度エージェントに頼んでください。");
+        stop("failed", "登録できませんでした。ロックされました。もう一度 AI エージェントに頼んでください。");
       }
     });
   }, [session, stop]);
@@ -167,7 +167,7 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
       "cancelled",
       receipt === null
         ? "登録を中止しました。Windows の画面で［拒否］を選択してください。"
-        : "登録を中止しました。エージェントに登録の更新を頼んでください。",
+        : "登録を中止しました。AI エージェントに登録の更新を頼んでください。",
     );
   };
 
@@ -230,7 +230,7 @@ export function WebuiPairingSetup({ requestId, servicePublic, replace }: {
         ) : phase === "ready" || phase === "locked" || phase === "unlocking" ? (
           <>
             {session && <p>{session.email}</p>}
-            {phase === "unlocking" && <p role="status">解錠しています…</p>}
+            {phase === "unlocking" && <p role="status">ロックを解除しています…</p>}
             {phase === "locked" && <Button type="button" onClick={retry}>パスキーで再試行</Button>}
             {phase === "ready" && (
               <Button type="button" onClick={() => void start()}>

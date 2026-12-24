@@ -50,7 +50,7 @@ function errorText(err: unknown): string {
 function resetupNotice({ passkey, recoveryKey }: ResetupNeeded): string | null {
   if (passkey && recoveryKey) return "パスキーでのロック解除と復旧キーの再設定が必要です";
   if (passkey) return "パスキーでのロック解除の再設定が必要です";
-  if (recoveryKey) return "復旧キーの作り直しが必要です";
+  if (recoveryKey) return "復旧キーの再生成が必要です";
   return null;
 }
 

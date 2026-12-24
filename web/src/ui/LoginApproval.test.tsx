@@ -87,7 +87,7 @@ describe("LoginApproval", () => {
     expect(JSON.stringify(body)).not.toContain("prf");
   });
 
-  it("端末の名前から双方向の制御とゼロ幅の文字を取り除く（#221）", async () => {
+  it("デバイスの名前から双方向の制御とゼロ幅の文字を取り除く（#221）", async () => {
     const api = fakeApi();
     api.approvalLookup.mockResolvedValueOnce({ ...lookup, device_name: "\u202Ework\u200B laptop\u2066" });
     open(api);
@@ -95,12 +95,12 @@ describe("LoginApproval", () => {
     expect(await screen.findByText("work laptop")).toBeInTheDocument();
   });
 
-  it("端末の名前が空なら既定の名前を出す", async () => {
+  it("デバイスの名前が空なら既定の名前を出す", async () => {
     const api = fakeApi();
     api.approvalLookup.mockResolvedValueOnce({ ...lookup, device_name: "\u200D " });
     open(api);
     fireEvent.click(screen.getByRole("button", { name: "次へ" }));
-    expect(await screen.findByText("不明な端末")).toBeInTheDocument();
+    expect(await screen.findByText("不明なデバイス")).toBeInTheDocument();
   });
 
   it("確かめに失敗したら、同じトークンで challenge を取り直して再試行できる", async () => {

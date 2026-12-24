@@ -67,7 +67,8 @@ export function LocalTransferScreen({
   return (
     <main className="deposit-page">
       <div className="deposit-dock">
-        {request && <VaultDock vaultId={request.vaultId} size={300} state={done ? "seated" : "raised"} />}
+        {/* Windows Hello の承認の結果はここに届かないので、送ったあとも溝に収めない（収まった形は「使える」を表す） */}
+        {request && <VaultDock vaultId={request.vaultId} size={300} state="raised" />}
       </div>
       <section className="min-w-0" aria-labelledby="local-transfer-title">
         <h1 id="local-transfer-title" className="text-[44px] leading-[1.25] font-bold max-[940px]:text-[32px]">

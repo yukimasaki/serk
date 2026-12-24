@@ -233,11 +233,11 @@ function renameNow(oldEmail: string, newEmail: string): "renamed" | "unchanged" 
 
 /** 確認のダイアログの文。 */
 export function forgetPrompt(email: string): string {
-  return `${email} の Secret Key をこの端末から削除しますか？`;
+  return `${email} の Secret Key をこのデバイスから削除しますか？`;
 }
 
 /** `forgetDeviceAccount` が消さなかったときに出す文。 */
-export const FORGET_FAILED = "この端末から削除できませんでした。";
+export const FORGET_FAILED = "このデバイスから削除できませんでした。";
 
 function notify(): void {
   for (const l of listeners) l();

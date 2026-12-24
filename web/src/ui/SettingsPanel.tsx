@@ -209,7 +209,7 @@ function DeviceAccountRow() {
 
   return (
     <SettingsRow
-      label="この端末に保存"
+      label="このデバイスに保存"
       labelId={labelId}
       note={
         <>

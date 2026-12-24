@@ -211,7 +211,7 @@ describe("公開鍵ラップの Vault を含む Account Key の作り直し", ()
     await expectFinished(session, s, pending);
   });
 
-  it.each(stops)("%i 個目の Vault で止まっても、確認値を取り込んだ別の端末で続きから完了する（公開鍵ラップが先: %s）", async (nth, publicFirst) => {
+  it.each(stops)("%i 個目の Vault で止まっても、確認値を取り込んだ別のデバイスで続きから完了する（公開鍵ラップが先: %s）", async (nth, publicFirst) => {
     const s = await setup(publicFirst);
     const { pending } = await interrupted(s, nth);
     const other = await otherBrowser(s);
@@ -221,7 +221,7 @@ describe("公開鍵ラップの Vault を含む Account Key の作り直し", ()
     await expectFinished(other, s, pending);
   });
 
-  it("確認値の無い別の端末では公開鍵ラップの Vault を移さずに止まり、取り込むと続きから完了する", async () => {
+  it("確認値の無い別のデバイスでは公開鍵ラップの Vault を移さずに止まり、取り込むと続きから完了する", async () => {
     const s = await setup(false);
     const { pending } = await interrupted(s, 1);
     const other = await otherBrowser(s);
