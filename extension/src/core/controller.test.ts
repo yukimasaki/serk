@@ -1182,6 +1182,48 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(pages).toBeGreaterThan(2);
     });
 
+    it("解錠直後の同期の途中で Vault が外れたら、残りの Vault の同期をやり直した結果を返す", async () => {
+      for (const type of ["unlockAgent", "sync"] as const) {
+        const agent = agentFor(both());
+        agent.state.unlockSession = "boot-1";
+        const c = new Controller(platform);
+        await agentLogin(c);
+        if (type === "sync") await call(c, { type: "unlockAgent" });
+        const real = globalThis.fetch;
+        let changed = false;
+        vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+          if (input.includes("/sync") && !changed) {
+            changed = true;
+            agent.setPolicy([loginVault().id]);
+          }
+          return real(input, init);
+        });
+        const res = await call(c, { type });
+        vi.stubGlobal("fetch", real);
+        expect(res, type).toMatchObject({ ok: true, view: { status: "unlocked" } });
+        expect(res.view.items.map((i) => i.vaultId), type).toEqual([loginVault().id]);
+        await call(c, { type: "logout" });
+      }
+    });
+
+    it("状態の通知を読めなければ、つなぎを切ってロックする", async () => {
+      const bad: Record<string, unknown>[] = [
+        { locked: true, unlock_generation: null, unlock_timeout_secs: 0 },
+        { unlock_timeout_secs: "900" },
+        { policy_version: "2" },
+        { transfer_formats: "3" },
+      ];
+      for (const fields of bad) {
+        const { agent, c } = await unlocked();
+        agent.emitRaw(fields);
+        await settle();
+        expect(c.view(), JSON.stringify(fields)).toMatchObject({ status: "locked", agent: "disconnected", notices: [AGENT_DISCONNECTED] });
+        expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+        // 読める状態に戻れば、解錠し直せる
+        expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      }
+    });
+
     it("一覧が変わらない変更では、何も捨てず、自動ロックの時刻も延ばさない", async () => {
       const { agent, c } = await unlocked();
       const lockAt = platform.lockAt;
@@ -1266,7 +1308,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(v).toMatchObject({ autoLockMinutes: 15, autoLockChoices: [1, 5, 15] });
     expect(platform.lockAt).toBe(platform.clock.now + 15 * 60 * 1000);
     expect((await call(c, { type: "setAutoLock", minutes: 30 })).ok).toBe(false);
-    for (const [secs, minutes, choices] of [[3600, 60, [1, 5, 15, 30, 60]], [300, 5, [1, 5]], [30, 1, []]] as const) {
+    for (const [secs, minutes, choices] of [[3600, 60, [1, 5, 15, 30, 60]], [600, 10, [1, 5, 10]], [30, 0.5, [0.5]]] as const) {
       agent.unlockTimeoutSecs = secs;
       agent.set({});
       await flush();
@@ -1274,10 +1316,20 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(v).toMatchObject({ autoLockMinutes: minutes, autoLockChoices: choices });
     }
     expect(platform.local.read("settings")).toEqual({ autoLockMinutes: 240 });
+    // 選択肢に無い時間を選んだら、それ以上で最も短い選択肢として保存する。実際に使うのはポリシーの時間
+    agent.unlockTimeoutSecs = 600;
+    agent.set({});
+    await flush();
+    v = (await call(c, { type: "setAutoLock", minutes: 10 })).view;
+    expect(v.autoLockMinutes).toBe(10);
+    expect(platform.local.read("settings")).toEqual({ autoLockMinutes: 15 });
+    expect(platform.lockAt).toBe(platform.clock.now + 10 * 60 * 1000);
+    await call(c, { type: "setAutoLock", minutes: 5 });
+    expect(platform.lockAt).toBe(platform.clock.now + 5 * 60 * 1000);
     // 拡張だけで解錠する形では、保存した値をそのまま使う
     await call(c, { type: "logout" });
     platform.connectNative = undefined;
-    expect(c.view()).toMatchObject({ autoLockMinutes: 240, autoLockChoices: [1, 5, 15, 30, 60, 240] });
+    expect(c.view()).toMatchObject({ autoLockMinutes: 5, autoLockChoices: [1, 5, 15, 30, 60, 240] });
   });
 
   it("つなぎが切れたらロックし、つなぎ直しただけでは解錠しない", async () => {

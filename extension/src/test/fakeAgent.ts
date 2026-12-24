@@ -220,7 +220,12 @@ export class FakeAgent {
     return this.listeners !== null;
   }
 
-  private emitStatus(): void {
+  /** 今の状態の一部を書き換えた通知を送る（形の合わない通知のテスト）。 */
+  emitRaw(fields: Record<string, unknown>): void {
+    this.emitStatus(fields);
+  }
+
+  private emitStatus(fields: Record<string, unknown> = {}): void {
     const s = this.state;
     this.listeners?.message.forEach((f) =>
       f({
@@ -235,6 +240,7 @@ export class FakeAgent {
         }),
         ...(this.transferFormats && { transfer_formats: this.transferFormats }),
         ...(this.unlockTimeoutSecs !== null && { unlock_timeout_secs: this.unlockTimeoutSecs }),
+        ...fields,
       }),
     );
   }

@@ -1127,25 +1127,30 @@ function Unlocked(props: {
           ログアウト
         </button>
       </div>
-      {view.autoLockChoices.length > 0 && (
-        <label className="flex items-center gap-2 text-sm">
-          自動ロック
-          <select
-            className="rounded border border-gray-300 px-1 py-0.5"
-            value={view.autoLockMinutes}
-            disabled={busy}
-            onChange={(e) => void send({ type: "setAutoLock", minutes: Number(e.target.value) })}
-          >
-            {view.autoLockChoices.map((m) => (
-              <option key={m} value={m}>
-                {m < 60 ? `${m} 分` : `${m / 60} 時間`}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+      <label className="flex items-center gap-2 text-sm">
+        自動ロック
+        <select
+          className="rounded border border-gray-300 px-1 py-0.5"
+          value={view.autoLockMinutes}
+          disabled={busy}
+          onChange={(e) => void send({ type: "setAutoLock", minutes: Number(e.target.value) })}
+        >
+          {view.autoLockChoices.map((m) => (
+            <option key={m} value={m}>
+              {duration(m)}
+            </option>
+          ))}
+        </select>
+      </label>
     </>
   );
+}
+
+/** 分で表した時間を、「1 時間 30 分」「30 秒」の形にする。 */
+function duration(minutes: number): string {
+  const secs = Math.round(minutes * 60);
+  const parts: [number, string][] = [[Math.floor(secs / 3600), "時間"], [Math.floor(secs / 60) % 60, "分"], [secs % 60, "秒"]];
+  return parts.filter(([n]) => n > 0).map(([n, unit]) => `${n} ${unit}`).join(" ");
 }
 
 /** 高機密の Vault を拡張で使うと選んだときの注意（#142。ADR 0014 の 2（選べるまま）・5（拡張の中の鍵））。 */

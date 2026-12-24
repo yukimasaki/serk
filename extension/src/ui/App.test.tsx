@@ -374,15 +374,21 @@ describe("App", () => {
       await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeStart" }));
     });
 
-    it("自動ロックには選べる時間だけを出し、無ければ選択肢ごと出さない", async () => {
-      const unlocked = locked({ status: "unlocked", autoLockChoices: [1, 5, 15] });
-      const { unmount } = render(<App bridge={bridge(() => ({ ok: true, view: unlocked }))} />);
-      const select = await screen.findByLabelText("自動ロック");
-      expect([...select.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["1 分", "5 分", "15 分"]);
-      unmount();
-      render(<App bridge={bridge(() => ({ ok: true, view: { ...unlocked, autoLockChoices: [] } }))} />);
-      expect(await screen.findByRole("button", { name: "ロック" })).toBeInTheDocument();
-      expect(screen.queryByLabelText("自動ロック")).toBeNull();
+    it("自動ロックには、選択肢に無い時間も含めて、実際に使う時間を出す", async () => {
+      const cases = [
+        { minutes: 15, choices: [1, 5, 15], shown: ["1 分", "5 分", "15 分"] },
+        { minutes: 10, choices: [1, 5, 10], shown: ["1 分", "5 分", "10 分"] },
+        { minutes: 0.5, choices: [0.5], shown: ["30 秒"] },
+        { minutes: 90, choices: [60, 90], shown: ["1 時間", "1 時間 30 分"] },
+      ];
+      for (const { minutes, choices, shown } of cases) {
+        const unlocked = locked({ status: "unlocked", autoLockMinutes: minutes, autoLockChoices: choices });
+        const { unmount } = render(<App bridge={bridge(() => ({ ok: true, view: unlocked }))} />);
+        const select = await screen.findByLabelText<HTMLSelectElement>("自動ロック");
+        expect([...select.options].map((o) => o.textContent)).toEqual(shown);
+        expect(select.selectedOptions[0]?.textContent).toBe(shown.at(-1));
+        unmount();
+      }
     });
 
     it("承認されたら、ロックを解除する画面に替わる。通信の失敗では待ち続ける", async () => {

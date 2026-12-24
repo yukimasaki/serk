@@ -125,7 +125,8 @@ function parsePermission(v: unknown): AgentPermission | null {
 }
 
 /**
- * 状態の知らせを読む。拡張に出す Vault と相手の組の一覧が無いか、形が違えば `"outdated"`（相手の分からない一覧は使わない）。
+ * 状態の知らせを読む。項目が無いだけの古いサービスは既定の値で読み、あるのに形が違えば `null`。
+ * 拡張に出す Vault と相手の組の一覧が無いか、形が違えば `"outdated"`（相手の分からない一覧は使わない）。
  */
 export function parseStatus(m: Record<string, unknown>): AgentStatus | "outdated" | null {
   const { locked, lock_epoch, unlock_generation, policy_version, extension_permissions, transfer_formats, unlock_timeout_secs, unlock_session } = m;
@@ -234,7 +235,7 @@ export class AgentLink {
   status: AgentStatus | null = null;
   /** 最後の `open` が、切れたのではなく時間切れで終わった（ホストはあるが応答が遅い）。 */
   timedOut = false;
-  /** 最後の `open` が、許可の相手を伝えない常駐エージェントかホストだったので終わった。更新が要る。 */
+  /** 最後につないだ常駐エージェントかホストの状態を読めない（許可の相手を伝えない、形が違う）ので切った。更新が要る。 */
   outdated = false;
 
   constructor(connect: () => NativePort, handlers: AgentLinkHandlers) {
@@ -356,8 +357,8 @@ export class AgentLink {
     if (!isObject(m)) return;
     if (m.type === "status") {
       const status = parseStatus(m);
-      if (!status) return;
-      if (status === "outdated") {
+      // 読めない通知はロックの知らせかもしれない。無視せず、つなぎを切ってロックさせる（#420）
+      if (status === null || status === "outdated") {
         this.outdated = true;
         this.close(true);
         return;

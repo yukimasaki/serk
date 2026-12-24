@@ -159,8 +159,9 @@ export type View = {
   serverUrl: string | null;
   email: string | null;
   secretKeyStored: boolean;
+  /** 実際に使う自動ロックの時間（分。1 分未満や端数もある）。`autoLockChoices` のどれか。 */
   autoLockMinutes: number;
-  /** 選べる自動ロックの時間（分）。1 つも無ければ、常駐エージェントが先にロックする。 */
+  /** 選べる自動ロックの時間（分）。 */
   autoLockChoices: number[];
   /** 選ぶ画面の Vault（`selecting` のときだけ）。 */
   candidates: CandidateView[];

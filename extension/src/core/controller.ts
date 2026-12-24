@@ -114,6 +114,7 @@ import { openSymmetricVault, restoreKeyring } from "./restoreKeyring";
 import { agentScopeOf, hasDropped, sameIds, scopeChangeNeeded, scopeMissing } from "./scopeChange";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
 import {
+  AUTO_LOCK_CHOICES,
   autoLockChoices,
   effectiveAutoLock,
   LOCAL_ACCOUNT,
@@ -949,7 +950,7 @@ export class Controller {
           break;
         case "sync":
           if (!this.keyring) throw new UserError("ロックされています。");
-          await this.enqueue(() => this.syncNow(this.epoch));
+          await this.enqueue(() => this.syncUnlocked());
           break;
         case "logout":
           this.accountChanged = null;
@@ -1315,7 +1316,7 @@ export class Controller {
       temp?.clear();
       temp?.free();
     }
-    await this.syncNow(this.epoch);
+    await this.syncUnlocked();
   }
 
   /** 受け取った鍵束に替え、解錠した状態にする（待ちを挟まない）。前の鍵と平文は捨てる。 */
@@ -2821,7 +2822,7 @@ export class Controller {
       email: account?.email ?? null,
       secretKeyStored: account?.secretKey != null,
       autoLockMinutes: this.autoLockMinutes(),
-      autoLockChoices: this.autoLockChoices(),
+      autoLockChoices: autoLockChoices(this.unlockTimeoutSecs()),
       candidates,
       vaults,
       items,
@@ -3498,7 +3499,7 @@ export class Controller {
       received?.keyring.clear();
       received?.keyring.free();
     }
-    await this.syncNow(this.epoch);
+    await this.syncUnlocked();
   }
 
   /**
@@ -4104,6 +4105,22 @@ export class Controller {
   // ---- 同期 ----
 
   /**
+   * 今の状態で同期する。途中で一部の Vault がポリシーから外れて取り消されたら（`dropDisallowed`）、残りの Vault で
+   * やり直す。ロックで取り消されたときは投げる。
+   */
+  private async syncUnlocked(): Promise<void> {
+    for (;;) {
+      const epoch = this.epoch;
+      try {
+        await this.syncNow(epoch);
+        return;
+      } catch (err) {
+        if (!(err instanceof Cancelled) || !this.keyring || this.epoch === epoch) throw err;
+      }
+    }
+  }
+
+  /**
    * 範囲の Vault に絞った差分同期。カーソルが 0 なら全件を取り、手元のアイテムを置き換える。
    * 410 なら全件を取り直す。各ページは `deleted` → `vaults` → `items` の順に当てる。
    */
@@ -4379,26 +4396,28 @@ export class Controller {
   }
 
   private async setAutoLock(minutes: number): Promise<void> {
-    if (!this.autoLockChoices().includes(minutes)) throw new UserError("選べない値です。");
-    this.settings = { autoLockMinutes: minutes };
+    // 常駐エージェントの時間を選んだときは、それになる最も短い選択肢を保存する
+    const saved = AUTO_LOCK_CHOICES.find((m) => effectiveAutoLock(m, this.unlockTimeoutSecs()) === minutes);
+    if (saved === undefined) throw new UserError("選べない値です。");
+    this.settings = { autoLockMinutes: saved };
     await this.platform.local.set({ [LOCAL_SETTINGS]: this.settings });
     if (this.keyring) await this.touch();
   }
 
   // ---- 補助 ----
 
-  /** 選べる自動ロックの時間。つなぐ形では、常駐エージェントがロックするまでの時間より長いものを除く。 */
-  private autoLockChoices(): number[] {
-    if (!this.account?.agent) return autoLockChoices(null);
-    return autoLockChoices(this.link?.status?.unlockTimeoutSecs ?? DEFAULT_UNLOCK_TIMEOUT_SECS);
+  /** 常駐エージェントが解錠からロックするまでの時間（秒）。拡張だけで解錠する形では `null`。 */
+  private unlockTimeoutSecs(): number | null {
+    if (!this.account?.agent) return null;
+    return this.link?.status?.unlockTimeoutSecs ?? DEFAULT_UNLOCK_TIMEOUT_SECS;
   }
 
   private autoLockMinutes(): number {
-    return effectiveAutoLock(this.settings.autoLockMinutes, this.autoLockChoices());
+    return effectiveAutoLock(this.settings.autoLockMinutes, this.unlockTimeoutSecs());
   }
 
   private lockAfterMs(): number {
-    return this.autoLockMinutes() * 60 * 1000;
+    return Math.round(this.autoLockMinutes() * 60 * 1000);
   }
 
   private isDue(lastActiveAt: number): boolean {
