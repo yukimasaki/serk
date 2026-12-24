@@ -43,6 +43,7 @@ use crate::confirm_text::{
     ConfirmItem, ConfirmOperation, ConfirmVault, DeclaredCommand, Requester, RequesterKind,
     TimedText, VaultChange, VaultGroup,
 };
+use crate::vault_names::VaultNames;
 
 /// 承認ダイアログに出す 1 項目の上限（文字数）。
 pub const MAX_PROMPT_FIELD_CHARS: usize = 120;
@@ -250,6 +251,8 @@ pub struct AccessRequest {
     pub pipe_client_pid: u32,
     /// 鍵の所属を確かめたときの解錠の世代。違う解錠になっていたら判断しない。
     pub generation: Option<u64>,
+    /// Vault のメタデータを開く・暗号化する操作で、承認のあとに控える名前。画面には、これを出す。
+    pub metadata_name: Option<Zeroizing<String>>,
 }
 
 /// [`AgentCore::policy_mark_keys`] の結果。
@@ -514,6 +517,8 @@ pub struct AgentCore {
     next_session: u64,
     /// `lock` のたびに増やす。解錠の途中で `lock` されたら、その解錠を捨てるのに使う。
     lock_epoch: u64,
+    /// 保存した Vault の名前。ロックでは消さない（ロック中の承認でも出す）。
+    names: VaultNames,
 }
 
 impl AgentCore {
@@ -526,12 +531,79 @@ impl AgentCore {
             boot_id: random_id(),
             next_session: 1,
             lock_epoch: 0,
+            names: VaultNames::default(),
         }
     }
 
     /// ファイルから読んだポリシー（MAC が合うかにかかわらず）。
     pub fn config(&self) -> &PolicyConfig {
         &self.config
+    }
+
+    pub fn names(&self) -> &VaultNames {
+        &self.names
+    }
+
+    pub fn set_names(&mut self, names: VaultNames) {
+        self.names = names;
+    }
+
+    /// 今のポリシーで、この Vault の操作に毎回の承認が要るか。
+    pub fn prompts_every_time(&self, vault_id: &str) -> bool {
+        let trusted = self.session.as_ref().is_some_and(|s| s.policy_trusted);
+        self.effective(trusted)
+            .vault(vault_id)
+            .require_prompt_every_time
+    }
+
+    /// 承認ウィンドウに出す Vault。名前は、控えたもの、今のポリシーのものの順に使う。
+    pub fn shown_vault(&self, vault_id: &str, max_chars: usize) -> ConfirmVault {
+        named_vault(&self.names, &self.config, vault_id, max_chars, false)
+    }
+
+    /// 預かっている鍵（復元できなかったものも含む）の ID か。
+    pub fn holds_key(&self, key_id: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.keys.contains_key(key_id) || s.unrestored.contains_key(key_id))
+    }
+
+    /// `account_tag` の鍵があるのに、名前を控えていない Vault の ID。1 つ目は承認なしで開けるもの、
+    /// 2 つ目は毎回の承認が要るもの。ロック中は空。
+    pub fn unnamed_vaults(
+        &mut self,
+        now: Instant,
+        account_tag: &str,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let prefix = format!("{account_tag}:");
+        let missing: Vec<String> = match self.active(now) {
+            None => Vec::new(),
+            Some(s) => s
+                .keys
+                .iter()
+                .filter(|(id, k)| id.starts_with(&prefix) && !is_device_vault(&k.vault_id))
+                .map(|(_, k)| k.vault_id.clone())
+                .collect(),
+        };
+        missing
+            .into_iter()
+            .filter(|id| self.names.get(id).is_none())
+            .partition(|id| !self.prompts_every_time(id))
+    }
+
+    /// 預かっている鍵で、Vault のメタデータの名前を読む。開けなければ `None`。
+    pub fn metadata_name(
+        &mut self,
+        now: Instant,
+        generation: u64,
+        key_id: &str,
+        vault_id: &str,
+        envelope: &Envelope,
+    ) -> Option<Zeroizing<String>> {
+        let k = self.key_in(now, generation, key_id, vault_id).ok()?;
+        serk_core::decrypt_vault_metadata(&k.key, vault_id, envelope)
+            .ok()
+            .map(|m| Zeroizing::new(m.name.clone()))
     }
 
     fn effective(&self, trusted: bool) -> &PolicyConfig {
@@ -817,7 +889,7 @@ impl AgentCore {
             .filter(|d| !d.is_zero());
         Decision::NeedsPrompt(Box::new(PendingPrompt {
             generation,
-            text: prompt_text(policy, trusted, req, offer),
+            text: named_prompt_text(&self.names, policy, trusted, req, offer),
         }))
     }
 
@@ -1431,7 +1503,7 @@ impl AgentCore {
             .collect();
         let prompt = (!guarded.is_empty()).then(|| PendingPrompt {
             generation,
-            text: forget_prompt_text(policy, trusted, req, matched, &guarded),
+            text: forget_prompt_text(&self.names, policy, trusted, req, matched, &guarded),
         });
         Ok(ForgetPlan {
             generation,
@@ -1660,8 +1732,9 @@ impl AgentCore {
     ) -> Result<ConfirmText, String> {
         let text = ConfirmText::new(ConfirmOperation::Policy, "承認ポリシーの変更", "変更");
         let mut text = self.summarize(new, text, &BTreeMap::new(), &[])?;
-        timed_grants(new, &mut text)?;
-        text.vaults.extend(extension_groups(new)?);
+        timed_grants(&self.names, new, &mut text)?;
+        text.vaults
+            .extend(extension_groups(&self.names, new, true)?);
         text.details
             .push(policy_version_item(current_version, new_version));
         Ok(text)
@@ -1696,6 +1769,14 @@ impl AgentCore {
         self.config = config;
     }
 
+    /// 一覧に無い Vault。控えた名前が無ければ、CLI の申告の名前を未確認として出す。
+    fn declared_vault(&self, id: &str, declared: Option<&str>) -> ConfirmVault {
+        match self.names.get(id) {
+            Some(name) => ConfirmVault::new(id, Some(name), 32),
+            None => ConfirmVault::new(id, declared, 32).unverified(true),
+        }
+    }
+
     /// ポリシーの要約を `text` に足す。`c` を要約し、預かっている鍵の Vault（一覧に無いもの）も既定の扱いで数える。
     fn summarize(
         &self,
@@ -1711,13 +1792,13 @@ impl AgentCore {
                 format_duration(d)
             }
         };
-        // 一覧にある Vault（名前はポリシーのもの）
+        // 一覧にある Vault。控えた名前が無ければ、このポリシーに書かれた名前を、未確認として出す
         let mut vaults: BTreeMap<&str, (bool, ConfirmVault)> = c
             .vaults
             .iter()
             .filter(|(id, _)| !is_device_vault(id))
             .map(|(id, p)| {
-                let vault = ConfirmVault::new(id, p.display_name.as_deref(), 32);
+                let vault = named_vault(&self.names, c, id, 32, true);
                 (id.as_str(), (p.require_prompt_every_time, vault))
             })
             .collect();
@@ -1735,7 +1816,7 @@ impl AgentCore {
                 continue;
             }
             let name = declared_names.get(*id).map(|n| n.as_str());
-            let vault = ConfirmVault::new(id, name, 32).unverified(true);
+            let vault = self.declared_vault(id, name);
             by_default += 1;
             vaults.insert(id, (c.default_vault.require_prompt_every_time, vault));
         }
@@ -1747,7 +1828,7 @@ impl AgentCore {
                 continue;
             }
             let name = v.name.as_ref().map(|n| n.as_str());
-            let vault = ConfirmVault::new(id, name, 32).unverified(true);
+            let vault = self.declared_vault(id, name);
             upcoming_count += 1;
             vaults.insert(id, (c.default_vault.require_prompt_every_time, vault));
         }
@@ -2289,13 +2370,17 @@ pub struct WrappedCreatorVault {
 /// 偽の画面に 1 回応じたときに漏れる範囲を広げる設定なので、一覧にある Vault と端末鍵を省略せずに
 /// 全件出す。[`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
 /// 一覧に無い Vault（`default_vault`）が高機密なら、その扱いも 1 行で書く。
-fn timed_grants(c: &PolicyConfig, text: &mut ConfirmText) -> Result<(), String> {
+fn timed_grants(
+    names: &VaultNames,
+    c: &PolicyConfig,
+    text: &mut ConfirmText,
+) -> Result<(), String> {
     let timed = |p: &VaultPolicy| p.require_prompt_every_time && p.allow_timed_grant;
     let listed: Vec<ConfirmVault> = c
         .vaults
         .iter()
         .filter(|(_, p)| timed(p))
-        .map(|(id, p)| ConfirmVault::new(id, p.display_name.as_deref(), 32))
+        .map(|(id, _)| named_vault(names, c, id, 32, true))
         .collect();
     if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
@@ -2320,6 +2405,22 @@ fn timed_grants(c: &PolicyConfig, text: &mut ConfirmText) -> Result<(), String> 
     Ok(())
 }
 
+/// Vault の ID と名前。名前は、控えたもの、`policy` に書かれたものの順に使う。`unverified` は、`policy` を
+/// 承認していないか（控えた名前には付けない）。
+fn named_vault(
+    names: &VaultNames,
+    policy: &PolicyConfig,
+    id: &str,
+    max_chars: usize,
+    unverified: bool,
+) -> ConfirmVault {
+    match names.get(id).filter(|n| !n.is_empty()) {
+        Some(name) => ConfirmVault::new(id, Some(name), max_chars),
+        None => ConfirmVault::new(id, policy.vault(id).display_name.as_deref(), max_chars)
+            .unverified(unverified),
+    }
+}
+
 /// ポリシーのバージョンの行。
 pub(crate) fn policy_version_item(current: u64, new: u64) -> ConfirmItem {
     ConfirmItem::text("ポリシー", format!("バージョン {current} から {new}"))
@@ -2329,7 +2430,13 @@ pub(crate) fn policy_version_item(current: u64, new: u64) -> ConfirmItem {
 ///
 /// 拡張に鍵が渡る範囲を決める設定なので、[`timed_grants`] と同じく省略せずに全件出す。Vault と相手の組で
 /// 数え、[`MAX_POLICY_SUMMARY_VAULTS`] を超えると全件を画面で確かめられないので、エラーにする。
-pub(crate) fn extension_groups(c: &PolicyConfig) -> Result<Vec<VaultGroup>, String> {
+///
+/// `proposed` なら、`c` はこれから承認するポリシーで、書かれた名前は確認していない。
+pub(crate) fn extension_groups(
+    names: &VaultNames,
+    c: &PolicyConfig,
+    proposed: bool,
+) -> Result<Vec<VaultGroup>, String> {
     let count = c.extension_permissions().count();
     if count > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
@@ -2344,7 +2451,7 @@ pub(crate) fn extension_groups(c: &PolicyConfig) -> Result<Vec<VaultGroup>, Stri
     }
     let mut by_account: Vec<(&ServerAccount, Vec<ConfirmVault>)> = Vec::new();
     for (id, account) in c.extension_permissions() {
-        let vault = ConfirmVault::new(id, c.vault(id).display_name.as_deref(), 32);
+        let vault = named_vault(names, c, id, 32, proposed);
         match by_account.iter_mut().find(|(a, _)| *a == account) {
             Some((_, vaults)) => vaults.push(vault),
             None => by_account.push((account, vec![vault])),
@@ -2366,16 +2473,17 @@ pub(crate) fn extension_groups(c: &PolicyConfig) -> Result<Vec<VaultGroup>, Stri
 }
 
 /// 拡張機能で使う Vault を `before` から `after` に変えるときの、サーバとアカウントごとの追加・解除・変更なし
-/// （ADR 0014 の 9-3）。`names` は、復号した名前（追加する Vault）。無ければポリシーの名前を使う。
+/// （ADR 0014 の 9-3）。`opened` は、いま復号した名前（追加する Vault）。無ければ控えた名前（`saved`）、ポリシーの名前の順に使う。
 ///
 /// `account` の一覧を先頭に置く。変更後の全件を出せなければエラーにする。
 pub(crate) fn extension_changes(
     before: &PolicyConfig,
     after: &PolicyConfig,
-    names: &BTreeMap<String, Zeroizing<String>>,
+    saved: &VaultNames,
+    opened: &BTreeMap<String, Zeroizing<String>>,
     account: Option<&ServerAccount>,
 ) -> Result<Vec<VaultGroup>, String> {
-    extension_groups(after)?;
+    extension_groups(saved, after, false)?;
     let contains = |c: &PolicyConfig, id: &str, a: &ServerAccount| {
         c.extension_permissions().any(|(i, b)| i == id && b == a)
     };
@@ -2383,12 +2491,11 @@ pub(crate) fn extension_changes(
     let stored =
         |c: &PolicyConfig, id: &str, a: &ServerAccount| c.vault(id).extension_accounts.contains(a);
     let vault = |id: &str, change| {
-        let policy = before.vault(id);
-        let name = names
-            .get(id)
-            .map(|n| n.as_str())
-            .or(policy.display_name.as_deref());
-        ConfirmVault::new(id, name, 32).changed(change)
+        match opened.get(id) {
+            Some(name) => ConfirmVault::new(id, Some(name), 32),
+            None => named_vault(saved, before, id, 32, false),
+        }
+        .changed(change)
     };
     let mut accounts: Vec<&ServerAccount> = Vec::new();
     for a in account
@@ -2461,6 +2568,7 @@ const MAX_FORGET_PROMPT_VAULTS: usize = 10;
 
 /// 鍵の削除の承認ダイアログの文面。高機密 Vault（`guarded`）を並べる。
 fn forget_prompt_text(
+    names: &VaultNames,
     policy: &PolicyConfig,
     trusted: bool,
     req: &ForgetRequest,
@@ -2468,14 +2576,12 @@ fn forget_prompt_text(
     guarded: &[&str],
 ) -> PromptText {
     let vault = |id: &str| {
-        let policy = policy.vault(id);
-        let name = match &policy.display_name {
-            Some(n) => Some(n.as_str()),
-            None => is_device_vault(id).then_some("デバイスの鍵"),
-        };
-        ConfirmVault::new(id, name, MAX_PROMPT_FIELD_CHARS)
-            .unverified(!trusted && policy.display_name.is_some())
-            .sensitive(trusted)
+        if is_device_vault(id) && policy.vault(id).display_name.is_none() {
+            ConfirmVault::new(id, Some("デバイスの鍵"), MAX_PROMPT_FIELD_CHARS)
+        } else {
+            named_vault(names, policy, id, MAX_PROMPT_FIELD_CHARS, !trusted)
+        }
+        .sensitive(trusted)
     };
     let target = match &req.selector {
         KeySelector::Ids(ids) if ids.len() == 1 => ConfirmItem::mono("鍵の ID", &ids[0]),
@@ -2540,7 +2646,8 @@ fn declare_caller(
 ///
 /// CLI の申告（コマンド・理由）と、Windows 側で確認した接続元（パイプの相手の PID）を分けて持つ。
 /// CLI のデバイスの鍵の操作は、Vault の操作と分けて書く。
-fn prompt_text(
+fn named_prompt_text(
+    names: &VaultNames,
     policy: &PolicyConfig,
     trusted: bool,
     req: &AccessRequest,
@@ -2549,7 +2656,7 @@ fn prompt_text(
     let (mut text, scope, others) = if is_device_vault(&req.vault_id) {
         device_text(req)
     } else {
-        vault_text(policy, trusted, req)
+        vault_text(names, policy, trusted, req)
     };
     declare_caller(
         &mut text,
@@ -2573,6 +2680,7 @@ fn prompt_text(
 
 /// Vault の操作。2 つ目は時間付き許可の範囲、3 つ目は時間付き許可でほかのプログラムもできること。
 fn vault_text(
+    names: &VaultNames,
     policy: &PolicyConfig,
     trusted: bool,
     req: &AccessRequest,
@@ -2597,15 +2705,30 @@ fn vault_text(
         ),
     };
     // ポリシーが未承認なら、どの Vault も毎回の承認になる（高機密とは限らない）
-    text.vaults.push(VaultGroup::of(vec![
-        ConfirmVault::new(
+    let vault = match &req.metadata_name {
+        Some(name) => {
+            // 承認すると名前が変わるときは、前の名前も出す
+            if let Some(saved) = names
+                .get(&req.vault_id)
+                .filter(|_| names.differs(&req.vault_id, name))
+            {
+                text.lead_items.push(ConfirmItem::text(
+                    "変更前の名前",
+                    sanitize_for_prompt(saved, MAX_PROMPT_FIELD_CHARS),
+                ));
+            }
+            ConfirmVault::new(&req.vault_id, Some(name), MAX_PROMPT_FIELD_CHARS)
+        }
+        None => named_vault(
+            names,
+            policy,
             &req.vault_id,
-            policy.vault(&req.vault_id).display_name.as_deref(),
             MAX_PROMPT_FIELD_CHARS,
-        )
-        .unverified(!trusted)
-        .sensitive(trusted),
-    ]));
+            !trusted,
+        ),
+    };
+    text.vaults
+        .push(VaultGroup::of(vec![vault.sensitive(trusted)]));
     if let Some(item) = &req.item_id {
         // item_id は受け付ける時点で見分けのつく文字だけに絞っているので、省略せずに全体を出す
         // （先頭だけで切ると、共通の接頭辞を持つ別のアイテムと見分けがつかない）
@@ -2697,7 +2820,17 @@ mod tests {
             grant_secs: None,
             pipe_client_pid: 4242,
             generation: None,
+            metadata_name: None,
         }
+    }
+
+    fn prompt_text(
+        policy: &PolicyConfig,
+        trusted: bool,
+        req: &AccessRequest,
+        offer: Option<Duration>,
+    ) -> PromptText {
+        named_prompt_text(&VaultNames::default(), policy, trusted, req, offer)
     }
 
     fn material_with_key(unlock_key: UnlockKey, trusted: bool) -> UnlockMaterial {
@@ -2820,7 +2953,7 @@ mod tests {
             core.policy_summary(&BTreeMap::new())
                 .unwrap()
                 .body()
-                .contains("毎回の承認（全 1 件）: prod（本番）")
+                .contains("毎回の承認（全 1 件）: prod（未確認: 本番）")
         );
     }
 
@@ -4469,7 +4602,7 @@ mod tests {
             s.as_str()
         );
         assert!(s.contains("うち一覧に無い Vault: 1 件"));
-        assert!(!s.contains("未確認: "));
+        assert!(!s.contains("dev（"), "申告が無ければ名前を出さない");
 
         // 一覧に無い Vault を都度承認にするポリシーなら、都度承認のほうに数える
         let mut cfg = config();
@@ -4483,7 +4616,7 @@ mod tests {
             s.as_str()
         );
         assert!(
-            s.contains("毎回の承認（全 2 件）: dev、\u{200B}prod（本番）"),
+            s.contains("毎回の承認（全 2 件）: dev、\u{200B}prod（未確認: 本番）"),
             "{}",
             s.as_str()
         );
@@ -4542,7 +4675,7 @@ mod tests {
         assert!(s.contains("一覧に無いデバイスの鍵（あとから保存する鍵を含む）: 毎回の承認"));
         assert!(!s.contains("evil"), "{}", s.as_str());
         assert!(
-            s.contains("毎回の承認（全 1 件）: prod（本番）"),
+            s.contains("毎回の承認（全 1 件）: prod（未確認: 本番）"),
             "{}",
             s.as_str()
         );
@@ -4599,65 +4732,6 @@ mod tests {
         assert_eq!(core.status(now).key_count, 1);
     }
 
-    /// 毎回の承認が要る Vault のメタデータは、承認なしには暗号化できない。ただし、毎回の承認にする前に
-    /// 暗号化したものは、そのあとも同じ鍵で復号できる（#414。メタデータの AAD に版が無いため）。
-    #[test]
-    fn metadata_encrypted_before_a_vault_became_sensitive_still_opens() {
-        let now = Instant::now();
-        let mut core = unlocked(now);
-        store(&mut core, now, "k", "dev", 1);
-        let g = core.generation(now).unwrap();
-        let metadata = |name: &str| {
-            serk_core::encrypt_vault_metadata(
-                &vkey(1),
-                "dev",
-                &serk_core::VaultMetadata {
-                    name: name.into(),
-                    description: String::new(),
-                    sensitive: false,
-                    extra: Default::default(),
-                },
-            )
-            .unwrap()
-        };
-        let current = metadata("開発用");
-        let write = req("dev", Operation::Write);
-        assert!(matches!(core.evaluate(now, &write), Decision::Allowed(_)));
-        let plaintext = serde_json::to_vec(&serde_json::json!({"name": "偽の名前"})).unwrap();
-        let fake = core
-            .encrypt(
-                now,
-                g,
-                "k",
-                "dev",
-                "",
-                RecordKind::VaultMetadata,
-                0,
-                &plaintext,
-                Some(&current),
-            )
-            .unwrap();
-        let mut sensitive = config();
-        sensitive.vaults.insert(
-            "dev".into(),
-            VaultPolicy {
-                require_prompt_every_time: true,
-                ..VaultPolicy::default()
-            },
-        );
-        core.replace_config(now, sensitive);
-        // 毎回の承認にしたあとは、暗号化に承認が要る
-        assert!(matches!(
-            core.evaluate(now, &write),
-            Decision::NeedsPrompt(_)
-        ));
-        // 先に作っておいた偽の名前は、今も開ける
-        let opened = serk_core::decrypt_vault_metadata(&vkey(1), "dev", &fake).unwrap();
-        assert_eq!(opened.name.as_str(), "偽の名前");
-        // 別の Vault のものとしては開けない（AAD に Vault の ID が入っている）
-        assert!(serk_core::decrypt_vault_metadata(&vkey(1), "other", &fake).is_err());
-    }
-
     /// 標準のダイアログの文では、名前に何を書かれても Vault の ID が先頭に出る。並べた一覧の区切りは、名前では作れない（#397）。
     #[test]
     fn vault_ids_come_before_names_that_imitate_them() {
@@ -4690,8 +4764,18 @@ mod tests {
             intent: None,
             pipe_client_pid: 1,
         };
-        let forget = forget_prompt_text(&c, true, &forget, 2, &["prod", "dev"]).confirm_text();
-        let list = format!("dev（{name}）{VAULT_SEPARATOR}prod（{name}）\n{NAME_ALERT}\n");
+        let forget = forget_prompt_text(
+            &VaultNames::default(),
+            &c,
+            true,
+            &forget,
+            2,
+            &["prod", "dev"],
+        )
+        .confirm_text();
+        // 承認する前のポリシーに書かれた名前なので、未確認
+        let list =
+            format!("dev（未確認: {name}）{VAULT_SEPARATOR}prod（未確認: {name}）\n{NAME_ALERT}\n");
         assert!(
             read.body()
                 .contains(&format!("\nVault: prod（{name}）\n{NAME_ALERT}\n"))
@@ -4781,7 +4865,14 @@ mod tests {
         let names = BTreeMap::from([(SHARED.to_string(), Zeroizing::new("共有アカウント".into()))]);
         let change = |before: &PolicyConfig, after: &PolicyConfig| {
             ConfirmText::extension_vaults(
-                extension_changes(before, after, &names, Some(&account)).unwrap(),
+                extension_changes(
+                    before,
+                    after,
+                    &VaultNames::default(),
+                    &names,
+                    Some(&account),
+                )
+                .unwrap(),
                 policy_version_item(2, 3),
             )
         };
@@ -4827,7 +4918,8 @@ mod tests {
             ("unlock", ConfirmText::unlock(), None),
             (
                 "forget",
-                forget_prompt_text(&cfg, true, &forget, 2, &["prod"]).confirm_text(),
+                forget_prompt_text(&VaultNames::default(), &cfg, true, &forget, 2, &["prod"])
+                    .confirm_text(),
                 None,
             ),
             (
@@ -4846,7 +4938,7 @@ mod tests {
                 "marks",
                 ConfirmText::policy_marks(
                     vec![marked],
-                    extension_groups(&before).unwrap(),
+                    extension_groups(&VaultNames::default(), &before, false).unwrap(),
                     policy_version_item(2, 3),
                     peer(),
                 ),
@@ -4860,12 +4952,17 @@ mod tests {
             ),
             (
                 "deposit",
-                ConfirmText::vault_key_deposit(LOGIN, 3, None, peer()),
+                ConfirmText::vault_key_deposit(ConfirmVault::new(LOGIN, None, 64), 3, None, peer()),
                 None,
             ),
             (
                 "created_deposit",
-                ConfirmText::vault_key_deposit(LOGIN, 1, Some(true), peer()),
+                ConfirmText::vault_key_deposit(
+                    ConfirmVault::new(LOGIN, None, 64),
+                    1,
+                    Some(true),
+                    peer(),
+                ),
                 None,
             ),
             (

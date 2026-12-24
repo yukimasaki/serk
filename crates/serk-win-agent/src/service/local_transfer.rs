@@ -1116,13 +1116,23 @@ impl<P: Platform> Service<P> {
                 vault_id,
                 key_epoch,
                 ..
-            } => ConfirmText::vault_key_deposit(vault_id, *key_epoch, None, peer),
+            } => ConfirmText::vault_key_deposit(
+                self.core().shown_vault(vault_id, 64),
+                *key_epoch,
+                None,
+                peer,
+            ),
             TransferSubject::CreatedVaultKey {
                 vault_id,
                 key_epoch,
                 extension,
                 ..
-            } => ConfirmText::vault_key_deposit(vault_id, *key_epoch, Some(*extension), peer),
+            } => ConfirmText::vault_key_deposit(
+                self.core().shown_vault(vault_id, 64),
+                *key_epoch,
+                Some(*extension),
+                peer,
+            ),
             TransferSubject::CreatorCheckpoint => ConfirmText::creator_transfer(false, peer),
             TransferSubject::CreatorRegistration { .. } => {
                 ConfirmText::creator_transfer(true, peer)

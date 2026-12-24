@@ -17,6 +17,7 @@
 //! - [`installer`]：インストーラーの規則（仮想アカウントの SID の計算、配置先の中身、`enroll` の状態の扱い）
 //! - [`approver`]：承認ヘルパー（`serk-approver.exe`）とブリッジのあいだの受け渡し（ADR 0011）
 //! - [`confirm_text`]：承認ウィンドウの中身の構造データ（#414）
+//! - [`vault_names`]：承認ウィンドウに出す、保存した Vault の名前（#414）
 //! - [`webview`]：承認と解錠の画面を WebView2 で出すときの規則（オリジン・CSP・要求とナビゲーションの判定。#67）
 //! - [`native_host`]：ブラウザ拡張のネイティブメッセージングのホスト（`serk-native-host.exe`）の枠・要求・状態の知らせ（ADR 0014 の 6）
 //! - [`svcpath`]：サービスモードのブリッジとヘルパーの置き場所の規則（`ImagePath` のフォルダ、`%ProgramFiles%\serk`）
@@ -50,6 +51,7 @@ pub mod service;
 pub mod svcdata;
 pub mod svcpath;
 pub mod users;
+pub mod vault_names;
 pub mod webview;
 
 // Win32 / WinRT の呼び出しには unsafe が要る。unsafe はこのモジュールの中だけに閉じる。

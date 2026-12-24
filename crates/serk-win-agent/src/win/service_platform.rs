@@ -18,10 +18,12 @@ use crate::pairing_numbers::PairingNumbers;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
+use crate::svcdata::VAULT_NAMES_FILE;
 use crate::svcdata::{
     KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
     decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
 };
+use crate::vault_names::VaultNames;
 use serk_core::creator::CreatorRegistryPin;
 use serk_core::local_transfer::Scope;
 use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
@@ -135,6 +137,7 @@ fn creator_setup_source_file(account: &CreatorServiceAccount) -> Result<String, 
 /// ペアリングのやり直しの番号のファイル（DPAPI。ペアリングの鍵と同じ守り方。名前は `web-pairing-` で
 /// 始まるので、`is_secret_file` の対象になる）。
 const PAIRING_NUMBERS_FILE: &str = "web-pairing-numbers.dpapi";
+const VAULT_NAMES_ENTROPY: &[u8] = b"serk-win-agent/v1/vault-names";
 const PAIRING_NUMBERS_ENTROPY: &[u8] = b"serk-win-agent/v1/web-pairing-numbers";
 
 impl Platform for ServicePlatform {
@@ -337,6 +340,26 @@ impl Platform for ServicePlatform {
         let blob =
             dpapi::protect(plain.as_slice(), Some(PAIRING_NUMBERS_ENTROPY)).map_err(internal)?;
         self.write(PAIRING_NUMBERS_FILE, &blob)
+    }
+
+    fn load_vault_names(&self) -> Result<VaultNames, PlatformError> {
+        let Some(blob) = self.read(VAULT_NAMES_FILE)? else {
+            return Ok(VaultNames::default());
+        };
+        let plain = Zeroizing::new(
+            dpapi::unprotect(&blob, Some(VAULT_NAMES_ENTROPY))
+                .map_err(internal)?
+                .to_vec(),
+        );
+        VaultNames::from_json(&plain).map_err(|e| internal(format!("{VAULT_NAMES_FILE}: {e}")))
+    }
+
+    fn save_vault_names(&self, names: &VaultNames) -> Result<(), PlatformError> {
+        let plain = names
+            .to_json()
+            .map_err(|e| internal(format!("{VAULT_NAMES_FILE}: {e}")))?;
+        let blob = dpapi::protect(plain.as_slice(), Some(VAULT_NAMES_ENTROPY)).map_err(internal)?;
+        self.write(VAULT_NAMES_FILE, &blob)
     }
 
     fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {
