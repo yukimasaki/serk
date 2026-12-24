@@ -1,108 +1,1010 @@
 {
-  "device": {
-    "approve": "承認",
-    "heading": "端末鍵での復号を承認しますか",
-    "lines": [
-      "端末鍵の ID: serk:acc",
-      "対象: Secret Key（secret-key）",
-      "操作: 復号",
-      "呼び出し元（WSL 側の申告・未確認）: pid 31338 / serk unlock",
-      "理由（申告）: なし",
-      "接続元（Windows 側で確認）: pid 4242"
+  "created_deposit": {
+    "approve_label": "鍵を保存",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "鍵の世代",
+        "mono": false,
+        "value": "1"
+      }
     ],
-    "timed": null
+    "heading": "Vault の鍵の保存",
+    "items": [
+      {
+        "label": "拡張機能での使用",
+        "mono": false,
+        "value": "可"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_key_store",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": null,
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "creation": {
+    "approve_label": "作成",
+    "code": null,
+    "command": null,
+    "details": [],
+    "heading": "Vault の作成",
+    "items": [
+      {
+        "label": "Vault の名前",
+        "mono": false,
+        "value": "開発用"
+      },
+      {
+        "label": "公開鍵の ID",
+        "mono": true,
+        "value": "TvSIukCGrF23Edqvdh9ImA"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_creation",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
+  },
+  "creator_checkpoint": {
+    "approve_label": "登録",
+    "code": null,
+    "command": null,
+    "details": [],
+    "heading": "署名鍵のチェックポイントの登録",
+    "items": [],
+    "notices": [],
+    "operation": "creator_key",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
+  },
+  "creator_enrollment": {
+    "approve_label": "作成",
+    "code": null,
+    "command": null,
+    "details": [],
+    "heading": "署名鍵の作成",
+    "items": [],
+    "notices": [],
+    "operation": "creator_key",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": null
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
+  },
+  "creator_registration": {
+    "approve_label": "登録",
+    "code": null,
+    "command": null,
+    "details": [],
+    "heading": "Vault の作成に使う公開鍵の登録",
+    "items": [],
+    "notices": [],
+    "operation": "creator_key",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
+  },
+  "deposit": {
+    "approve_label": "鍵を保存",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "鍵の世代",
+        "mono": false,
+        "value": "3"
+      }
+    ],
+    "heading": "Vault の鍵の保存",
+    "items": [],
+    "notices": [],
+    "operation": "vault_key_store",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": null,
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "device": {
+    "approve_label": "許可",
+    "code": null,
+    "command": {
+      "command": "serk unlock",
+      "pid": 31338,
+      "reason": null
+    },
+    "details": [],
+    "heading": "Secret Key の復号",
+    "items": [
+      {
+        "label": "デバイスの鍵の ID",
+        "mono": true,
+        "value": "serk:acc"
+      },
+      {
+        "label": "対象",
+        "mono": true,
+        "value": "secret-key"
+      }
+    ],
+    "notices": [],
+    "operation": "device_key",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": []
   },
   "extension": {
-    "approve": "解錠",
-    "heading": "ブラウザ拡張を解錠しますか",
-    "lines": [
-      "渡す Vault（2 件）: dev（開発用）、​personal",
-      "要求されたサーバ: https://serk.example.com",
-      "要求されたアカウント ID: AQEBAQEBAQEBAQEBAQEBAQ",
-      "受取先の指紋: d19b f3f0 8278 2c87",
-      "常駐エージェントも解錠します"
+    "approve_label": "ロックを解除",
+    "code": "d19b f3f0 8278 2c87",
+    "command": null,
+    "details": [],
+    "heading": "拡張機能と CLI のロック解除",
+    "items": [],
+    "notices": [],
+    "operation": "extension_unlock",
+    "requester": {
+      "kind": "extension",
+      "label": "Chrome 拡張機能",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          },
+          {
+            "change": null,
+            "effects": [],
+            "id": "X3VrK2FKD5t6vS3l3Eo2IQ",
+            "name": null,
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "extension_vaults": {
+    "approve_label": "変更",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ポリシー",
+        "mono": false,
+        "value": "バージョン 2 から 3"
+      }
     ],
-    "timed": null
+    "heading": "拡張機能で使う Vault の変更",
+    "items": [],
+    "notices": [],
+    "operation": "extension_vaults",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://serk.example.com"
+        },
+        "vaults": [
+          {
+            "change": "added",
+            "effects": [],
+            "id": "X3VrK2FKD5t6vS3l3Eo2IQ",
+            "name": "共有アカウント",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          },
+          {
+            "change": "removed",
+            "effects": [],
+            "id": "4laoLsLs8pntrb1UbJVLfA",
+            "name": "検証用",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          },
+          {
+            "change": "unchanged",
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "extension_vaults_two_accounts": {
+    "approve_label": "変更",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ポリシー",
+        "mono": false,
+        "value": "バージョン 2 から 3"
+      }
+    ],
+    "heading": "拡張機能で使う Vault の変更",
+    "items": [],
+    "notices": [],
+    "operation": "extension_vaults",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://serk.example.com"
+        },
+        "vaults": [
+          {
+            "change": "added",
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      },
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://other.example.com"
+        },
+        "vaults": [
+          {
+            "change": "unchanged",
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
   },
   "forget": {
-    "approve": "承認",
-    "heading": "預けた鍵の削除を承認しますか",
-    "lines": [
-      "承認が要る Vault: prod（本番）",
-      "鍵: acc: で始まるもの",
-      "消す鍵の数: 2",
-      "操作: 書き込み（鍵の削除）",
-      "呼び出し元（WSL 側の申告・未確認）: pid 31339 / serk logout",
-      "理由（申告）: ログアウト",
-      "接続元（Windows 側で確認）: pid 4242"
+    "approve_label": "鍵を削除",
+    "code": null,
+    "command": {
+      "command": "serk logout",
+      "pid": 31339,
+      "reason": "ログアウト"
+    },
+    "details": [],
+    "heading": "保存した鍵の削除",
+    "items": [
+      {
+        "label": "鍵の ID",
+        "mono": true,
+        "value": "acc: で始まるもの"
+      },
+      {
+        "label": "削除する鍵の数",
+        "mono": false,
+        "value": "2"
+      }
     ],
-    "timed": null
+    "notices": [],
+    "operation": "forget_keys",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": "承認が必要な Vault（1 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      }
+    ]
+  },
+  "marks": {
+    "approve_label": "変更",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ポリシー",
+        "mono": false,
+        "value": "バージョン 2 から 3"
+      }
+    ],
+    "heading": "高機密の設定の反映",
+    "items": [],
+    "notices": [],
+    "operation": "policy_marks",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [
+              "毎回の承認を必須にする",
+              "拡張機能での使用を解除する"
+            ],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      },
+      {
+        "folded": true,
+        "label": "拡張機能で使う Vault（全 2 件中 2 件）",
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://serk.example.com"
+        },
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "4laoLsLs8pntrb1UbJVLfA",
+            "name": "検証用",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          },
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
   },
   "normal": {
-    "approve": "承認",
-    "heading": "Vault のアイテムの読み取りを承認しますか",
-    "lines": [
-      "Vault: dev",
-      "アイテム: 0f8c2d1e",
-      "操作: 読み取り",
-      "呼び出し元（WSL 側の申告・未確認）: pid 31337 / serk read dev/github-token",
-      "理由（申告）: GitHub の API の動作確認",
-      "接続元（Windows 側で確認）: pid 4242",
-      "ポリシー: 未承認"
+    "approve_label": "許可",
+    "code": null,
+    "command": {
+      "command": "serk read dev/github-token",
+      "pid": 31337,
+      "reason": "GitHub の API の動作確認"
+    },
+    "details": [
+      {
+        "label": "アイテム ID",
+        "mono": true,
+        "value": "0f8c2d1e"
+      }
     ],
-    "timed": null
+    "heading": "Vault の読み取り",
+    "items": [
+      {
+        "label": "承認ポリシー",
+        "mono": false,
+        "value": "未承認"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_access",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "dev",
+            "name": null,
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "pairing": {
+    "approve_label": "更新",
+    "code": "123 456",
+    "command": null,
+    "details": [],
+    "heading": "WebUI の登録の更新",
+    "items": [],
+    "notices": [
+      "登録済みのブラウザとの接続を解除します"
+    ],
+    "operation": "webui_pairing",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
   },
   "policy": {
-    "approve": "承認",
-    "heading": "承認ポリシー（policy.json）を変更しますか",
-    "lines": [
-      "ポリシーの版: 1 → 2",
-      "解錠の有効時間: 15 分間",
-      "時間付き許可の上限: 5 分間",
-      "解錠の方式: key_credential",
-      "一覧に無い Vault（あとから追加する Vault を含む）: 解錠中は承認なし",
-      "解錠中は承認なしの Vault（全 0 件）: なし",
-      "都度承認の Vault（全 1 件）: prod（本番）",
-      "一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし",
-      "時間付きの許可を許した高機密の Vault（全 0 件）: なし",
-      "ブラウザ拡張に出す Vault（全 0 件）: なし"
+    "approve_label": "変更",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ロック解除の方式",
+        "mono": true,
+        "value": "key_credential"
+      },
+      {
+        "label": "ポリシー",
+        "mono": false,
+        "value": "バージョン 1 から 2"
+      }
     ],
-    "timed": null
+    "heading": "承認ポリシーの変更",
+    "items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      },
+      {
+        "label": "ロック解除の有効時間",
+        "mono": false,
+        "value": "15 分間"
+      },
+      {
+        "label": "時間付きの許可の上限",
+        "mono": false,
+        "value": "5 分間"
+      },
+      {
+        "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "notices": [],
+    "operation": "policy",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": "ロック解除中は承認なし（全 0 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": []
+      },
+      {
+        "folded": false,
+        "label": "毎回の承認（全 1 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      },
+      {
+        "folded": false,
+        "label": "高機密の Vault の時間付きの許可（全 0 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": []
+      },
+      {
+        "folded": false,
+        "label": "拡張機能で使う Vault（全 0 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": []
+      }
+    ]
+  },
+  "policy_enable": {
+    "approve_label": "有効にする",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ロック解除の方式",
+        "mono": true,
+        "value": "key_credential"
+      }
+    ],
+    "heading": "承認ポリシーの有効化",
+    "items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      },
+      {
+        "label": "ロック解除の有効時間",
+        "mono": false,
+        "value": "15 分間"
+      },
+      {
+        "label": "時間付きの許可の上限",
+        "mono": false,
+        "value": "5 分間"
+      },
+      {
+        "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "notices": [],
+    "operation": "policy",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": "ロック解除中は承認なし（全 0 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": []
+      },
+      {
+        "folded": false,
+        "label": "毎回の承認（全 1 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
+  "policy_extension": {
+    "approve_label": "変更",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "ロック解除の方式",
+        "mono": true,
+        "value": "key_credential"
+      },
+      {
+        "label": "ポリシー",
+        "mono": false,
+        "value": "バージョン 1 から 2"
+      }
+    ],
+    "heading": "承認ポリシーの変更",
+    "items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      },
+      {
+        "label": "ロック解除の有効時間",
+        "mono": false,
+        "value": "15 分間"
+      },
+      {
+        "label": "時間付きの許可の上限",
+        "mono": false,
+        "value": "5 分間"
+      },
+      {
+        "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "notices": [],
+    "operation": "policy",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": "ロック解除中は承認なし（全 1 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      },
+      {
+        "folded": false,
+        "label": "毎回の承認（全 1 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      },
+      {
+        "folded": false,
+        "label": "高機密の Vault の時間付きの許可（全 0 件）",
+        "more": 0,
+        "peer": null,
+        "vaults": []
+      },
+      {
+        "folded": false,
+        "label": "拡張機能で使う Vault（全 2 件中 1 件）",
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://serk.example.com"
+        },
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      },
+      {
+        "folded": false,
+        "label": "拡張機能で使う Vault（全 2 件中 1 件）",
+        "more": 0,
+        "peer": {
+          "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+          "origin": "https://other.example.com"
+        },
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": "ログイン情報",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
   },
   "sensitive": {
-    "approve": "今回のみ承認",
-    "heading": "高機密 Vault のアイテムの読み取りを承認しますか",
-    "lines": [
-      "Vault: prod（本番）",
-      "アイテム: 0f8c2d1e",
-      "操作: 読み取り",
-      "呼び出し元（WSL 側の申告・未確認）: pid 31337 / serk read prod/db",
-      "理由（申告）: 本番 DB のマイグレーション",
-      "接続元（Windows 側で確認）: pid 4242",
-      "",
-      "［5 分間承認］を選ぶと: 5 分間、この Vault の読み取り（ほかの接続からの要求にも適用）"
+    "approve_label": "許可",
+    "code": null,
+    "command": {
+      "command": "serk read prod/db",
+      "pid": 31337,
+      "reason": "本番 DB のマイグレーション"
+    },
+    "details": [
+      {
+        "label": "アイテム ID",
+        "mono": true,
+        "value": "0f8c2d1e"
+      }
     ],
-    "timed": "5 分間承認"
+    "heading": "Vault の読み取り",
+    "items": [],
+    "notices": [],
+    "operation": "vault_access",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": {
+      "caution": "ほかのプログラムも読み取り可",
+      "label": "5 分間",
+      "scope": "この Vault の読み取り"
+    },
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      }
+    ]
   },
   "store": {
-    "approve": "承認",
-    "heading": "高機密 Vault の鍵の保存を承認しますか",
-    "lines": [
-      "Vault: prod（本番）",
-      "鍵: acc:v:30c1c98b",
-      "操作: エージェントに Vault の鍵を保存",
-      "呼び出し元（WSL 側の申告・未確認）: 不明（申告なし）",
-      "理由（申告）: なし",
-      "接続元（Windows 側で確認）: pid 4242"
+    "approve_label": "鍵を保存",
+    "code": null,
+    "command": {
+      "command": null,
+      "pid": null,
+      "reason": null
+    },
+    "details": [],
+    "heading": "Vault の鍵の保存",
+    "items": [
+      {
+        "label": "鍵の ID",
+        "mono": true,
+        "value": "acc:v:30c1c98b"
+      }
     ],
-    "timed": null
+    "notices": [],
+    "operation": "vault_key_store",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      }
+    ]
   },
   "unlock": {
-    "approve": "解錠",
-    "heading": "エージェントを解錠しますか",
-    "lines": [
-      ""
-    ],
-    "timed": null
+    "approve_label": "ロックを解除",
+    "code": null,
+    "command": null,
+    "details": [],
+    "heading": "CLI のロック解除",
+    "items": [],
+    "notices": [],
+    "operation": "unlock",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": []
   }
 }

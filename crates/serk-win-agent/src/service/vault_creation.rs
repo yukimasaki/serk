@@ -17,7 +17,7 @@ use serk_core::{VaultMetadata, encrypt_vault_metadata, generate_vault_key};
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::engine::{MAX_PROMPT_FIELD_CHARS, sanitize_for_prompt};
+use crate::confirm_text::Peer;
 use crate::key_records::{CreatorMetadata, CreatorState, RecordRoute};
 
 const DRAFT_TTL: Duration = Duration::from_secs(300);
@@ -216,23 +216,12 @@ impl<P: Platform> Service<P> {
             }
         }
 
-        let prompt = ConfirmText {
-            heading: if existing.is_some() {
-                "Vault の作成を再開しますか"
-            } else {
-                "Vault を作成しますか"
-            }
-            .into(),
-            body: format!(
-                "サーバ\n{}\n\nアカウント ID\n{}\n\nVault\n{}\n\n公開鍵 ID\n{}",
-                req.setup.scope.origin,
-                req.setup.scope.account_id,
-                sanitize_for_prompt(&req.name, MAX_PROMPT_FIELD_CHARS),
-                req.setup.recipient.key_id
-            ),
-            approve_label: "作成".into(),
-            timed_label: None,
-        };
+        let prompt = ConfirmText::vault_creation(
+            &req.name,
+            &req.setup.recipient.key_id.to_string(),
+            existing.is_some(),
+            Peer::new(&req.setup.scope.origin, &req.setup.scope.account_id),
+        );
         let generation = match self.approve_vault_creation(
             signed,
             id,

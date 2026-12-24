@@ -114,7 +114,7 @@ fn deny_reason(closed: &str) -> DenyReason {
 ///
 /// 戻り値の外側の `Err` は本人確認の失敗、内側の `Err` は確認のウィンドウで拒否された・時間切れ・
 /// ウィンドウを出せなかった（理由）。確認のウィンドウを出せなかったときは、範囲を選ぶ必要が無い
-/// （`text.timed_label` が無い）ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
+/// （`text.timed` が無い）ときだけ親なしで本人確認する（今回のみの許可として）。時間付きを提示するときは、利用者が範囲を
 /// 選べないので拒否する（前のメッセージボックスの選択画面を出せなかったときと同じ）。
 fn confirm_then<T, F>(text: &ConfirmText, verify: F) -> Result<Result<T, DenyReason>, PlatformError>
 where
@@ -137,7 +137,7 @@ where
             Err(internal("本人確認のスレッドを起動できませんでした"))
         }
         Ok(Outcome::Denied(closed)) => Ok(Err(deny_reason(closed))),
-        Err(e) if text.timed_label.is_some() => {
+        Err(e) if text.timed.is_some() => {
             eprintln!("serk-win-agent: 確認のウィンドウを出せないので、承認しません: {e}");
             Ok(Err(DenyReason::NoWindow))
         }

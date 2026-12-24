@@ -3,7 +3,7 @@
 //! 利用者のセッションで、昇格せずに流す。承認ヘルパー（#41）とブリッジの照合（#42）の代わりに、自分で
 //! サービスのパイプにつなぎ、承認の鍵で署名して、流れを確かめる。
 //!
-//! 署名のたびに、承認ヘルパーと同じ確認のウィンドウ（[`super::confirm`]）を出し、［今回のみ承認］が
+//! 署名のたびに、承認ヘルパーと同じ確認のウィンドウ（[`super::confirm`]）を出し、承認のボタンが
 //! 押されてから、そのウィンドウを親にして Windows Hello を開く（#100）。WSL から起動された selftest は、
 //! 前面に出る権利を起動したときにしか持たず、1 回目の Windows Hello に入力した時点でその権利を失う。
 //! ウィンドウを出さずに Windows Hello を開くと、2 回目以降はほかのウィンドウの後ろに出ていた。
@@ -101,15 +101,13 @@ impl Client {
         let expires_at = shown["expires_at"]
             .as_u64()
             .ok_or("承認の要求に期限がありません")?;
-        let text = confirm_text(&shown);
+        let text = confirm_text(&shown)?;
         println!(
             "  承認の要求: {} / {}",
             text.heading,
-            text.body.replace('\n', " / ")
+            text.body().replace('\n', " / ")
         );
-        println!(
-            "  確認のウィンドウで［今回のみ承認］を押し、Windows Hello で本人確認してください"
-        );
+        println!("  確認のウィンドウで承認のボタンを押し、Windows Hello で本人確認してください");
         let message = signed_message(request.as_bytes(), CHOICE_ONCE);
         let sig = sign_confirmed(&text, message, expires_at)?;
         let mut resend = req.clone();
@@ -135,19 +133,15 @@ impl Client {
 }
 
 /// 承認の要求の `prompt` から、確認のウィンドウの文面を作る（時間付きの許可は出さない）。
-fn confirm_text(shown: &Value) -> ConfirmText {
-    ConfirmText {
-        heading: format!(
-            "selftest: {}",
-            shown["prompt"]["heading"].as_str().unwrap_or("")
-        ),
-        body: shown["prompt"]["body"].as_str().unwrap_or("").to_string(),
-        approve_label: "今回のみ承認".into(),
-        timed_label: None,
-    }
+fn confirm_text(shown: &Value) -> Result<ConfirmText, String> {
+    let mut text: ConfirmText = serde_json::from_value(shown["prompt"].clone())
+        .map_err(|_| "承認の要求の prompt を解釈できません".to_string())?;
+    text.heading = format!("selftest: {}", text.heading);
+    text.timed = None;
+    Ok(text)
 }
 
-/// 確認のウィンドウを出し、［今回のみ承認］が押されたら、そのウィンドウを親にして承認の鍵で
+/// 確認のウィンドウを出し、承認のボタンが押されたら、そのウィンドウを親にして承認の鍵で
 /// `message` に署名させる。ボタンのクリックで前面の権利を得てから Windows Hello を開くので、
 /// 何回目でも前に出せる（#100）。
 ///

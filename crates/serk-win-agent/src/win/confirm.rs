@@ -213,9 +213,9 @@ where
 {
     let title = HSTRING::from(TITLE);
     let heading = HSTRING::from(text.heading.as_str());
-    let body = HSTRING::from(text.body.as_str());
-    let approve = HSTRING::from(text.approve_label.as_str());
-    let timed = text.timed_label.as_deref().map(HSTRING::from);
+    let body = HSTRING::from(text.body().as_str());
+    let approve = HSTRING::from(text.approve_button());
+    let timed = text.timed_button().map(HSTRING::from);
     let deny = HSTRING::from(DENY_LABEL);
     let mut buttons = vec![TASKDIALOG_BUTTON {
         nButtonID: ID_APPROVE,

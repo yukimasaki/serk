@@ -597,33 +597,40 @@ fn post_plain(webview: &ICoreWebView2, json: &str) -> bool {
     unsafe { webview.PostWebMessageAsJson(&windows_wv::core::HSTRING::from(json)) }.is_ok()
 }
 
-/// 画面に送る文面（6-2 の `show`）。`ConfirmText` の行を借りて組み立て、写しを作らない。
+/// 画面に送る中身（6-2 の `show`）。`ConfirmText` を借りて組み立て、写しを作らない。
 #[derive(Serialize)]
 struct ShowMessage<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    heading: &'a str,
-    lines: Vec<&'a str>,
-    approve: &'a str,
-    timed: Option<&'a str>,
+    prompt: &'a ConfirmText,
 }
 
-/// 文面（`show`）を送る。JSON と UTF-16 のバッファは先に容量を取ってから書き、取り直しが起きていない
+/// 書き込んだバイト数だけを数える。
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 中身（`show`）を送る。JSON と UTF-16 のバッファは先に容量を取ってから書き、取り直しが起きていない
 /// ことを確かめ、送ったら消す（設計書の 6-1）。送れなければ `false`。
 fn post_show(webview: &ICoreWebView2, text: &ConfirmText) -> bool {
     let message = ShowMessage {
         kind: "show",
-        heading: &text.heading,
-        lines: text.body.split('\n').collect(),
-        approve: &text.approve_label,
-        timed: text.timed_label.as_deref(),
+        prompt: text,
     };
-    // JSON のエスケープで 1 バイトは最大 6 バイトになる（`\u001f`）。行の区切りと固定の部分の余裕を足す
-    let text_len = text.heading.len()
-        + text.body.len()
-        + text.approve_label.len()
-        + text.timed_label.as_ref().map_or(0, String::len);
-    let cap = text_len * 6 + message.lines.len() * 4 + 256;
+    let mut size = Counter(0);
+    if serde_json::to_writer(&mut size, &message).is_err() {
+        return false;
+    }
+    let cap = size.0;
     let mut json = Zeroizing::new(Vec::<u8>::with_capacity(cap));
     if serde_json::to_writer(&mut *json, &message).is_err() || json.capacity() != cap {
         return false;
@@ -728,7 +735,7 @@ fn on_choose(raw: isize, message: &serde_json::Value) {
             Some("approve") | Some("timed") => {
                 let timed = button == Some("timed");
                 // 出していない［時間付き］は捨てる
-                if timed && st.text.timed_label.is_none() {
+                if timed && st.text.timed.is_none() {
                     return Next::Ignore;
                 }
                 // 本人確認に進む直前に、時間切れを確かめる（K3）
