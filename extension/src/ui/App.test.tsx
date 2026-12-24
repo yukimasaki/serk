@@ -106,8 +106,6 @@ describe("App", () => {
     await screen.findByText("拡張機能で使う Vault");
     expect(b.hosts).toEqual(["https://serk.example.com"]);
     expect(b.sent.find((r) => r.type === "login")).toMatchObject({ serverUrl: "https://serk.example.com", reselect: true });
-    // 高機密の Vault を選ばないよう示す。
-    expect(screen.getByText(/ログイン情報の Vault だけを選択/)).toBeInTheDocument();
   });
 
   it("サーバを許可する操作は、通信の許可だけを求め、ログインのメッセージを送らない", async () => {

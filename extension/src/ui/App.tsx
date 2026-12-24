@@ -978,7 +978,6 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
       }}
     >
       <h2 className="pop-title">拡張機能で使う Vault</h2>
-      <Note>サイトのログイン情報の Vault だけを選択してください</Note>
       {props.view.candidates.length === 0 && <p className="mb-2 text-sm">Vault がありません。</p>}
       <ul className="mb-3">
         {props.view.candidates.map((c) => {

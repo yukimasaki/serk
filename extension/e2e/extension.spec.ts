@@ -104,7 +104,6 @@ test("ログインから同期・ロック・ブラウザを閉じたあとの�
       await popup.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await popup.getByRole("button", { name: "ログイン", exact: true }).click();
       await expect(popup.getByText("拡張機能で使う Vault")).toBeVisible();
-      await expect(popup.getByText(/ログイン情報の Vault だけを選択/)).toBeVisible();
       await expect(popup.getByLabel("本番の API キー")).toBeVisible();
       await popup.getByLabel("ログイン情報").check();
       await popup.getByRole("button", { name: "保存" }).click();
