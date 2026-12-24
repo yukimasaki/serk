@@ -168,6 +168,29 @@ fn the_registry_returns_to_the_state_before_the_restore() {
     }
 }
 
+/// アカウントの鍵の作り直しの途中に復元し、続きから確定すると、同じアカウントの鍵の一覧が、版 1 の空から
+/// 始まる。この端末の確認値と写しは前の確定のあとのものでも、戻せる（#401）。
+#[test]
+fn a_registry_started_over_by_a_resumed_rotation_is_restored() {
+    for only_created in [false, true] {
+        let world = World::new();
+        let device = prepared(&world, only_created);
+        device.revoke_after_backup();
+        device.try_sync().unwrap();
+        let before = device.state();
+        let mut empty = before.0.clone();
+        empty.version = 1;
+        empty.signers.clear();
+        empty.authenticate(&world.keys.account_key).unwrap();
+        world.serve_registry(&empty);
+        assert_eq!(device.login_with_password().is_err(), only_created);
+        device.restore().unwrap();
+        assert_eq!(device.state(), before);
+        device.login_with_password().unwrap();
+        device.create_vault("after").unwrap();
+    }
+}
+
 /// 署名鍵を登録しただけでも、ログインが戻る。
 #[test]
 fn a_registration_after_the_backup_is_restored_too() {

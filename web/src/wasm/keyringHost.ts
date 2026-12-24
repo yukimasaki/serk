@@ -9,7 +9,7 @@
 import { AccountEncryptionBinding, generate_key_id, KdfFirstStage, KdfUnavailableError, Keyring, WasmLoadError, WebuiPairing, loadWasm } from "./index";
 import { fromBase64Url, readJsonAndWipe, toBase64Url } from "../lib/encoding";
 import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
-import { confirmCreatorRegistry } from "./creatorPin";
+import { confirmCreatorRegistry, lostCreatorRevocations } from "./creatorPin";
 import { openPublicVault, type PublicVaultRecipient } from "./publicVaultWrap";
 
 export type KeyringRequest = { id: number; op: string; handle?: number; args: unknown[] };
@@ -330,6 +330,10 @@ export class KeyringHost {
         } catch {
           return null;
         }
+      }
+      case "lost_creator_revocations": {
+        const [accountId, copy, registry] = args as [string, CreatorRegistry, CreatorRegistry];
+        return lostCreatorRevocations(keyring, accountId, copy, registry);
       }
       case "confirm_creator_registry": {
         const [accountId, registry] = args as [string, CreatorRegistry];

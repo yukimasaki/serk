@@ -40,7 +40,7 @@ fn plan(
 ) -> anyhow::Result<Option<Plan>> {
     let from = server.map_or(0, |s| s.version);
     if ((from > copy.version || !authentic)
-        && server.is_some_and(|s| lost_revocations(copy, s).is_empty()))
+        && server.is_some_and(|s| copy.lost_revocations(s).is_empty()))
         || server.is_some_and(|s| s.signers == copy.signers && from == copy.version)
     {
         return Ok(None);
@@ -464,24 +464,11 @@ mod tests {
     #[test]
     fn lost_revocations_are_restored_above_the_server() {
         let copy = registry(5, vec![signer(1, false), signer(2, true)]);
-        let same_key = CreatorSigner {
-            signer_id: signer(3, false).signer_id,
-            ..signer(2, false)
-        };
-        assert_eq!(
-            lost_revocations(&copy, &registry(8, vec![signer(2, true), same_key])),
-            [signer(2, true).signer_id]
-        );
-        assert_eq!(lost_revocations(&copy, &copy), [""; 0]);
         for signers in [
             vec![signer(2, false), signer(4, false)],
             vec![signer(4, false)],
         ] {
             let server = registry(8, signers);
-            assert_eq!(
-                lost_revocations(&copy, &server),
-                [signer(2, true).signer_id]
-            );
             let plan = plan(&copy, Some(&server), &[], true).unwrap().unwrap();
             assert_eq!((plan.from, plan.to), (8, 9));
             let (seen, done) = published(plan, None);

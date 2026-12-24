@@ -425,6 +425,31 @@ impl CreatorRegistry {
         Ok(self.pin_for(&self.canonical()?))
     }
 
+    /// この一覧で失効しているのに、`next` で失効になっていない（有効か、一覧に無い）署名鍵の ID。同じ公開鍵が
+    /// 別の ID で有効なときも含む。
+    ///
+    /// 正しい更新では起きない。サーバは失効の取り消しと署名鍵の削除を断り、[`Self::register`] は同じ署名鍵の
+    /// 登録し直しを断る。Account Key を作り直した一覧とは比べない（呼び出し側が ID を確かめる）。
+    ///
+    /// 版と MAC は見ない。どちらの一覧も、呼び出し側が確かめたものを渡す。
+    pub fn lost_revocations(&self, next: &Self) -> Vec<&str> {
+        self.signers
+            .iter()
+            .filter(|old| old.revoked)
+            .filter(|old| {
+                let mut same = next
+                    .signers
+                    .iter()
+                    .filter(|new| {
+                        new.signer_id == old.signer_id || new.public_key == old.public_key
+                    })
+                    .peekable();
+                same.peek().is_none() || same.any(|new| !new.revoked)
+            })
+            .map(|old| old.signer_id.as_str())
+            .collect()
+    }
+
     /// サーバ側の整合性チェック。信頼済みとして採用するには Account Key での MAC 検証も要る。
     pub fn validate_vault_signature(
         &self,
@@ -579,6 +604,45 @@ mod tests {
             assert_eq!(registry.signers[0].public_key, signer(42).public_key);
             assert!(registry.register(signer(42)).is_err());
             assert_eq!(registry.signers.len(), 1);
+        }
+    }
+
+    #[test]
+    fn lost_revocations_finds_reenabled_missing_and_renamed_signers() {
+        let signer = |seed: u8, revoked: bool| {
+            let key = CreatorSigningKey::from_slice(&[seed; 32]).unwrap();
+            CreatorSigner {
+                signer_id: key.signer_id(),
+                service_id: cv::SERVICE_ID.into(),
+                public_key: key.public_key(),
+                revoked,
+            }
+        };
+        let with = |signers: Vec<CreatorSigner>| CreatorRegistry {
+            signers,
+            ..cv::registry()
+        };
+        let known = with(vec![signer(42, false), signer(43, true)]);
+        let renamed = CreatorSigner {
+            signer_id: signer(44, false).signer_id,
+            ..signer(43, false)
+        };
+        let lost = signer(43, true).signer_id;
+        // 有効に戻った、消えた、別の ID で有効になった
+        for next in [
+            vec![signer(43, false)],
+            vec![signer(42, false)],
+            vec![signer(43, true), renamed],
+        ] {
+            assert_eq!(known.lost_revocations(&with(next)), [lost.as_str()]);
+        }
+        // そのまま、登録と失効が進んだ、失効していない署名鍵が消えた
+        for next in [
+            known.signers.clone(),
+            vec![signer(42, true), signer(43, true), signer(44, false)],
+            vec![signer(43, true)],
+        ] {
+            assert!(known.lost_revocations(&with(next)).is_empty());
         }
     }
 

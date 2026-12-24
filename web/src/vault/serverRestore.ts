@@ -9,7 +9,7 @@
  * 控えは空にしない。それまでの Account Key の ID は捨てた ID に移すので、そのあと別の状態に戻されたら、また止まる。
  * 画面と保存先に頼らないので、WebUI とブラウザ拡張の両方で使える。
  */
-import { ApiError, type ApiClient, type CreatorRegistryPin, type ServerItem, type ServerVault } from "../api/client";
+import { ApiError, type ApiClient, type CreatorRegistry, type CreatorRegistryPin, type ServerItem, type ServerVault } from "../api/client";
 import { parseCreatorPin, sameCreatorPin } from "../wasm/creatorPin";
 import { isSymmetricVaultWrap, publicVaultRecipient } from "../wasm/publicVaultWrap";
 import type { RemoteKeyring } from "../wasm/remoteKeyring";
@@ -36,7 +36,7 @@ export type RestoreScope = {
   accountKey: boolean;
   /** 鍵の世代が古い（か、署名鍵の一覧が古いため開けない）Vault の数。 */
   vaults: number;
-  /** 署名鍵の一覧が古い。 */
+  /** 署名鍵の一覧が古いか、版は新しくても、前に確かめた失効が消えている。 */
   creators: boolean;
   items: number;
 };
@@ -61,7 +61,7 @@ function severity({ accountKey, vaults, creators, items }: RestoreScope): number
 
 /**
  * 開けて確かめたもの（`server`）と今の控えを比べ、控えが下がるものを数える。サーバの申告は使わない。
- * `creators` は、MAC を確かめた署名鍵の一覧が、確認値より古いか。
+ * `creators` は、MAC を確かめた署名鍵の一覧が、確認値より古いか、前に確かめた失効が消えているか。
  */
 export function rolledBackScope(now: LocalRecords, server: VerifiedServer, creators: boolean): RestoreScope {
   const keys = now.accountKeys;
@@ -93,7 +93,9 @@ export function ensureScopeShown(shown: RestoreScope, found: RestoreScope): void
 const MAX_RESTARTS = 3;
 
 /** `readServer` が使う鍵束の操作。WebUI は Worker の鍵束を、ブラウザ拡張は手元の鍵束を包んで渡す。 */
-export type RestoreKeyring = Pick<RemoteKeyring, "openVault" | "openPublicVault" | "decryptItems" | "confirmCreatorRegistry">;
+export type RestoreKeyring = Pick<RemoteKeyring, 
+  "openVault" | "openPublicVault" | "decryptItems" | "confirmCreatorRegistry" | "lostCreatorRevocations"
+>;
 
 /** MAC を確かめた一覧 `pin` が、確認値 `known` より古いか（同じ版で中身が違うときも）。 */
 export function isOlderCreatorPin(pin: CreatorRegistryPin | null, known: CreatorRegistryPin | null): boolean {
@@ -217,7 +219,8 @@ function rebuildRevisions(
 /**
  * サーバの今の Vault とアイテムを全件取り、`keyring`（`master` の Account Key を開いた鍵束。版 1 なら Master Key の
  * 鍵束）で開けたものを集める。公開鍵ラップの Vault は、`trustsCreators`（このブラウザが署名鍵の一覧を確かめた
- * ことがある）のときだけ、MAC を確かめた一覧で開く。`pin` はその一覧の確認値。
+ * ことがある）のときだけ、MAC を確かめた一覧で開く。`pin` はその一覧の確認値、`registry` は一覧、`lost` は、前の
+ * 一覧の写し `copy` で失効していて、有効に戻る署名鍵の ID。
  */
 export async function readServer(
   api: ApiClient,
@@ -225,11 +228,13 @@ export async function readServer(
   master: MasterState,
   accountId: string | null,
   trustsCreators: boolean,
-): Promise<{ server: VerifiedServer; pin: CreatorRegistryPin | null }> {
+  copy: CreatorRegistry | null,
+): Promise<{ server: VerifiedServer; pin: CreatorRegistryPin | null; registry: CreatorRegistry | null; lost: string[] }> {
   const { vaults, items, cursor } = await readAll(api, master.generation);
 
   const registry = trustsCreators && accountId !== null && master.account !== null ? await api.creatorRegistry() : null;
   const pin = registry && parseCreatorPin(await keyring.confirmCreatorRegistry(accountId!, registry));
+  const lost = registry && pin && copy ? await keyring.lostCreatorRevocations(accountId!, copy, registry) : [];
   const encryption =
     pin && [...vaults.values()].some((v) => v.key_wrap_kind === "hpke") ? await api.accountEncryptionKey() : null;
 
@@ -258,6 +263,8 @@ export async function readServer(
       items: await openItems(keyring, items, openedVaults),
     },
     pin,
+    registry: pin && registry,
+    lost,
   };
 }
 
