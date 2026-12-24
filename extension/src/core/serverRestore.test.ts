@@ -322,6 +322,46 @@ describe("鍵の設定で止まったとき", () => {
     expect(keys()).toMatchObject({ accountKeyId, pendingAccountKeyId: pending, retiredAccountKeyIds: [] });
     expect(platform.local.read(pinKey)).toBeNull();
   });
+
+  it.each([["確認値と写し", true], ["写しだけ", false]])(
+    "前の確定のあとに失効まで確かめた%sがあっても、復元を確認すれば、続きから確定した一覧を受け入れる", async (_, withPin) => {
+      await seed();
+      const c = new Controller(platform);
+      await signIn(c);
+      await seeded.other.beginAccountKeyRotation();
+      const restore = backupServer(server);
+      for (const v of seeded.vaults) await seeded.other.rotate(v.id);
+      await seeded.other.finalizeAccountKeyRotation();
+      const finalized = backupServer(server);
+      const next: CreatorRegistry[] = [];
+      const publish = (into?: CreatorRegistry[]) => addPublicVaultWrap(server, BASE, EMAIL, PASSWORD, seeded.secretKey, chosen().id, into);
+      const trust = () => platform.local.set({ [pinName()]: JSON.stringify(server.creatorCheckpoints.get(EMAIL)) });
+      await publish(next);
+      await trust();
+      server.creatorRegistries.set(EMAIL, next[0]!);
+      server.creatorCheckpoints.set(EMAIL, checkpointOf(next[0]!));
+      await call(c, loginRequest());
+      await call(c, { type: "select", vaultIds: [other().id] });
+      const [pinKey, copyKey] = [pinName(), creatorRegistryKey(user().accountId, user().accountKeyId!)];
+      expect(JSON.parse(platform.local.read(copyKey) as string)).toEqual(next[0]);
+      if (!withPin) await platform.local.remove([pinKey]);
+      await call(c, { type: "lock" });
+      restore();
+      await unlock(c);
+      expect((await confirm(c)).ok).toBe(true);
+      expect([platform.local.read(pinKey) ?? null, platform.local.read(copyKey) ?? null]).toEqual([null, null]);
+
+      // 別の端末が続きから確定し、新しい署名鍵で Vault を作った。
+      finalized();
+      await publish();
+      await trust();
+      const { view } = await call(c, loginRequest());
+      expect(view.restore).toBeUndefined();
+      expect(view.notices).not.toContain(LOST_REVOCATIONS);
+      await call(c, { type: "select", vaultIds: [chosen().id] });
+      expect(titles(c)).toEqual(["古い"]);
+    },
+  );
 });
 
 /** 別の端末がマスターパスワードか第 2 段を替えたことにする（Account Key は同じ。第 2 段のソルトは新しくなる）。 */
@@ -571,6 +611,32 @@ describe("署名鍵の一覧が戻ったとき", () => {
       expect(again.view().restored).toMatchObject({ signers: 1 });
       await call(again, { type: "lock" });
       expect((await unlock(again)).ok).toBe(true);
+    });
+
+    it("もう一度確認しても、まだ有効な署名鍵の知らせは残る", async () => {
+      const { c, older } = await lost();
+      await call(c, loginRequest());
+      await confirm(c);
+      serve({ ...older });
+      await call(c, loginRequest());
+      expect((await confirm(c)).view).toMatchObject({ status: "unlocked", restored: { confirmed: true, signers: 1 } });
+    });
+
+    it("公開鍵ラップの Vault を選んでいなくても、CLI で戻したあとのログインで、知らせが消える", async () => {
+      const { c, next } = await lost();
+      await call(c, loginRequest());
+      await confirm(c);
+      await call(c, loginRequest());
+      expect((await call(c, { type: "select", vaultIds: [other().id] })).view.restored).toMatchObject({ signers: 1 });
+      serve(next[3]!);
+      await call(c, loginRequest());
+      const { view } = await call(c, { type: "select", vaultIds: [other().id] });
+      expect(view.restored).toMatchObject({ confirmed: true });
+      expect(view.restored?.signers).toBeUndefined();
+      // service worker が止まっても、消えたまま。
+      const again = new Controller(platform);
+      await call(again, { type: "sync" });
+      expect(again.view().restored?.signers).toBeUndefined();
     });
 
     it("ふつうの登録では止まらない。写しの無い拡張は、版とダイジェストだけで比べる", async () => {

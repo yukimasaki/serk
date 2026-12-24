@@ -13,6 +13,7 @@ import { backupServer } from "../test/serverBackup";
 import {
   LOST_REVOCATIONS, browserCreatorPin, browserCreatorRegistry, creatorRegistryKey, saveBrowserCreatorPin,
 } from "../wasm/creatorPin";
+import { RemoteKeyring } from "../wasm/remoteKeyring";
 import { webAccountKeysKey, webRevisionsKey } from "./accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "./kdfState";
 import type { AccountKeysRecord } from "./knownAccountKeys";
@@ -149,6 +150,77 @@ describe("ログインで止まったとき", () => {
     await again.continueAccountKeyRotation();
     expect(user().accountKeyId).toBe(pendingAccountKeyId);
     expect(title(again)).toBe("古い");
+  });
+
+  describe("作り直しの途中のバックアップに戻り、前の確定のあとに署名鍵を失効させていたとき（#401）", () => {
+    const pin = (id: string) => browserCreatorPin(user().accountId, id);
+    const copy = (id: string) => browserCreatorRegistry(user().accountId, id);
+    /** 確定した Account Key で署名鍵の失効まで確かめたブラウザの、サーバを作り直しの途中に戻す。 */
+    async function restoredToPending() {
+      const a = await account();
+      await a.session.logout();
+      await addPublicVaultWrap(server, "", EMAIL, PASSWORD, a.secretKey, a.vaultId);
+      const session = await login(a.secretKey);
+      await session.beginAccountKeyRotation(PASSWORD, a.secretKey, []);
+      const id = user().pendingAccountKeyId!;
+      const restore = backupServer(server);
+      await session.continueAccountKeyRotation();
+      await session.logout();
+      const next: CreatorRegistry[] = [];
+      await addPublicVaultWrap(server, "", EMAIL, PASSWORD, a.secretKey, a.vaultId, next, 2);
+      server.creatorRegistries.set(EMAIL, next[0]!);
+      await login(a.secretKey);
+      expect(copy(id)).toEqual(next[0]);
+      restore();
+      return { ...a, id };
+    }
+
+    it("復元を確認すると、保留の鍵の確認値も写しも残さず、続きから確定して新しい署名鍵の Vault を開ける", async () => {
+      const { secretKey, vaultId, title, id } = await restoredToPending();
+      const again = await confirmLogin(secretKey);
+      expect([pin(id), copy(id)]).toEqual([null, null]);
+      await again.continueAccountKeyRotation();
+      expect(user().accountKeyId).toBe(id);
+      expect(await again.verifiedCreatorCheckpoint()).toMatchObject({ account_key_id: id, version: 1 });
+      await again.logout();
+      await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, undefined, 2);
+      const opened = await login(secretKey);
+      expect(title(opened)).toBe("古い");
+      expect(opened.getSnapshot().rolledBack).toBeNull();
+    });
+
+    it("ほかの端末が続きから確定しても、その確認値を取り込める", async () => {
+      const { secretKey, vaultId, title, id } = await restoredToPending();
+      await (await confirmLogin(secretKey)).logout();
+      const mine = stored();
+      const elsewhere = await login(secretKey);
+      await elsewhere.continueAccountKeyRotation();
+      await elsewhere.logout();
+      await addPublicVaultWrap(server, "", EMAIL, PASSWORD, secretKey, vaultId, undefined, 2);
+      localStorage.clear();
+      for (const [key, value] of Object.entries(mine)) localStorage.setItem(key, value as string);
+
+      const again = await login(secretKey);
+      await again.importCreatorCheckpoint(JSON.stringify(server.creatorCheckpoints.get(EMAIL)));
+      expect(title(again)).toBe("古い");
+      expect(pin(id)?.version).toBe(2);
+      expect(copy(id)).toEqual(server.creatorRegistries.get(EMAIL));
+    });
+
+    it("控えを書く途中で失敗したら、保留の鍵の確認値と写しも前に戻す", async () => {
+      const { secretKey, id } = await restoredToPending();
+      const before = stored();
+      const setItem = Storage.prototype.setItem;
+      const name = keysName();
+      const broken = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+        if (key === name) throw new Error("quota");
+        setItem.call(this, key, value);
+      });
+      await expect(confirmLogin(secretKey)).rejects.toThrow(RESTORE_NOT_SAVED);
+      broken.mockRestore();
+      expect(copy(id)).not.toBeNull();
+      expect(stored()).toEqual(before);
+    });
   });
 
   it.each([
@@ -408,6 +480,35 @@ describe("Vault とアイテムだけが止まったとき", () => {
       server.creatorRegistries.set(EMAIL, restored);
       await session.sync();
       expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
+    });
+
+    it("同じセッションでもう一度確認しても、まだ有効な署名鍵の知らせは残る", async () => {
+      const { secretKey, session, lost, restored } = await revokedOnce();
+      server.creatorRegistries.set(EMAIL, lost);
+      await session.sync();
+      const shown = { accountKey: false, vaults: 1, creators: true, items: 0 };
+      await session.confirmServerRestore(PASSWORD, secretKey, shown);
+      await session.confirmServerRestore(PASSWORD, secretKey, shown);
+      expect(session.getSnapshot().restored).toMatchObject({ confirmed: true, signers: 1 });
+      server.creatorRegistries.set(EMAIL, restored);
+      await session.sync();
+      expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
+    });
+
+    it("比べているあいだにほかのタブが失効を写しに残したら、その写しと比べ直す", async () => {
+      const { secretKey, revoked, lost } = await revokedOnce();
+      const key = creatorRegistryKey(user().accountId, user().accountKeyId!);
+      localStorage.setItem(key, JSON.stringify({ ...revoked, signers: revoked.signers.map((s) => ({ ...s, revoked: false })) }));
+      const compare = RemoteKeyring.prototype.lostCreatorRevocations;
+      vi.spyOn(RemoteKeyring.prototype, "lostCreatorRevocations").mockImplementationOnce(async function (this: RemoteKeyring, ...args) {
+        const found = await compare.apply(this, args);
+        localStorage.setItem(key, JSON.stringify(revoked));
+        return found;
+      });
+      server.creatorRegistries.set(EMAIL, lost);
+      expect((await login(secretKey)).getSnapshot().rolledBack).toEqual(ROLLED_BACK);
+      expect(pin()?.version).toBe(2);
+      expect(copy()).toEqual(revoked);
     });
 
     it("ふつうの登録と失効では止まらない", async () => {

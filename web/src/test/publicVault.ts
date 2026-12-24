@@ -15,10 +15,11 @@ export const checkpointOf = (registry: CreatorRegistry): CreatorRegistryPin => c
  *
  * `revocations` には、そのあとの一覧を順に足す：署名鍵を失効させた版 2、失効が消えて別の署名鍵が登録された版 3、
  * 失効したまま別の署名鍵が登録された版 3、版 3 で消えた失効を戻した版 4、失効した署名鍵が一覧から消えた版 3。
+ * 版の番号は、最初の一覧を版 1 としたもの。`first` は最初の一覧の版。
  */
 export async function addPublicVaultWrap(
   server: FakeServer, baseUrl: string, email: string, password: string, secretKey: string, vaultId: string,
-  revocations?: CreatorRegistry[],
+  revocations?: CreatorRegistry[], first = 1,
 ): Promise<AccountEncryptionState> {
   const api = new ApiClient({ baseUrl, credentials: "omit" });
   const params = await api.kdfParams(email);
@@ -63,7 +64,7 @@ export async function addPublicVaultWrap(
         const { privateKey, publicKey } = generateKeyPairSync("ed25519");
         const pub = publicKey.export({ format: "jwk" }).x!;
         const draft: CreatorRegistry = {
-          account_id: info.account_id, account_key_id, version: 1, mac: "",
+          account_id: info.account_id, account_key_id, version: first, mac: "",
           signers: [{ signer_id: signerId, service_id: generate_key_id(), public_key: pub, revoked: false }],
         };
         const [registry, pin] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(draft))) as [CreatorRegistry, CreatorRegistryPin];
@@ -74,7 +75,7 @@ export async function addPublicVaultWrap(
             ...signer, signer_id: generate_key_id(), public_key: generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x!,
           };
           for (const [version, signers] of [[2, [revoked]], [3, [signer, other]], [3, [revoked, other]], [4, [revoked, other]], [3, [other]]] as const) {
-            const next = { ...draft, version, signers: [...signers].sort((a, b) => (a.signer_id < b.signer_id ? -1 : 1)) };
+            const next = { ...draft, version: version + first - 1, signers: [...signers].sort((a, b) => (a.signer_id < b.signer_id ? -1 : 1)) };
             const [updated, checkpoint] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(next))) as [CreatorRegistry, CreatorRegistryPin];
             checkpoints.set(updated.mac, checkpoint);
             revocations.push(updated);

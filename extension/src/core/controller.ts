@@ -3156,7 +3156,7 @@ export class Controller {
     const accountKey = accountKeyId !== null && (account.agent ? older > 0 : accountKeyId === account.accountKeyId);
     const confirmed = sameAccount(account, this.restoreConfirmed ?? { serverUrl: "", email: "" }) !== null;
     if (!confirmed && !accountKey && older === 0) return undefined;
-    const signers = confirmed ? stillValid(this.restoreConfirmed?.signers ?? [], account.creatorRegistry) : 0;
+    const signers = confirmed ? this.restoreConfirmed?.signers?.length ?? 0 : 0;
     return { confirmed, accountKey, vaults: older, ...(signers > 0 && { signers }) };
   }
 
@@ -3214,6 +3214,10 @@ export class Controller {
       keyring.free();
     }
     const { server, pin, registry, lost } = read;
+    // 前の確認で写しを替えたので、そのとき有効に戻ったものは、もう `lost` に出ない。同じ鍵の一覧なら、足して残す。
+    const earlier = this.restoreConfirmed;
+    const sameKey = !!earlier && sameAccount(record(), earlier)?.accountKeyId === accountKeyId;
+    const signers = [...new Set([...(sameKey ? stillValid(earlier.signers ?? [], registry) : []), ...lost])];
     // 控えた公開鍵の世代も、ログインで下限として比べる（`afterSignIn`）。古ければ、公開鍵ラップの Vault の巻き戻しに数える。
     const recipientFloor = record()?.accountEncryption?.last_generation ?? 0;
     const recipient = recipientFloor > 0 ? await api.accountEncryptionKey() : null;
@@ -3227,8 +3231,10 @@ export class Controller {
     await this.persist(() => this.writes.run(async () => {
       const now = { accountKeys: await seenKeys(), revisions: known.snapshot() };
       const nowPin = await readPin();
-      const pendingPin = typeof accountId === "string" && master.pending ? creatorPinPrefix(accountId, master.pending.id) : null;
-      const pendingPinSet = pendingPin !== null && (await local.get([pendingPin]))[pendingPin] != null;
+      // 写しだけが残っていることもあるので、確認値とは別に見る。
+      const pendingKeys = typeof accountId === "string" && master.pending
+        ? [creatorPinPrefix(accountId, master.pending.id), creatorRegistryKey(accountId, master.pending.id)] : [];
+      const pendingValues = await local.get(pendingKeys);
       // ここから `set` を呼ぶまで待たない（ロックとログアウトを挟まない）。
       this.check(epoch);
       const rebuilt = rebuildRecords(before, now, server);
@@ -3257,8 +3263,8 @@ export class Controller {
         ...(registry !== null && {
           [creatorRegistryKey(registry.account_id, registry.account_key_id)]: JSON.stringify(registry),
         }),
-        // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値は使わない。
-        ...(pendingPin !== null && pendingPinSet && { [pendingPin]: null }),
+        // 作り直しの途中に戻った。保留の Account Key の一覧は確定のときに作り直すので、前の確定の確認値と写しは使わない。
+        ...Object.fromEntries(pendingKeys.filter((key) => pendingValues[key] != null).map((key) => [key, null])),
       };
       await this.saveRebuilt({ identity, opened, signOuts }, rebuilt, change, pins, () => {
         if (epoch !== this.epoch || this.keyring === null || record() === null) return;
@@ -3270,7 +3276,7 @@ export class Controller {
       });
     }));
     if (next !== epoch) await session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
-    await this.setRestoreConfirmed(this.restoreConfirmed && { ...this.restoreConfirmed, signers: lost });
+    await this.setRestoreConfirmed(this.restoreConfirmed && { ...this.restoreConfirmed, signers });
     this.check(next);
     return { epoch: next, masterKdf: master.kdf };
   }
@@ -4024,7 +4030,16 @@ export class Controller {
     // 写しが無くても、版とダイジェストは確認値で比べるので、残せなくても続ける。
     await this.platform.local.set({ [creatorRegistryKey(pin.account_id, pin.account_key_id)]: JSON.stringify(registry) })
       .catch(() => undefined);
+    await this.forgetRevokedSigners(registry);
     return "ok";
+  }
+
+  /** 復元の確認のあとに失効し直した（CLI で一覧を戻した）署名鍵を、案内から外す。 */
+  private async forgetRevokedSigners(registry: CreatorRegistry): Promise<void> {
+    const confirmed = this.restoreConfirmed;
+    if (!confirmed?.signers || confirmed.accountId !== registry.account_id) return;
+    const signers = stillValid(confirmed.signers, registry);
+    if (signers.length < confirmed.signers.length) await this.setRestoreConfirmed({ ...confirmed, signers });
   }
 
   /** 読んでから書くまでを排他にしていない。必ず `enqueue` の中から呼ぶ（復元の確認も同じキューの中で書く）。 */

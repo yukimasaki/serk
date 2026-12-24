@@ -89,9 +89,9 @@ export function lostCreatorRevocations(
   return keyring.lost_creator_revocations(accountId, JSON.stringify(copy), JSON.stringify(registry));
 }
 
-/** `ids` の署名鍵のうち、`registry` で失効になっていないものの数。 */
-export function stillValid(ids: string[], registry: CreatorRegistry | null | undefined): number {
-  return ids.filter((id) => !registry?.signers.some((s) => s.signer_id === id && s.revoked)).length;
+/** `ids` の署名鍵のうち、`registry` で失効になっていないもの。 */
+export function stillValid(ids: string[], registry: CreatorRegistry | null): string[] {
+  return ids.filter((id) => !registry?.signers.some((s) => s.signer_id === id && s.revoked));
 }
 
 export function browserCreatorRegistry(accountId: string, accountKeyId: string): CreatorRegistry | null {
@@ -118,10 +118,15 @@ export function saveBrowserCreatorRegistry(registry: CreatorRegistry): void {
 
 /** サーバの復元の確認で、写しを確かめた一覧に替える。前の写しに書き戻す関数を返す。書けなければ例外。 */
 export function resetBrowserCreatorRegistry(registry: CreatorRegistry): () => void {
-  const key = creatorRegistryKey(registry.account_id, registry.account_key_id);
+  return replaceItem(creatorRegistryKey(registry.account_id, registry.account_key_id), JSON.stringify(registry));
+}
+
+/** 値を替える（`null` なら消す）。前の値に書き戻す関数を返す。 */
+function replaceItem(key: string, value: string | null): () => void {
+  const put = (v: string | null) => (v === null ? localStorage.removeItem(key) : localStorage.setItem(key, v));
   const before = localStorage.getItem(key);
-  localStorage.setItem(key, JSON.stringify(registry));
-  return () => (before === null ? localStorage.removeItem(key) : localStorage.setItem(key, before));
+  put(value);
+  return () => put(before);
 }
 
 /** この Account Key の確認値の、localStorage の鍵（版ごと）。 */
@@ -156,11 +161,18 @@ export function resetBrowserCreatorPin(pin: CreatorRegistryPin): () => void {
   return undo;
 }
 
-/** この Account Key の確認値を消す。前の確認値に書き戻す関数を返す。 */
-export function clearBrowserCreatorPins(accountId: string, accountKeyId: string): () => void {
-  const undo = undoBrowserPins(accountId, accountKeyId);
+/**
+ * この Account Key の確認値と写しを消す。前の値に書き戻す関数を返す。写しだけが残ると、版 1 から作り直した一覧を
+ * 「失効が消えた」と断り、確認値が無いので復元の確認でも抜けられない。途中で止まっても残らないように、先に消す。
+ */
+export function clearBrowserCreatorTrust(accountId: string, accountKeyId: string): () => void {
+  const undoPins = undoBrowserPins(accountId, accountKeyId);
+  const undoCopy = replaceItem(creatorRegistryKey(accountId, accountKeyId), null);
   for (const key of browserPinKeys(accountId, accountKeyId)) localStorage.removeItem(key);
-  return undo;
+  return () => {
+    undoPins();
+    undoCopy();
+  };
 }
 
 /** 今の確認値を控え、そこに書き戻す関数を返す。先に書いてから、あとで足されたものを消す。 */
