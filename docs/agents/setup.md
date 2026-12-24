@@ -340,6 +340,8 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | 承認の画面でパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、版 2 でない、Account Key の作り直しが途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者の端末で流してもらう |
 | `エージェントに接続できません` | 常駐エージェントが入っていない・動いていない。5 を済ませる |
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
+| `この PC に鍵を登録していない Vault が … 個あります` | 解錠は済んでいる。この PC で使わない Vault なら、することは無い。使うなら、エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する |
+| `エージェントの鍵か名前が古い Vault … マスターパスワードを入力してください` | 登録した Vault の鍵が変わったか、更新のあとの登録が済んでいない。使う Vault なら [10-2](#10-2-更新のあとに-1-回だけすることwindows-hello-を使う-wsl)。この PC で使わない Vault なら、利用者に確かめてから、エージェントが `serk agent forget --vault <Vault ID>` で登録を解除し、`serk unlock` を流し直す |
 | `serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください | エージェントに鍵が未預託。エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する。`--require-windows-hello` で作った Vault も同じ手順で預けられる。パスワードで預けるなら、利用者の端末で `serk unlock --rekey`（`--require-windows-hello` で作ったまま鍵をローテーションしていない Vault は飛ばされ、CLI が Vault ID と次の操作を出す） |
 | `serk agent deposit-vault` が `Vault 作成用の公開鍵を … 登録してください` で止まる | [7](#7-vault-を作る) の登録を先に行い、流し直す |
 | `この Vault の別の鍵が、この端末に残っています` | 利用者に伝えてから、エージェントが `serk agent forget --vault <Vault ID>` でその Vault の鍵を消し、`serk agent deposit-vault <Vault ID>` を流し直す |

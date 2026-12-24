@@ -1038,12 +1038,37 @@ impl StoredVault {
 impl AgentConfig {
     /// エージェントに預けた鍵か名前が古い（まだ預けていない、作り直された、鍵や名前が変わった）Vault。
     /// パスワードで預け直せるもの（対称ラップ）だけを返す。
+    ///
+    /// サービスでは、この端末で使う Vault だけを選んで預けられるので、控えの無い Vault は数えない
+    /// （[`Self::unregistered_vaults`]）。控えがあれば、鍵が使えなくなっていても数える。
     pub fn stale_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
         cache
             .vaults
             .values()
             .filter(|v| v.wrapping.is_symmetric())
-            .filter(|v| !self.stored.get(&v.id).is_some_and(|s| s.matches(v)))
+            .filter(|v| match self.stored.get(&v.id) {
+                Some(stored) => !stored.matches(v),
+                None => !self.selects_vaults(),
+            })
+            .map(|v| v.id.as_str())
+            .collect()
+    }
+
+    /// 使う Vault を選んで預けた端末か。控えが 1 つも無ければ、最初の登録がまだ済んでいない。
+    pub fn selects_vaults(&self) -> bool {
+        self.sealed_by_service && !self.stored.is_empty()
+    }
+
+    /// この端末では使わないとみなす、一度も鍵を預けていない Vault（対称ラップ）。
+    pub fn unregistered_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| {
+                v.wrapping.is_symmetric()
+                    && self.selects_vaults()
+                    && !self.stored.contains_key(&v.id)
+            })
             .map(|v| v.id.as_str())
             .collect()
     }
@@ -1922,6 +1947,19 @@ mod tests {
         let mut stale = cfg.stale_vaults(&cache);
         stale.sort_unstable();
         assert_eq!(stale, ["new", "recreated", "renamed"]);
+        assert!(cfg.unregistered_vaults(&cache).is_empty());
+
+        // サービスでは、控えの無い Vault だけを除く。
+        cfg.sealed_by_service = true;
+        let mut stale = cfg.stale_vaults(&cache);
+        stale.sort_unstable();
+        assert_eq!(stale, ["recreated", "renamed"]);
+        assert_eq!(cfg.unregistered_vaults(&cache), ["new"]);
+
+        // 控えが 1 つも無ければ、最初の登録としてすべて数える。
+        cfg.stored.clear();
+        assert_eq!(cfg.stale_vaults(&cache).len(), 4);
+        assert!(cfg.unregistered_vaults(&cache).is_empty());
     }
 
     #[test]

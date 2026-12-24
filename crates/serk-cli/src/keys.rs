@@ -681,14 +681,22 @@ impl AgentKeys {
     }
 
     fn key_unavailable(&self, vault: &CachedVault) -> anyhow::Error {
-        if vault.wrapping.is_symmetric() {
+        if !vault.wrapping.is_symmetric() {
+            anyhow::anyhow!("{}", created_vault_guide(&vault.id))
+        } else if self.sealed_by_service
+            && !self.stored.is_empty()
+            && !self.stored.contains_key(&vault.id)
+        {
+            anyhow::anyhow!(
+                "Vault {0} の鍵を、この PC に登録していません。`serk agent deposit-vault {0}` を実行してください",
+                vault.id
+            )
+        } else {
             anyhow::anyhow!(
                 "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
                  `serk unlock` で預け直してから、もう一度実行してください",
                 vault.id
             )
-        } else {
-            anyhow::anyhow!("{}", created_vault_guide(&vault.id))
         }
     }
 

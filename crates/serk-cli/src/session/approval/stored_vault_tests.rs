@@ -25,6 +25,7 @@ use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 mod key_ids;
 mod policy_marks;
 mod registry_restore;
+mod undeposited;
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
@@ -3841,13 +3842,14 @@ fn keys_are_not_deposited_when_the_device_changes_during_the_check() {
 fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let world = World::new();
     let old = world.create_vault("old");
+    let fresh = world.create_vault("fresh");
     let device = world.password_device("device");
     let (url, hang) = world.with_account_request_while(Relayed::Hang);
     device.set_server(&url);
     device.unlock_with_password().unwrap();
     device.write(&old, "api").unwrap();
-    let fresh = world.create_vault("fresh");
-    session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
+    // `fresh` の鍵だけが、登録したときから変わった状態にする。
+    device.change_config(|config| config.stored.get_mut(&fresh).unwrap().key_epoch += 1);
     device.link().lock().unwrap();
     hang.store(true, std::sync::atomic::Ordering::Relaxed);
     let unlock = || {

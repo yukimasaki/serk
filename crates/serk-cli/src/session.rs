@@ -2323,6 +2323,20 @@ pub(crate) fn print_undeposited(config: &AgentConfig, cache: &Cache) {
     }
 }
 
+/// 一度も鍵を預けていない Vault を知らせる。使わない Vault かもしれないので、登録は求めない（#417）。
+fn notify_unregistered(config: &AgentConfig, cache: &Cache) {
+    let ids = config.unregistered_vaults(cache);
+    if !ids.is_empty() {
+        notify(&format!(
+            "この PC に鍵を登録していない Vault が {} 個あります: {}\n\
+             使う Vault だけを登録するには `serk agent deposit-vault <Vault ID>`、\
+             マスターパスワードですべて登録するには `serk unlock --rekey` を実行してください",
+            ids.len(),
+            ids.join("、")
+        ));
+    }
+}
+
 /// エージェントの方式で Master Key を作る（マスターパスワードを聞き、Secret Key は端末鍵で戻す）。
 pub(crate) fn agent_master(
     ctx: &Ctx,
@@ -2615,6 +2629,12 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                          マスターパスワードを入力してください。",
                         stale.len()
                     );
+                    if cfg.selects_vaults() {
+                        notify(&format!(
+                            "この PC で使わない Vault は、`serk agent forget --vault <Vault ID>` で登録を解除できます: {}",
+                            stale.join("、")
+                        ));
+                    }
                 }
                 let (first, masters, sk, cache) =
                     agent_master(ctx, &mut link, &account, cache, rekey)?;
@@ -2646,6 +2666,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         .is_some_and(|cfg| cfg.stale_vaults(&cache).is_empty())
                 {
                     print_undeposited(&cfg, &cache);
+                    notify_unregistered(&cfg, &cache);
                     println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
                 } else {
                     deposit_and_save(
@@ -2675,6 +2696,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                 }
             } else {
                 print_undeposited(&cfg, &cache);
+                notify_unregistered(&cfg, &cache);
                 println!(
                     "解錠しました（エージェントが復元した鍵: {} 個）。",
                     un.restored_keys
@@ -3097,6 +3119,7 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
         }
         if let Some(config) = &account.agent {
             print_undeposited(config, &cache);
+            notify_unregistered(config, &cache);
         }
     }
     Ok(())
