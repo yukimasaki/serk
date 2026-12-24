@@ -1002,7 +1002,7 @@ fn a_conflicting_or_unreadable_service_checkpoint_stops_the_change() {
     let sk = world.f.sk_text();
     let assert_unreadable = |result: anyhow::Result<()>| {
         let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("確認値を読めません"), "{error}");
+        assert!(error.contains("チェックポイントを読めません"), "{error}");
     };
     let (ctx, _) = device.ctx(&[PASSWORD, &sk]);
     assert_unreadable(crate::account::revoke_creator(&ctx, &unknown, false));

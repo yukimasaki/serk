@@ -51,7 +51,7 @@ fn depositing_a_prompted_vault_announces_the_approval() {
     let told = notices(|| device.deposit(&id).unwrap());
     assert!(
         told.iter()
-            .any(|text| text.contains("承認の画面") && text.contains(&id)),
+            .any(|text| text.contains("承認ウィンドウ") && text.contains(&id)),
         "{told:?}"
     );
     let approvals = world.agent.take_approvals();
@@ -175,7 +175,7 @@ fn syncing_guides_to_the_refresh_command_for_a_renamed_vault() {
     let told = notices(|| device.without_password(session::sync_command).unwrap());
     assert!(
         told.iter().any(|text| {
-            text.contains(&format!("`serk vault refresh {id}`")) && text.contains("承認の画面")
+            text.contains(&format!("`serk vault refresh {id}`")) && text.contains("承認ウィンドウ")
         }),
         "{told:?}"
     );

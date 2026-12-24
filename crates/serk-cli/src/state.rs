@@ -101,7 +101,7 @@ impl Home {
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e).with_context(|| format!("{} を消せません", path.display())),
+            Err(e) => Err(e).with_context(|| format!("{} を削除できません", path.display())),
         }
     }
 
@@ -212,7 +212,7 @@ impl Home {
         let previous_session = self.load_session()?;
         anyhow::ensure!(
             previous_account.is_some() || previous_session.is_none(),
-            "この端末のアカウントを確認できません。`serk purge` で端末の設定を消してからログインしてください"
+            "このデバイスのアカウントを確認できません。`serk purge` でデバイスの設定を削除してからログインしてください"
         );
         let account = update(previous_account.clone())?;
         self.write(ACCOUNT, &account)?;
@@ -221,7 +221,7 @@ impl Home {
                 Some(previous) => self.write(ACCOUNT, &previous),
                 None => self.remove(ACCOUNT).map(drop),
             }
-            .context("セッションを保存できず、端末の設定も復元できませんでした")?;
+            .context("セッションを保存できず、デバイスの設定も復元できませんでした")?;
             return Err(e);
         }
         Ok(previous_session)
@@ -261,7 +261,7 @@ impl Home {
             account.tag == tag
                 && !account.logged_out
                 && previous.as_ref().map(|s| s.session_id.as_str()) == expected,
-            "承認を待つあいだに、この端末のログインの状態が変わりました。もう一度実行してください"
+            "承認を待つあいだに、このデバイスのログインの状態が変わりました。もう一度実行してください"
         );
         Ok(previous)
     }
@@ -352,13 +352,16 @@ impl Home {
             {
                 anyhow::ensure!(
                     old.version < pin.version || old == *pin,
-                    "署名鍵一覧が以前の版に戻されたか、同じ版で内容が変わりました"
+                    "署名鍵一覧が以前のバージョンに戻されたか、同じバージョンで内容が変わりました"
                 );
                 if old == *pin {
                     return Ok(());
                 }
             }
-            _ => anyhow::ensure!(trusted_import, "署名鍵一覧の確認済みの版がありません"),
+            _ => anyhow::ensure!(
+                trusted_import,
+                "署名鍵一覧の確認済みのバージョンがありません"
+            ),
         }
         self.write(CREATOR_PIN, pin)
     }
@@ -1094,6 +1097,18 @@ impl AgentConfig {
             .collect()
     }
 
+    /// 控えがあるのに `cache` に無く、サーバで削除されたとも確認できない Vault。
+    ///
+    /// 控えの版まで同期していないキャッシュ（同期に成功していない、作成のあとの同期に失敗した）では、
+    /// まだ取り込んでいないだけのことがある。控えの版まで同期していて無ければ、サーバで削除されている。
+    pub fn unsynced_vaults(&self, cache: &Cache) -> Vec<&str> {
+        self.stored
+            .iter()
+            .filter(|(id, stored)| !cache.vaults.contains_key(*id) && stored.version > cache.cursor)
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
     /// この端末では使わないとみなす、一度も鍵を預けていない Vault（対称ラップ）。
     pub fn unregistered_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
         cache
@@ -1394,7 +1409,7 @@ impl KnownMasterKdf {
                 Ok(Some(KnownAccountKey { id, wrapped }))
             }
             _ => Err(anyhow::anyhow!(
-                "account.json の世代 {} の保留の Account Key の控えが不正です。`serk login` をやり直してください",
+                "account.json の世代 {} の保留のアカウントの鍵の控えが不正です。`serk login` をやり直してください",
                 self.generation
             )),
         }
@@ -1483,7 +1498,7 @@ impl Account {
         }
         anyhow::ensure!(
             self.discarded_account_key_ids.len() < MAX_DISCARDED_ACCOUNT_KEYS,
-            "捨てた Account Key の控えが上限（{MAX_DISCARDED_ACCOUNT_KEYS} 個）に達しました。`serk purge` のあと `serk login` し直してください"
+            "破棄したアカウントの鍵の控えが上限（{MAX_DISCARDED_ACCOUNT_KEYS} 個）に達しました。`serk purge` のあと `serk login` し直してください"
         );
         self.discarded_account_key_ids.insert(id.to_owned());
         Ok(())

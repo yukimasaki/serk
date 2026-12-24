@@ -313,8 +313,8 @@ pub(crate) fn check_response(ctx: &Ctx, expected: i64, item: &ItemDto) -> anyhow
 pub(crate) fn check_revision(expected: i64, item: &ItemDto) -> anyhow::Result<Verified> {
     anyhow::ensure!(
         item.revision == expected,
-        "サーバの応答のアイテム {} の版番号が {} でした（期待したのは {expected}）。\
-         巻き戻しの疑いがあるので、`serk sync` で確かめてください",
+        "サーバの応答のアイテム {} のバージョン番号が {} でした（期待したのは {expected}）。\
+         巻き戻しの疑いがあるので、`serk sync` で確認してください",
         item.id,
         item.revision
     );
@@ -446,7 +446,7 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         let selects =
             account.approval_login || account.agent.as_ref().is_some_and(|a| a.selects_vaults());
         session::notify(&format!(
-            "この PC で鍵を使えない Vault が {} 個あります（{}）。使う場合は {} を実行してください",
+            "このデバイスで鍵を使えない Vault が {} 個あります（{}）。使う場合は {} を実行してください",
             unusable.len(),
             if json {
                 "\"sensitive\": null"
@@ -478,7 +478,7 @@ pub fn vault_refresh(ctx: &Ctx, vault: &str) -> anyhow::Result<()> {
     let name = match store.into_keys() {
         Keys::Agent(mut agent) => {
             let (metadata, saved) = agent.confirm_metadata(&v)?;
-            saved.context("この端末に Vault の名前と高機密の印を保存できませんでした")?;
+            saved.context("このデバイスに Vault の名前と高機密の設定を保存できませんでした")?;
             metadata.name.clone()
         }
         // 鍵束の方式では、名前を控えずに毎回読む。
@@ -593,12 +593,12 @@ pub(crate) fn vault_create_with_approval(
 fn policy_hint(vault_id: &str, sensitive: bool) {
     if sensitive {
         eprintln!(
-            "Windows の常駐サービスを使う端末では、`{}` を実行するまで、毎回の承認になりません",
+            "Windows サービスを使うデバイスでは、`{}` を実行するまで、毎回の承認になりません",
             crate::policy_marks::apply_command(&[vault_id.to_owned()])
         );
     } else {
         eprintln!(
-            "印を外しても、常駐エージェントの毎回の承認は残ります。外すには、policy.json を用意して \
+            "高機密の設定を解除しても、Windows サービスの毎回の承認は残ります。やめるには、policy.json を用意して \
              `serk agent set-policy --from-marks <policy.json> --allow-downgrade` を実行してください"
         );
     }
@@ -643,7 +643,7 @@ pub fn vault_edit(
         )?)
     } else {
         let Keys::Agent(agent) = store.into_keys() else {
-            anyhow::bail!("エージェントの鍵を取り出せません");
+            anyhow::bail!("Windows サービスの鍵を取り出せません");
         };
         EditKey::Agent(agent)
     };
@@ -654,7 +654,7 @@ pub fn vault_edit(
             let (meta, saved) = agent.confirm_metadata(&v)?;
             saved.with_context(|| {
                 format!(
-                    "この端末に Vault {} の名前と高機密の印を保存できないので、変更していません",
+                    "このデバイスに Vault {} の名前と高機密の設定を保存できないので、変更していません",
                     v.id
                 )
             })?;
@@ -684,7 +684,7 @@ pub fn vault_edit(
                 prepared = agent
                     .prepare_metadata(&ctx.home, &account, &v, &meta)
                     .context(
-                        "この端末に新しい名前と高機密の印を保存できないので、変更していません",
+                        "このデバイスに新しい名前と高機密の設定を保存できないので、変更していません",
                     )?;
                 env
             }
@@ -692,7 +692,7 @@ pub fn vault_edit(
         let mut updated = CachedVault::from(session::with_api(&ctx.home, &account, |api| {
             api.update_vault(&v.id, v.version, &env, v.key_epoch)
         })
-        .context("Vault を更新できません（ほかの端末で変更されていれば、`serk sync` のあとにやり直してください）")?);
+        .context("Vault を更新できません（ほかのデバイスで変更されていれば、`serk sync` のあとにやり直してください）")?);
         if let EditKey::Agent(agent) = &mut key {
             anyhow::ensure!(
                 updated.id == v.id
@@ -703,7 +703,7 @@ pub fn vault_edit(
                     && updated.account_key_id == v.account_key_id
                     && updated.version > v.version
                     && updated.encrypted_metadata == env,
-                "Vault の更新結果を確認できませんでした。`serk sync` で確かめてください"
+                "Vault の更新結果を確認できませんでした。`serk sync` で確認してください"
             );
             // 更新の応答には、署名鍵の一覧と受取先の鍵が入らない。ラップは変わっていないので引き継ぐ。
             updated.account_encryption.clone_from(&v.account_encryption);
@@ -727,7 +727,7 @@ pub fn vault_edit(
             .remember_vault_metadata(&ctx.home, &account, &updated, &meta)
             .with_context(|| {
                 format!(
-                    "サーバには変更が反映されていますが、この端末に名前と高機密の印を保存できませんでした。Vault ID {} で同じ編集をやり直してください",
+                    "サーバには変更が反映されていますが、このデバイスに名前と高機密の設定を保存できませんでした。Vault ID {} で同じ編集をやり直してください",
                     updated.id
                 )
             });
@@ -769,7 +769,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     store.keys().authorize_new_vault(&v.id)?;
     if abort {
         session::with_api(&ctx.home, &account, |api| api.abort_rotation(&v.id, None))?;
-        println!("Vault {label} の鍵のローテーションを取りやめました");
+        println!("Vault {label} の鍵のローテーションを中止しました");
         return Ok(());
     }
     let cache = store.cache.clone();
@@ -788,7 +788,7 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
         }
         Err(e) => eprintln!(
             "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
-             エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",
+             Windows サービスの方式では、そのあと `serk unlock` で新しい鍵を保存し直してください",
             e.root_cause()
         ),
     }
@@ -884,10 +884,10 @@ pub(crate) fn run_rotation(
             "ローテーションのあいだに Vault が変わりました。もう一度実行してください"
         );
         let status = session::with_api(&ctx.home, account, |api| api.rotation(&v.id))?
-            .context("保留中のローテーションが取りやめられました")?;
+            .context("保留中のローテーションが中止されました")?;
         anyhow::ensure!(
             status.rotation_id == rotation_id,
-            "ほかの端末がこの Vault の鍵のローテーションを始め直しました。もう一度実行してください"
+            "ほかのデバイスがこの Vault の鍵のローテーションを始め直しました。もう一度実行してください"
         );
         stage_items(
             ctx,
@@ -941,7 +941,7 @@ pub(crate) fn check_committed(
     let bad = || {
         anyhow::anyhow!(
             "サーバの切り替えの応答が、頼んだローテーションと合いません（Vault {vault_id}、鍵の世代 {next_epoch}）。\
-             `serk sync` で確かめてください"
+             `serk sync` で確認してください"
         )
     };
     if done.id != vault_id || done.key_epoch != next_epoch {
@@ -982,7 +982,7 @@ pub(crate) fn stage_items(
         let Some(item) = cache.item(&vault.id, id) else {
             continue;
         };
-        let revision = u64::try_from(item.revision).context("版の番号が不正です")?;
+        let revision = u64::try_from(item.revision).context("バージョンの番号が不正です")?;
         let env: serk_core::Envelope = item
             .encrypted_payload
             .parse()
@@ -990,7 +990,7 @@ pub(crate) fn stage_items(
         let payload =
             serk_core::decrypt_item(old, &vault.id, id, revision, &env).map_err(|_| {
                 anyhow::anyhow!(
-                    "アイテム {id}（版 {revision}）を復号できないので、暗号化し直せません"
+                    "アイテム {id}（バージョン {revision}）を復号できないので、暗号化し直せません"
                 )
             })?;
         // 履歴はページに分けて取り、暗号化し直した分から送る（1 つの応答を大きくしないため）。
@@ -1025,13 +1025,13 @@ pub(crate) fn stage_items(
                 })?;
             }
             for r in &page {
-                let n = u64::try_from(r.revision_number).context("版の番号が不正です")?;
+                let n = u64::try_from(r.revision_number).context("バージョンの番号が不正です")?;
                 let env: serk_core::Envelope = r
                     .encrypted_payload
                     .parse()
                     .context("暗号文の形式が不正です")?;
                 let p = serk_core::decrypt_item_revision(old, &vault.id, id, n, &env).map_err(
-                    |_| anyhow::anyhow!("アイテム {id} の履歴（版 {n}）を復号できません"),
+                    |_| anyhow::anyhow!("アイテム {id} の履歴（バージョン {n}）を復号できません"),
                 )?;
                 let re = serk_core::encrypt_item_revision(new, &vault.id, id, n, &p)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1072,7 +1072,7 @@ pub struct GetOptions {
 fn unix_now() -> anyhow::Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .context("この端末の時計が 1970 年より前になっています")?
+        .context("このデバイスの時計が 1970 年より前になっています")?
         .as_secs())
 }
 
@@ -1160,15 +1160,15 @@ pub(crate) fn item_get_to(
     let p = &found.payload;
     writeln!(out, "ID:        {}", found.item.id)?;
     writeln!(out, "Vault:     {}（{}）", store.vault_label(&v)?, v.id)?;
-    writeln!(out, "タイトル:  {}", p.title)?;
-    writeln!(out, "種別:      {}", p.kind)?;
-    writeln!(out, "版:        {}", found.item.revision)?;
-    writeln!(out, "更新:      {}", format_time(found.item.updated_at))?;
+    writeln!(out, "タイトル:    {}", p.title)?;
+    writeln!(out, "種別:        {}", p.kind)?;
+    writeln!(out, "バージョン:  {}", found.item.revision)?;
+    writeln!(out, "更新:        {}", format_time(found.item.updated_at))?;
     if let Some(d) = found.item.deleted_at {
-        writeln!(out, "ゴミ箱:    {}", format_time(d))?;
+        writeln!(out, "ゴミ箱:      {}", format_time(d))?;
     }
     if !p.tags.is_empty() {
-        writeln!(out, "タグ:      {}", p.tags.join(", "))?;
+        writeln!(out, "タグ:        {}", p.tags.join(", "))?;
     }
     writeln!(out, "フィールド:")?;
     for s in &p.sections {
@@ -1448,7 +1448,7 @@ pub fn import_env(
         .unwrap_or_default();
     // アイテムに入れただけでは、アプリはまだ元のファイルを読み、書き忘れた変数を補ってしまう。
     println!(
-        "元のファイル{path}の名前を変え、アプリが `serk run` や `serk inject` で動くことを確かめてから削除してください"
+        "元のファイル{path}の名前を変え、アプリが `serk run` や `serk inject` で動くことを確認してから削除してください"
     );
     Ok(())
 }
@@ -1462,8 +1462,8 @@ fn update(
     new: &ItemPayload,
 ) -> anyhow::Result<ItemDto> {
     // 更新前の中身は更新前の版番号で履歴に、新しい中身は次の版番号で暗号化する。
-    let rev = u64::try_from(found.item.revision).context("版の番号が不正です")?;
-    let next = rev.checked_add(1).context("版の番号が不正です")?;
+    let rev = u64::try_from(found.item.revision).context("バージョンの番号が不正です")?;
+    let next = rev.checked_add(1).context("バージョンの番号が不正です")?;
     let env = store
         .keys()
         .encrypt_item(&found.vault, &found.item.id, next, new)?;
@@ -1547,7 +1547,7 @@ pub fn item_edit(
     let updated = update(ctx, &account, &store, &found, &new)?;
     after_write(ctx, &account);
     println!(
-        "更新しました: {}（版 {} → {}）",
+        "更新しました: {}（バージョン {} → {}）",
         new.title, found.item.revision, updated.revision
     );
     Ok(())
@@ -1604,19 +1604,19 @@ pub(crate) fn item_history_to(
     })?;
     writeln!(
         out,
-        "現在\t版 {}\t{}\t{}",
+        "現在\tバージョン {}\t{}\t{}",
         found.item.revision,
         format_time(found.item.updated_at),
         field_names(&found.payload)
     )?;
     for r in revisions {
-        let rev = u64::try_from(r.revision_number).context("版の番号が不正です")?;
+        let rev = u64::try_from(r.revision_number).context("バージョンの番号が不正です")?;
         let p = store
             .keys()
             .decrypt_revision(&v, &found.item.id, rev, &r.encrypted_payload)?;
         writeln!(
             out,
-            "履歴\t版 {}\t{}\t{}（タイトル: {}）",
+            "履歴\tバージョン {}\t{}\t{}（タイトル: {}）",
             r.revision_number,
             format_time(r.created_at),
             field_names(&p),
@@ -1649,7 +1649,7 @@ pub fn item_restore(
         None => {
             anyhow::ensure!(
                 found.item.deleted_at.is_some(),
-                "このアイテムはゴミ箱にありません（過去の版に戻すときは --revision を付けてください）"
+                "このアイテムはゴミ箱にありません（過去のバージョンに戻すときは --revision を付けてください）"
             );
             // ゴミ箱に入れたあとに、同じタイトルのアイテムが作られていることがある。
             ensure_title_free(&store, &v, &found.payload.title, Some(&found.item.id))?;
@@ -1677,10 +1677,10 @@ pub fn item_restore(
                 .find(|r| r.revision_number == rev_no)
                 .with_context(|| {
                     format!(
-                        "版 {rev_no} の履歴がありません（`serk item history` で確かめてください）"
+                        "バージョン {rev_no} の履歴がありません（`serk item history` で確認してください）"
                     )
                 })?;
-            let rev = u64::try_from(rev_no).context("版の番号が不正です")?;
+            let rev = u64::try_from(rev_no).context("バージョンの番号が不正です")?;
             let old =
                 store
                     .keys()
@@ -1692,7 +1692,7 @@ pub fn item_restore(
             let updated = update(ctx, &account, &store, &found, &old)?;
             after_write(ctx, &account);
             println!(
-                "版 {rev_no} の中身に戻しました: {}（新しい版 {}）",
+                "バージョン {rev_no} の中身に戻しました: {}（新しいバージョン {}）",
                 old.title, updated.revision
             );
         }

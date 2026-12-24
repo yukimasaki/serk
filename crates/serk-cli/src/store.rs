@@ -26,7 +26,7 @@ pub enum LookupError {
     NoVault { name: String, guide: String },
     #[error("Vault の名前 {name} に当てはまるものが複数あります（{ids}）。ID で指定してください")]
     AmbiguousVault { name: String, ids: String },
-    #[error("Vault を指定してください（--vault）。この端末には Vault が {0} 個あります")]
+    #[error("Vault を指定してください（--vault）。このデバイスには Vault が {0} 個あります")]
     VaultRequired(usize),
     #[error("アイテムが見つかりません: {0}")]
     NoItem(String),
@@ -62,7 +62,7 @@ impl Drop for VerifiedLog {
         let Some(home) = &self.home else { return };
         if let Err(e) = home.note_verified(&self.entries.borrow()) {
             eprintln!(
-                "警告: 確認済みの版番号を保存できませんでした（{}）",
+                "警告: 確認済みのバージョン番号を保存できませんでした（{}）",
                 e.root_cause()
             );
         }

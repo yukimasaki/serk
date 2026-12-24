@@ -111,7 +111,10 @@ fn v2_account_opens_online_and_offline() {
     session::sync_now(&f.home, &f.home.account().unwrap()).unwrap();
     assert_eq!(f.home.account().unwrap().newest_known().key_hierarchy, 2);
     let err = read_title(&ctx(&f, &[], false), "dev", &iid).unwrap_err();
-    assert!(format!("{err:#}").contains("解錠し直して"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("ロックを解除し直して"),
+        "{err:#}"
+    );
 
     session::unlock(&ctx(&f, &[PASSWORD], false), 300, false).unwrap();
     assert_eq!(

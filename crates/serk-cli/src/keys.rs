@@ -144,7 +144,7 @@ impl KnownEpochs {
         if let Some(k) = self.known.vault_epoch(&vault.id) {
             anyhow::ensure!(
                 vault.key_epoch >= k.revision,
-                "Vault {} の鍵（世代 {}）は、確かめた世代 {} より古いので使いません。`serk sync` で新しい鍵を\
+                "Vault {} の鍵（世代 {}）は、確認した世代 {} より古いので使いません。`serk sync` で新しい鍵を\
                  取り込んでください（取り込めなければ、サーバが古い鍵を返している疑いがあります）",
                 vault.id,
                 vault.key_epoch,
@@ -226,7 +226,7 @@ impl LocalKeys {
                 Ok(key) => key,
                 Err(e) if self.stale => {
                     return Err(e.context(
-                        "ほかの端末で鍵導出のパラメータが切り替わりました。`serk unlock` で解錠し直してください",
+                        "ほかのデバイスで鍵導出のパラメータが切り替わりました。`serk unlock` でロックを解除し直してください",
                     ));
                 }
                 Err(e) => return Err(e),
@@ -299,10 +299,10 @@ fn open_public_wrapped_vault(
     masters: &Masters,
     vault: &CachedVault,
 ) -> anyhow::Result<SymmetricKey> {
-    let home = home.context("署名鍵一覧の確認済みの版がありません")?;
+    let home = home.context("署名鍵一覧の確認済みのバージョンがありません")?;
     let pin = home
         .creator_pin()?
-        .context("署名鍵一覧の確認済みの版がありません")?;
+        .context("署名鍵一覧の確認済みのバージョンがありません")?;
     open_with_registry(masters, vault, &pin, |registry, verified| {
         crate::account::ensure_revocations_kept(home, registry)?;
         // 一覧の MAC が有効なら、個々の署名が失効していても版の巻き戻しを防ぐ。
@@ -358,7 +358,7 @@ fn open_with_registry(
             WrapKey::Account { key, .. } => Some(key),
             WrapKey::Master { .. } => None,
         })
-        .context("公開鍵ラップを開く Account Key を確認できません")?;
+        .context("公開鍵ラップを開くアカウントの鍵を確認できません")?;
     let registry = vault
         .creator_registry
         .as_deref()
@@ -639,8 +639,8 @@ impl AgentKeys {
         anyhow::ensure!(
             vault.wrapping.is_symmetric()
                 || has_current_creator_registry(self.home.as_ref(), vault)?,
-            "Vault {} を作った署名鍵を、今の署名鍵一覧で確かめられません（一覧が変わったか、失効しています）。\
-             `serk trust-creator-checkpoint --local` で確認値を取り込んでから、もう一度実行してください",
+            "Vault {} を作った署名鍵を、今の署名鍵一覧で確認できません（一覧が変わったか、失効しています）。\
+             `serk trust-creator-checkpoint --local` でチェックポイントを取り込んでから、もう一度実行してください",
             vault.id
         );
         Ok(())
@@ -688,13 +688,13 @@ impl AgentKeys {
             anyhow::anyhow!("{}", created_vault_guide(&vault.id))
         } else if self.selects_vaults && !self.stored.contains_key(&vault.id) {
             anyhow::anyhow!(
-                "Vault {0} の鍵を、この PC に登録していません。`serk agent deposit-vault {0}` を実行してください",
+                "Vault {0} の鍵を、このデバイスに登録していません。`serk agent deposit-vault {0}` を実行してください",
                 vault.id
             )
         } else {
             anyhow::anyhow!(
-                "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
-                 `serk unlock` で預け直してから、もう一度実行してください",
+                "Windows サービスに保存した Vault {} の鍵が古いか、まだ保存していません（作り直されたか、鍵が変わりました）。\
+                 `serk unlock` で保存し直してから、もう一度実行してください",
                 vault.id
             )
         }
@@ -721,10 +721,10 @@ impl AgentKeys {
                     .agent
                     .and_then(|config| config.stored.get(&vault.id).cloned())
                     .is_some_and(|stored| stored.key_match(vault) != KeyMatch::Changed),
-                "エージェントに預けた鍵が変わりました。もう一度実行してください"
+                "Windows サービスに保存した鍵が変わりました。もう一度実行してください"
             );
             eprintln!(
-                "警告: Vault {} の名前と高機密の印を保存できませんでした（{e:#}）。次に使うときに確かめ直します",
+                "警告: Vault {} の名前と高機密の設定を保存できませんでした（{e:#}）。次に使うときに確認し直します",
                 vault.id
             );
         }
@@ -734,7 +734,7 @@ impl AgentKeys {
     fn home(&self) -> anyhow::Result<Home> {
         self.home
             .clone()
-            .context("端末の状態のフォルダを確認できません")
+            .context("デバイスの状態のフォルダを確認できません")
     }
 
     /// 今の `encrypted_metadata` を、預けた鍵で復号して確かめ、端末の控えを進める。
@@ -756,7 +756,7 @@ impl AgentKeys {
             .ok_or_else(|| self.key_unavailable(vault))?;
         anyhow::ensure!(
             stored.version <= vault.version || stored.has_confirmed_metadata(vault),
-            "Vault {} の名前が、確かめた版 {} より古い版 {} です。サーバが古い名前を返した疑いがあるので使いません。\
+            "Vault {} の名前が、確認したバージョン {} より古いバージョン {} です。サーバが古い名前を返した疑いがあるので使いません。\
              `serk sync` のあとに、もう一度実行してください",
             vault.id,
             stored.version,
@@ -776,7 +776,7 @@ impl AgentKeys {
             .insert(vault.id.clone(), stored.confirmed(vault));
         if metadata.sensitive && !was_confirmed {
             eprintln!(
-                "Vault {} には高機密の印が付いています。毎回の承認は、ポリシーに入れるまで有効になりません（`{}`）",
+                "Vault {} は高機密に設定されています。毎回の承認は、ポリシーに反映するまで有効になりません（`{}`）",
                 vault.id,
                 crate::policy_marks::apply_command(std::slice::from_ref(&vault.id))
             );
@@ -790,7 +790,7 @@ impl AgentKeys {
             return error.into();
         }
         anyhow::Error::from(AgentError::VaultKeyMismatch).context(format!(
-            "Vault {} の名前を確かめられません。鍵が違うときは、{}",
+            "Vault {} の名前を確認できません。鍵が違うときは、{}",
             vault.id,
             self.replaced_key_guide(key, vault)
         ))
@@ -862,7 +862,7 @@ impl AgentKeys {
             return error.into();
         }
         anyhow::anyhow!(
-            "{reason}。預けた鍵が入れ替わった疑いもあります。鍵が違うときは、{}",
+            "{reason}。保存した鍵が入れ替わった疑いもあります。鍵が違うときは、{}",
             self.replaced_key_guide(key, vault)
         )
     }
@@ -870,17 +870,17 @@ impl AgentKeys {
     /// 預けた鍵が違うものに入れ替わっていたときの、戻し方。
     fn replaced_key_guide(&self, key: &str, vault: &CachedVault) -> String {
         if !self.link.is_service() {
-            return "`serk agent forget --user-mode` で鍵を消してから、`serk unlock --rekey` で預け直してください"
+            return "`serk agent forget --user-mode` で鍵を削除してから、`serk unlock --rekey` で保存し直してください"
                 .to_owned();
         }
         let id = &vault.id;
-        let forget = format!("`serk agent forget --vault {id}` で鍵を消してから、");
+        let forget = format!("`serk agent forget --vault {id}` で鍵を削除してから、");
         if is_password_deposited(key) {
-            format!("{forget}`serk unlock --rekey` で預け直してください")
+            format!("{forget}`serk unlock --rekey` で保存し直してください")
         } else {
             // WebUI から預ける鍵を入れ替えるには、偽の WebUI の登録が要る。登録が残っていれば、また入れ替えられる。
             format!(
-                "{forget}`serk agent deposit-vault {id}` で預け直してください。預け直しを断られるか、\
+                "{forget}`serk agent deposit-vault {id}` で保存し直してください。保存し直しを拒否されるか、\
                  WebUI の登録に心当たりが無ければ、先に `serk agent pair-web --replace` で登録し直してください"
             )
         }
@@ -943,12 +943,12 @@ impl AgentKeys {
         self.check_epoch(vault)?;
         let disk = home.account()?;
         check_login(&disk, account)?;
-        let mut before = disk.agent.context("エージェントの設定がありません")?;
+        let mut before = disk.agent.context("Windows サービスの設定がありません")?;
         let stored = before
             .stored
             .get(&vault.id)
             .filter(|s| s.key_match(vault) != KeyMatch::Changed)
-            .context("エージェントに預けた鍵が変わりました")?;
+            .context("Windows サービスに保存した鍵が変わりました")?;
         if stored.version > vault.version {
             return Ok(None);
         }
@@ -1028,7 +1028,7 @@ impl AgentKeys {
                 let current = disk
                     .agent
                     .as_mut()
-                    .context("エージェントの設定がありません")?;
+                    .context("Windows サービスの設定がありません")?;
                 if *current != before {
                     return Ok(None);
                 }
@@ -1041,7 +1041,7 @@ impl AgentKeys {
                     .stored
                     .get_mut(&vault.id)
                     .filter(|stored| stored.key_match(vault) != KeyMatch::Changed)
-                    .context("エージェントに預けた鍵が変わりました")?;
+                    .context("Windows サービスに保存した鍵が変わりました")?;
                 *stored = stored.confirmed(vault);
                 Ok(Some(current.clone()))
             })?
@@ -1214,7 +1214,7 @@ pub(crate) fn refresh_guide(ids: &[String]) -> String {
         .map(|id| format!("`serk vault refresh {id}`"))
         .collect();
     format!(
-        "名前と高機密の印を確認できていない Vault が {} 個あります。次のコマンドで確認できます（Windows の承認の画面が出ることがあります）: {}",
+        "名前と高機密の設定を確認できていない Vault が {} 個あります。次のコマンドで確認できます（Windows の承認ウィンドウが出ることがあります）: {}",
         ids.len(),
         commands.join("、")
     )
@@ -1223,7 +1223,7 @@ pub(crate) fn refresh_guide(ids: &[String]) -> String {
 /// パスワードでは預けられない Vault の、鍵の戻し方。
 pub fn created_vault_guide(vault_id: &str) -> String {
     format!(
-        "Vault {vault_id} は Windows Hello で作った Vault なので、鍵をパスワードでは預けられません。\
+        "Vault {vault_id} は Windows Hello で作った Vault なので、鍵をパスワードでは保存できません。\
          `serk agent deposit-vault {vault_id}` を実行してください"
     )
 }
@@ -1325,7 +1325,7 @@ impl Keys {
                 let (metadata, saved) = a.confirm_metadata(vault)?;
                 if let Err(e) = saved {
                     eprintln!(
-                        "警告: Vault {} の名前と高機密の印を保存できませんでした（{e:#}）",
+                        "警告: Vault {} の名前と高機密の設定を保存できませんでした（{e:#}）",
                         vault.id
                     );
                 }
@@ -1363,8 +1363,8 @@ impl Keys {
         envelope: &str,
     ) -> anyhow::Result<ItemPayload> {
         let reason = format!(
-            "アイテム {item_id}（版 {revision}）を復号できません。\
-             サーバが古い版を現行として返した（巻き戻し）か、暗号文が改ざんされた疑いがあります"
+            "アイテム {item_id}（バージョン {revision}）を復号できません。\
+             サーバが古いバージョンを現行として返した（巻き戻し）か、暗号文が改ざんされた疑いがあります"
         );
         match self {
             Keys::Local(k) => {
@@ -1444,13 +1444,13 @@ impl Keys {
                     revision,
                     &parse_env(envelope)?,
                 )
-                .map_err(|_| anyhow::anyhow!("履歴（版 {revision}）を復号できません"))
+                .map_err(|_| anyhow::anyhow!("履歴（バージョン {revision}）を復号できません"))
             }
             Keys::Agent(a) => {
                 a.ensure_same_key(vault)?;
                 let key = a.deposited_key_id(vault)?;
                 let reason = format!(
-                    "履歴（版 {revision}）を復号できません。暗号文が改ざんされた疑いがあります"
+                    "履歴（バージョン {revision}）を復号できません。暗号文が改ざんされた疑いがあります"
                 );
                 let pt = a
                     .link
