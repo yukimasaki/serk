@@ -101,7 +101,8 @@ fn a_refusal_from_the_service_reaches_the_user() {
     device.link().unlock().unwrap();
     let text = format!("{:#}", device.apply_marks(&id).unwrap_err());
     assert!(
-        text.contains(&format!("Vault {id}: ")) && text.contains("今の世代の鍵を預かっていません"),
+        text.contains(&format!("Vault {id}: "))
+            && text.contains("今の世代の鍵が保存されていません"),
         "{text}"
     );
     assert!(!text.contains("--rekey"), "{text}");
