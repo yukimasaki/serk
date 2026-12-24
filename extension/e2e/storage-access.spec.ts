@@ -85,6 +85,7 @@ test("ブラウザを開き直したあと、service worker が起きる前で�
     await popup.getByRole("button", { name: "ログイン", exact: true }).click();
     await popup.getByLabel("ログイン情報").check();
     await popup.getByRole("button", { name: "保存" }).click();
+    await popup.getByRole("button", { name: "設定" }).click();
     await expect(popup.getByRole("list", { name: "Vault" })).toContainText("ログイン情報");
     const stored = await first.worker.evaluate(() => chrome.storage.local.get("account"));
     expect(stored).toHaveProperty("account");

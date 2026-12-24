@@ -39,6 +39,8 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "getTotp", vaultId: "v" })).toBeNull();
     expect(parseRequest({ type: "getTotp", vaultId: 1, itemId: "i" })).toBeNull();
     expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: 1 })).toBeNull();
+    expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i" })).toBeNull();
+    expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i", field: "url" })).toBeNull();
   });
 
   it("要求の形を保つ（余計なフィールドは落とす）", () => {
@@ -60,6 +62,8 @@ describe("parseRequest", () => {
       .toEqual({ type: "agentPasskeyCancel", pendingId: "p", pollSecret: "s" });
     expect(parseRequest({ type: "getTotp", vaultId: "v", itemId: "i", extra: 1 }))
       .toEqual({ type: "getTotp", vaultId: "v", itemId: "i" });
+    expect(parseRequest({ type: "getLoginField", vaultId: "v", itemId: "i", field: "password", extra: 1 }))
+      .toEqual({ type: "getLoginField", vaultId: "v", itemId: "i", field: "password" });
   });
 });
 

@@ -93,6 +93,7 @@ export function externalRequest(message: unknown, sender: chrome.runtime.Message
 
 export async function forwardToHost(origin: string, message: object): Promise<unknown> {
   if (!(await chrome.permissions.contains({ origins: [hostPermission(origin)] }))) {
+    // WebUI がこの文と一致するかで、許可の案内を出し分けている（`web/src/lib/creatorCheckpointTransfer.ts`）。文だけを変えない。
     throw new Error("このサーバを Chrome 拡張に登録してください。");
   }
   const port = chrome.runtime.connectNative(NATIVE_HOST);

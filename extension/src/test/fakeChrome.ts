@@ -87,7 +87,7 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
       platform.lockAt = null;
     },
     hasHostPermission: async () => true,
-    deviceName: "Chrome 拡張",
+    deviceName: "Chrome 拡張機能",
     extensionId: "test-extension",
   };
   return platform;
