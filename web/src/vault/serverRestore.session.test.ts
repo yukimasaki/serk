@@ -429,6 +429,17 @@ describe("Vault とアイテムだけが止まったとき", () => {
       expect(pin()?.version).toBe(2);
     });
 
+    it("写しの版が大きく書き換えられていても、検査から外さず、確かめた一覧で書き直す", async () => {
+      const { secretKey, revoked, lost, progressed } = await revokedOnce();
+      const key = creatorRegistryKey(user().accountId, user().accountKeyId!);
+      localStorage.setItem(key, JSON.stringify({ ...revoked, version: 99 }));
+      server.creatorRegistries.set(EMAIL, lost);
+      expect((await login(secretKey)).getSnapshot().rolledBack).toEqual(ROLLED_BACK);
+      server.creatorRegistries.set(EMAIL, progressed);
+      expect((await login(secretKey)).getSnapshot().rolledBack).toBeNull();
+      expect(copy()).toEqual(progressed);
+    });
+
     it("写しの無いブラウザと、写しを読めないブラウザは、版とダイジェストだけで比べる", async () => {
       const { secretKey, title, lost } = await revokedOnce();
       const key = creatorRegistryKey(user().accountId, user().accountKeyId!);

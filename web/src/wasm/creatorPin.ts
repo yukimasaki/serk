@@ -102,10 +102,13 @@ export function browserCreatorRegistry(accountId: string, accountKeyId: string):
   }
 }
 
-/** 確かめた一覧の写しを残す。ほかのタブが残した新しい写しは替えない。残せなくても、呼び出し側は止めない。 */
+/**
+ * MAC を確かめ、確認値を進めた一覧の写しを残す。ほかのタブが確認値を先へ進めていれば替えない。前の写しの版とは
+ * 比べない（大きい版に書き換えられると、写しが古いまま残るため）。残せなくても、呼び出し側は止めない。
+ */
 export function saveBrowserCreatorRegistry(registry: CreatorRegistry): void {
   const { account_id, account_key_id, version } = registry;
-  if ((browserCreatorRegistry(account_id, account_key_id)?.version ?? 0) > version) return;
+  if (browserCreatorPin(account_id, account_key_id)?.version !== version) return;
   try {
     localStorage.setItem(creatorRegistryKey(account_id, account_key_id), JSON.stringify(registry));
   } catch {

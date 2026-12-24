@@ -4020,11 +4020,10 @@ export class Controller {
     if (copy && lostCreatorRevocations(keyring, pin.account_id, copy, registry).length > 0) return "lost";
     await this.saveCreatorPin(pin);
     trust.pin = pin;
-    if (!copy || copy.version <= registry.version) {
-      // 写しが無くても、版とダイジェストは確認値で比べるので、残せなくても続ける。
-      await this.platform.local.set({ [creatorRegistryKey(pin.account_id, pin.account_key_id)]: JSON.stringify(registry) })
-        .catch(() => undefined);
-    }
+    // 確認値を進められたので、いちばん新しい一覧。前の写しの版とは比べない（書き換えられていることがある）。
+    // 写しが無くても、版とダイジェストは確認値で比べるので、残せなくても続ける。
+    await this.platform.local.set({ [creatorRegistryKey(pin.account_id, pin.account_key_id)]: JSON.stringify(registry) })
+      .catch(() => undefined);
     return "ok";
   }
 

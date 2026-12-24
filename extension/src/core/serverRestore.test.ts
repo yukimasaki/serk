@@ -536,6 +536,16 @@ describe("署名鍵の一覧が戻ったとき", () => {
       }
     });
 
+    it("写しの版が大きく書き換えられていても、検査から外さず、確かめた一覧で書き直す", async () => {
+      const { c, newer, next } = await lost();
+      await platform.local.set({ [copyName()]: JSON.stringify({ ...newer, version: 99 }) });
+      expect((await call(c, loginRequest())).view.restore?.scope).toMatchObject({ creators: true });
+      await call(c, { type: "cancelSelect" });
+      serve(next[2]!);
+      expect((await call(c, loginRequest())).view.restore).toBeUndefined();
+      expect(copy()).toEqual(next[2]);
+    });
+
     it("CLI で一覧を戻せば、確認しなくても通る", async () => {
       const { c, next } = await lost();
       await call(c, loginRequest());
