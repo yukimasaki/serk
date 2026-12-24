@@ -1839,6 +1839,7 @@ async fn enable_prf_with(
         "challenge_id": options.body["challenge_id"],
         "assertion": assertion,
         "prf_wrapped_account_key": PRF_WRAP,
+        "wrap_format": 2,
         "account_key_id": AK_ID,
     });
     body.as_object_mut()
@@ -1921,39 +1922,78 @@ async fn a_prf_passkey_alone_starts_a_session_and_returns_the_prf_wrap() {
     assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{}", res.raw);
 }
 
-/// PRF のラップの形式の番号は、ラップを置き換えるたびに書き換わる。番号を送らない古いクライアントが
-/// v2 のラップを置き換えたら、前の番号を残さない（ADR 0017 の 1）。
+/// PRF のラップの登録は、形式の番号が 2 のときだけ受け付ける。番号の無い既存のラップは、今までどおり
+/// 一覧に出て、解錠のログインにも返す（ADR 0017 の 6）。
 #[tokio::test]
-async fn the_prf_wrap_format_follows_the_wrap() {
+async fn prf_wraps_need_the_current_format() {
     let app = prf_app().await;
     let (_c, token, mut key, id) = prf_account(&app, "pf@example.com").await;
-    for (extra, expected) in [
-        (json!({}), Value::Null),
-        (json!({ "wrap_format": 2 }), json!(2)),
-        (json!({}), Value::Null),
-        (json!({ "wrap_format": 2 }), json!(2)),
-        (json!({ "wrap_format": null }), Value::Null),
-        (json!({ "wrap_format": 2 }), json!(2)),
-    ] {
-        let res = enable_prf_with(&app, &token, id, &mut key, extra).await;
-        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
-        let list = app.get("/api/v1/account/passkeys", &token).await;
-        assert_eq!(list.body["passkeys"][0]["prf_enabled"], true);
-        assert_eq!(
-            list.body["passkeys"][0]["prf_wrap_format"], expected,
-            "{}",
-            list.raw
-        );
-    }
-    // 知らない番号は断り、今のラップと番号を残す。
-    for format in [0, 1, 3] {
-        let res =
-            enable_prf_with(&app, &token, id, &mut key, json!({ "wrap_format": format })).await;
+    let refuse = async |key: &mut SoftPasskey| {
+        for extra in [
+            json!({ "wrap_format": null }),
+            json!({ "wrap_format": 0 }),
+            json!({ "wrap_format": 1 }),
+            json!({ "wrap_format": 3 }),
+        ] {
+            let res = enable_prf_with(&app, &token, id, key, extra).await;
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+            assert_eq!(res.body["error"], "invalid_wrap_format");
+        }
+        // 番号を知らない古いクライアントの本文（フィールドごと無い）。
+        let options = app
+            .post(
+                &format!("/api/v1/account/passkeys/{id}/prf/options"),
+                &token,
+                json!({}),
+            )
+            .await;
+        let assertion = assert_discoverable(&app, &options.body["options"], key, id).await;
+        let res = app
+            .call(
+                Method::PUT,
+                &format!("/api/v1/account/passkeys/{id}/prf"),
+                Some(&token),
+                Some(json!({
+                    "challenge_id": options.body["challenge_id"],
+                    "assertion": assertion,
+                    "prf_wrapped_account_key": PRF_WRAP,
+                    "account_key_id": AK_ID,
+                })),
+            )
+            .await;
         assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
         assert_eq!(res.body["error"], "invalid_wrap_format");
-    }
+        app.get("/api/v1/account/passkeys", &token).await
+    };
+
+    // まだ無いときに断られても、有効にならない。
+    let list = refuse(&mut key).await;
+    assert_eq!(list.body["passkeys"][0]["prf_enabled"], false);
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    // あるときに断られても、今のラップと番号を残す。
+    let list = refuse(&mut key).await;
+    assert_eq!(list.body["passkeys"][0]["prf_enabled"], true);
+    assert_eq!(list.body["passkeys"][0]["prf_wrap_format"], 2);
+
+    // 前の版が保存した、番号の無いラップ。
+    sqlx::query("UPDATE webauthn_credentials SET prf_wrap_format = NULL")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let list = app.get("/api/v1/account/passkeys", &token).await;
+    assert_eq!(list.body["passkeys"][0]["prf_enabled"], true);
+    assert_eq!(list.body["passkeys"][0]["prf_wrap_format"], Value::Null);
+    let body = unlock_body(&app, &mut key, id).await;
+    let res = anon(&app, "/api/v1/auth/passkey-unlock", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.raw);
+    assert_eq!(res.body["prf_wrapped_account_key"], PRF_WRAP);
+    // 設定し直すと、番号が入る。
+    let res = enable_prf(&app, &token, id, &mut key).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
     let list = app.get("/api/v1/account/passkeys", &token).await;
     assert_eq!(list.body["passkeys"][0]["prf_wrap_format"], 2);
+
     // 無効にすると、番号も消える。
     let res = app
         .call(
@@ -2046,6 +2086,7 @@ async fn prf_needs_key_hierarchy_v2_and_the_current_account_key() {
                 "challenge_id": options.body["challenge_id"],
                 "assertion": assertion,
                 "prf_wrapped_account_key": PRF_WRAP,
+                "wrap_format": 2,
                 "account_key_id": "ffffffffffffffffffffffffffffffff",
             })),
         )
@@ -2089,6 +2130,7 @@ async fn prf_is_enabled_only_with_the_passkey_it_names() {
                 "challenge_id": options.body["challenge_id"],
                 "assertion": assertion,
                 "prf_wrapped_account_key": PRF_WRAP,
+                "wrap_format": 2,
                 "account_key_id": AK_ID,
             })),
         )
@@ -2114,6 +2156,7 @@ async fn prf_is_enabled_only_with_the_passkey_it_names() {
                 "challenge_id": options.body["challenge_id"],
                 "assertion": assertion,
                 "prf_wrapped_account_key": PRF_WRAP,
+                "wrap_format": 2,
                 "account_key_id": AK_ID,
             })),
         )
