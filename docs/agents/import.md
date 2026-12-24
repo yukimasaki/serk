@@ -21,13 +21,14 @@ command -v serk && serk status --json
 `serk status --json` は、次の形の JSON を 1 行で出します（値は例）。文の出力（`--json` なし）は人が読むためのもので、言い回しが変わるので解釈しない。
 
 ```json
-{"logged_in":true,"server":"https://serk.example.com","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31}}
+{"logged_in":true,"server":"https://serk.example.com","origin":"https://serk.example.com","account_id":"AQEBAQEBAQEBAQEBAQEBAQ","email":"dev@example.com","session":true,"unlock_method":"keyring","unlocked":true,"policy":null,"agent_error":null,"cache":{"vaults":2,"items":14,"cursor":31},"undeposited_vaults":[]}
 ```
 
 - `serk` が無い、`logged_in` が `false`（ログアウトしたあとも `false`）→ [setup.md](setup.md) から進める
+- `origin` と `account_id` は、Windows の承認の画面に出る「サーバ」と「アカウント ID」。アカウントの ID をまだ控えていなければ、2 つとも出ない（`serk sync` で控える）
 - `serk status --json` が `--json` を知らないと言って失敗する → `--json` に対応する前の CLI なので、新しいリリースに上げるか、このリポジトリからビルドし直してから流し直す（[setup.md](setup.md)）
 - `session` が `false` → サーバのセッションが切れている。取り込みの書き込みが失敗するので、WSL の常駐エージェントの方式なら、エージェントが `serk login --approval --server <URL> --email <メール>` を流し、利用者が WebUI の承認の画面でパスキーにより承認する。Linux と `--no-agent` の WSL なら、利用者が自分の端末で同じサーバとメールアドレスの `serk login` を流す
-- `unlocked` が `false` → WSL の常駐エージェントの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。未預託の Vault があれば、`serk agent deposit-vault <Vault ID>` で 1 つずつ預けてもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
+- `unlocked` が `false` → WSL の常駐エージェントの方式なら、エージェントが `serk unlock` を流す（Windows Hello）。`undeposited_vaults` に ID があれば、使う Vault の鍵を `serk agent deposit-vault <Vault ID>` で 1 つずつ預けてもらう（WebUI で承認）。Linux と `--no-agent` の WSL なら、利用者に自分の端末で `serk unlock` を流してもらう。`unlocked` が `null` なら Windows のエージェントにつながっていないので、`agent_error` を利用者に見せる
 - `server` と `email` を利用者に見せ、取り込みたい先と同じかを確かめる。WebUI の［インポート］から来たときは、1 行の指示に入っているサーバの URL と比べる。同じサーバでも、WebUI と CLI で別のアカウントにログインしていることがある
 - 違っていたら、今の CLI の状態を消さずに、別の状態のディレクトリでログインする。エージェントのシェルはコマンドごとに別のプロセスになることがあり、`export` が残らないので、`export` には頼らず、以下のコマンドはすべて先頭に `SERK_HOME=...` を付けて流す（利用者の端末でログインするなら、その 1 行も同じ）
 
@@ -50,19 +51,20 @@ Windows Hello を使う構成で移行先を新しく作るときは、エージ
 ## 2. 聞くこと（この順に、1 つずつ）
 
 1. **どこから移すか**：1Password、Bitwarden・Vaultwarden、`.env` のどれか（複数でもよい。1 つずつ進める）
-2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
+2. **どの Vault に入れるか**：`serk vault list --json` の `vaults` の `name`（と `sensitive` が `true` なら高機密であること）を見せて選んでもらう。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す（それでも `null` なら、ID で指定する。理由は [setup.md の 7](setup.md#7-vault-を作る)）。新しく作るなら名前を聞き、[setup.md の 7](setup.md#7-vault-を作る) の手順で作る
 3. **移行後に使いたい機能**：Chrome 拡張の自動入力、TOTP（ワンタイムコード）の表示、`serk run` など。自動入力か TOTP が目的なら、移行を始める前に README の「取り込むもの・取り込まないもの」を読み、TOTP が移るかと URL の扱いを利用者に伝える
 
-Windows の常駐サービスを使って高機密の Vault に取り込むときは、取り込み前に `serk agent set-policy --from-marks --vault <VaultのID>` を実行します。利用者が Windows Hello で承認し、CLI でポリシーの反映を確認してから取り込みます。利用者が承認しなかった場合や反映に失敗した場合は、その Vault への取り込みを保留します。 [高機密の印をポリシーに反映する手順](setup.md#7-vault-を作る)
+Windows の常駐サービスを使って高機密の Vault に取り込むときは、先に [setup.md の 7 の「毎回の承認」](setup.md#7-vault-を作る) を設定します。エージェントが `serk agent set-policy --from-marks --vault <Vault ID>` を流し、利用者が Windows Hello で承認します。
 
-`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。`serk agent deposit-vault` で預けた Vault と、`--require-windows-hello` で作った Vault には、今は `--from-marks` で毎回の承認を設定できません（[#364](https://github.com/yukimasaki/serk/issues/364)）。`serk unlock --rekey` でも直らないので、CLI がそう案内しても流しません。
+`serk import` は、高機密の Vault の毎回の承認を確かめられるまで、1 件も書き込まずに止まります。止まったら、エージェントが、表示された `serk agent set-policy --from-marks --vault <Vault ID>` を流します。設定済みなら、承認の画面は出ずに終わり、そのまま取り込めます。拡張に出す Vault を変えたあとなど、設定済みの Vault でも止まることがあります。
 
-`serk unlock --rekey` を試してよいのは、利用者が承認を断ったのではなく、次の 2 つを両方満たすときだけです。分からなければ流しません。
+`set-policy` が失敗したら、その Vault への取り込みは保留し、理由を利用者に伝えます。利用者が承認しなかったのなら、流し直しません。鍵が原因なら、表示に従って進めます。
 
-- 対象の Vault の鍵を、パスワードだけで預けている
-- アカウントに、`--require-windows-hello` で作ったまま鍵をローテーションしていない Vault が 1 つも無い。別の端末で作ったものも数える（1 つでもあると、鍵の預け直しが途中で止まり、端末の控えを開けなくなることがある。[#359](https://github.com/yukimasaki/serk/issues/359)）
-
-利用者の端末で流してもらい、マスターパスワードと Secret Key は、会話ではなくその端末に入力してもらいます。終わったら、エージェントが `serk agent set-policy --from-marks --vault <VaultのID>` を再実行し、反映を確かめてから取り込みます。
+| 表示 | エージェントがすること | 利用者がすること |
+|---|---|---|
+| `今の世代の鍵を預かっていません` | `serk agent deposit-vault <Vault ID>` を流し、`set-policy` を流し直す | WebUI と Windows Hello で承認する |
+| `鍵の値が食い違っています`・`復元できない鍵があります` | 利用者に伝えてから、`serk agent forget --vault <Vault ID>` でその Vault の鍵を消す。続けて、上の行と同じ | 鍵を消してよいかを答える。WebUI と Windows Hello で承認する |
+| `別のアカウントか、別の SERK_HOME` を含む | 止める。ほかの設定で預けた鍵なので、エージェントの判断で消さない | その設定を使っているかを確かめる |
 
 ## 3. 1Password から移す
 
@@ -111,7 +113,7 @@ set signin (op signin) && eval $signin && serk import 1password --list --json
 set signin (op signin) && eval $signin && serk import 1password --map "Private=<Vault の ID>" --ref-map ~/serk-import/op-refs.tsv --json
 ```
 
-1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す
+1. serk の Vault を確かめる。`{"vaults":[{"id":…,"name":…,"items":<件数>,"sensitive":…}]}` の形で出る。`name` が `null` の Vault は名前を読めていないので、`serk unlock` のあとに流し直す（それでも `null` なら、ID で指定する。理由は [setup.md の 7](setup.md#7-vault-を作る)）
 
 ```sh
 serk vault list --json
@@ -130,7 +132,7 @@ serk import 1password ~/serk-import/<ファイル>.1pux --list --json    # 1PUX 
    - 1Password の保管庫は、名前（`name`）、アイテム数（`items`）、取り込める数（`importable`）、取り込めない種類とその数（`unsupported`。個人情報など）、アーカイブしたアイテムの数（`archived`。1PUX のときだけ）を表にする
    - 保管庫ごとに、入れる先の serk の Vault か「取り込まない」を選んでもらう。選ばなかった保管庫は取り込まない。全部をまとめて取り込む既定は無い
    - 新しい Vault が要るなら、利用者の了承を得て構成別の作成コマンドを流し、`serk vault list --json` で `id` を確かめる
-4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す
+4. 取り込む。保管庫ごとに `--map "<1Password の保管庫>=<serk の Vault の ID>"` を付ける。Vault は名前が重なることがあるので ID で指す。1Password の保管庫は名前で指し、同じ名前の保管庫が 2 つあれば一覧の `id` を使う。`--ref-map` には、所有者だけが読めるフォルダの、まだ無いファイルのパスを渡す。serk の設定のフォルダ（`SERK_HOME`。既定は `~/.config/serk`）には置けない。`対応表の出力先に、serk の設定のフォルダは使えません` で止まったら、何も取り込まれていないので、0 で作ったフォルダを指定して流し直す
    - `--map` は最後の `=` で左右に分け、それぞれの前後の空白を削る。左は一覧の `id` と比べ、合うものが無ければ `name` と比べる。どちらも 1 文字も違わずに同じときだけ合う（大文字と小文字を区別し、Unicode の正規化はしない）。一覧の `name` をそのまま写す
    - 取り込む前に、内部の用語やフラグ名を出さず、利用者に 1 回だけ聞く：「1Password で、サイトを開くときにログイン情報を出す URL の条件（同じサイト全体に出す、特定のページだけに絞る、など）を変えたことがありますか？分からなければ『分からない』で構いません」
      - 「変えていない（いいえ）」なら、エージェントが `--default-match domain` を付けて取り込む。URL ごとの条件が入っていない URL（`op` のすべての URL、1PUX の mode が無い・空・`default` の URL と、URL の一覧が無く `overview.url` だけの URL）が、自動入力の候補になる
