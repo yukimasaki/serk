@@ -16,12 +16,12 @@ use crate::state::KeyMatch;
 pub(super) const LOGIN_AGAIN: &str =
     "サーバのセッションが切れました。`serk login --approval` でログインし直してください";
 pub(crate) const USE_WEBUI: &str = "WebUI でパスキーによる本人確認を行い、操作を完了してください";
-const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください。パスワードで預ける場合は `serk unlock --rekey` を使ってください（Windows Hello で作った Vault の鍵は、パスワードでは預けられません）";
+const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を保存してください。パスワードで保存する場合は `serk unlock --rekey` を使ってください（Windows Hello で作った Vault の鍵は、パスワードでは保存できません）";
 
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         choose_mode(args.no_agent) == Mode::Agent && !args.recovery_code,
-        "承認ログインには WSL2 の Windows 常駐エージェントが必要です"
+        "承認ログインには WSL2 の Windows サービスが必要です"
     );
     let server = normalize_server(&args.server)?;
     let previous = ctx.home.load_account()?;
@@ -40,7 +40,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
         Mode::Agent,
         previous.as_ref().and_then(|account| account.agent.as_ref()),
     )?
-    .context("エージェントに接続できません")?;
+    .context("Windows サービスに接続できません")?;
     login_to_agent(
         ctx,
         &Client::new(&server),
@@ -77,16 +77,16 @@ fn login_to_agent(
                     .split_once('?')
                     .is_some_and(|(_, query)| query == "flow=cli")
         })
-        .context("サーバが返した承認画面の URL が不正です")?;
+        .context("サーバが返した承認ページの URL が不正です")?;
     anyhow::ensure!(
         valid_user_code(&pending.user_code)
             && !device.is_empty()
             && !device.chars().any(char::is_control),
-        "サーバが返した端末名か確認コードが不正です"
+        "サーバが返したデバイス名か確認コードが不正です"
     );
     eprintln!("WebUI でログインを承認してください");
     eprintln!("{page}");
-    eprintln!("端末名  {device}");
+    eprintln!("デバイス名  {device}");
     eprintln!("コード  {}", pending.user_code.as_str());
     eprintln!("承認待ち…");
     let approved = wait_for_approval(
@@ -95,7 +95,9 @@ fn login_to_agent(
         || client.poll_cli_approval(&pending),
     )?;
     install_session(ctx, client, email, device, config, approved)?;
-    println!("ログインしました。Windows Hello で解錠するには `serk unlock` を実行してください。");
+    println!(
+        "ログインしました。Windows Hello でロックを解除するには `serk unlock` を実行してください。"
+    );
     Ok(())
 }
 
@@ -128,11 +130,11 @@ fn install_session(
                 Some(previous) => {
                     anyhow::ensure!(
                         previous.server == server && previous.email == email,
-                        "この端末には別のアカウントが設定されています"
+                        "このデバイスには別のアカウントが設定されています"
                     );
                     anyhow::ensure!(
                         previous.account_id.as_deref() == Some(account_id.as_str()),
-                        "この端末のアカウント ID を確認できません。パスワードでログインするには `serk login` を実行してください"
+                        "このデバイスのアカウント ID を確認できません。パスワードでログインするには `serk login` を実行してください"
                     );
                     previous
                 }
@@ -253,7 +255,7 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
         anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
     }
     refresh_names(ctx, link, &cache, names_lost)?;
-    println!("エージェントを解錠しました。");
+    println!("Windows サービスのロックを解除しました。");
     Ok(())
 }
 
@@ -293,7 +295,7 @@ pub(super) fn refresh_names(
         }
         if let Err(e) = keys.confirm_metadata(&vault).and_then(|(_, saved)| saved) {
             eprintln!(
-                "警告: Vault {} の名前と高機密の印を確かめられませんでした（{e:#}）",
+                "警告: Vault {} の名前と高機密の設定を確認できませんでした（{e:#}）",
                 vault.id
             );
         }
@@ -311,7 +313,9 @@ pub(super) fn refresh_names(
 pub(crate) fn confirm_deposited(ctx: &Ctx, link: Link, vault: &crate::state::CachedVault) {
     let account = match ctx.home.account() {
         Ok(account) => account,
-        Err(e) => return super::notify(&format!("警告: 端末の設定を読めませんでした（{e:#}）")),
+        Err(e) => {
+            return super::notify(&format!("警告: デバイスの設定を読めませんでした（{e:#}）"));
+        }
     };
     let config = account.agent.clone().unwrap_or_default();
     let mut keys =
@@ -324,7 +328,7 @@ pub(crate) fn confirm_deposited(ctx: &Ctx, link: Link, vault: &crate::state::Cac
         let status = keys.link.status()?;
         if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
             super::notify(&format!(
-                "Vault {} の名前を確認します。Windows の承認の画面が表示されたら、承認してください",
+                "Vault {} の名前を確認します。Windows の承認ウィンドウが表示されたら、承認してください",
                 vault.id
             ));
         }
@@ -440,11 +444,11 @@ pub(crate) fn adopt_service_keys(
                 .agent
                 .as_mut()
                 .filter(|current| same && *current == config)
-                .context("エージェントの設定が変わりました。もう一度実行してください")?;
+                .context("Windows サービスの設定が変わりました。もう一度実行してください")?;
             current.sealed_by_service = true;
             Ok(())
         })?
-        .context("端末の設定が消えました")
+        .context("デバイスの設定が消えました")
 }
 
 #[cfg(test)]

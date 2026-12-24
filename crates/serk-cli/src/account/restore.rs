@@ -13,7 +13,7 @@ use super::*;
 /// 1 回に登録し直す版の数の上限。版は登録と失効のたびに 1 つ進むだけなので、ふつうは数個。
 const MAX_STEPS: u64 = 100;
 
-const NO_COPY: &str = "この端末に復元の前の署名鍵一覧がないため、戻せません。\n\
+const NO_COPY: &str = "このデバイスに復元の前の署名鍵一覧がないため、戻せません。\n\
      署名鍵を失効し直すには、docs/agents/creator-key-revocation.md の「サーバを復元したあとに失効し直す」の手順を実行してください";
 
 /// 登録し直す中身と、版の範囲。
@@ -60,7 +60,7 @@ fn plan(
             known.public_key == signer.public_key
                 && known.service_id == signer.service_id
                 && *ids.entry(&signer.public_key).or_insert(&signer.signer_id) == signer.signer_id,
-            "サーバの署名鍵一覧に、この端末の一覧と食い違う署名鍵（{}）があります。サーバの管理者に連絡してください",
+            "サーバの署名鍵一覧に、このデバイスの一覧と食い違う署名鍵（{}）があります。サーバの管理者に連絡してください",
             signer.signer_id
         );
         known.revoked |= signer.revoked;
@@ -83,11 +83,11 @@ fn plan(
         };
         above
             .checked_add(1)
-            .context("署名鍵一覧の版が上限に達しました")?
+            .context("署名鍵一覧のバージョンが上限に達しました")?
     };
     anyhow::ensure!(
         to - from <= MAX_STEPS,
-        "サーバの署名鍵一覧（版 {from}）が古すぎるため、戻せません（この端末の確認値は版 {}）",
+        "サーバの署名鍵一覧（バージョン {from}）が古すぎるため、戻せません（このデバイスのチェックポイントはバージョン {}）",
         copy.version
     );
     Ok(Some(Plan { signers, from, to }))
@@ -197,7 +197,7 @@ fn changes(server: Option<&CreatorRegistry>, next: &[CreatorSigner]) -> String {
         lines.push_str(&format!("\n  - {what} {}", new.signer_id));
     }
     if lines.is_empty() {
-        lines.push_str("\n  - 版だけ");
+        lines.push_str("\n  - バージョンだけ");
     }
     lines
 }
@@ -213,7 +213,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     initial.ensure_logged_in()?;
     let pin = home
         .creator_pin()?
-        .context("署名鍵一覧の確認値がありません。`serk trust-creator-checkpoint --local` を実行してください")?;
+        .context("署名鍵一覧のチェックポイントがありません。`serk trust-creator-checkpoint --local` を実行してください")?;
     let copy = home
         .last_creator_registry(&pin.account_id, &pin.account_key_id)
         .context(NO_COPY)?;
@@ -228,7 +228,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     );
     anyhow::ensure!(
         current.newest_known().pending_account_key()?.is_none(),
-        "アカウントの鍵の作り直しが途中です。終えるか取りやめてから、もう一度実行してください"
+        "アカウントの鍵の再生成が途中です。終えるか中止してから、もう一度実行してください"
     );
     let own = copy.checkpoint()?;
     let authentic = copy.verify(key, account_id, id, &own).is_ok();
@@ -283,15 +283,15 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     };
     let state = match plan.from.cmp(&pin.version) {
         std::cmp::Ordering::Less => format!(
-            "サーバの署名鍵一覧（版 {}）は、この端末の確認値（版 {}）より前の状態です。",
+            "サーバの署名鍵一覧（バージョン {}）は、このデバイスのチェックポイント（バージョン {}）より前の状態です。",
             plan.from, pin.version
         ),
         std::cmp::Ordering::Equal if served.as_ref() != Some(&pin) => format!(
-            "サーバの署名鍵一覧（版 {}）の内容が、この端末の確認値（版 {}）と一致しません。",
+            "サーバの署名鍵一覧（バージョン {}）の内容が、このデバイスのチェックポイント（バージョン {}）と一致しません。",
             plan.from, pin.version
         ),
         _ => format!(
-            "サーバの署名鍵一覧（版 {}）で、この端末で失効を確認した署名鍵が、失効になっていません。",
+            "サーバの署名鍵一覧（バージョン {}）で、このデバイスで失効を確認した署名鍵が、失効になっていません。",
             plan.from
         ),
     };
@@ -304,7 +304,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     ))?;
     anyhow::ensure!(
         matches!(answer.trim(), "y" | "Y" | "yes"),
-        "取りやめました。署名鍵一覧は変えていません"
+        "中止しました。署名鍵一覧は変えていません"
     );
     let mut approved = approve_registry_change(
         ctx,
@@ -328,7 +328,7 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
         }
         .map_err(|e| match status_code(&e) {
             Some((409, code)) if code == "creator_registry_changed" => {
-                e.context("ほかの端末が署名鍵一覧を変えました。もう一度実行してください")
+                e.context("ほかのデバイスが署名鍵一覧を変えました。もう一度実行してください")
             }
             _ => registry_update_error(e, !acknowledged.is_empty()),
         })
@@ -339,12 +339,12 @@ pub fn restore_vault_creators(ctx: &Ctx, revoke: &[String], force: bool) -> anyh
     home.remember_creator_registry(&restored);
     note_registered(home, &restored);
     println!(
-        "署名鍵一覧を戻しました（版 {}）。失効した署名鍵は、`serk account list-vault-creators` で確認してください。",
+        "署名鍵一覧を戻しました（バージョン {}）。失効した署名鍵は、`serk account list-vault-creators` で確認してください。",
         next.version
     );
     if service.is_some_and(|service| service != next) {
         println!(
-            "Windows サービスの確認値を更新するには、`serk trust-creator-checkpoint --local` を実行してください。"
+            "Windows サービスのチェックポイントを更新するには、`serk trust-creator-checkpoint --local` を実行してください。"
         );
     }
     Ok(())

@@ -1007,7 +1007,7 @@ fn shown_revisions_match_history_and_restore() {
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &iid, &opts).unwrap();
     let shown = String::from_utf8(out).unwrap();
-    assert!(shown.contains("版:        3\n"), "{shown}");
+    assert!(shown.contains("バージョン:  3\n"), "{shown}");
 
     let mut out = Vec::new();
     let opts = items::GetOptions {
@@ -1025,7 +1025,11 @@ fn shown_revisions_match_history_and_restore() {
         .lines()
         .map(|l| l.split('\t').nth(1).unwrap())
         .collect();
-    assert_eq!(numbers, ["版 3", "版 2", "版 1"], "{history}");
+    assert_eq!(
+        numbers,
+        ["バージョン 3", "バージョン 2", "バージョン 1"],
+        "{history}"
+    );
 
     // 履歴に出た番号を、そのまま --revision に渡せる。
     items::item_restore(&ctx, Some(&vid), &iid, Some(1)).unwrap();
@@ -1093,7 +1097,7 @@ fn rotate_key_reencrypts_items_and_other_devices_follow() {
         otp: false,
     };
     items::item_get_to(&mut out, &ctx, Some(&vid), &a, &get).unwrap();
-    assert!(String::from_utf8(out).unwrap().contains("タイトル:  a"));
+    assert!(String::from_utf8(out).unwrap().contains("タイトル:    a"));
 }
 
 /// #16：途中で止まったローテーションを、保留中の鍵で続きから行う。`--abort` で取りやめる。
@@ -2243,7 +2247,7 @@ fn migrate_keeps_user_mode_when_the_service_side_fails() {
         fake.fail("svc", "store_key", Some(code));
         let ctx = f.ctx(Scripted::new(&[PASSWORD]));
         let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
-        assert!(format!("{e:#}").contains("消していません"), "{e:#}");
+        assert!(format!("{e:#}").contains("削除していません"), "{e:#}");
         let log = fake.mode_log();
         assert_eq!(count(&log, "user store_key"), 0, "{code}: {log:?}");
         assert_eq!(count(&log, "user forget_keys"), 0, "{code}: {log:?}");
@@ -2256,7 +2260,7 @@ fn migrate_keeps_user_mode_when_the_service_side_fails() {
     fake.fail("svc", "decrypt", Some("not_found"));
     let ctx = f.ctx(Scripted::new(&[PASSWORD]));
     let e = session::agent_migrate_from(&ctx, session::PolicySource::None).unwrap_err();
-    assert!(format!("{e:#}").contains("確かめられませんでした"), "{e:#}");
+    assert!(format!("{e:#}").contains("確認できませんでした"), "{e:#}");
     let log = fake.mode_log();
     assert_eq!(count(&log, "svc store_key"), 3, "{log:?}");
     assert_eq!(count(&log, "user forget_keys"), 0, "{log:?}");
@@ -2800,7 +2804,7 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     let err = session::agent_apply_policy_marks(&ctx, &only_prod).unwrap_err();
     assert!(matches!(
         err.downcast_ref::<crate::agent::AgentError>(),
-        Some(crate::agent::AgentError::Unsupported("高機密の印の反映"))
+        Some(crate::agent::AgentError::Unsupported("高機密の設定の反映"))
     ));
     assert!(f.home.account().unwrap().policy_marks.is_none());
     fake.flag("old", false);
@@ -2844,7 +2848,7 @@ fn service_applies_only_selected_marks_without_a_policy_file() {
     f.home.save_account(&account).unwrap();
     fake.clear_log();
     let error = session::agent_apply_policy_marks(&ctx, &only_prod).unwrap_err();
-    assert!(format!("{error:#}").contains("常駐エージェント方式でログイン"));
+    assert!(format!("{error:#}").contains("Windows サービス方式でログイン"));
     assert!(fake.log().is_empty());
     assert!(prompt.asked.borrow().is_empty());
     crate::agent::test_mode::set(crate::agent::AgentMode::User);
@@ -2895,7 +2899,7 @@ fn a_recorded_version_without_a_policy_does_not_count_as_protected() {
     let count = || f.server.scalar("SELECT COUNT(*) FROM items");
 
     let error = format!("{:#}", import().unwrap_err());
-    assert!(error.contains("毎回の承認を確かめられません"), "{error}");
+    assert!(error.contains("毎回の承認を確認できません"), "{error}");
     assert_eq!(count(), 1);
     let lines = session::policy_drift_for_tests(&ctx).unwrap().join("\n");
     assert!(lines.contains("承認なしで読める状態です"), "{lines}");
@@ -3108,7 +3112,7 @@ fn extension_vaults_sends_vault_metadata_and_removes_ids() {
     assert!(matches!(
         err.downcast_ref::<crate::agent::AgentError>(),
         Some(crate::agent::AgentError::Unsupported(
-            "拡張に出す Vault の変更"
+            "拡張機能で使う Vault の変更"
         ))
     ));
     fake.flag("old", false);
@@ -3498,7 +3502,7 @@ fn bitwarden_import_stops_at_the_account_item_limit() {
         crate::import::bitwarden(&ctx, &path, Some("dev"), crate::import::DefaultMatch::Other)
             .unwrap_err();
     let text = format!("{err:#}");
-    assert!(text.contains("空きを作ってから流し直すと"), "{text}");
+    assert!(text.contains("空きを作ってから再実行すると"), "{text}");
     assert!(text.contains("アイテム数が上限に達しました"), "{text}");
     assert_eq!(f.server_state().items_in(&vid, false).count(), 2);
 }

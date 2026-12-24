@@ -77,9 +77,9 @@ pub fn check_timeout(timeout: Option<u64>) -> Result<Option<usize>, KeyringError
         None => Ok(None),
         Some(secs) if (1..=u64::from(u32::MAX)).contains(&secs) => usize::try_from(secs)
             .map(Some)
-            .map_err(|_| KeyringError("解錠の時間が大きすぎます".into())),
+            .map_err(|_| KeyringError("ロック解除の時間が大きすぎます".into())),
         Some(_) => Err(KeyringError(format!(
-            "解錠の時間は 1〜{} 秒で指定してください",
+            "ロック解除の時間は 1〜{} 秒で指定してください",
             u32::MAX
         ))),
     }
@@ -178,8 +178,8 @@ mod imp {
     fn err(e: KeyError) -> KeyringError {
         let hint = match e {
             KeyError::AccessDenied => {
-                "利用者の鍵束に届きません。`keyctl show @u` で確かめ、届かないときは、ログインのセッション\
-                 （SSH や端末）から実行してください"
+                "利用者の鍵束に届きません。`keyctl show @u` で確認し、届かないときは、ログインのセッション\
+                 （SSH やターミナル）から実行してください"
             }
             // ENOSYS（38）はカーネルに鍵束が無いとき。EPERM は seccomp で禁止されているとき。
             KeyError::OperationNotSupported
@@ -380,7 +380,9 @@ mod imp {
         };
         let metadata = key(id).metadata().map_err(err)?;
         if metadata.get_uid() != rustix::process::geteuid().as_raw() {
-            return Err(KeyringError("解錠用の鍵束の所有者が一致しません".into()));
+            return Err(KeyringError(
+                "ロック解除用の鍵束の所有者が一致しません".into(),
+            ));
         }
         Ok(Some(id))
     }
