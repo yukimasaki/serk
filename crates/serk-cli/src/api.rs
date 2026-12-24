@@ -1754,6 +1754,32 @@ impl<'a> Authed<'a> {
         Self::json(&body, "creator registry")
     }
 
+    /// 削除していない Vault のすべて（同期とは別に読む。キャッシュは変えない）。
+    pub(crate) fn vaults(&mut self) -> ApiResult<Vec<VaultDto>> {
+        #[derive(Deserialize)]
+        struct Page {
+            vaults: Vec<VaultDto>,
+            cursor: i64,
+            has_more: bool,
+        }
+        let mut all = Vec::new();
+        let mut after = 0;
+        loop {
+            let path = format!("/vaults?after={after}");
+            let (_, body, _) = self.send(Method::Get, &path, None, None)?;
+            let page: Page = Self::json(&body, "vaults")?;
+            all.extend(page.vaults);
+            if !page.has_more {
+                return Ok(all);
+            }
+            // 進まないページを返し続けるサーバで、終わらなくなるのを防ぐ。
+            if page.cursor <= after {
+                return Err(ApiError::Malformed("vaults"));
+            }
+            after = page.cursor;
+        }
+    }
+
     /// 登録済みの署名鍵の一覧（表示用。端末の名前・日時・その鍵で作った Vault の数）。
     pub fn creator_signers(&mut self) -> ApiResult<CreatorSignerList> {
         let (_, body, _) = self.send(Method::Get, "/account/creator-keys/signers", None, None)?;
