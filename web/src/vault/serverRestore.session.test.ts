@@ -495,6 +495,16 @@ describe("Vault とアイテムだけが止まったとき", () => {
       expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
     });
 
+    it("アカウントの鍵を作り直したら、署名鍵の知らせを出さない", async () => {
+      const { secretKey, session, lost } = await revokedOnce();
+      server.creatorRegistries.set(EMAIL, lost);
+      await session.sync();
+      await session.confirmServerRestore(PASSWORD, secretKey, { accountKey: false, vaults: 1, creators: true, items: 0 });
+      expect(session.getSnapshot().restored).toMatchObject({ signers: 1 });
+      await rotateAccountKey(session, secretKey);
+      expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
+    });
+
     it("比べているあいだにほかのタブが失効を写しに残したら、その写しと比べ直す", async () => {
       const { secretKey, revoked, lost } = await revokedOnce();
       const key = creatorRegistryKey(user().accountId, user().accountKeyId!);
