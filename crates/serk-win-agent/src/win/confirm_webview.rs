@@ -96,12 +96,6 @@ const WM_END: u32 = WM_APP + 0x61;
 const WM_VERIFIED: u32 = WM_APP + 0x62;
 const WM_FOCUS: u32 = WM_APP + 0x63;
 
-/// 窓の大きさ（96 dpi のとき。枠とタイトルバーを含む）。高さは、高機密の Vault の時間付きの承認（本文の
-/// 6 行と、時間付きを選んだときの範囲の行）が、スクロールせずに収まる見込みの大きさ（#67 の見た目の
-/// 仕上げ。Linux の Chromium で 544×441 の表示域で確かめた。収まらないときは本文だけがスクロールする）。
-const WIDTH: i32 = 560;
-const HEIGHT: i32 = 480;
-
 /// 窓のクラス名とタイトル（TaskDialog の確認のウィンドウと同じタイトル）。
 const CLASS: PCWSTR = w!("serk-confirm-webview");
 const TITLE: &str = "serk の承認";
@@ -195,7 +189,7 @@ fn run(text: ConfirmText, verify: Verify, deadline: Instant) -> WebOutcome {
         Ok(a) => a,
         Err(reason) => return WebOutcome::Fallback { verify, reason },
     };
-    let hwnd = match create_window() {
+    let hwnd = match create_window(approval_chrome::window_size(&text)) {
         Ok(h) => h,
         Err(reason) => return WebOutcome::Fallback { verify, reason },
     };
@@ -286,8 +280,8 @@ fn join(worker: Option<JoinHandle<Box<dyn Any + Send>>>) -> WebOutcome {
     }
 }
 
-/// 確認の窓（0.101 で作る、親の無いトップレベルの窓。タスクバーにボタンが出る）。
-fn create_window() -> Result<HWND, String> {
+/// 確認の窓。`width` と `height` は 96 dpi のときの大きさ（0.101 で作る、親の無いトップレベルの窓。タスクバーにボタンが出る）。
+fn create_window((width, height): (i32, i32)) -> Result<HWND, String> {
     // SAFETY: 自分の実行ファイルのモジュール
     let instance = unsafe { GetModuleHandleW(None) }
         .map_err(|e| super::sys::win_err("GetModuleHandleW", &e))?;
@@ -317,8 +311,8 @@ fn create_window() -> Result<HWND, String> {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            WIDTH,
-            HEIGHT,
+            width,
+            height,
             None,
             None,
             Some(instance.into()),
@@ -340,8 +334,8 @@ fn create_window() -> Result<HWND, String> {
         RECT {
             left: now.left,
             top: now.top,
-            right: now.left + WIDTH * dpi / 96,
-            bottom: now.top + HEIGHT * dpi / 96,
+            right: now.left + width * dpi / 96,
+            bottom: now.top + height * dpi / 96,
         },
     );
     Ok(hwnd)

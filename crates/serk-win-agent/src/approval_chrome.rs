@@ -8,6 +8,8 @@
 //! - 枠の色：溝（明るいテーマは `--brand-well`、暗いテーマは `--brand-button-2`）
 //! - アイコン：青のグラデーションの角丸の四角に、白の鍵穴（serk は秘密を預かる道具なので）
 
+use crate::confirm_text::{ConfirmItem, ConfirmText};
+
 /// タイトルバーの地の色（明るいテーマ。`--brand-window` = `#ebeff1`）。
 pub const CAPTION_LIGHT: u32 = 0xebeff1;
 /// タイトルバーの地の色（暗いテーマ。`#363430`）。
@@ -20,6 +22,108 @@ pub const TEXT_DARK: u32 = 0xf6f3ef;
 pub const BORDER_LIGHT: u32 = 0xacb4b8;
 /// 枠の色（暗いテーマ。`#5b5753`）。
 pub const BORDER_DARK: u32 = 0x5b5753;
+
+/// 窓の幅と高さから、画面の表示域を除いた分（枠とタイトルバー。96 dpi のとき）。
+const FRAME: (i32, i32) = (16, 39);
+/// 画面の表示域の幅と、高さの範囲（96 dpi のとき）。
+const CLIENT_WIDTH: i32 = 560;
+const CLIENT_HEIGHTS: (i32, i32) = (240, 648);
+
+/// 承認ウィンドウの大きさ（96 dpi のとき。枠とタイトルバーを含む）。
+///
+/// 高さは、中身がスクロールなしで収まる見込みの大きさ（`web/src/approval/approval.css` の寸法から数える）。上限を
+/// 超える一覧と、見込みより長く折り返した値は、画面の中でスクロールする。
+pub fn window_size(text: &ConfirmText) -> (i32, i32) {
+    let (min, max) = CLIENT_HEIGHTS;
+    (
+        CLIENT_WIDTH + FRAME.0,
+        content_height(text).clamp(min, max) + FRAME.1,
+    )
+}
+
+/// 中身の高さの見込み。
+fn content_height(text: &ConfirmText) -> i32 {
+    // 1 行に入る文字数（全角。半角は半分に数える）から、行の数を見積もる
+    let rows = |s: &str, per_row: i32| {
+        let half: i32 = s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+        (half + per_row * 2 - 1).div_euclid(per_row * 2).max(1)
+    };
+    let items = |list: &[ConfirmItem]| match list.len() as i32 {
+        0 => 0,
+        n => {
+            let lines: i32 = list
+                .iter()
+                .map(|i| rows(&i.label, 16).max(rows(&i.value, 17)))
+                .sum();
+            24 + lines * 21 + (n - 1) * 6
+        }
+    };
+    let single = text.is_single_vault();
+    let mut height = 66 + 84;
+    let shown: Vec<_> = text.vaults.iter().filter(|g| !g.folded).collect();
+    if single {
+        height += 188 + items(&text.items);
+    } else if !shown.is_empty() || !text.items.is_empty() {
+        height += 16 + items(&text.items);
+        let sections = shown.len() + usize::from(!text.items.is_empty());
+        height += 9 * (sections.max(1) as i32 - 1);
+    }
+    if !single {
+        let shared = text.requester.as_ref().is_some_and(|r| r.peer.is_none()) && shown.len() == 1;
+        for g in &shown {
+            height += if g.label.is_some() { 33 } else { 0 };
+            height += if g.peer.is_some() && !shared { 28 } else { 0 };
+            height += if g.vaults.is_empty() || g.more > 0 {
+                38
+            } else {
+                0
+            };
+            for v in &g.vaults {
+                let mut row = 63;
+                row += if v.sensitive { 21 } else { 0 };
+                row += if v.name_alert { 24 } else { 0 };
+                row += match v.effects.len() as i32 {
+                    0 => 0,
+                    n => 6 + n * 22,
+                };
+                height += row.max(72);
+            }
+        }
+    }
+    height += if text.code.is_some() { 126 } else { 0 };
+    if let Some(c) = &text.command {
+        height += 22 + 26 * c.command.as_deref().map_or(1, |s| rows(s, 18));
+        height += c.reason.as_deref().map_or(0, |s| 4 + 22 * rows(s, 34));
+    }
+    height += if text.timed.is_some() { 54 } else { 0 };
+    height += 36 * text.notices.len() as i32;
+    if let Some(r) = &text.requester {
+        height += if text.command.is_some() || text.code.is_some() {
+            55
+        } else {
+            40
+        };
+        let group_peer = match shown.as_slice() {
+            [only] => only.peer.as_ref(),
+            _ => None,
+        };
+        height += match r.peer.as_ref().or(group_peer) {
+            None => 0,
+            Some(p) => {
+                22 * p
+                    .origin
+                    .as_deref()
+                    .map_or(1, |o| if o.len() > 44 { 1 + rows(o, 34) } else { 1 })
+            }
+        };
+        height += if r.verified_pid.is_some() { 25 } else { 0 };
+    }
+    let details = !text.details.is_empty()
+        || text.timed.is_some()
+        || text.vaults.iter().any(|g| g.folded)
+        || text.command.as_ref().is_some_and(|c| c.pid.is_some());
+    height + if details { 31 } else { 0 }
+}
 
 /// アイコンの大きさ（大・小。タイトルバーとタスクバーが使う）。
 pub const ICON_SIZES: [u32; 2] = [32, 16];
@@ -159,18 +263,50 @@ mod tests {
     #[test]
     fn colorref_swaps_red_and_blue() {
         assert_eq!(colorref(0x1b86d1), 0xd1861b);
-        assert_eq!(colorref(0xebeff1), 0xfaf4f1);
+        assert_eq!(colorref(0xebeff1), 0xf1efeb);
         assert_eq!(colorref(0x181c21), 0x211c18);
     }
 
     #[test]
     fn colors_follow_the_approval_screen() {
-        assert_eq!(caption_color(false), 0xfaf4f1);
-        assert_eq!(caption_color(true), 0x211c18);
-        assert_eq!(text_color(false), 0x211c18);
-        assert_eq!(text_color(true), 0xe9e2e0);
-        assert_eq!(border_color(false), 0xd2c7c0);
-        assert_eq!(border_color(true), 0x514740);
+        assert_eq!(caption_color(false), 0xf1efeb);
+        assert_eq!(caption_color(true), 0x303436);
+        assert_eq!(text_color(false), 0x1d1913);
+        assert_eq!(text_color(true), 0xeff3f6);
+        assert_eq!(border_color(false), 0xb8b4ac);
+        assert_eq!(border_color(true), 0x53575b);
+    }
+
+    /// 画面の見本（`screens.fixture.json`）を幅 560 の Chromium で出して測った高さと、見込みが大きくずれないこと。
+    #[test]
+    fn window_height_follows_the_measured_screens() {
+        let fixture: std::collections::BTreeMap<String, ConfirmText> = serde_json::from_str(
+            include_str!("../../../web/src/approval/screens.fixture.json"),
+        )
+        .unwrap();
+        for (name, measured) in [
+            ("unlock", 190),
+            ("creator_enrollment", 212),
+            ("extension_vaults", 475),
+            ("extension_vaults_two_accounts", 446),
+            ("deposit", 431),
+            ("created_deposit", 476),
+            ("pairing", 390),
+            ("normal", 567),
+            ("extension", 514),
+            ("forget", 548),
+            ("sensitive", 576),
+            ("store", 509),
+            ("policy_enable", 599),
+            ("marks", 393),
+            ("policy", 760),
+            ("policy_extension", 985),
+        ] {
+            let height = content_height(&fixture[name]);
+            assert!((-4..=24).contains(&(height - measured)), "{name}: {height}");
+        }
+        assert_eq!(window_size(&fixture["unlock"]), (576, 279));
+        assert_eq!(window_size(&fixture["policy"]), (576, 687));
     }
 
     #[test]

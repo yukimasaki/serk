@@ -615,6 +615,16 @@ impl ConfirmText {
             .any(|g| !g.folded && g.vaults.iter().any(|v| v.sensitive))
     }
 
+    /// 1 つの Vault だけを大きく出す画面か（`web/src/approval/ApprovalApp.tsx` の `singleVault` と同じ条件）。
+    pub fn is_single_vault(&self) -> bool {
+        let mut shown = self.vaults.iter().filter(|g| !g.folded);
+        matches!(
+            self.operation,
+            ConfirmOperation::VaultAccess | ConfirmOperation::VaultKeyStore
+        ) && shown.next().is_some_and(|g| g.vaults.len() == 1)
+            && shown.next().is_none()
+    }
+
     /// 標準のダイアログの、承認のボタン。
     pub fn approve_button(&self) -> String {
         if self.timed.is_some() {

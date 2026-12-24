@@ -48,7 +48,6 @@
     display: flex;
     flex-direction: column;
     height: 100dvh;
-    min-height: 20rem;
     overflow-wrap: anywhere;
     background: var(--brand-window);
   }
@@ -83,6 +82,10 @@
       0 -0.5px 0 var(--brand-edge),
       0 0.5px 0 var(--brand-edge),
       0 5.4px 9px -2.4px var(--brand-shade);
+  }
+
+  .approval-deck:not(:has(.approval-vaults, .approval-single)) {
+    min-height: 60px;
   }
 
   .approval-deck:focus-visible,
@@ -245,7 +248,7 @@
   /* 要求 */
   .approval-rest {
     flex: 1 1 auto;
-    min-height: 72px;
+    min-height: 60px;
     overflow: auto;
     padding: 0 32px;
     scrollbar-width: thin;
@@ -436,12 +439,15 @@
 
   /* ボタン */
   .approval-actions {
-    position: relative;
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
     display: grid;
     flex: none;
     grid-template-columns: 1fr 1fr;
     gap: 12px;
     padding: 20px 32px;
+    background: var(--brand-window);
   }
 
   .approval-button {
