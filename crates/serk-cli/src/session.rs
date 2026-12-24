@@ -13,6 +13,7 @@ mod approval;
 
 pub(crate) use approval::USE_WEBUI;
 pub(crate) use approval::adopt_service_keys;
+pub(crate) use approval::confirm_deposited;
 pub use approval::login as login_with_approval;
 
 use std::collections::BTreeMap;
@@ -1255,7 +1256,9 @@ pub(crate) fn finish_login(
             // 鍵の操作ごとに承認する（一覧の無い画面で承認させないため）。
             let trusted = match un.policy_trusted {
                 Some(false) if un.policy_summary_upcoming => {
-                    approve_policy_first(&mut link, &upcoming_vaults(&ctx.home, &masters, &cache)?)?
+                    let config = ctx.home.account()?.agent.unwrap_or_default();
+                    let upcoming = upcoming_vaults(&ctx.home, &masters, &cache, &config)?;
+                    approve_policy_first(&mut link, &upcoming)?
                 }
                 other => other,
             };
@@ -1279,7 +1282,9 @@ pub(crate) fn finish_login(
                 &masters,
                 Some(&sk),
                 &cache,
+                Targets::Registered { created: None },
             )?;
+            notify_unregistered(&account.agent.unwrap_or_default(), &cache);
         }
     }
     let account = ctx.home.account()?;
@@ -2009,9 +2014,13 @@ fn upcoming_vaults(
     home: &Home,
     masters: &Masters,
     cache: &Cache,
+    config: &AgentConfig,
 ) -> anyhow::Result<Vec<agent::UpcomingVault>> {
     let mut upcoming = Vec::new();
     for vault in cache.vaults.values() {
+        if vault.wrapping.is_symmetric() && !config.registers(&vault.id) {
+            continue;
+        }
         let Some(key) = vault_key_for_deposit(home, masters, vault)? else {
             continue;
         };
@@ -2065,8 +2074,26 @@ fn vault_key_for_deposit(
     }
 }
 
+/// パスワードから作った鍵で、どの Vault の鍵を預けるか。
+#[derive(Clone, Copy)]
+enum Targets<'a> {
+    /// キャッシュにあるすべての Vault（`serk unlock --rekey`）。
+    All,
+    /// この端末に登録した Vault（[`AgentConfig::registers`]）と、今作った Vault。最初の登録では、すべての Vault。
+    Registered { created: Option<&'a str> },
+}
+
+impl Targets<'_> {
+    fn include(self, config: &AgentConfig, vault_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Registered { created } => created == Some(vault_id) || config.registers(vault_id),
+        }
+    }
+}
+
 /// エージェントに鍵を預ける：端末鍵（Secret Key と Vault の名前の一覧の暗号化用）と、
-/// キャッシュにあるすべての Vault の Vault Key。どれも `persist: true`。
+/// `targets` の Vault の Vault Key。どれも `persist: true`。
 ///
 /// `sk` を渡したときは端末鍵を作り直し、Secret Key を暗号化し直す。渡さないときは、
 /// 預けてある端末鍵で Vault の名前の一覧だけを暗号化し直す。
@@ -2080,6 +2107,7 @@ fn deposit_keys(
     masters: &Masters,
     sk: Option<&SecretKey>,
     cache: &Cache,
+    targets: Targets<'_>,
 ) -> anyhow::Result<()> {
     link.require_scoped_key_ids()?;
     account.set_account_id(crate::account::confirm_account_id(home, account)?);
@@ -2091,6 +2119,9 @@ fn deposit_keys(
     let mut opened = Vec::with_capacity(cache.vaults.len());
     let mut kept = Vec::new();
     for v in cache.vaults.values() {
+        if v.wrapping.is_symmetric() && !targets.include(&previous, &v.id) {
+            continue;
+        }
         // 確認済みの鍵の世代と照らしてから取り出し、取り出せた世代を残す（アイテムが空の
         // Vault でも、このあとの同期で古い世代の鍵を断れるように）。古い鍵は預けない。
         let key = vault_key_for_deposit(home, masters, v)?;
@@ -2209,10 +2240,14 @@ fn deposit_keys(
     cfg.sealed_vault_names = Some(sealed_names);
     cfg.sealed_marks = true;
     cfg.stored = stored;
+    if matches!(targets, Targets::All) {
+        cfg.unregistered_all = false;
+    }
     Ok(())
 }
 
 /// 鍵を預け直して保存する。あいだにログアウトか `serk purge` をされて止まったら、預けた鍵を残さない。
+#[allow(clippy::too_many_arguments)]
 fn deposit_and_save(
     home: &Home,
     link: &mut Link,
@@ -2221,8 +2256,9 @@ fn deposit_and_save(
     masters: &Masters,
     sk: Option<&SecretKey>,
     cache: &Cache,
+    targets: Targets<'_>,
 ) -> anyhow::Result<()> {
-    deposit_keys(home, link, account, masters, sk, cache)
+    deposit_keys(home, link, account, masters, sk, cache, targets)
         .and_then(|()| save_deposited_keys(home, before, account))
         .inspect_err(|_| forget_after_logout(home, link, &before.tag))
 }
@@ -2320,6 +2356,21 @@ pub(crate) fn print_undeposited(config: &AgentConfig, cache: &Cache) {
     }
     for id in ids {
         eprintln!("{}", keys::created_vault_guide(id));
+    }
+}
+
+/// 一度も鍵を預けていない Vault を知らせる。使わない Vault かもしれないので、登録は求めない（#417）。
+fn notify_unregistered(config: &AgentConfig, cache: &Cache) {
+    let ids = config.unregistered_vaults(cache);
+    if !ids.is_empty() {
+        notify(&format!(
+            "この PC に鍵を登録していない Vault が {} 個あります: {}\n\
+             使う Vault だけを登録するには `serk agent deposit-vault <Vault ID>`、\
+             \
+             すべて登録するには `serk unlock --rekey` を実行してください（マスターパスワードと Secret Key の入力が必要です）",
+            ids.len(),
+            ids.join("、")
+        ));
     }
 }
 
@@ -2458,13 +2509,14 @@ pub fn master_key(
     Ok(current)
 }
 
-/// エージェントの方式で、キャッシュにあるすべての Vault の鍵を預け、名前の一覧を作り直す
-/// （Vault を作ったあとなど）。
+/// エージェントの方式で、この端末に登録した Vault の鍵を預け直し、名前の一覧を作り直す（鍵の
+/// ローテーションのあとなど）。この端末で Vault を作ったときは、その ID を `created` に渡すと、合わせて預ける。
 pub fn deposit_vault_keys(
     ctx: &Ctx,
     account: &mut Account,
     masters: &Masters,
     cache: &Cache,
+    created: Option<&str>,
 ) -> anyhow::Result<()> {
     if account.mode != Mode::Agent {
         return Ok(());
@@ -2472,7 +2524,16 @@ pub fn deposit_vault_keys(
     let before = ctx.home.account()?;
     account.agent.clone_from(&before.agent);
     let mut link = link_for(ctx, account)?;
-    deposit_and_save(&ctx.home, &mut link, &before, account, masters, None, cache)
+    deposit_and_save(
+        &ctx.home,
+        &mut link,
+        &before,
+        account,
+        masters,
+        None,
+        cache,
+        Targets::Registered { created },
+    )
 }
 
 /// [`deposit_vault_keys`] が、サーバを変えたあとで失敗したときの文（`serk unlock` で済む操作）。
@@ -2576,13 +2637,16 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             adopt_before_deposit(ctx, &link)?;
             let mut account = ctx.home.account()?;
             // 名前だけが変わった Vault は、預けた鍵で確かめれば、パスワードも預け直しも要らない。
+            let mut skipped = Vec::new();
             if !rekey && link.is_service() {
                 let names = link_for(ctx, &account)?;
-                approval::refresh_names(ctx, names, &cache, false)?;
+                skipped = approval::refresh_names(ctx, names, &cache, false)?;
                 account = ctx.home.account()?;
             }
             let cfg = account.agent.clone().unwrap_or_default();
-            let stale = cfg.stale_vaults(&cache);
+            let mut stale = cfg.stale_vaults(&cache);
+            // 名前の確認だけを飛ばした Vault の鍵は使えるので、パスワードは要らない。
+            stale.retain(|id| !skipped.iter().any(|skipped| skipped == id));
             // 印を足す前の CLI が封印した名前の一覧には、高機密の印が無い（#125）。預け直して入れる。
             let needs_marks = !cfg.sealed_marks && !cache.vaults.is_empty();
             // 第 2 段を目標に上げる・鍵の階層を版 2 に切り替えるには、マスターパスワードが要る
@@ -2615,6 +2679,12 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                          マスターパスワードを入力してください。",
                         stale.len()
                     );
+                    if cfg.selects_vaults() {
+                        notify(&format!(
+                            "この PC で使わない Vault は、`serk agent forget --vault <Vault ID>` で登録を解除できます: {}",
+                            stale.join("、")
+                        ));
+                    }
                 }
                 let (first, masters, sk, cache) =
                     agent_master(ctx, &mut link, &account, cache, rekey)?;
@@ -2646,6 +2716,7 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         .is_some_and(|cfg| cfg.stale_vaults(&cache).is_empty())
                 {
                     print_undeposited(&cfg, &cache);
+                    notify_unregistered(&cfg, &cache);
                     println!("解錠しました（エージェントに預けた鍵は、そのまま使います）。");
                 } else {
                     deposit_and_save(
@@ -2656,6 +2727,11 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                         &masters,
                         Some(&sk),
                         &cache,
+                        if rekey {
+                            Targets::All
+                        } else {
+                            Targets::Registered { created: None }
+                        },
                     )
                     .map_err(|e| {
                         if !e.is::<crate::account::Unconfirmed>() {
@@ -2671,10 +2747,12 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                             "解錠はしました"
                         })
                     })?;
+                    notify_unregistered(&account.agent.unwrap_or_default(), &cache);
                     println!("解錠し、エージェントに Vault の鍵を預けました。");
                 }
             } else {
                 print_undeposited(&cfg, &cache);
+                notify_unregistered(&cfg, &cache);
                 println!(
                     "解錠しました（エージェントが復元した鍵: {} 個）。",
                     un.restored_keys
@@ -3085,18 +3163,30 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
         cache.items.values().map(|m| m.len()).sum::<usize>()
     );
     if account.mode == Mode::Agent {
-        let stale = account
-            .agent
-            .as_ref()
-            .map_or(cache.vaults.len(), |a| a.stale_vaults(&cache).len());
+        let config = account.agent.clone().unwrap_or_default();
+        // 預けた鍵を使える Vault は、名前を確認するだけでよい。
+        let unconfirmed = config.unconfirmed_vaults(&cache);
+        let stale = config
+            .stale_vaults(&cache)
+            .into_iter()
+            .filter(|id| !unconfirmed.iter().any(|unconfirmed| unconfirmed == id))
+            .count();
         if stale > 0 {
-            eprintln!(
-                "エージェントの鍵か名前が古い Vault が {stale} 個あります（新しい・作り直された・鍵か名前が変わった）。\
-                 `serk unlock` で預け直してください。"
-            );
+            notify(&format!(
+                "エージェントの鍵が古い Vault が {stale} 個あります（新しい・作り直された・鍵が変わった）。{}",
+                if account.approval_login {
+                    "`serk agent deposit-vault <Vault ID>` で登録してください。ID は `serk status` で確認できます"
+                } else {
+                    "`serk unlock` で登録し直してください"
+                }
+            ));
+        }
+        if !unconfirmed.is_empty() {
+            notify(&keys::refresh_guide(&unconfirmed));
         }
         if let Some(config) = &account.agent {
             print_undeposited(config, &cache);
+            notify_unregistered(config, &cache);
         }
     }
     Ok(())
@@ -3682,9 +3772,16 @@ fn migrate_keys(
 ) -> anyhow::Result<()> {
     let before = same_account(ctx, tag)?;
     let mut account = before.clone();
-    deposit_keys(&ctx.home, link, &mut account, masters, Some(&sk), cache).context(
-        "サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません",
-    )?;
+    deposit_keys(
+        &ctx.home,
+        link,
+        &mut account,
+        masters,
+        Some(&sk),
+        cache,
+        Targets::Registered { created: None },
+    )
+    .context("サービスに鍵を預けられませんでした。user モードのエージェントの鍵は消していません")?;
 
     // 6. サービスが鍵を持っていることを確かめる
     verify_service_keys(link, &account, Some(&sk)).context(
@@ -3924,6 +4021,7 @@ fn clear_agent_state(account: &mut Account) {
         cfg.sealed_vault_names = None;
         cfg.sealed_by_service = false;
         cfg.stored.clear();
+        cfg.unregistered_all = false;
     }
 }
 
@@ -4672,7 +4770,7 @@ pub fn agent_set_extension_vaults(
             Err(e)
                 if matches!(
                     e.downcast_ref::<crate::store::LookupError>(),
-                    Some(crate::store::LookupError::NoVault(_))
+                    Some(crate::store::LookupError::NoVault { .. })
                 ) =>
             {
                 target.clone()

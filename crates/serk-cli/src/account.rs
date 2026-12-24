@@ -1396,7 +1396,7 @@ fn finish_rotation(ctx: &Ctx, first: &FirstStage) -> anyhow::Result<()> {
             &masters.encode(),
             session::DEFAULT_UNLOCK_SECS,
         )?,
-        Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache).context(
+        Mode::Agent => session::deposit_vault_keys(ctx, &mut account, &masters, &cache, None).context(
             "Account Key は作り直しましたが、エージェントに鍵を預けていません。もう一度 `serk account rotate-key` を実行してください",
         )?,
     }

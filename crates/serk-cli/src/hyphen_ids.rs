@@ -20,6 +20,7 @@ use crate::Cli;
 /// `=` のあとに来るので、そのまま受け取れる。
 const ID_ARGS: &[(&[&str], &str)] = &[
     (&["vault", "edit"], "vault"),
+    (&["vault", "refresh"], "vault"),
     (&["vault", "rotate-key"], "vault"),
     (&["vault", "copy-items"], "from"),
     (&["vault", "copy-items"], "to"),
@@ -120,6 +121,7 @@ mod tests {
     const COMMANDS: &[(&str, &str)] = &[
         ("vault", "vault edit @ --name renamed"),
         ("vault", "vault edit --sensitive @"),
+        ("vault", "vault refresh @"),
         ("vault", "vault rotate-key @"),
         ("vault", "vault rotate-key --abort @"),
         ("from", "vault copy-items @ dev --dry-run"),

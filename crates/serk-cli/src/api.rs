@@ -114,8 +114,49 @@ pub enum RevokedReason {
 /// 時刻（ミリ秒）として受け付ける上限（JavaScript の `Date` の範囲。WebUI と同じ）。
 pub(crate) const MAX_TIME_MS: i64 = 8_640_000_000_000_000;
 
+/// サーバの応答の ID を読む。ID は画面の案内やコマンドの例にそのまま入り、利用者や AI エージェントが読んで
+/// 実行するので、[`crate::state::is_server_id`] の形でなければ、応答ごと断る。
+///
+/// ID を持つ応答の型は、すべてここを通す。
+fn server_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let id = String::deserialize(de)?;
+    checked_id::<D::Error>(&id)?;
+    Ok(id)
+}
+
+fn optional_server_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let id = Option::<String>::deserialize(de)?;
+    id.as_deref().map(checked_id::<D::Error>).transpose()?;
+    Ok(id)
+}
+
+fn server_ids<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<String>::deserialize(de)?;
+    ids.iter().try_for_each(|id| checked_id::<D::Error>(id))?;
+    Ok(ids)
+}
+
+fn checked_id<E: serde::de::Error>(id: &str) -> Result<(), E> {
+    if crate::state::is_server_id(id) {
+        Ok(())
+    } else {
+        // 値は文に入れない。
+        Err(E::custom("invalid ID"))
+    }
+}
+
+/// 画面に出す文字列（メールアドレス）を読む。制御文字があれば、応答ごと断る。
+fn server_text<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let text = String::deserialize(de)?;
+    if text.chars().any(char::is_control) {
+        return Err(serde::de::Error::custom("control character"));
+    }
+    Ok(text)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultDto {
+    #[serde(deserialize_with = "server_id")]
     pub id: String,
     pub encrypted_metadata: String,
     pub wrapped_key: String,
@@ -125,7 +166,7 @@ pub struct VaultDto {
     pub version: i64,
     pub sync_cursor: i64,
     /// 版 2：Vault Key をラップした Account Key の ID（ADR 0019 の 1）。版 1 と、この欄を知らないサーバは返さない。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_server_id")]
     pub account_key_id: Option<String>,
     #[serde(flatten)]
     pub wrapping: VaultWrapping,
@@ -159,6 +200,7 @@ pub(crate) struct VaultCreationCapabilities {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RotationDto {
     /// このローテーションの ID（一時保存と切り替えのリクエストに入れる）。
+    #[serde(deserialize_with = "server_id")]
     pub rotation_id: String,
     /// 切り替えたあとの鍵の世代。
     pub key_epoch: i64,
@@ -167,6 +209,7 @@ pub struct RotationDto {
     /// 始めたときの Vault の `version`。
     pub base_version: i64,
     /// 新しい鍵で暗号化し直した暗号文が、まだそろっていないアイテムの ID。
+    #[serde(deserialize_with = "server_ids")]
     pub missing: Vec<String>,
 }
 
@@ -237,12 +280,15 @@ impl RotationBatcher {
 
 #[derive(Deserialize)]
 struct StageResult {
+    #[serde(deserialize_with = "server_ids")]
     stale: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ItemDto {
+    #[serde(deserialize_with = "server_id")]
     pub id: String,
+    #[serde(deserialize_with = "server_id")]
     pub vault_id: String,
     pub encrypted_payload: String,
     pub version: i64,
@@ -271,8 +317,9 @@ impl From<ItemDto> for CachedItem {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeletedDto {
+    #[serde(deserialize_with = "server_id")]
     pub vault_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_server_id")]
     pub item_id: Option<String>,
     /// 削除したときの同期の変更番号。
     pub change_seq: i64,
@@ -329,13 +376,13 @@ pub struct MasterKdfState {
     #[serde(default)]
     pub key_hierarchy: Option<i64>,
     /// 版 2：Account Key の ID。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_server_id")]
     pub account_key_id: Option<String>,
     /// 版 2：今の世代の Master Key で包んだ Account Key。
     #[serde(default)]
     pub wrapped_account_key: Option<String>,
     /// Account Key の作り直し（ADR 0019）の途中なら、保留の Account Key の ID。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_server_id")]
     pub pending_account_key_id: Option<String>,
     /// 今の世代の Master Key で包んだ、保留の Account Key。
     #[serde(default)]
@@ -411,7 +458,9 @@ struct Switched {
 #[derive(Debug, Clone, Deserialize)]
 pub struct AccountInfo {
     /// アカウントの外向きの ID（16 バイトの base64url）。登録で作られ、変わらない。
+    #[serde(deserialize_with = "server_id")]
     pub account_id: String,
+    #[serde(deserialize_with = "server_text")]
     pub email: String,
     pub master_key_generation: i64,
     /// 登録したパスキーの数。
@@ -428,6 +477,7 @@ pub struct AccountInfo {
 /// セッションと元のセッションはサーバが失効させた）。
 #[derive(Deserialize)]
 pub struct AccountKeyRotationStarted {
+    #[serde(deserialize_with = "server_id")]
     pub pending_account_key_id: String,
     pub master_key_generation: i64,
     pub session: Session,
@@ -438,7 +488,9 @@ pub struct AccountKeyRotationStarted {
 /// 公開鍵・ID・状態は MAC で認証する一覧の内容で、端末の名前・日時・Vault の数はサーバの記録。
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct CreatorSignerInfo {
+    #[serde(deserialize_with = "server_id")]
     pub signer_id: String,
+    #[serde(deserialize_with = "server_id")]
     pub service_id: String,
     pub public_key: String,
     pub revoked: bool,
@@ -626,7 +678,11 @@ impl Client {
             code: parsed
                 .as_ref()
                 .and_then(|b| b.error.clone())
-                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_graphic()))
+                .filter(|c| {
+                    c.len() <= 64
+                        && c.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
                 .unwrap_or_else(|| "unknown".to_owned()),
             current_version: parsed.and_then(|b| b.current_version),
         })
@@ -1882,6 +1938,7 @@ impl<'a> Authed<'a> {
         }
         #[derive(Deserialize)]
         struct Res {
+            #[serde(deserialize_with = "server_text")]
             email: String,
         }
         let body = serk_core::json::to_vec_zeroizing(&Req {
@@ -1932,6 +1989,103 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ID を持つ応答は、形の合わない ID が 1 つでもあれば、応答ごと断る。今までの ID は断らない。
+    #[test]
+    fn responses_with_an_unexpected_id_are_refused() {
+        let vault = |id: &str| {
+            serde_json::json!({"id": id, "encrypted_metadata": "", "wrapped_key": "",
+                "generation": 1, "key_epoch": 1, "version": 1, "sync_cursor": 1})
+        };
+        let item = |id: &str, vault: &str| {
+            serde_json::json!({"id": id, "vault_id": vault, "encrypted_payload": "", "version": 1,
+                "revision": 1, "created_at": 0, "updated_at": 0})
+        };
+        let page = |name: &str, row: serde_json::Value| serde_json::json!({"cursor": 1, "has_more": false, name: [row]});
+        let parses = |id: &str| {
+            let mut with_key = vault("v");
+            with_key["account_key_id"] = id.into();
+            let sync = [
+                page("vaults", vault(id)),
+                page("vaults", with_key),
+                page("items", item(id, "v")),
+                page("items", item("i", id)),
+                page(
+                    "deleted",
+                    serde_json::json!({"vault_id": id, "change_seq": 1}),
+                ),
+                page(
+                    "deleted",
+                    serde_json::json!({"vault_id": "v", "item_id": id, "change_seq": 1}),
+                ),
+            ];
+            let mut results: Vec<bool> = sync
+                .into_iter()
+                .map(|page| serde_json::from_value::<SyncPage>(page).is_ok())
+                .collect();
+            let rotation = |rotation: &str, missing: &str| {
+                serde_json::from_value::<RotationDto>(serde_json::json!({
+                    "rotation_id": rotation, "key_epoch": 2, "wrapped_key": "",
+                    "encrypted_metadata": "", "base_version": 1, "missing": [missing]}))
+                .is_ok()
+            };
+            results.push(rotation(id, "i"));
+            results.push(rotation("r", id));
+            results.push(
+                serde_json::from_value::<StageResult>(serde_json::json!({"stale": [id]})).is_ok(),
+            );
+            for name in ["account_key_id", "pending_account_key_id"] {
+                let state = serde_json::json!({"master_key_generation": 1, name: id});
+                results.push(serde_json::from_value::<MasterKdfState>(state).is_ok());
+            }
+            for name in ["signer_id", "service_id"] {
+                let mut signer = serde_json::json!({"signer_id": "s", "service_id": "s",
+                    "public_key": "", "revoked": false, "device_name": "", "registered_at": null,
+                    "revoked_at": null, "vault_count": 0});
+                signer[name] = id.into();
+                results.push(serde_json::from_value::<CreatorSignerInfo>(signer).is_ok());
+            }
+            let account = serde_json::json!({"account_id": id, "email": "dev@example.com",
+                "master_key_generation": 0, "passkeys": 0});
+            results.push(serde_json::from_value::<AccountInfo>(account).is_ok());
+            results
+        };
+        let longest = "x".repeat(128);
+        for id in [
+            "v",
+            "vault_01-A",
+            "-bCdEfGhIjKlMnOpQrStUv",
+            "--dEfGhIjKlMnOpQrStU_w",
+            &longest,
+        ] {
+            assert!(parses(id).iter().all(|ok| *ok), "{id}");
+        }
+        let too_long = "x".repeat(129);
+        for id in [
+            "",
+            "a b",
+            "a\nb",
+            "a`b",
+            "a\u{1b}[2J",
+            "a/b",
+            "a;b",
+            "$(a)",
+            "日本",
+            &too_long,
+        ] {
+            assert!(parses(id).iter().all(|ok| !ok), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_email_with_control_characters_is_refused() {
+        let account = |email: &str| {
+            serde_json::from_value::<AccountInfo>(serde_json::json!({"account_id": "a",
+                "email": email, "master_key_generation": 0, "passkeys": 0}))
+        };
+        assert!(account("dev@example.com").is_ok());
+        assert!(account("dev@example.com\u{1b}[2J").is_err());
+    }
 
     /// `registration-params` に決まった応答を返すサーバを立てる。
     fn serve_registration_params(

@@ -264,6 +264,7 @@ pub(crate) fn named(label: &str, id: &str) -> String {
     if label == id {
         id.to_owned()
     } else {
+        let label = crate::state::printable(label);
         format!("{label}（{id}）")
     }
 }

@@ -21,8 +21,9 @@ use crate::uri::SecretRef;
 /// 名前の解決の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum LookupError {
-    #[error("Vault が見つかりません: {0}")]
-    NoVault(String),
+    /// `guide` は、名前を確認できていない Vault があるときの、確認のしかた。
+    #[error("Vault が見つかりません: {name}{guide}")]
+    NoVault { name: String, guide: String },
     #[error("Vault の名前 {name} に当てはまるものが複数あります（{ids}）。ID で指定してください")]
     AmbiguousVault { name: String, ids: String },
     #[error("Vault を指定してください（--vault）。この端末には Vault が {0} 個あります")]
@@ -97,7 +98,7 @@ impl Store {
         Ok(self
             .keys()
             .vault_name(vault)?
-            .unwrap_or_else(|| vault.id.clone()))
+            .map_or_else(|| vault.id.clone(), |name| crate::state::printable(&name)))
     }
 
     /// Vault を ID か名前で探す。`None` なら、Vault が 1 つだけのときにそれを使う。
@@ -113,13 +114,25 @@ impl Store {
             return Ok(v.clone());
         }
         let mut hits = Vec::new();
+        let mut unconfirmed = Vec::new();
         for v in self.cache.vaults.values() {
-            if self.keys().vault_name(v)?.as_deref() == Some(name) {
+            let known = self.keys().vault_name(v)?;
+            if known.as_deref() == Some(name) {
                 hits.push(v.clone());
+            } else if known.is_none() && self.keys().can_confirm(v) {
+                unconfirmed.push(v.id.clone());
             }
         }
         match hits.len() {
-            0 => Err(LookupError::NoVault(name.to_owned()).into()),
+            0 => Err(LookupError::NoVault {
+                name: name.to_owned(),
+                guide: if unconfirmed.is_empty() {
+                    String::new()
+                } else {
+                    format!("。{}", crate::keys::refresh_guide(&unconfirmed))
+                },
+            }
+            .into()),
             1 => Ok(hits.remove(0)),
             _ => Err(LookupError::AmbiguousVault {
                 name: name.to_owned(),
@@ -251,11 +264,13 @@ impl Store {
     }
 }
 
+/// 参照先が無いか。名前を確認できていない Vault があれば、無いとは決めずに、確認のしかたを伝える。
 fn is_not_found(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<LookupError>(),
-        Some(LookupError::NoVault(_) | LookupError::NoItem(_))
-    )
+    match e.downcast_ref::<LookupError>() {
+        Some(LookupError::NoVault { guide, .. }) => guide.is_empty(),
+        Some(LookupError::NoItem(_)) => true,
+        _ => false,
+    }
 }
 
 /// フィールドを名前で探す。既定のセクション（名前が空）を先に見て、無ければほかのセクションを

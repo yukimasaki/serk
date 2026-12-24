@@ -252,26 +252,22 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     for batch in key_ids.chunks(128) {
         anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
     }
-    let unchecked = refresh_names(ctx, link, &cache, names_lost)?;
-    if unchecked > 0 {
-        eprintln!(
-            "名前と高機密の印を確かめていない Vault が {unchecked} 個あります。次に書き込むときに確かめます"
-        );
-    }
+    refresh_names(ctx, link, &cache, names_lost)?;
     println!("エージェントを解錠しました。");
     Ok(())
 }
 
-/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。確かめなかった Vault の数を返す。
+/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。承認が要るかもしれないので飛ばした Vault の
+/// ID を返す。
 ///
 /// 毎回の承認にしていないと分かる Vault だけを確かめる。解錠のあとに、予告の無い承認の画面を
-/// 続けて出さないため。ほかの Vault は、書き込みか編集のときに確かめる。
+/// 続けて出さないため。ほかの Vault には、確かめるコマンドを案内する。
 pub(super) fn refresh_names(
     ctx: &Ctx,
     link: Link,
     cache: &Cache,
     names_lost: bool,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Vec<String>> {
     let account = ctx.home.account()?;
     let config = account.agent.clone().unwrap_or_default();
     let mut keys =
@@ -286,13 +282,13 @@ pub(super) fn refresh_names(
         .cloned()
         .collect();
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let status = keys.link.status()?;
-    let mut unchecked = 0;
+    let mut skipped = Vec::new();
     for vault in pending {
         if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
-            unchecked += 1;
+            skipped.push(vault.id);
             continue;
         }
         if let Err(e) = keys.confirm_metadata(&vault).and_then(|(_, saved)| saved) {
@@ -300,10 +296,47 @@ pub(super) fn refresh_names(
                 "警告: Vault {} の名前と高機密の印を確かめられませんでした（{e:#}）",
                 vault.id
             );
-            unchecked += 1;
         }
     }
-    Ok(unchecked)
+    if !skipped.is_empty() {
+        super::notify(&crate::keys::refresh_guide(&skipped));
+    }
+    Ok(skipped)
+}
+
+/// 鍵を預けたばかりの Vault の名前と印を、その鍵で確かめる（#418）。
+///
+/// 利用者が選んで承認した Vault なので、毎回の承認の Vault でも、先に知らせてから確かめる。
+/// 確かめられなくても、鍵は預けてあるので、預託は失敗にしない。
+pub(crate) fn confirm_deposited(ctx: &Ctx, link: Link, vault: &crate::state::CachedVault) {
+    let account = match ctx.home.account() {
+        Ok(account) => account,
+        Err(e) => return super::notify(&format!("警告: 端末の設定を読めませんでした（{e:#}）")),
+    };
+    let config = account.agent.clone().unwrap_or_default();
+    let mut keys =
+        crate::keys::AgentKeys::new(link, account.tag.clone(), account.server_account(), &config)
+            .with_home(ctx.home.clone());
+    if keys.unconfirmed(std::iter::once(vault)).is_empty() {
+        return;
+    }
+    let confirmed = (|| {
+        let status = keys.link.status()?;
+        if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
+            super::notify(&format!(
+                "Vault {} の名前を確認します。Windows の承認の画面が表示されたら、承認してください",
+                vault.id
+            ));
+        }
+        keys.confirm_metadata(vault).and_then(|(_, saved)| saved)
+    })();
+    if let Err(e) = confirmed {
+        super::notify(&format!(
+            "警告: 鍵は登録しましたが、名前を確認できませんでした（{e:#}）。{}",
+            crate::keys::refresh_guide(std::slice::from_ref(&vault.id))
+        ));
+        super::forget_after_logout(&ctx.home, &mut keys.link, &account.tag);
+    }
 }
 
 /// この Vault の読み取りで承認の画面が出ないと分かるか。サービスは Vault ごとのポリシーを返さない

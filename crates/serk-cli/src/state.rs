@@ -291,6 +291,10 @@ impl Home {
 
     pub fn load_cache(&self) -> anyhow::Result<Cache> {
         let mut cache: Cache = self.read(CACHE)?.unwrap_or_default();
+        if !cache.has_valid_ids() {
+            // ID を確かめる前の版が保存したもの。使わずに、次の同期で全件を取り直す。
+            return Ok(Cache::default());
+        }
         cache.attach_account_encryption();
         Ok(cache)
     }
@@ -822,6 +826,10 @@ pub struct AgentConfig {
     /// 封印した一覧なので、`serk unlock` で預け直して印を入れる。
     #[serde(default)]
     pub sealed_marks: bool,
+    /// 利用者が `serk agent forget --vault` で、最後の 1 つの Vault の登録を解除した。`stored` が空でも、
+    /// 最初の登録がまだの端末とは違い、登録を求めない（#417）。知らない版が書き直すと落ちるが、偽に戻るだけ。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unregistered_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1038,12 +1046,64 @@ impl StoredVault {
 impl AgentConfig {
     /// エージェントに預けた鍵か名前が古い（まだ預けていない、作り直された、鍵や名前が変わった）Vault。
     /// パスワードで預け直せるもの（対称ラップ）だけを返す。
+    ///
+    /// サービスでは、この端末で使う Vault だけを選んで預けられるので、控えの無い Vault は数えない
+    /// （[`Self::unregistered_vaults`]）。控えがあれば、鍵が使えなくなっていても数える。
     pub fn stale_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
         cache
             .vaults
             .values()
             .filter(|v| v.wrapping.is_symmetric())
-            .filter(|v| !self.stored.get(&v.id).is_some_and(|s| s.matches(v)))
+            .filter(|v| match self.stored.get(&v.id) {
+                Some(stored) => !stored.matches(v),
+                None => !self.selects_vaults(),
+            })
+            .map(|v| v.id.as_str())
+            .collect()
+    }
+
+    /// 使う Vault を選んで預けた端末か。控えが 1 つも無ければ、利用者がすべての登録を解除したときを除いて、
+    /// 最初の登録がまだ済んでいない。
+    pub fn selects_vaults(&self) -> bool {
+        self.sealed_by_service && (!self.stored.is_empty() || self.unregistered_all)
+    }
+
+    /// パスワードで鍵を預け直すときに、この Vault も預けるか。使う Vault を選んだ端末では、控えのあるものだけ。
+    pub fn registers(&self, vault_id: &str) -> bool {
+        !self.selects_vaults() || self.stored.contains_key(vault_id)
+    }
+
+    /// Vault の登録を解除する（控えを消す）。
+    pub fn unregister(&mut self, vault_id: &str) {
+        if self.stored.remove(vault_id).is_some() && self.stored.is_empty() {
+            self.unregistered_all = true;
+        }
+    }
+
+    /// 預けた鍵は使えるが、今の名前と印を確かめていない Vault。
+    pub fn unconfirmed_vaults(&self, cache: &Cache) -> Vec<String> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| {
+                self.stored.get(&v.id).is_some_and(|s| {
+                    s.key_match(v) != KeyMatch::Changed && !s.has_confirmed_metadata(v)
+                })
+            })
+            .map(|v| v.id.clone())
+            .collect()
+    }
+
+    /// この端末では使わないとみなす、一度も鍵を預けていない Vault（対称ラップ）。
+    pub fn unregistered_vaults<'a>(&self, cache: &'a Cache) -> Vec<&'a str> {
+        cache
+            .vaults
+            .values()
+            .filter(|v| {
+                v.wrapping.is_symmetric()
+                    && self.selects_vaults()
+                    && !self.stored.contains_key(&v.id)
+            })
             .map(|v| v.id.as_str())
             .collect()
     }
@@ -1626,6 +1686,35 @@ pub struct Cache {
     pub items: BTreeMap<String, BTreeMap<String, CachedItem>>,
 }
 
+/// サーバから受け取ってよい ID（Vault・アイテムなど）の形か。サーバが作成のときに受け付ける形と同じ
+/// （1〜128 文字の英数字・`-`・`_`。`-` で始まるものを含む）。
+pub(crate) fn is_server_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Cache {
+    fn has_valid_ids(&self) -> bool {
+        self.vaults.iter().all(|(id, vault)| {
+            is_server_id(id)
+                && *id == vault.id
+                && vault.account_key_id.as_deref().is_none_or(is_server_id)
+        }) && self.items.iter().all(|(vault, items)| {
+            is_server_id(vault)
+                && items
+                    .iter()
+                    .all(|(id, item)| is_server_id(id) && *id == item.id && *vault == item.vault_id)
+        })
+    }
+}
+
+/// 画面に出す名前から、端末の表示を書き換えられる制御文字を除く。
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// AAD の検証を通ったアイテムの版番号（復号できた、または自分が書いた）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
@@ -1922,6 +2011,27 @@ mod tests {
         let mut stale = cfg.stale_vaults(&cache);
         stale.sort_unstable();
         assert_eq!(stale, ["new", "recreated", "renamed"]);
+        assert!(cfg.unregistered_vaults(&cache).is_empty());
+
+        // サービスでは、控えの無い Vault だけを除く。
+        cfg.sealed_by_service = true;
+        let mut stale = cfg.stale_vaults(&cache);
+        stale.sort_unstable();
+        assert_eq!(stale, ["recreated", "renamed"]);
+        assert_eq!(cfg.unregistered_vaults(&cache), ["new"]);
+
+        // 利用者がすべての登録を解除した。
+        let mut emptied = cfg.clone();
+        for id in ["same", "recreated", "renamed"] {
+            emptied.unregister(id);
+        }
+        assert!(emptied.stale_vaults(&cache).is_empty());
+        assert_eq!(emptied.unregistered_vaults(&cache).len(), 4);
+
+        // 控えが 1 つも無ければ、最初の登録としてすべて数える。
+        cfg.stored.clear();
+        assert_eq!(cfg.stale_vaults(&cache).len(), 4);
+        assert!(cfg.unregistered_vaults(&cache).is_empty());
     }
 
     #[test]

@@ -382,6 +382,8 @@ pub(crate) struct VaultRow {
     items: usize,
     /// 高機密の印が分からなければ `None`。
     sensitive: Option<bool>,
+    /// 名前と印を、預けた鍵で確かめられる。
+    can_confirm: bool,
 }
 
 pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
@@ -392,12 +394,14 @@ pub(crate) fn vault_rows(ctx: &Ctx) -> anyhow::Result<Vec<VaultRow>> {
         let name = store.keys().vault_name(v)?;
         let label = store.vault_label(v)?;
         let sensitive = store.keys().vault_sensitive(v)?;
+        let can_confirm = store.keys().can_confirm(v);
         rows.push(VaultRow {
             id: v.id.clone(),
             name,
             label,
             items: store.cache.items_in(&v.id, false).count(),
             sensitive,
+            can_confirm,
         });
     }
     Ok(rows)
@@ -417,7 +421,10 @@ pub(crate) fn vault_list_json(rows: &[VaultRow]) -> serde_json::Value {
 
 pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let rows = vault_rows(ctx)?;
-    let unknown = rows.iter().filter(|v| v.sensitive.is_none()).count();
+    let (unconfirmed, unusable): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .filter(|v| v.sensitive.is_none())
+        .partition(|v| v.can_confirm);
     if json {
         println!("{}", vault_list_json(&rows));
     } else {
@@ -430,16 +437,57 @@ pub fn vault_list(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             println!("{}\t{}\t{} 件\t{mark}", v.id, v.label, v.items);
         }
     }
-    if unknown > 0 {
-        eprintln!(
-            "高機密の印が分からない Vault が {unknown} 個あります（{}）。`serk unlock` で読み直してください",
+    if !unconfirmed.is_empty() {
+        let ids: Vec<_> = unconfirmed.iter().map(|v| v.id.clone()).collect();
+        session::notify(&crate::keys::refresh_guide(&ids));
+    }
+    if !unusable.is_empty() {
+        let account = ctx.home.account()?;
+        let selects =
+            account.approval_login || account.agent.as_ref().is_some_and(|a| a.selects_vaults());
+        session::notify(&format!(
+            "この PC で鍵を使えない Vault が {} 個あります（{}）。使う場合は {} を実行してください",
+            unusable.len(),
             if json {
                 "\"sensitive\": null"
             } else {
                 "? の行"
+            },
+            if selects {
+                "`serk agent deposit-vault <Vault ID>`"
+            } else {
+                "`serk unlock`"
             }
-        );
+        ));
     }
+    Ok(())
+}
+
+/// `serk vault refresh`：Vault の今の名前と高機密の印を、預けた鍵で確かめて控える。サーバには書き込まない。
+///
+/// 毎回の承認の Vault では、承認の画面が出る。手元のキャッシュの名前は古いかもしれないので、必ず先に
+/// 同期し、同期できなければ確かめずに止める。
+pub fn vault_refresh(ctx: &Ctx, vault: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !ctx.no_sync,
+        "Vault の今の名前を確認するには、サーバとの同期が必要です。--no-sync を付けずに実行してください"
+    );
+    let (_, store) =
+        open_for_write(ctx).context("サーバと同期できないので、Vault の名前を確認していません")?;
+    let v = store.vault(Some(vault))?;
+    let name = match store.into_keys() {
+        Keys::Agent(mut agent) => {
+            let (metadata, saved) = agent.confirm_metadata(&v)?;
+            saved.context("この端末に Vault の名前と高機密の印を保存できませんでした")?;
+            metadata.name.clone()
+        }
+        // 鍵束の方式では、名前を控えずに毎回読む。
+        mut local => local.vault_name(&v)?.unwrap_or_else(|| v.id.clone()),
+    };
+    println!(
+        "Vault の名前を確認しました: {}",
+        crate::policy_marks::named(&name, &v.id)
+    );
     Ok(())
 }
 
@@ -529,7 +577,7 @@ pub(crate) fn vault_create_with_approval(
     after_write(ctx, &account);
     // エージェントの方式では、新しい Vault の鍵を預ける。
     let cache = ctx.home.load_cache()?;
-    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
+    session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache, Some(&id))
         .context(session::DEPOSIT_LEFT)?;
     println!(
         "Vault を作りました: {name}（{id}）{}",
@@ -734,8 +782,10 @@ pub fn vault_rotate_key(ctx: &Ctx, name: &str, abort: bool) -> anyhow::Result<()
     // エージェントの方式では、同期で新しい鍵を取り込めたときだけ預け直す。同期に失敗した
     // キャッシュには古い鍵が残っているので、それを預け直さない（預ける前の照合でも断る）。
     match session::sync_now(&ctx.home, &account) {
-        Ok((cache, _)) => session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache)
-            .context(session::DEPOSIT_LEFT)?,
+        Ok((cache, _)) => {
+            session::deposit_vault_keys(ctx, &mut account, &current.masters, &cache, None)
+                .context(session::DEPOSIT_LEFT)?
+        }
         Err(e) => eprintln!(
             "警告: 切り替えのあとの同期に失敗しました（{}）。`serk sync` を実行してください。\
              エージェントの方式では、そのあと `serk unlock` で新しい鍵を預け直してください",

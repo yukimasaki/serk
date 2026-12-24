@@ -589,6 +589,8 @@ pub struct AgentKeys {
     /// 名前の一覧を作ったときの Vault の世代・版。今のキャッシュと違う Vault の名前は使わない。
     stored: BTreeMap<String, StoredVault>,
     sealed_by_service: bool,
+    /// 使う Vault を選んで預けた端末か（[`AgentConfig::selects_vaults`]）。
+    selects_vaults: bool,
 }
 
 /// サーバを更新する前に封印まで済ませた、名前と印の一覧（[`AgentKeys::prepare_metadata`]）。
@@ -616,6 +618,7 @@ impl AgentKeys {
             names: None,
             stored: config.stored.clone(),
             sealed_by_service: config.sealed_by_service,
+            selects_vaults: config.selects_vaults(),
         }
     }
 
@@ -681,14 +684,19 @@ impl AgentKeys {
     }
 
     fn key_unavailable(&self, vault: &CachedVault) -> anyhow::Error {
-        if vault.wrapping.is_symmetric() {
+        if !vault.wrapping.is_symmetric() {
+            anyhow::anyhow!("{}", created_vault_guide(&vault.id))
+        } else if self.selects_vaults && !self.stored.contains_key(&vault.id) {
+            anyhow::anyhow!(
+                "Vault {0} の鍵を、この PC に登録していません。`serk agent deposit-vault {0}` を実行してください",
+                vault.id
+            )
+        } else {
             anyhow::anyhow!(
                 "エージェントに預けた Vault {} の鍵が古いか、まだ預けていません（作り直されたか、鍵が変わりました）。\
                  `serk unlock` で預け直してから、もう一度実行してください",
                 vault.id
             )
-        } else {
-            anyhow::anyhow!("{}", created_vault_guide(&vault.id))
         }
     }
 
@@ -1199,6 +1207,19 @@ fn unverify_names(config: &mut AgentConfig) {
     }
 }
 
+/// 名前と印を確かめていない Vault を、確かめるコマンド。
+pub(crate) fn refresh_guide(ids: &[String]) -> String {
+    let commands: Vec<_> = ids
+        .iter()
+        .map(|id| format!("`serk vault refresh {id}`"))
+        .collect();
+    format!(
+        "名前と高機密の印を確認できていない Vault が {} 個あります。次のコマンドで確認できます（Windows の承認の画面が出ることがあります）: {}",
+        ids.len(),
+        commands.join("、")
+    )
+}
+
 /// パスワードでは預けられない Vault の、鍵の戻し方。
 pub fn created_vault_guide(vault_id: &str) -> String {
     format!(
@@ -1283,6 +1304,16 @@ impl Keys {
                 decrypt_vault_meta(&key, vault).map(|m| Some(m.sensitive))
             }
             Keys::Agent(a) => a.current_sensitive(vault),
+        }
+    }
+
+    /// 今の名前と印を、預けた鍵で確かめられる Vault か（[`refresh_guide`] で案内できるか）。
+    pub fn can_confirm(&self, vault: &CachedVault) -> bool {
+        match self {
+            Keys::Local(_) => false,
+            Keys::Agent(a) => a
+                .key_match(vault)
+                .is_some_and(|found| found != KeyMatch::Changed),
         }
     }
 

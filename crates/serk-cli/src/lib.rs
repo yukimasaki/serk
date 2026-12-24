@@ -274,6 +274,11 @@ pub enum VaultCommand {
         #[arg(long)]
         no_sensitive: bool,
     },
+    /// Vault の名前と高機密の印を確認し直す（CLI が Vault を名前で見つけられないとき）。
+    Refresh {
+        /// Vault の ID か名前。
+        vault: String,
+    },
     /// Vault Key を新しい鍵に替え、中のアイテムと履歴を暗号化し直す。
     ///
     /// 途中で止まっていれば続きから行う。
@@ -759,6 +764,7 @@ fn describe(cmd: &Command) -> String {
         Command::Vault(VaultCommand::List(_)) => "vault list".to_owned(),
         Command::Vault(VaultCommand::Create { name, .. }) => format!("vault create {name}"),
         Command::Vault(VaultCommand::Edit { vault, .. }) => format!("vault edit {vault}"),
+        Command::Vault(VaultCommand::Refresh { vault }) => format!("vault refresh {vault}"),
         Command::Vault(VaultCommand::RotateKey { vault, .. }) => {
             format!("vault rotate-key {vault}")
         }
@@ -927,6 +933,7 @@ pub fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             items::vault_edit(&ctx, &vault, name.as_deref(), mark)?;
         }
+        Command::Vault(VaultCommand::Refresh { vault }) => items::vault_refresh(&ctx, &vault)?,
         Command::Vault(VaultCommand::RotateKey { vault, abort }) => {
             items::vault_rotate_key(&ctx, &vault, abort)?;
         }

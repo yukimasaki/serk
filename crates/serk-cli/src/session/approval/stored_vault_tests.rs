@@ -23,8 +23,10 @@ use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
+mod names;
 mod policy_marks;
 mod registry_restore;
+mod undeposited;
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
@@ -544,6 +546,14 @@ impl Device<'_> {
     fn deposit_new_vault(&self, name: &str) -> String {
         let id = self.world.create_vault(name);
         self.deposit(&id).unwrap();
+        id
+    }
+
+    /// [`Self::deposit_new_vault`] の、名前をまだ確認していない形（端末鍵も、名前の一覧も無い）。
+    fn deposit_unconfirmed_vault(&self, name: &str) -> String {
+        self.world.agent.refuse_once("svc decrypt".to_owned());
+        let id = self.deposit_new_vault(name);
+        assert!(self.agent_config().sealed_vault_names.is_none());
         id
     }
 }
@@ -1551,7 +1561,7 @@ impl Device<'_> {
 fn the_secret_key_is_never_sealed_with_an_existing_device_key() {
     let world = World::new();
     let device = world.approval_device("new");
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     let known = device.plant_device_key();
     device.edit(&web, Some("renamed"), None).unwrap();
     assert!(device.agent_config().sealed_secret_key.is_none());
@@ -1700,7 +1710,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
     let device = world.approval_device("new");
     let first = device.create_vault("first").unwrap();
     device.change_config(|config| config.sealed_by_service = false);
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     device.change_config(|config| {
         config.sealed_by_service = false;
         config.stored.remove(&web).unwrap();
@@ -1715,7 +1725,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
 fn a_device_key_created_by_another_process_is_used() {
     let world = World::new();
     let device = world.approval_device("new");
-    let id = device.deposit_new_vault("web");
+    let id = device.deposit_unconfirmed_vault("web");
     let tag = device.home.account().unwrap().tag;
     let key_id = device.device_key_id();
     let script = world.agent.script.clone();
@@ -3841,13 +3851,14 @@ fn keys_are_not_deposited_when_the_device_changes_during_the_check() {
 fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let world = World::new();
     let old = world.create_vault("old");
+    let fresh = world.create_vault("fresh");
     let device = world.password_device("device");
     let (url, hang) = world.with_account_request_while(Relayed::Hang);
     device.set_server(&url);
     device.unlock_with_password().unwrap();
     device.write(&old, "api").unwrap();
-    let fresh = world.create_vault("fresh");
-    session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
+    // `fresh` の鍵だけが、登録したときから変わった状態にする。
+    device.change_config(|config| config.stored.get_mut(&fresh).unwrap().key_epoch += 1);
     device.link().lock().unwrap();
     hang.store(true, std::sync::atomic::Ordering::Relaxed);
     let unlock = || {
