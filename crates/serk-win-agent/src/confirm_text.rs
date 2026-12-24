@@ -247,10 +247,10 @@ pub fn looks_like_id(name: &str) -> bool {
     let ascii: Zeroizing<String> = Zeroizing::new(
         name.chars()
             // 見えない文字は、挟んでも利用者には続いて見える
-            .filter(|c| !is_hidden_char(*c) || c.is_whitespace())
+            .filter(|c| !is_invisible(*c))
             .map(|c| match c {
                 '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-                c if c.is_whitespace() => ' ',
+                '\u{3000}' => ' ',
                 c => c,
             })
             .collect(),
@@ -277,8 +277,43 @@ pub fn looks_like_id(name: &str) -> bool {
                 && count(&joined, char::is_ascii_uppercase) > 1
                 && count(&joined, char::is_ascii_lowercase) > 1
         });
-        long || spaced
+        // 2〜3 個に分けただけの ID。普通の単語と取り違えないよう、どれも大文字・小文字・数字を含むときだけ
+        let split = (2..=3).any(|n| {
+            words.windows(n).any(|w| {
+                w.iter().map(|p| p.len()).sum::<usize>() >= ID_LIKE_CHARS
+                    && w.iter().all(|p| {
+                        count(p, char::is_ascii_digit) > 0
+                            && count(p, char::is_ascii_uppercase) > 0
+                            && count(p, char::is_ascii_lowercase) > 0
+                    })
+            })
+        });
+        long || spaced || split
     })
+}
+
+/// 画面に出ない文字か、空白に見える文字か（半角と全角の空白を除く）。
+///
+/// Unicode の Default_Ignorable_Code_Point と、制御文字、幅の違う空白、中身の無い点字と字母。
+fn is_invisible(c: char) -> bool {
+    is_hidden_char(c) && c != '\u{3000}'
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
 /// Vault の一覧。
@@ -403,6 +438,13 @@ impl ConfirmItem {
         item.mono = true;
         item
     }
+
+    fn write_line(&self, out: &mut Zeroizing<String>) {
+        out.push_str(&self.label);
+        out.push_str(": ");
+        out.push_str(&self.value);
+        out.push('\n');
+    }
 }
 
 /// 時間付きの許可の提示。
@@ -424,6 +466,8 @@ pub struct ConfirmText {
     pub operation: ConfirmOperation,
     /// 見出し。利用者が付けた名前や申告の値を入れない。
     pub heading: String,
+    /// Vault の一覧より上に出す項目（件数や、一覧の外まで及ぶ許可）。一覧が長くても隠れない。
+    pub lead_items: Vec<ConfirmItem>,
     pub vaults: Vec<VaultGroup>,
     /// ほかの画面と見比べる確認コード。
     pub code: Option<String>,
@@ -658,13 +702,14 @@ impl ConfirmText {
         if self.is_sensitive() {
             out.push_str("高機密の Vault\n");
         }
+        for i in &self.lead_items {
+            i.write_line(&mut out);
+        }
         for g in self.vaults.iter().filter(|g| !g.folded) {
             g.write_lines(&mut out);
         }
         for i in &self.items {
-            out.push_str(&format!("{}: ", i.label));
-            out.push_str(&i.value);
-            out.push('\n');
+            i.write_line(&mut out);
         }
         for n in &self.notices {
             out.push_str(n);
@@ -687,9 +732,7 @@ impl ConfirmText {
             g.write_lines(&mut out);
         }
         for i in &self.details {
-            out.push_str(&format!("{}: ", i.label));
-            out.push_str(&i.value);
-            out.push('\n');
+            i.write_line(&mut out);
         }
         if let (Some(t), Some(button)) = (&self.timed, self.timed_button()) {
             out.push_str(&format!(
@@ -731,8 +774,39 @@ mod tests {
             "Ｚｘ５ｇ１ＩＹＧＥｂＦＮＪｏ５２ＯＰｈ７ＹＱ",
             "Zx5g1IYG\u{200B}EbFNJo52OPh7YQ",
             "0f8c2d1e0f8c2d1e",
+            "Zx5g1IYG EbFNJo52OPh7YQ",
         ] {
             assert!(looks_like_id(name), "{name}");
+        }
+        // 表示されない文字と、空白に見える文字を挟んでも見つける
+        for hidden in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{17B4}',
+            '\u{180E}',
+            '\u{2009}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FFA0}',
+            '\u{FFF0}',
+            '\u{1D173}',
+            '\u{E0020}',
+            '\u{E0100}',
+        ] {
+            let name = format!("Zx5g1IYG{hidden}EbFNJo52OPh7YQ");
+            assert!(looks_like_id(&name), "U+{:04X}", hidden as u32);
+            let name: String = "Zx5g1IYGEbFNJo52OPh7YQ"
+                .chars()
+                .flat_map(|c| [c, hidden])
+                .collect();
+            assert!(
+                looks_like_id(&name),
+                "U+{:04X}（1 文字ごと）",
+                hidden as u32
+            );
         }
         for name in [
             "本番データベース",
@@ -741,6 +815,7 @@ mod tests {
             "My Production Database",
             "CI/CD",
             "web app 2026",
+            "Example Shop 2025 backup",
         ] {
             assert!(!looks_like_id(name), "{name}");
         }

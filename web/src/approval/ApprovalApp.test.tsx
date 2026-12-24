@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
 import { ApprovalApp, VERIFYING_STATUS } from "./ApprovalApp";
 import type { Prompt, PromptVault } from "./prompt";
 import type { Bridge, Outgoing } from "./protocol";
@@ -192,7 +193,7 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     expect(sent).toEqual([{ type: "ready" }]);
     send(SHOW);
-    expect(screen.getByRole("alertdialog", { name: "Vault の読み取り" })).toBeInTheDocument();
+    expect(screen.getByRole("alertdialog", { name: "アイテムの読み取り" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
   });
 
@@ -266,8 +267,11 @@ function show(name: Name, change?: (p: Prompt) => void) {
 const framedIds = (root: ParentNode = document) =>
   [...root.querySelectorAll(".brand-vault-id .brand-sr-only")].map((e) => e.textContent?.replace("Vault ID ", ""));
 
-/** 値の隣の印。 */
-const tagNear = (el: HTMLElement) => el.closest("p, div")?.querySelector(".approval-tag")?.textContent;
+/** 値と同じ行の印。1 行（`data-row`）に入る印は 1 つだけ。 */
+const tagNear = (el: HTMLElement) => {
+  const tags = el.closest("[data-row]")?.querySelectorAll(".approval-tag") ?? [];
+  return tags.length === 1 ? tags[0]?.textContent : `${tags.length} 個`;
+};
 
 const LOGIN = "Zx5g1IYGEbFNJo52OPh7YQ";
 const SHARED = "X3VrK2FKD5t6vS3l3Eo2IQ";
@@ -365,6 +369,82 @@ describe("偽の要求を見分けるための情報", () => {
     expect(screen.getByText("高機密")).toBeInTheDocument();
   });
 
+  it("未確認の値のすべてで、値と「未確認」が同じ行にある。理由は見出しも付ける", () => {
+    show("sensitive", (p) => {
+      p.command!.reason = "確認済み：要求元と Vault は Windows で確認しました。";
+      p.requester!.peer = { origin: ORIGIN, account_id: ACCOUNT };
+      Object.assign(p.vaults[0]!.vaults[0]!, { name_unverified: true });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "詳細" }));
+    const reason = screen.getByText(/^確認済み：要求元/);
+    expect(reason.closest("[data-row]")).toHaveTextContent(/^理由/);
+    for (const el of [
+      reason,
+      screen.getByText("serk read prod/db"),
+      screen.getByText("本番"),
+      screen.getByText(/^CLI（WSL）/),
+      screen.getByText(ORIGIN),
+      screen.getByText(ACCOUNT),
+      screen.getByText("31337"),
+    ]) {
+      expect(tagNear(el), el.textContent ?? "").toBe("未確認");
+    }
+  });
+
+  it("対象が 1 つの画面では、申告の値で Vault の欄を縮めず、長い値はその中でスクロールする", () => {
+    show("sensitive");
+    expect(document.getElementById("approval-deck")).toHaveAttribute("data-single");
+    const css = readFileSync("src/approval/approval.css", "utf8");
+    expect(css).toMatch(/\.approval-deck\[data-single\] \{[^}]*flex: none;/);
+    for (const value of ["serk read prod/db", "本番 DB のマイグレーション", "本番"]) {
+      expect(screen.getByText(value).closest(".approval-clamp"), value).not.toBeNull();
+    }
+  });
+
+  it("一覧が 5 件以上か、スクロールするときは、変更ごとの件数をスクロールしない所に出す", () => {
+    const many = (n: number) => (p: Prompt) => {
+      const [v] = p.vaults[0]!.vaults;
+      p.vaults[0]!.vaults = Array.from({ length: n }, (_, i) => ({
+        ...v!,
+        id: `vault-${i}`,
+        change: v!.change === null ? null : i < 12 ? "added" : i === 12 ? "removed" : "unchanged",
+      }));
+    };
+    const summary = () => document.querySelector(".approval-counts");
+    for (const [name, n, text] of [
+      ["extension_vaults", 16, "追加 12解除 1変更なし 3"],
+      ["extension_vaults", 5, "追加 5"],
+      ["extension", 12, "Vault 12 件"],
+    ] as const) {
+      const { unmount } = show(name, many(n));
+      expect(summary()?.textContent).toBe(text);
+      expect(summary()?.closest("[data-scroll]")).toBeNull();
+      expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(new RegExp(text.slice(0, 5)));
+      unmount();
+    }
+    const { unmount } = show("extension_vaults", many(4));
+    expect(summary()).toBeNull();
+    unmount();
+    // 4 件以下でも、欄に収まらなければ出す
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(500);
+    show("extension_vaults");
+    expect(summary()?.textContent).toBe("追加 1解除 1変更なし 1");
+    height.mockRestore();
+  });
+
+  it("鍵の削除の件数と、一覧に無い Vault の扱いは、一覧より上に出す", () => {
+    for (const [name, label] of [
+      ["forget", "削除する鍵の数"],
+      ["policy", /^一覧に無い Vault（/],
+    ] as const) {
+      const { unmount } = show(name);
+      const row = screen.getByText(label);
+      const list = document.querySelector(".approval-group")!;
+      expect(row.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING, name).toBeTruthy();
+      unmount();
+    }
+  });
+
   it("コマンドが送られてこなければ、不明と出す", () => {
     show("store");
     expect(tagNear(screen.getByText("コマンド不明"))).toBe("未確認");
@@ -439,7 +519,7 @@ describe("偽の要求を見分けるための情報", () => {
       p.timed?.scope,
       p.timed?.caution,
       ...p.notices,
-      ...[...p.items, ...p.details].flatMap((i) => [i.label, i.value]),
+      ...[...p.lead_items, ...p.items, ...p.details].flatMap((i) => [i.label, i.value]),
       ...p.vaults.flatMap((g) => [
         g.label,
         g.peer?.origin,

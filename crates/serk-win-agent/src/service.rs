@@ -3339,7 +3339,7 @@ mod tests {
         assert!(p[0].message(false).contains("鍵の ID: prod-key"));
         assert!(p[0].message(false).contains("コマンド（未確認）: 不明"));
         let m = p[1].message(false).to_string();
-        assert!(m.starts_with("serk: Vault の読み取り"));
+        assert!(m.starts_with("serk: アイテムの読み取り"));
         assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム ID: db"));
         assert!(m.contains("鍵の ID: prod-key"));

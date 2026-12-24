@@ -18,6 +18,7 @@
         "value": "可"
       }
     ],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_key_store",
     "requester": {
@@ -68,6 +69,7 @@
         "value": "TvSIukCGrF23Edqvdh9ImA"
       }
     ],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_creation",
     "requester": {
@@ -89,6 +91,7 @@
     "details": [],
     "heading": "署名鍵のチェックポイントの登録",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "creator_key",
     "requester": {
@@ -110,6 +113,7 @@
     "details": [],
     "heading": "署名鍵の作成",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "creator_key",
     "requester": {
@@ -131,6 +135,7 @@
     "details": [],
     "heading": "Vault の作成に使う公開鍵の登録",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "creator_key",
     "requester": {
@@ -158,6 +163,7 @@
     ],
     "heading": "Vault の鍵の保存",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_key_store",
     "requester": {
@@ -212,6 +218,7 @@
         "value": "secret-key"
       }
     ],
+    "lead_items": [],
     "notices": [],
     "operation": "device_key",
     "requester": {
@@ -230,6 +237,7 @@
     "details": [],
     "heading": "拡張機能と CLI のロック解除",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "extension_unlock",
     "requester": {
@@ -284,6 +292,7 @@
     ],
     "heading": "拡張機能で使う Vault の変更",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "extension_vaults",
     "requester": {
@@ -347,6 +356,7 @@
     ],
     "heading": "拡張機能で使う Vault の変更",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "extension_vaults",
     "requester": {
@@ -409,16 +419,17 @@
     },
     "details": [],
     "heading": "保存した鍵の削除",
-    "items": [
-      {
-        "label": "鍵の ID",
-        "mono": true,
-        "value": "acc: で始まるもの"
-      },
+    "items": [],
+    "lead_items": [
       {
         "label": "削除する鍵の数",
         "mono": false,
         "value": "2"
+      },
+      {
+        "label": "鍵の ID",
+        "mono": true,
+        "value": "acc: で始まるもの"
       }
     ],
     "notices": [],
@@ -463,6 +474,7 @@
     ],
     "heading": "高機密の設定の反映",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "policy_marks",
     "requester": {
@@ -542,7 +554,7 @@
         "value": "0f8c2d1e"
       }
     ],
-    "heading": "Vault の読み取り",
+    "heading": "アイテムの読み取り",
     "items": [
       {
         "label": "承認ポリシー",
@@ -550,6 +562,7 @@
         "value": "未承認"
       }
     ],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_access",
     "requester": {
@@ -586,6 +599,7 @@
     "details": [],
     "heading": "WebUI の登録の更新",
     "items": [],
+    "lead_items": [],
     "notices": [
       "登録済みのブラウザとの接続を解除します"
     ],
@@ -621,11 +635,6 @@
     "heading": "承認ポリシーの変更",
     "items": [
       {
-        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
-        "mono": false,
-        "value": "ロック解除中は承認なし"
-      },
-      {
         "label": "ロック解除の有効時間",
         "mono": false,
         "value": "15 分間"
@@ -637,6 +646,13 @@
       },
       {
         "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "lead_items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
         "mono": false,
         "value": "ロック解除中は承認なし"
       }
@@ -705,11 +721,6 @@
     "heading": "承認ポリシーの有効化",
     "items": [
       {
-        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
-        "mono": false,
-        "value": "ロック解除中は承認なし"
-      },
-      {
         "label": "ロック解除の有効時間",
         "mono": false,
         "value": "15 分間"
@@ -721,6 +732,13 @@
       },
       {
         "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "lead_items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
         "mono": false,
         "value": "ロック解除中は承認なし"
       }
@@ -780,11 +798,6 @@
     "heading": "承認ポリシーの変更",
     "items": [
       {
-        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
-        "mono": false,
-        "value": "ロック解除中は承認なし"
-      },
-      {
         "label": "ロック解除の有効時間",
         "mono": false,
         "value": "15 分間"
@@ -796,6 +809,13 @@
       },
       {
         "label": "一覧に無いデバイスの鍵（あとから保存する鍵を含む）",
+        "mono": false,
+        "value": "ロック解除中は承認なし"
+      }
+    ],
+    "lead_items": [
+      {
+        "label": "一覧に無い Vault（あとから追加する Vault を含む）",
         "mono": false,
         "value": "ロック解除中は承認なし"
       }
@@ -908,8 +928,9 @@
         "value": "0f8c2d1e"
       }
     ],
-    "heading": "Vault の読み取り",
+    "heading": "アイテムの読み取り",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_access",
     "requester": {
@@ -960,6 +981,7 @@
         "value": "acc:v:30c1c98b"
       }
     ],
+    "lead_items": [],
     "notices": [],
     "operation": "vault_key_store",
     "requester": {
@@ -996,6 +1018,7 @@
     "details": [],
     "heading": "CLI のロック解除",
     "items": [],
+    "lead_items": [],
     "notices": [],
     "operation": "unlock",
     "requester": {

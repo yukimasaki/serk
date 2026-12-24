@@ -84,6 +84,32 @@
       0 5.4px 9px -2.4px var(--brand-shade);
   }
 
+  /* 対象が 1 つなら縮めない。申告の値がどれだけ長くても、名前と Vault ID を見せたままにする */
+  .approval-deck[data-single] {
+    flex: none;
+  }
+
+  /* 名前や申告の値は、3 行で切ってその中でスクロールする */
+  .approval-clamp {
+    min-width: 0;
+    max-height: 3lh;
+    overflow: auto;
+    scrollbar-width: thin;
+  }
+
+  .approval-counts {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    gap: 0 20px;
+    padding: 0 32px 10px;
+    font-weight: 700;
+  }
+
+  .approval h1:has(+ .approval-counts) {
+    padding-bottom: 8px;
+  }
+
   .approval-deck:not(:has(.approval-vaults, .approval-single)) {
     min-height: 60px;
   }
@@ -104,8 +130,7 @@
 
   .approval-name {
     display: flex;
-    flex-wrap: wrap;
-    gap: 2px 8px;
+    gap: 8px;
     align-items: center;
     margin-bottom: 4px;
     font-size: 15px;
@@ -155,7 +180,8 @@
   }
 
   .approval-group + .approval-group,
-  .approval-group + .approval-items {
+  .approval-group + .approval-items,
+  .approval-items + .approval-group {
     margin-top: 8px;
     border-top: 1px solid var(--brand-line);
   }
@@ -164,16 +190,12 @@
     padding-top: 12px;
   }
 
-  .approval-group-peer {
-    display: flex;
-    gap: 10px;
-    align-items: flex-start;
-    justify-content: space-between;
+  .approval-group > .approval-peer {
     padding-top: 8px;
     color: var(--brand-ink-2);
   }
 
-  .approval-group > h2 + .approval-group-peer {
+  .approval-group > h2 + .approval-peer {
     padding-top: 2px;
   }
 
@@ -254,6 +276,12 @@
     scrollbar-width: thin;
   }
 
+  /* 申告の値があるときは、一覧より先にこちらを縮める（長い値で Vault ID を押し出させない） */
+  .approval-rest[data-declared] {
+    flex-basis: 0;
+    min-height: 90px;
+  }
+
   .approval-command {
     padding-top: 22px;
   }
@@ -265,14 +293,26 @@
     justify-content: space-between;
   }
 
-  .approval-command code {
+  .approval-command > div + div {
+    margin-top: 6px;
+  }
+
+  .approval-command-line,
+  .approval-reason {
+    flex: 1;
+  }
+
+  .approval-command-line {
     font-size: 19px;
     font-weight: 600;
     line-height: 1.35;
   }
 
-  .approval-command p {
-    margin-top: 4px;
+  .approval-reason-label {
+    flex: none;
+    color: var(--brand-ink-2);
+    font-size: 13px;
+    line-height: 22px;
   }
 
   .approval-tag {
@@ -395,6 +435,10 @@
     border-top: 1px solid var(--brand-line);
   }
 
+  .approval-items dt > .approval-tag {
+    margin-left: 8px;
+  }
+
   .approval-requester > p:not(.approval-peer) {
     display: flex;
     flex-wrap: wrap;
@@ -406,6 +450,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 2px 18px;
+    align-items: center;
     min-width: 0;
     font-size: 12px;
     line-height: 1.6;
@@ -507,6 +552,42 @@
     border-top-color: var(--brand-ink);
     border-radius: 50%;
     animation: approval-spin 0.8s linear infinite;
+  }
+
+  /* 低い窓（拡大率の高い画面など）では、図形と余白を小さくする */
+  @media (max-height: 560px) {
+    .approval h1 {
+      padding: 10px 32px 12px;
+      font-size: 22px;
+    }
+
+    .approval h1:has(+ .approval-counts) {
+      padding-bottom: 4px;
+    }
+
+    .approval-counts {
+      padding-bottom: 6px;
+    }
+
+    .approval-deck {
+      min-height: 92px;
+    }
+
+    .approval-single {
+      min-height: 0;
+    }
+
+    .approval-ring {
+      zoom: 0.62;
+    }
+
+    .approval-command {
+      padding-top: 12px;
+    }
+
+    .approval-actions {
+      padding-block: 14px;
+    }
   }
 
   @media (prefers-reduced-motion: reduce) {

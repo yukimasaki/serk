@@ -1803,11 +1803,11 @@ impl AgentCore {
                 vaults_of(prompt),
             )
         });
+        text.lead_items.push(ConfirmItem::text(
+            "一覧に無い Vault（あとから追加する Vault を含む）",
+            rule(c.default_vault.require_prompt_every_time),
+        ));
         text.items.extend([
-            ConfirmItem::text(
-                "一覧に無い Vault（あとから追加する Vault を含む）",
-                rule(c.default_vault.require_prompt_every_time),
-            ),
             ConfirmItem::text("ロック解除の有効時間", format_duration(c.unlock_timeout)),
             ConfirmItem::text("時間付きの許可の上限", mins(c.max_grant)),
         ]);
@@ -2494,9 +2494,9 @@ fn forget_prompt_text(
                 .collect(),
         )
     });
-    text.items.extend([
-        target,
+    text.lead_items.extend([
         ConfirmItem::text("削除する鍵の数", matched.to_string()),
+        target,
     ]);
     declare_caller(
         &mut text,
@@ -2587,9 +2587,11 @@ fn vault_text(
         ),
         _ => ConfirmText::new(
             ConfirmOperation::VaultAccess,
-            match kind {
-                RecordKind::Item => format!("Vault の{op}"),
-                _ => format!("Vault の{}の{op}", kind.label()),
+            // 今回のみの許可は 1 つのアイテムに効く。Vault 全体の要求と、見出しで見分けられるようにする
+            match (kind, &req.item_id) {
+                (RecordKind::Item, None) => format!("Vault の{op}"),
+                (RecordKind::VaultMetadata, _) => format!("Vault の{}の{op}", kind.label()),
+                _ => format!("{}の{op}", kind.label()),
             },
             "許可",
         ),
@@ -3301,7 +3303,7 @@ mod tests {
         assert!(m.contains("Vault: prod（本番）"));
         assert!(m.contains("アイテム ID: db-password"));
         assert!(m.contains("鍵の ID: prod-key"));
-        assert!(m.contains("serk: Vault の読み取り\n"));
+        assert!(m.contains("serk: アイテムの読み取り\n"));
         assert!(m.contains("コマンド（未確認）: 不明"));
         assert!(m.contains("理由（未確認）: なし"));
         assert!(m.contains("接続元プロセス（確認済み）: 4242"));
