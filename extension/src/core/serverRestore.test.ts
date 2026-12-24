@@ -622,6 +622,19 @@ describe("署名鍵の一覧が戻ったとき", () => {
       expect((await confirm(c)).view).toMatchObject({ status: "unlocked", restored: { confirmed: true, signers: 1 } });
     });
 
+    it("アカウントの鍵を作り直したら、ログインし直したあとに署名鍵の知らせを出さない", async () => {
+      const { c } = await lost();
+      await call(c, loginRequest());
+      expect((await confirm(c)).view.restored).toMatchObject({ signers: 1 });
+      await rotateAccountKey();
+      await signIn(c);
+      expect(c.view().restored).toMatchObject({ confirmed: true });
+      expect(c.view().restored?.signers).toBeUndefined();
+      const again = new Controller(platform);
+      await call(again, { type: "sync" });
+      expect(again.view().restored?.signers).toBeUndefined();
+    });
+
     it("公開鍵ラップの Vault を選んでいなくても、CLI で戻したあとのログインで、知らせが消える", async () => {
       const { c, next } = await lost();
       await call(c, loginRequest());

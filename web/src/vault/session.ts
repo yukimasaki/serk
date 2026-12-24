@@ -532,6 +532,9 @@ function rotationCreatorPinKey(accountId: string, pending: string): string {
   return `serk/creation-rotation/${accountId}/${pending}`;
 }
 
+/** 復元の確認で確かめた今の Account Key の ID と、その一覧で有効に戻った、失効した署名鍵の ID。 */
+type ReturnedSigners = { accountKeyId: string | null; lost: string[] };
+
 /**
  * サーバの復元の確認の本体（ADR 0019 の 7-1）。`stage`（入力したマスターパスワードと Secret Key の第 1 段）で
  * サーバの今の鍵を開け、開けて確かめたものだけから、このアカウントの控えを作り直す。開けない・通信に失敗した・
@@ -543,8 +546,7 @@ function rotationCreatorPinKey(accountId: string, pending: string): string {
  * `null`）。控えに無い ID への巻き戻しと、変える前のマスターパスワードへの巻き戻しは、これと比べて見つける。世代は
  * サーバの申告で、ラップの AAD に入っていないので、世代だけに頼らない。
  * `authenticated` は、パスワードをほかの方法で確かめてあるか（開くものが 1 つも無いときに要る）。`beforeWrite` は、
- * 書く直前に呼ぶ（取り消されていれば例外を投げる）。確かめた今の Account Key の ID と、確認した一覧で有効に戻った、
- * 失効した署名鍵の ID を返す。
+ * 書く直前に呼ぶ（取り消されていれば例外を投げる）。
  */
 async function confirmServerState(
   api: ApiClient,
@@ -556,7 +558,7 @@ async function confirmServerState(
   opened: { master: MasterState; passwordChanged: boolean } | null,
   authenticated: boolean,
   beforeWrite: () => void = () => undefined,
-): Promise<{ accountKeyId: string | null; lost: string[] }> {
+): Promise<ReturnedSigners> {
   const local = () => ({ accountKeys: accountKeys.read(), revisions: knownRevisions.snapshot() });
   const before = local();
   const master = await readMasterState(api);
@@ -1265,8 +1267,8 @@ export class VaultSession {
   private resets: number;
   /** このセッションで復元を確認し、まだ案内を閉じていない。 */
   private restoreConfirmed = false;
-  /** 復元の確認で有効に戻った、失効した署名鍵の ID。 */
-  private returnedSigners: string[] = [];
+  /** 復元の確認で有効に戻った、失効した署名鍵の ID と、その一覧の Account Key（作り直したら、もう使われない）。 */
+  private returnedSigners: ReturnedSigners = { accountKeyId: null, lost: [] };
   private rolledBack: RolledBack | null = null;
   /** 届いた署名鍵の一覧が、確かめた一覧より古い（公開鍵ラップの Vault を開けない）。 */
   private creatorRolledBack = false;
@@ -1396,11 +1398,11 @@ export class VaultSession {
       try {
         account = await resolveAccount(api, email);
         const { accountKeys, knownRevisions } = openRecords(account);
-        let returnedSigners: string[] = [];
+        let returnedSigners: ReturnedSigners | null = null;
         if (confirmRestore) {
           // パスワードを確かめたのはサーバの申告だが、これが効くのは、控えにもサーバにも Vault の無い版 1（開いて
           // 確かめるものも、守るものも無い）のときだけ。それ以外は、鍵を開けることで確かめる。
-          ({ lost: returnedSigners } = await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, confirmRestore, null, true));
+          returnedSigners = await confirmServerState(api, stage, account.accountId, accountKeys, knownRevisions, confirmRestore, null, true);
         }
         const state = await readCheckedMasterState(api, accountKeys);
         const { generation, kdf: masterKdf, account: accountKey, pending } = state;
@@ -1411,7 +1413,7 @@ export class VaultSession {
         accountKeys.advance(state, { account: true, pending: true });
         session = new VaultSession(api, account, kdf, client, stage, keyring, master, digest, accountKeys, knownRevisions, state.seen.resets);
         session.restoreConfirmed = confirmRestore !== null;
-        session.returnedSigners = returnedSigners;
+        if (returnedSigners) session.returnedSigners = returnedSigners;
       } catch (err) {
         await api.logout().catch(() => undefined);
         throw err;
@@ -1922,7 +1924,8 @@ export class VaultSession {
     const accountKey = account !== null && account === this.master.account?.id;
     if (!this.restoreConfirmed && !accountKey && reverted.length === 0) return null;
     // 確認のあとに失効し直した（CLI で一覧を戻した）ものは数えない。
-    const signers = this.restoreConfirmed ? stillValid(this.returnedSigners, this.creatorRegistry).length : 0;
+    const { accountKeyId, lost } = this.returnedSigners;
+    const signers = this.restoreConfirmed && accountKeyId === this.master.account?.id ? stillValid(lost, this.creatorRegistry).length : 0;
     return { confirmed: this.restoreConfirmed, accountKey, vaults: reverted.sort(), ...(signers > 0 && { signers }) };
   }
 
@@ -1969,7 +1972,7 @@ export class VaultSession {
     const epoch = this.epoch;
     const stage = await deriveFirstStage(this.client, password, secretKey, this.kdf);
     let digest: string;
-    let confirmed: { accountKeyId: string | null; lost: string[] };
+    let confirmed: ReturnedSigners;
     try {
       ({ digest } = await takeAuthKey(stage));
       confirmed = await confirmServerState(
@@ -1990,8 +1993,8 @@ export class VaultSession {
     this.authDigest = digest;
     this.restoreConfirmed = true;
     // 前の確認で写しを替えたので、そのとき有効に戻ったものは、もう `lost` に出ない。同じ鍵の一覧なら、足して残す。
-    const before = confirmed.accountKeyId === this.master.account?.id ? this.returnedSigners : [];
-    this.returnedSigners = [...new Set([...before, ...confirmed.lost])];
+    const before = confirmed.accountKeyId === this.returnedSigners.accountKeyId ? this.returnedSigners.lost : [];
+    this.returnedSigners = { ...confirmed, lost: [...new Set([...before, ...confirmed.lost])] };
     this.lock();
     await this.unlock(password, secretKey);
   }

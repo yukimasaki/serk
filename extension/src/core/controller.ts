@@ -436,13 +436,17 @@ type RestoreOffer = Pick<StoredAccount, "serverUrl" | "email"> & {
 
 type Identity = Pick<StoredAccount, "serverUrl" | "email" | "accountId">;
 
-/** 復元を確認したアカウントと、確認した一覧で有効に戻った、失効した署名鍵の ID。 */
-type RestoreConfirmed = Identity & { signers?: string[] };
+/**
+ * 復元を確認したアカウントと、確認した一覧で有効に戻った、失効した署名鍵の ID。`accountKeyId` はその一覧の
+ * Account Key（作り直したら、もう使われない）。
+ */
+type RestoreConfirmed = Identity & { returned?: { accountKeyId: string; signers: string[] } };
 
 function parseRestoreConfirmed(value: unknown): RestoreConfirmed | null {
   const identity = parseIdentity(value);
-  const { signers } = (value ?? {}) as { signers?: unknown };
-  return identity && Array.isArray(signers) && signers.every((id) => typeof id === "string") ? { ...identity, signers } : identity;
+  const { accountKeyId, signers } = ((value ?? {}) as { returned?: { accountKeyId?: unknown; signers?: unknown } }).returned ?? {};
+  return identity && typeof accountKeyId === "string" && Array.isArray(signers) && signers.every((id) => typeof id === "string")
+    ? { ...identity, returned: { accountKeyId, signers } } : identity;
 }
 
 /** 復元の確認で比べる、前に開いて確かめた鍵の状態。Secret Key・鍵・トークンは入れない。 */
@@ -3156,7 +3160,8 @@ export class Controller {
     const accountKey = accountKeyId !== null && (account.agent ? older > 0 : accountKeyId === account.accountKeyId);
     const confirmed = sameAccount(account, this.restoreConfirmed ?? { serverUrl: "", email: "" }) !== null;
     if (!confirmed && !accountKey && older === 0) return undefined;
-    const signers = confirmed ? this.restoreConfirmed?.signers?.length ?? 0 : 0;
+    const returned = confirmed ? this.restoreConfirmed?.returned : undefined;
+    const signers = returned?.accountKeyId === account.accountKeyId ? returned?.signers.length ?? 0 : 0;
     return { confirmed, accountKey, vaults: older, ...(signers > 0 && { signers }) };
   }
 
@@ -3215,9 +3220,8 @@ export class Controller {
     }
     const { server, pin, registry, lost } = read;
     // 前の確認で写しを替えたので、そのとき有効に戻ったものは、もう `lost` に出ない。同じ鍵の一覧なら、足して残す。
-    const earlier = this.restoreConfirmed;
-    const sameKey = !!earlier && sameAccount(record(), earlier)?.accountKeyId === accountKeyId;
-    const signers = [...new Set([...(sameKey ? stillValid(earlier.signers ?? [], registry) : []), ...lost])];
+    const earlier = this.restoreConfirmed?.accountId === accountId ? this.restoreConfirmed?.returned : undefined;
+    const signers = [...new Set([...(earlier?.accountKeyId === accountKeyId ? stillValid(earlier?.signers ?? [], registry) : []), ...lost])];
     // 控えた公開鍵の世代も、ログインで下限として比べる（`afterSignIn`）。古ければ、公開鍵ラップの Vault の巻き戻しに数える。
     const recipientFloor = record()?.accountEncryption?.last_generation ?? 0;
     const recipient = recipientFloor > 0 ? await api.accountEncryptionKey() : null;
@@ -3276,7 +3280,9 @@ export class Controller {
       });
     }));
     if (next !== epoch) await session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
-    await this.setRestoreConfirmed(this.restoreConfirmed && { ...this.restoreConfirmed, signers });
+    await this.setRestoreConfirmed(this.restoreConfirmed && {
+      ...this.restoreConfirmed, ...(accountKeyId !== null && { returned: { accountKeyId, signers } }),
+    });
     this.check(next);
     return { epoch: next, masterKdf: master.kdf };
   }
@@ -4037,9 +4043,10 @@ export class Controller {
   /** 復元の確認のあとに失効し直した（CLI で一覧を戻した）署名鍵を、案内から外す。 */
   private async forgetRevokedSigners(registry: CreatorRegistry): Promise<void> {
     const confirmed = this.restoreConfirmed;
-    if (!confirmed?.signers || confirmed.accountId !== registry.account_id) return;
-    const signers = stillValid(confirmed.signers, registry);
-    if (signers.length < confirmed.signers.length) await this.setRestoreConfirmed({ ...confirmed, signers });
+    const returned = confirmed?.returned;
+    if (!returned || confirmed.accountId !== registry.account_id || returned.accountKeyId !== registry.account_key_id) return;
+    const signers = stillValid(returned.signers, registry);
+    if (signers.length < returned.signers.length) await this.setRestoreConfirmed({ ...confirmed, returned: { ...returned, signers } });
   }
 
   /** 読んでから書くまでを排他にしていない。必ず `enqueue` の中から呼ぶ（復元の確認も同じキューの中で書く）。 */
