@@ -50,7 +50,7 @@ impl Default for VaultNames {
     }
 }
 
-fn clip(name: &str) -> Zeroizing<String> {
+pub(crate) fn clip(name: &str) -> Zeroizing<String> {
     Zeroizing::new(name.chars().take(MAX_VAULT_NAME_CHARS).collect())
 }
 
@@ -64,18 +64,19 @@ impl VaultNames {
             .map(|n| n.name.as_str())
     }
 
-    /// 控えてある名前が `name` と違うか。控えが無ければ偽。
-    pub fn differs(&self, vault_id: &str, name: &str) -> bool {
-        self.get(vault_id)
-            .is_some_and(|saved| saved != clip(name).as_str())
-    }
-
     /// 名前を控えた写しを返す。変わらなければ、または上限を超えるなら `None`。
+    ///
+    /// 同じ Vault のほかの鍵の項目も同じ名前にそろえる。鍵を消したときに、画面に出していない名前へ
+    /// 切り替わらないようにするため。
     pub fn with(&self, key_id: &str, vault_id: &str, name: &str) -> Option<Self> {
         let name = clip(name);
         let known = self.names.get(key_id);
-        if known.is_some_and(|n| n.vault_id == vault_id && n.name == *name)
-            && self.get(vault_id) == Some(name.as_str())
+        if known.is_some_and(|n| n.vault_id == vault_id)
+            && self
+                .names
+                .values()
+                .filter(|n| n.vault_id == vault_id)
+                .all(|n| n.name == *name)
         {
             return None;
         }
@@ -84,6 +85,10 @@ impl VaultNames {
         }
         let order = self.names.values().map(|n| n.order).max().unwrap_or(0) + 1;
         let mut next = self.clone();
+        for other in next.names.values_mut().filter(|n| n.vault_id == vault_id) {
+            other.name.zeroize();
+            other.name = name.to_string();
+        }
         next.names.insert(
             key_id.to_owned(),
             VaultName {
@@ -130,10 +135,8 @@ mod tests {
         let names = names.with("new", "v", "後").unwrap();
         assert_eq!(names.get("v"), Some("後"));
         assert_eq!(names.with("new", "v", "後"), None);
-        assert!(names.differs("v", "別"));
-        assert!(!names.differs("other", "別"));
         let names = names.retained(|id| id == "old").unwrap();
-        assert_eq!(names.get("v"), Some("前"));
+        assert_eq!(names.get("v"), Some("後"), "残る鍵の名前もそろえてある");
         assert_eq!(names.retained(|_| true), None);
         assert_eq!(names.retained(|_| false).unwrap().get("v"), None);
     }

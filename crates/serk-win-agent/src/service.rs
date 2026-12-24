@@ -2064,13 +2064,24 @@ impl<P: Platform> Service<P> {
             use sha2::Digest as _;
             sha2::Sha256::digest(&bytes).into()
         };
+        // 画面の名前はメタデータから読むので、送り直しで替えられないようにする
+        let added_metadata: Vec<String> = add
+            .iter()
+            .flat_map(|v| [v.vault_id.clone(), v.metadata_ciphertext.clone()])
+            .collect();
         // 増える Vault があるときは、解錠の世代に承認を結び付ける（鍵を選んだ状態が変われば断る）。
         // 減らすだけなら、`set_policy` と同じく世代に結び付けず、ロックの世代番号で無効にする。
         let approval_generation = if add.is_empty() { None } else { generation };
         if let Err(resp) = self.signed_gate(
             s,
             id,
-            Subject::set_extension_vaults(base, next_version, body_sha256, &added_key_ids),
+            Subject::set_extension_vaults(
+                base,
+                next_version,
+                body_sha256,
+                &added_key_ids,
+                &added_metadata,
+            ),
             &text,
             None,
             core.lock_epoch(),
@@ -8364,15 +8375,16 @@ mod tests {
             false
         );
         assert_eq!(saved().as_deref(), Some("本番"));
-        // 承認すれば、画面に出した名前に変わる。時間付きの許可を選ぶ
+        // 承認すれば、画面に出した名前に変わる
         let c = f.challenge(&real);
         assert!(prompt_body(&request_of(&c)).contains("Vault: dev（本番 DB）"));
         assert_eq!(
-            f.send(&with_proof(&real, &c, key(), "grant:300"))["ok"],
+            f.send(&with_proof(&real, &c, key(), CHOICE_ONCE))["ok"],
             true
         );
         assert_eq!(saved().as_deref(), Some("本番 DB"));
-        // 時間付きの許可の期限内は画面を出さないので、名前も変えない
+        // 名前が変わらない承認では、時間付きの許可を選べる。期限内は画面を出さないので、名前も変えない
+        assert_eq!(f.approved(&real, key(), "grant:300")["ok"], true);
         assert_eq!(f.send(&line)["ok"], true);
         assert_eq!(saved().as_deref(), Some("本番 DB"));
     }
@@ -8451,6 +8463,79 @@ mod tests {
         assert!(f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["unnamed_vaults"].is_null());
         f.send(r#"{"v":2,"cmd":"lock"}"#);
         assert_eq!(unnamed(&f, NAME_TAG), (json!([]), json!([])));
+    }
+
+    /// 同じ Vault ID の別の鍵に前に入れた名前は、鍵を消したあとに出てこない（#414 のレビューの指摘 1）。
+    #[test]
+    fn removing_a_key_never_switches_to_a_name_that_was_not_shown() {
+        let f = Signed::new();
+        f.unlock();
+        let other = store_extension_key(&f, "001122334455", "v", "dev", 1, 1);
+        assert_eq!(
+            f.send(&metadata_line(&other, "dev", "テスト用"))["ok"],
+            true
+        );
+        let own = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        assert_eq!(f.send(&metadata_line(&own, "dev", "本番"))["ok"], true);
+        f.set_policy(PROMPT_DEV);
+        let line = json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{NAME_TAG}:")});
+        assert_eq!(
+            f.approved(&line.to_string(), key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        let c = f.challenge(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        let body = prompt_body(&request_of(&c));
+        assert!(body.contains("Vault: dev（本番）"), "{body}");
+    }
+
+    /// ポリシーの名前と違う名前を出す承認では、前の名前も出し、時間付きの許可を選ばせない（#414 のレビューの指摘 2）。
+    #[test]
+    fn a_name_that_replaces_the_shown_one_is_approved_only_once() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(
+            r#"{"max_grant_secs":300,"vaults":{"dev":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"本番"}}}"#,
+        );
+        let line = metadata_line(&k, "dev", "テスト用");
+        let c = f.challenge(&line);
+        let body = prompt_body(&request_of(&c));
+        assert!(
+            body.contains("変更前の名前: 本番\nVault: dev（テスト用）\n"),
+            "{body}"
+        );
+        assert_eq!(c.choices, [CHOICE_ONCE]);
+        assert_ne!(
+            f.send(&with_proof(&line, &c, key(), "grant:300"))["ok"],
+            true
+        );
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        // 保存したあとは名前が変わらないので、時間付きの許可を選べる
+        assert_eq!(f.challenge(&line).choices, [CHOICE_ONCE, "grant:300"]);
+    }
+
+    /// 承認の画面に出した名前と違うメタデータに替えて送り直すと、断る（#414 のレビューの指摘 3）。
+    #[test]
+    fn set_extension_vaults_refuses_metadata_replaced_after_the_approval_was_shown() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version();
+        store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let line = |name: &str| {
+            extension_change_line(&[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))], &[])
+        };
+        let shown = line("開発用");
+        let c = f.challenge(&shown);
+        let replaced = with_proof(&line("別の名前"), &c, key(), CHOICE_ONCE);
+        assert_ne!(f.send(&replaced)["result"]["applied"], true);
+        assert_eq!(f.policy_version(), version);
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(
+            f.approved(&shown, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
     }
 
     /// 鍵を消したら名前も消す。ロック中に消しても残さない。保存に失敗しても、元の操作は続ける（#414）。

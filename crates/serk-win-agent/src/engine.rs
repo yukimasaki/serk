@@ -43,7 +43,7 @@ use crate::confirm_text::{
     ConfirmItem, ConfirmOperation, ConfirmVault, DeclaredCommand, Requester, RequesterKind,
     TimedText, VaultChange, VaultGroup,
 };
-use crate::vault_names::VaultNames;
+use crate::vault_names::{self, VaultNames};
 
 /// 承認ダイアログに出す 1 項目の上限（文字数）。
 pub const MAX_PROMPT_FIELD_CHARS: usize = 120;
@@ -882,14 +882,16 @@ impl AgentCore {
                 grant_expires_in: Some(left),
             });
         }
+        // 名前が変わる承認は、今回だけにする。出た名前を読まずに時間付きの許可を選ぶと、そのあとは画面が出ない
+        let previous = previous_name(&self.names, &self.config, trusted, req);
         let offer = req
             .grant_secs
-            .filter(|&s| s > 0)
+            .filter(|&s| s > 0 && previous.is_none())
             .map(|s| Duration::from_secs(s).min(policy.max_grant))
             .filter(|d| !d.is_zero());
         Decision::NeedsPrompt(Box::new(PendingPrompt {
             generation,
-            text: named_prompt_text(&self.names, policy, trusted, req, offer),
+            text: named_prompt_text(&self.names, policy, trusted, req, previous, offer),
         }))
     }
 
@@ -2651,12 +2653,13 @@ fn named_prompt_text(
     policy: &PolicyConfig,
     trusted: bool,
     req: &AccessRequest,
+    previous: Option<PreviousName<'_>>,
     offer: Option<Duration>,
 ) -> PromptText {
     let (mut text, scope, others) = if is_device_vault(&req.vault_id) {
         device_text(req)
     } else {
-        vault_text(names, policy, trusted, req)
+        vault_text(names, policy, trusted, req, previous)
     };
     declare_caller(
         &mut text,
@@ -2678,12 +2681,38 @@ fn named_prompt_text(
     }
 }
 
+/// 承認すると置き換わる前の名前。
+struct PreviousName<'a> {
+    name: &'a str,
+    /// 承認していないポリシーに書かれた名前か。
+    unverified: bool,
+}
+
+/// 今なら画面に出る名前（控えた名前、無ければ `policy` の `display_name`）が、この要求で出す名前と違えば返す。
+fn previous_name<'a>(
+    names: &'a VaultNames,
+    policy: &'a PolicyConfig,
+    trusted: bool,
+    req: &AccessRequest,
+) -> Option<PreviousName<'a>> {
+    let new = req.metadata_name.as_ref()?;
+    let (name, unverified) = match names.get(&req.vault_id).filter(|n| !n.is_empty()) {
+        Some(saved) => (saved, false),
+        None => {
+            let written = policy.vaults.get(&req.vault_id)?.display_name.as_deref()?;
+            (written, !trusted)
+        }
+    };
+    (vault_names::clip(name) != vault_names::clip(new)).then_some(PreviousName { name, unverified })
+}
+
 /// Vault の操作。2 つ目は時間付き許可の範囲、3 つ目は時間付き許可でほかのプログラムもできること。
 fn vault_text(
     names: &VaultNames,
     policy: &PolicyConfig,
     trusted: bool,
     req: &AccessRequest,
+    previous: Option<PreviousName<'_>>,
 ) -> (ConfirmText, String, &'static str) {
     let op = req.operation.label();
     let kind = req.record_kind.unwrap_or_default();
@@ -2708,13 +2737,14 @@ fn vault_text(
     let vault = match &req.metadata_name {
         Some(name) => {
             // 承認すると名前が変わるときは、前の名前も出す
-            if let Some(saved) = names
-                .get(&req.vault_id)
-                .filter(|_| names.differs(&req.vault_id, name))
-            {
+            if let Some(previous) = previous {
                 text.lead_items.push(ConfirmItem::text(
-                    "変更前の名前",
-                    sanitize_for_prompt(saved, MAX_PROMPT_FIELD_CHARS),
+                    if previous.unverified {
+                        "変更前の名前（未確認）"
+                    } else {
+                        "変更前の名前"
+                    },
+                    sanitize_for_prompt(previous.name, MAX_PROMPT_FIELD_CHARS),
                 ));
             }
             ConfirmVault::new(&req.vault_id, Some(name), MAX_PROMPT_FIELD_CHARS)
@@ -2830,7 +2860,7 @@ mod tests {
         req: &AccessRequest,
         offer: Option<Duration>,
     ) -> PromptText {
-        named_prompt_text(&VaultNames::default(), policy, trusted, req, offer)
+        named_prompt_text(&VaultNames::default(), policy, trusted, req, None, offer)
     }
 
     fn material_with_key(unlock_key: UnlockKey, trusted: bool) -> UnlockMaterial {
@@ -2859,6 +2889,31 @@ mod tests {
 
     fn vkey(b: u8) -> SymmetricKey {
         SymmetricKey::from_bytes([b; 32])
+    }
+
+    /// 承認していないポリシーの名前と違う名前を出すときは、ポリシーの名前を未確認として並べる（#414）。
+    #[test]
+    fn a_name_from_an_untrusted_policy_is_shown_as_unverified_when_replaced() {
+        let now = Instant::now();
+        let mut core = AgentCore::new(config());
+        let epoch = core.lock_epoch();
+        core.unlock(now, epoch, material(false)).unwrap();
+        let mut r = req("prod", Operation::Read);
+        r.metadata_name = Some(Zeroizing::new("テスト用".to_owned()));
+        let Decision::NeedsPrompt(p) = core.evaluate(now, &r) else {
+            panic!("承認が要る");
+        };
+        let body = p.text.confirm_text().body();
+        assert!(
+            body.contains("変更前の名前（未確認）: 本番\n"),
+            "{}",
+            body.as_str()
+        );
+        assert!(
+            body.contains("Vault: prod（テスト用）"),
+            "{}",
+            body.as_str()
+        );
     }
 
     fn no_save(_: &SealedFile) -> Result<(), String> {
