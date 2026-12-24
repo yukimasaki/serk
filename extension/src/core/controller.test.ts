@@ -1934,7 +1934,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     pending_login_id: "pending-1",
     poll_secret: "poll-secret-1",
     user_code: "ABCD-EFGH",
-    device_name: "Chrome 拡張",
+    device_name: "Chrome 拡張機能",
     // サーバが実際に返す形（crates/serk-server/tests/extension_approval.rs と同じ。#415）
     verification_uri: `${BASE}/login/approve?flow=extension`,
     verification_uri_complete: `${BASE}/login/approve?flow=extension#code=ABCD-EFGH`,
@@ -1991,7 +1991,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       path: "/auth/extension-approvals/start",
       body: {
         email: EMAIL,
-        device_name: "Chrome 拡張",
+        device_name: "Chrome 拡張機能",
         extension_id: "test-extension",
         vault_ids: [loginVault().id, secretVault().id],
       },
@@ -4300,9 +4300,9 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           const cases: [string, (a: FakeAgent) => void, string, string[]][] = [
             ["none", (a) => (a.keys = new Map()), AGENT_KEY_STALE, [AGENT_KEY_STALE]],
             ["old", (a) => (a.keys = new Map([[loginVault().id, new Map([[0, seeded.vaultKeys[loginVault().id]!]])]])), AGENT_KEY_STALE, [AGENT_KEY_STALE]],
-            ["wrong", (a) => (a.wrongKey = new Uint8Array(32).fill(7)), NO_VAULT, ["開けない Vault があります。"]],
+            ["wrong", (a) => (a.wrongKey = new Uint8Array(32).fill(7)), NO_VAULT, ["ロックされている Vault があります。"]],
             ["canceled", (a) => (a.deny = { code: "denied", reason: "hello_canceled" }), "承認されませんでした。", []],
-            ["timeout", (a) => (a.deny = { code: "denied", reason: "timeout" }), "承認の画面が時間切れになりました。", []],
+            ["timeout", (a) => (a.deny = { code: "denied", reason: "timeout" }), "承認がタイムアウトしました。", []],
             ["drop", (a) => a.hold(), AGENT_UNAVAILABLE, []],
           ];
           for (const [name, prepare, error, notices] of cases) {
@@ -4445,7 +4445,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
               const locked = event === "lock" || event === "device";
               expect(c.view().status, event).toBe(locked ? "locked" : "unlocked");
               if (event === "policy") expect(res).toMatchObject({ error: AGENT_POLICY_CHANGED });
-              if (event === "agentLock") expect(res).toMatchObject({ error: "承認のあいだに常駐エージェントがロックされました。" });
+              if (event === "agentLock") expect(res).toMatchObject({ error: "承認中に Windows サービスがロックされました。" });
               if (locked) expect(snapshot(), event).toEqual({ ...kept, unlock: undefined });
               await expectUntouched(change, locked ? snapshot() : kept);
             }

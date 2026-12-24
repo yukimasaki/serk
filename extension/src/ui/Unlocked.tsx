@@ -160,7 +160,7 @@ function Site(props: {
       {only && matches.length === 1 ? (
         <>
           <ul aria-label="候補" className="pop-slot">
-            <li className="h-full">
+            <li>
               <div className="pop-hole" />
               {card(only, 0)}
             </li>

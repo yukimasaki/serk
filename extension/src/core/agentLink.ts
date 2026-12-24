@@ -308,7 +308,7 @@ export class AgentLink {
     if (v2VaultIds && v2VaultIds.length > 0) message.v2_vault_ids = [...v2VaultIds];
     const result = await this.request(message, UNLOCK_TIMEOUT_MS);
     const parsed = parseUnlockResult(result, vaults, peer, v2VaultIds);
-    if (!parsed) throw new AgentError("internal", "常駐エージェントの応答の形が違います。");
+    if (!parsed) throw new AgentError("internal", "Windows サービスの応答の形が違います。");
     return parsed;
   }
 
@@ -335,12 +335,12 @@ export class AgentLink {
 
   private request(message: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
     const port = this.port;
-    if (!port || !this.status) return Promise.reject(new AgentError("disconnected", "常駐エージェントに接続していません。"));
+    if (!port || !this.status) return Promise.reject(new AgentError("disconnected", "Windows サービスに接続していません。"));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new AgentError("timeout", "常駐エージェントが応答しません。"));
+        reject(new AgentError("timeout", "Windows サービスが応答しません。"));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
@@ -348,7 +348,7 @@ export class AgentLink {
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(new AgentError("disconnected", "常駐エージェントに接続していません。"));
+        reject(new AgentError("disconnected", "Windows サービスに接続していません。"));
       }
     });
   }
@@ -394,7 +394,7 @@ export class AgentLink {
     this.status = null;
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new AgentError("disconnected", "常駐エージェントとの接続が切れました。"));
+      p.reject(new AgentError("disconnected", "Windows サービスとの接続が切れました。"));
     }
     this.pending.clear();
     if (notify && wasConnected) this.handlers.onDisconnect();

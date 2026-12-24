@@ -688,10 +688,10 @@ describe("App", () => {
   });
 
   it("エラーと知らせを出す", async () => {
-    const b = bridge(() => ({ ok: false, error: "サーバに接続できません。", view: view({ status: "locked", notices: ["端末がロックされたため、ロックしました。"] }) }));
+    const b = bridge(() => ({ ok: false, error: "サーバに接続できません。", view: view({ status: "locked", notices: ["デバイスがロックされたため、ロックしました。"] }) }));
     render(<App bridge={b} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません。");
-    expect(screen.getByRole("status")).toHaveTextContent("端末がロックされたため");
+    expect(screen.getByRole("status")).toHaveTextContent("デバイスがロックされたため");
   });
   describe("候補", () => {
     const match = { id: "c1", vaultId: "v1", itemId: "i1", username: "alice", title: "Example", host: "login.example.com", insecure: false, submit: true };

@@ -385,7 +385,7 @@ export function App({ bridge }: { bridge: Bridge }) {
               onStart={scopeChange.empty ? null : startScopeChange}
             />
           ) : view.agent !== null ? (
-            <AgentUnlock view={view} busy={busy} cover onUnlock={() => void askAgent({ type: "unlockAgent" })} />
+            <AgentUnlock view={view} busy={busy} cover failed={error !== null} onUnlock={() => void askAgent({ type: "unlockAgent" })} />
           ) : (
             <UnlockForm view={view} busy={busy} onSubmit={unlock} />
           )}
@@ -463,8 +463,8 @@ export function App({ bridge }: { bridge: Bridge }) {
 /** 署名鍵のチェックポイントのファイルを読む。 */
 function CheckpointImport(props: { onError: (text: string) => void; onImport: (contents: string) => Promise<boolean> }) {
   return (
-    <details className="pop-details text-sm">
-      <summary className={link}>署名鍵のチェックポイントをインポート</summary>
+    <details className="text-[13px]">
+      <summary className={`${link} text-[13px]!`}>署名鍵のチェックポイントをインポート</summary>
       <label className="mt-3 block">
         <span className="mb-2 block">信頼済みのデバイスから受け取ったファイル</span>
         <input
@@ -915,7 +915,7 @@ function LoginForm(props: {
       <Field label="サーバの URL">
         <input className={input} spellCheck={false} value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} autoComplete="url" required />
       </Field>
-      {serverUrl !== "" && !origin && <p className="pop-warning mb-2 text-xs font-bold">https の URL を入力してください（http は localhost だけ）。</p>}
+      {serverUrl !== "" && serverUrl !== "https://" && !origin && <p className="pop-warning mb-2 text-xs font-bold">https の URL を入力してください（http は localhost だけ）。</p>}
       <div className="mb-4 flex items-center gap-4 text-sm">
         <button type="button" className={link} disabled={props.busy || !origin || hostState === "granted"} onClick={() => void allowHost()}>
           このサーバを許可
@@ -1028,7 +1028,7 @@ function SelectForm(props: { view: View; busy: boolean; onSubmit: (ids: string[]
 }
 
 /** Windows サービス（Windows Hello）でのロックの解除（ADR 0014 の 6）。`cover` なら、コードを蓋に彫って出す。 */
-function AgentUnlock(props: { view: View; busy: boolean; cover?: boolean; onUnlock: () => void }) {
+function AgentUnlock(props: { view: View; busy: boolean; cover?: boolean; failed?: boolean; onUnlock: () => void }) {
   const code = props.view.agentFingerprint;
   if (code) {
     return props.cover ? (
@@ -1048,7 +1048,8 @@ function AgentUnlock(props: { view: View; busy: boolean; cover?: boolean; onUnlo
   return (
     <div role="group" aria-label="ロックを解除" className={props.cover ? "pt-16" : undefined}>
       {props.cover && <p className="mb-4 text-sm wrap-anywhere">{props.view.email}</p>}
-      {props.view.agent === "disconnected" && <p className="mb-4 text-sm font-bold">Windows サービスに接続できません</p>}
+      {/* 解除に失敗したときは、エラーが同じことを言う。 */}
+      {props.view.agent === "disconnected" && !props.failed && <p className="mb-4 text-sm font-bold">Windows サービスに接続できません</p>}
       <button className={`${button} w-full px-2!`} type="button" disabled={props.busy} onClick={props.onUnlock}>
         Windows Hello でロックを解除
       </button>
