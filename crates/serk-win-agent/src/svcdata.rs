@@ -343,6 +343,19 @@ pub fn decode_service_unlock_key(file: &[u8]) -> Option<&[u8]> {
         .filter(|b| !b.is_empty())
 }
 
+/// サービスモードでアンロック鍵を読めないときの説明（CLI は 300 文字で切り詰める）。
+///
+/// バックアップから戻せば保存し直しは要らず、退避して作り直したときだけ、保存した鍵を
+/// 保存し直すコマンドを案内する（このモジュールのファイルの規則）。
+pub fn unlock_key_unavailable_guide(reason: &str) -> String {
+    format!(
+        "{reason}。フォルダ: %ProgramData%\\{ROOT_DIR}\\{AGENT_DIR}\\<SID>（利用者の SID）。\
+         管理者が {UNLOCK_KEY_FILE} をバックアップから戻せば、鍵を保存し直す必要はありません。\
+         戻せないときは、{UNLOCK_KEY_FILE}・{SEALED_FILE}・{KEY_RECORDS_FILE} を退避してロックを解除すると作り直します。\
+         `serk agent deposit-vault <Vault ID>` か `serk unlock --rekey` で鍵を保存し直してください"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +614,27 @@ mod tests {
         assert_eq!(decode_service_unlock_key(&f), Some(&b"blob"[..]));
         assert_eq!(decode_service_unlock_key(b"SERKLUK1\x01blob"), None);
         assert_eq!(decode_service_unlock_key(b"SERKLUK2"), None);
+    }
+
+    #[test]
+    fn unlock_key_unavailable_guide_fits_cli_limit() {
+        // obtain_unlock_key が渡す理由のうち、いちばん長いもの
+        let reasons = [
+            "アンロック鍵のファイルの形式が違います",
+            "アンロック鍵を復号できません",
+            "アンロック鍵の長さが違います",
+            &format!("{SEALED_FILE} があるのに {UNLOCK_KEY_FILE} がありません"),
+        ];
+        for reason in reasons {
+            let guide = unlock_key_unavailable_guide(reason);
+            assert!(guide.chars().count() <= 300, "{guide}");
+            assert!(guide.starts_with(reason));
+            assert!(guide.contains("%ProgramData%\\serk\\agent\\<SID>"));
+            assert!(guide.contains("利用者の SID"));
+            assert!(guide.contains("`serk agent deposit-vault <Vault ID>`"));
+            assert!(guide.contains("`serk unlock --rekey`"));
+            assert!(guide.contains("バックアップから戻せば、鍵を保存し直す必要はありません"));
+            assert!(guide.contains("ロックを解除すると作り直します"));
+        }
     }
 }
