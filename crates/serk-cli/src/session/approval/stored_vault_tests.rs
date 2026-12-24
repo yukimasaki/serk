@@ -3718,3 +3718,76 @@ fn a_broken_registry_is_not_explained_as_a_restore() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 署名鍵一覧の写し（#390）
+// ---------------------------------------------------------------------------
+
+const COPY: &str = "creator-registry.json";
+
+impl Device<'_> {
+    fn copy(&self) -> Option<CreatorRegistry> {
+        let pin = self.home.creator_pin().unwrap().unwrap();
+        self.home.creator_registry_copy(&pin)
+    }
+
+    fn try_sync(&self) -> anyhow::Result<()> {
+        session::sync_now(&self.home, &self.home.account()?).map(drop)
+    }
+}
+
+/// 確認値だけを受け取った端末も、次の同期で写しを残す。公開鍵ラップの Vault が無くても同じ。所有者だけが
+/// 読め、`serk purge` で消える。
+#[test]
+fn a_sync_keeps_a_copy_of_the_registry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.revoke_after_backup();
+    let path = device.home.dir().join(COPY);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(device.copy(), None);
+    device.try_sync().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(device.home.purge().0.contains(&COPY));
+    assert!(!path.exists());
+}
+
+/// サーバが古い一覧に戻っても、同期もログインも写しを置き換えない。
+#[test]
+fn an_older_registry_does_not_replace_the_copy() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    let (backup, _) = device.revoke_after_backup();
+    device.try_sync().unwrap();
+    let copy = device.copy();
+    assert!(copy.is_some());
+    world.serve_registry(&backup);
+    device.try_sync().unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), copy);
+}
+
+/// 写しを保存できなくても、読めなくても、同期とログインは止まらない。
+#[test]
+fn a_copy_that_cannot_be_saved_does_not_stop_the_sync() {
+    let world = World::new();
+    world.create_vault("dev");
+    let device = world.password_device("device");
+    device.revoke_after_backup();
+    let path = device.home.dir().join(COPY);
+    let _ = std::fs::remove_file(&path);
+    // フォルダがあると、一時ファイルからの置き換えが失敗する。
+    std::fs::create_dir(&path).unwrap();
+    device.try_sync().unwrap();
+    device.login_with_password().unwrap();
+    assert_eq!(device.copy(), None);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "{broken").unwrap();
+    device.try_sync().unwrap();
+    assert_eq!(device.copy(), Some(world.registry()));
+}

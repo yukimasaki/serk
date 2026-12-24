@@ -315,6 +315,7 @@ fn update_creator_registry(
                 );
                 registry.verify(key, account_id, id, &pending)?;
                 home.save_creator_pin(&pending, true)?;
+                home.remember_creator_registry(&registry);
                 home.clear_creator_pending(&pending)?;
                 println!("{}", serde_json::to_string(&pending)?);
                 return Ok(());
@@ -334,6 +335,7 @@ fn update_creator_registry(
                 })?
                 .pin;
             home.save_creator_pin(&verified, false)?;
+            home.remember_creator_registry(&registry);
             registry
         }
         None => {
@@ -417,6 +419,7 @@ fn update_creator_registry(
     drop(approved);
     anyhow::ensure!(confirmed == registry, "登録した署名鍵一覧を確認できません");
     home.save_creator_pin(&pin, initialize == Some(true))?;
+    home.remember_creator_registry(&registry);
     if initialize == Some(true) {
         home.clear_creator_pending(&pin)?;
     }

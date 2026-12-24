@@ -359,6 +359,41 @@ impl Home {
         self.write(CREATOR_PIN, pin)
     }
 
+    /// 確認値 `pin` と完全に同じ一覧の写し。無い・壊れている・違う版のものなら `None`。
+    ///
+    /// 確かめるのはダイジェストだけ。使う前に MAC を確かめる。
+    pub(crate) fn creator_registry_copy(
+        &self,
+        pin: &serk_core::creator::CreatorRegistryPin,
+    ) -> Option<serk_core::creator::CreatorRegistry> {
+        let copy: serk_core::creator::CreatorRegistry =
+            self.read(CREATOR_REGISTRY).ok().flatten()?;
+        copy.checkpoint()
+            .is_ok_and(|own| own == *pin)
+            .then_some(copy)
+    }
+
+    /// `registry` が確認値と同じ版・同じ内容なら、写しを残す（サーバを復元したあとに登録し直すため。#390）。
+    /// 残せなくても、呼び出し元の処理は止めない。
+    pub(crate) fn remember_creator_registry(&self, registry: &serk_core::creator::CreatorRegistry) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let saved = || -> anyhow::Result<()> {
+            let _guard = self.lock(CREATOR_PIN_LOCK)?;
+            let Some(pin) = self.creator_pin()? else {
+                return Ok(());
+            };
+            if registry.checkpoint()? != pin || self.creator_registry_copy(&pin).is_some() {
+                return Ok(());
+            }
+            self.write(CREATOR_REGISTRY, registry)
+        };
+        if let Err(e) = saved() {
+            WARNED.call_once(|| {
+                eprintln!("警告: 署名鍵一覧の写しを保存できませんでした（{e:#}）");
+            });
+        }
+    }
+
     pub fn save_cache(&self, cache: &Cache) -> anyhow::Result<()> {
         self.write(CACHE, cache)
     }
@@ -472,6 +507,7 @@ impl Home {
             CACHE_LOCK,
             CREATOR_PIN,
             CREATOR_PENDING,
+            CREATOR_REGISTRY,
             CREATOR_PIN_LOCK,
             VAULT_CREATE,
             VAULT_CREATE_LOCK,
@@ -687,6 +723,8 @@ const CACHE: &str = "cache.json";
 const KNOWN: &str = "known-revisions.json";
 const CREATOR_PIN: &str = "creator-registry-pin.json";
 const CREATOR_PENDING: &str = "creator-registry-pending.json";
+/// 確認値と同じ版の、署名鍵一覧の本文（公開鍵と ID と MAC。秘密の値は無い）。
+const CREATOR_REGISTRY: &str = "creator-registry.json";
 const CREATOR_PIN_LOCK: &str = "creator-registry-pin.lock";
 const SESSION_LOCK: &str = "session.lock";
 const CACHE_LOCK: &str = "cache.lock";

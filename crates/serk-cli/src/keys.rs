@@ -340,6 +340,7 @@ fn open_public_wrapped_vault(
     let verified = registry.verify(account, &state.account_id, &recipient.account_key_id, &pin)?;
     // 一覧の MAC が有効なら、個々の署名が失効していても版の巻き戻しを防ぐ。
     home.save_creator_pin(&verified.pin, false)?;
+    home.remember_creator_registry(registry);
     let signed = serk_core::creator::SignedVaultWrap::parse(&vault.wrapped_key)?;
     let vault_binding = PublicVaultKeyBinding {
         recipient: binding,

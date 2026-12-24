@@ -334,6 +334,7 @@ fn sync_locked(
     take_account_encryption_key(home, account, &mut cache, deadline)?;
     home.save_known(&known)?;
     home.save_cache(&cache)?;
+    keep_creator_registry(home, account, &cache, deadline);
     if let Some(generation) = outcome.master_key_generation {
         prune_generations(home, account, generation);
     }
@@ -517,6 +518,34 @@ fn take_account_encryption_key(
     cache.creator_registry = registry.filter(|registry| registry.account_id == account_id);
     cache.attach_account_encryption();
     Ok(())
+}
+
+/// 確認値だけを受け取っていて、一覧の写しが無ければ、サーバの一覧から残す。確認値と同じものだけを使う。
+/// 取れなくても、同期は止めない（次の同期で取り直す）。
+fn keep_creator_registry(
+    home: &Home,
+    account: &Account,
+    cache: &Cache,
+    deadline: Option<std::time::Instant>,
+) {
+    let Ok(Some(pin)) = home.creator_pin() else {
+        return;
+    };
+    let is_current = home.account().is_ok_and(|disk| {
+        disk.account_id.as_ref() == Some(&pin.account_id)
+            && disk.newest_known().account_key_id.as_ref() == Some(&pin.account_key_id)
+    });
+    if !is_current || home.creator_registry_copy(&pin).is_some() {
+        return;
+    }
+    let registry = cache.creator_registry.clone().or_else(|| {
+        with_sync_budget(home, account, deadline, |api| api.creator_registry())
+            .ok()
+            .flatten()
+    });
+    if let Some(registry) = registry {
+        home.remember_creator_registry(&registry);
+    }
 }
 
 /// キャッシュを保存したあとで、最後のページの世代が最も新しい世代と同じなら、旧い世代を消す
