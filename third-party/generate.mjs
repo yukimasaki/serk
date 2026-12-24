@@ -22,6 +22,8 @@ const WIN = "x86_64-pc-windows-gnu";
 const LINUX = "x86_64-unknown-linux-gnu";
 const WASM = "wasm32-unknown-unknown";
 const PSL = "public-suffix-list.txt";
+// 画面に同梱する書体の著作権の表示。npm のパッケージの LICENSE に、正しい著作権者が書かれていないため手で書く
+const FONTS = "fonts.txt";
 
 const PROFILES = {
   // MSI（serk-win-agent.exe・serk-wsl-bridge.exe・serk-approver.exe。承認の画面の npm のパッケージを埋め込む）と serk-setup.exe
@@ -32,7 +34,7 @@ const PROFILES = {
       { crate: "serk-win-setup", target: WIN },
     ],
     npm: ["web"],
-    static: ["webview2.txt", PSL],
+    static: ["webview2.txt", FONTS, PSL],
   },
   // WSL の CLI（serk と、同梱の serk-wsl-bridge.exe）
   "linux-cli": {
@@ -52,14 +54,14 @@ const PROFILES = {
       { crate: "serk-wasm", target: WASM },
     ],
     npm: ["web"],
-    static: [PSL],
+    static: [FONTS, PSL],
   },
   // Chrome 拡張（拡張の zip）。WebUI と共有するコード（web/src）の依存も、拡張のバンドルに入りうる
   extension: {
     intro: "The serk browser extension (Chrome) includes the following third-party software.",
     rust: [{ crate: "serk-wasm", target: WASM }],
     npm: ["extension", "web"],
-    static: [PSL],
+    static: [FONTS, PSL],
   },
 };
 

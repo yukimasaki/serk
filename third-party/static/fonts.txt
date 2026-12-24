@@ -1,0 +1,14 @@
+Fonts bundled with the user interface
+
+LINE Seed JP
+  (c) LY Corporation
+  https://github.com/line/seed
+  License: SIL Open Font License, Version 1.1
+
+Spline Sans Mono
+  Copyright 2022 The Spline Sans Mono Project Authors (https://github.com/SorkinType/SplineSansMono)
+  License: SIL Open Font License, Version 1.1
+
+The font files are the unmodified WOFF2 files of the npm packages @fontsource/line-seed-jp and
+@fontsource/spline-sans-mono. The full text of the SIL Open Font License, Version 1.1 is included below,
+in the "npm packages" section, under "License: OFL-1.1".

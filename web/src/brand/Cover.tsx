@@ -44,7 +44,7 @@ export function VerificationCode({
 /** 確認コードの帯。窓の端から端まで敷く。 */
 export function VerificationCodeBand({ code, className }: { code: string; className?: string }) {
   return (
-    <div className={classes("brand-lift brand-cover brand-code-band", className)}>
+    <div className={classes("brand-cover brand-code-band", className)}>
       <div>
         <p className="brand-code-label">確認コード</p>
         <VerificationCode code={code} />
