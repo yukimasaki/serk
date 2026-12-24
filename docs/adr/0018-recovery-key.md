@@ -52,9 +52,9 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 - **Secret Key を混ぜる**：復旧キーだけが漏れても（印刷した紙を見られた、など）、Secret Key が無ければ開けない。ADR 0003 の二要素の鍵導出と、ADR 0017 の 3（PRF Wrap Key に Secret Key を混ぜる）にそろえる
 - **Recovery Auth Key**：Auth Key（ADR 0007）と同じく、包む鍵とは別のラベルで作る。サーバは Recovery Auth Key から Recovery Wrap Key を作れない
 - ラップの AAD は `record_kind = account_key_recovery`、`vault_id` は空、`item_id` に復旧キーの ID（`recovery_key_id`、作るたびにクライアントが作る 16 バイトの乱数）を入れる（ADR 0017 の 1 の `account_key_prf` と同じ形）
-- **ラップの v2**（2026-12-22 追記、#330）：上の AAD（v1）には Account Key の ID が入っていないので、`vault_id` に Account Key の ID を入れ、`record_kind` を `account_key_recovery_v2` にした v2 を足す。新しく作るラップは v2 だけで、v2 を作れるのは ID を確かめた Account Key だけ。見分け方と、戻せない更新であることは、ADR 0017 の 1 のとおり
-  - v1 の復旧キーでの復旧（5）は、v1 を読む処理を消すまで、今までどおりできる。復旧に使った復旧キーは無効になるので、次に作る復旧キーから v2 になる
-  - **v1 を読む処理を消すまでの制約**：v1 の復旧キーで復旧すると、ID を確かめていない Account Key を新しい Master Key で包む。そのラップから開き直した鍵は、確かめた鍵として扱われ、v2 のラップも作れる。サーバが「今の ID ＋ 古いラップ」を返していれば、古い Account Key が今の ID で固定される。復旧ではマスターパスワードのラップを開けず、照らす相手が無いので避けられない。この例外は復旧の完了だけが使う操作（鍵束の `wrap_recovered_account_key_for`）に閉じ込め、v1 を読む処理と一緒に消す。ほかの操作では、確かめていない鍵を Master Key で包めない。復旧の前に防ぐには、使える Master Key があるうちに復旧キーを作り直しておく
+- **ラップの v2**（2026-12-22 追記、#330）：上の AAD（v1）には Account Key の ID が入っていないので、`vault_id` に Account Key の ID を入れ、`record_kind` を `account_key_recovery_v2` にした v2 を足す。作るのも読むのも v2 だけ（2026-12-24 改訂）。サーバの申告を使わないことと、戻せない更新であることは、ADR 0017 の 1 のとおり
+  - **v1 の復旧キーでは復旧できない**（2026-12-24 改訂）：復旧の画面は、新しいマスターパスワードを決める前に止まり、マスターパスワードでのログインと復旧キーの作り直しを案内する。サーバのデータは変えない。マスターパスワードも忘れていると開けないので、使っているアカウントに v1 の復旧キーが無いことを確かめてから、v1 を読む処理を消した。ほかのサーバをこの版に上げるときは、先に、利用者がマスターパスワードでログインできることを確かめる（[serk-server をコンテナで動かす](../server-container.md)の「版を上げる」）
+  - v1 を読んでいたあいだは、ID を確かめていない Account Key を、復旧の完了のときだけ新しい Master Key で包んでいた（鍵束の `wrap_recovered_account_key_for`）。サーバが「今の ID ＋ 古いラップ」を返すと、古い Account Key が今の ID で固定されるので、v1 を読む処理と一緒に消した
 
 ### 3. サーバに置くもの
 

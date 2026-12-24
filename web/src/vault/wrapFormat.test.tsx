@@ -1,6 +1,7 @@
 /**
- * PRF と復旧キーのラップの形式（ADR 0017 の 1、ADR 0018 の 2・3）：古い形式（v1）で今までどおり開けること、
- * 設定し直しの案内、v2 のラップが Account Key の ID に結び付いていること。
+ * PRF と復旧キーのラップの形式（ADR 0017 の 1、ADR 0018 の 2・3）：古い形式（v1）は、サーバが何を申告しても
+ * 開かないこと、マスターパスワードで設定し直せること、その案内、v2 のラップが Account Key の ID に結び付いて
+ * いること。
  *
  * 暗号は本物（serk-wasm）、サーバと認証器はモック。
  */
@@ -9,12 +10,17 @@ import { useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { startRecovery } from "../api/recovery";
+import { saveDeviceAccount } from "../lib/deviceAccount";
 import { toBase64Url } from "../lib/encoding";
 import { FakeServer } from "../test/fakeServer";
 import { LEGACY, installLegacyAccountKey } from "../test/legacyWraps";
+import { App } from "../App";
+import { RecoveryFlow } from "../ui/RecoveryFlow";
 import { VaultScreen } from "../ui/VaultScreen";
 import { webAccountKeysKey } from "./accountRecords";
-import { PRF_UNOPENED, VaultSession, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount } from "./session";
+import {
+  PRF_LOGIN_UNOPENED, RECOVERY_UNOPENED, VaultSession, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
+} from "./session";
 import { emptyPayload } from "./types";
 
 const EMAIL = "user@example.com";
@@ -60,8 +66,19 @@ afterEach(() => {
 const signal = new AbortController().signal;
 const user = () => server.user(EMAIL);
 const login = (key: string = secretKey) => VaultSession.login(new ApiClient(), EMAIL, PASSWORD, key);
+/** パスキーを登録したアカウントに、2 つ目の要素を省いてマスターパスワードでログインする。 */
+async function passwordLogin() {
+  const codes = server.recoveryCodes.get(EMAIL);
+  server.recoveryCodes.delete(EMAIL);
+  const session = await login();
+  if (codes) server.recoveryCodes.set(EMAIL, codes);
+  return session;
+}
 const passkeyLogin = () => VaultSession.loginWithPasskey(new ApiClient(), async () => secretKey);
 const prf = () => server.prfWraps.get(EMAIL)!;
+
+const FAKE_ID = "0".repeat(32);
+const sent = (path: string) => server.requests.some((r) => r.path.endsWith(path));
 
 /** サーバに v1 の PRF のラップを置く。`accountKeyId` と `format` はサーバの申告。 */
 function putLegacyPrf(accountKeyId: string = LEGACY.accountKeyId, format: number | null = null) {
@@ -72,13 +89,14 @@ function putLegacyPrf(accountKeyId: string = LEGACY.accountKeyId, format: number
   server.recoveryCodes.set(EMAIL, new Set(["code"]));
 }
 
-async function putLegacyRecovery() {
+/** サーバに v1 の復旧キーのラップを置く。`accountKeyId` と `format` はサーバの申告。 */
+async function putLegacyRecovery(accountKeyId: string = LEGACY.accountKeyId, format: number | null = null) {
   server.recoveryKeys.set(EMAIL, {
     id: LEGACY.recoveryKeyId,
     wrapped: LEGACY.recoveryWrap,
-    accountKeyId: LEGACY.accountKeyId,
+    accountKeyId,
     authKey: await recoveryAuthKey({ recoveryKey: LEGACY.recoveryKey, secretKey }),
-    format: null,
+    format,
   });
 }
 
@@ -104,83 +122,118 @@ async function recoverWith(text: string, key: string) {
   });
 }
 
+/** サーバの申告：正直（番号なし）、v2 と偽る、Account Key の ID も偽る。 */
+const CLAIMS = [
+  ["番号なし", LEGACY.accountKeyId, null],
+  ["v2 と偽る", LEGACY.accountKeyId, 2],
+  ["嘘の ID", FAKE_ID, null],
+  ["嘘の ID で v2 と偽る", FAKE_ID, 2],
+] as const;
+
 describe("v1 のパスキーのラップ", () => {
-  it("今までどおり開け、マスターパスワードで設定し直すと v2 になって案内が消える", async () => {
-    const { session, title } = await legacyAccount();
-    await session.logout();
-    // サーバが v2 だと申告しても、開けた形式で案内を出す。
-    putLegacyPrf(LEGACY.accountKeyId, 2);
-    const opened = await passkeyLogin();
-    expect(title(opened)).toBe("GitHub");
-    expect(await opened.resetupNeeded()).toEqual({ passkey: true, recoveryKey: false });
-
-    // マスターパスワードで確かめていない鍵からは、v2 のラップを作れない。
-    await expect(opened.enablePasskeyUnlock(1, secretKey, null)).rejects.toThrow();
-    expect(prf().wrapped).toBe(LEGACY.prfWrap);
-
-    await expect(opened.reauthenticateForWrap("wrong password", secretKey)).rejects.toThrow("正しくありません");
-    const authKey = await opened.reauthenticateForWrap(PASSWORD, secretKey);
-    await opened.enablePasskeyUnlock(1, secretKey, authKey);
-    expect(prf()).toMatchObject({ accountKeyId: LEGACY.accountKeyId, format: 2 });
-    expect(prf().wrapped).not.toBe(LEGACY.prfWrap);
-    expect(await opened.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
-
-    // このセッションのロック解除も、置き換えたラップで開く。
-    opened.lock();
-    await opened.unlockWithPasskey(secretKey);
-    expect(title(opened)).toBe("GitHub");
-    expect(await opened.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
-    const again = await passkeyLogin();
-    expect(title(again)).toBe("GitHub");
-    expect(await again.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
-  });
-
-  it("サーバが嘘の ID を付けて返すと開けるが、ID の控えは進めない", async () => {
+  it.each(CLAIMS)("開かず、マスターパスワードでログインして設定し直せる（サーバの申告：%s）", async (_, accountKeyId, format) => {
     const { session, title } = await legacyAccount();
     await session.logout();
     const storageKey = webAccountKeysKey(user().accountId);
-    const before = localStorage.getItem(storageKey);
-    expect(before).toContain(LEGACY.accountKeyId);
-    const fake = "0".repeat(32);
-    user().accountKeyId = fake;
-    putLegacyPrf(fake);
-    const lied = await passkeyLogin();
-    lied.lock();
-    await lied.unlockWithPasskey(secretKey);
-    await lied.logout();
-    expect(localStorage.getItem(storageKey)).toBe(before);
+    const known = localStorage.getItem(storageKey);
+    expect(known).toContain(LEGACY.accountKeyId);
+    const wrappedAccountKey = user().wrappedAccountKey;
+    user().accountKeyId = accountKeyId;
+    putLegacyPrf(accountKeyId, format);
+    server.requests = [];
+
+    await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED);
+    // 発行されたセッションは捨て、サーバのデータと、ID の控えは変えない。
+    expect(server.requests.map((r) => `${r.method} ${r.path}`)).toContain("POST /api/v1/auth/logout");
+    expect(sent("/sync")).toBe(false);
+    expect(prf().wrapped).toBe(LEGACY.prfWrap);
+    expect(user().wrappedAccountKey).toBe(wrappedAccountKey);
+    expect(localStorage.getItem(storageKey)).toBe(known);
 
     user().accountKeyId = LEGACY.accountKeyId;
-    putLegacyPrf();
-    expect(title(await passkeyLogin())).toBe("GitHub");
+    putLegacyPrf(LEGACY.accountKeyId, format);
+    const opened = await passwordLogin();
+    expect(title(opened)).toBe("GitHub");
+    // 案内はサーバの番号で決まる。偽られると出ないが、設定し直しはできる。
+    expect(await opened.resetupNeeded()).toEqual({ passkey: format === null, recoveryKey: false });
+    await opened.enablePasskeyUnlock(1, secretKey, null);
+    expect(prf()).toMatchObject({ accountKeyId: LEGACY.accountKeyId, format: 2 });
+    expect(await opened.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
+
+    const again = await passkeyLogin();
+    expect(title(again)).toBe("GitHub");
+    again.lock();
+    await again.unlockWithPasskey(secretKey);
+    expect(title(again)).toBe("GitHub");
   });
 
-  it("古い Account Key のラップを今の ID で返されても、パスワードの変更で今の鍵として包み直さない", async () => {
-    // golden vector の Account Key とは別の、普通のアカウント。
+  it("攻撃の再現：捨てた Account Key の v1 のラップを今の ID で返しても、その鍵を使わせられない", async () => {
+    // golden vector の Account Key（攻撃する側が知っている古い鍵）とは別の鍵を使うアカウント。
     await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
     await login();
     const { accountKeyId, wrappedAccountKey } = user();
     expect(accountKeyId).not.toBe(LEGACY.accountKeyId);
     server.accountEncryption.delete(EMAIL);
-    putLegacyPrf(accountKeyId!);
-    const opened = await passkeyLogin();
-
-    await expect(opened.changePassword(PASSWORD, secretKey, NEW_PASSWORD)).rejects.toThrow("正しくありません");
-    expect(server.requests.some((r) => r.path.endsWith("/account/password"))).toBe(false);
+    for (const format of [null, 1, 2]) {
+      putLegacyPrf(accountKeyId!, format);
+      await expect(passkeyLogin()).rejects.toThrow(PRF_LOGIN_UNOPENED);
+    }
     expect(user().wrappedAccountKey).toBe(wrappedAccountKey);
+    expect(server.accountEncryption.has(EMAIL)).toBe(false);
+  });
+
+  it("ログインの画面に、マスターパスワードでのログインと再設定を案内する", async () => {
+    const { session } = await legacyAccount();
+    await session.logout();
+    putLegacyPrf();
+    // Secret Key を保存した端末にして、入力を省く。
+    await saveDeviceAccount(EMAIL, secretKey);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "パスキーでログイン" }));
+    expect(await screen.findByText(PRF_LOGIN_UNOPENED)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "マスターパスワードでログイン" }));
+    expect(screen.queryByText(PRF_LOGIN_UNOPENED)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("マスターパスワード")).toHaveFocus();
   });
 });
 
 describe("v1 の復旧キーのラップ", () => {
-  it("今までどおり復旧でき、作り直すと v2 になって案内が消える", async () => {
-    const { session, title } = await legacyAccount();
+  it("再設定の画面に、マスターパスワードでのログインと作り直しを案内する", async () => {
+    const { session } = await legacyAccount();
+    await session.logout();
     await putLegacyRecovery();
-    expect(await session.resetupNeeded()).toEqual({ passkey: false, recoveryKey: true });
-    const recovered = await recoverWith(LEGACY.recoveryKey, secretKey);
-    expect(title(recovered)).toBe("GitHub");
-    await recovered.prepareRecoveryKey(null, null, signal);
+    render(<RecoveryFlow api={new ApiClient()} onBack={vi.fn()} onRecovered={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("メールアドレス"), { target: { value: EMAIL } });
+    fireEvent.change(screen.getByLabelText("復旧キー"), { target: { value: LEGACY.recoveryKey } });
+    fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: secretKey } });
+    fireEvent.click(screen.getByRole("button", { name: "次へ" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(RECOVERY_UNOPENED);
+    expect(screen.queryByLabelText("新しいマスターパスワード")).not.toBeInTheDocument();
+  });
+
+  it.each(CLAIMS)("開かず、マスターパスワードでログインして作り直せる（サーバの申告：%s）", async (_, accountKeyId, format) => {
+    const { session, title } = await legacyAccount();
+    await session.logout();
+    const wrappedAccountKey = user().wrappedAccountKey;
+    user().accountKeyId = accountKeyId;
+    await putLegacyRecovery(accountKeyId, format);
+
+    await expect(recoverWith(LEGACY.recoveryKey, secretKey)).rejects.toThrow(RECOVERY_UNOPENED);
+    // 新しいパスワードを送る前に止まる。
+    expect(sent("/auth/recovery/complete")).toBe(false);
+    expect(user().wrappedAccountKey).toBe(wrappedAccountKey);
+    expect(server.recoveryKeys.get(EMAIL)).toMatchObject({ id: LEGACY.recoveryKeyId, wrapped: LEGACY.recoveryWrap });
+
+    user().accountKeyId = LEGACY.accountKeyId;
+    await putLegacyRecovery(LEGACY.accountKeyId, format);
+    const opened = await passwordLogin();
+    expect(title(opened)).toBe("GitHub");
+    expect(await opened.resetupNeeded()).toEqual({ passkey: false, recoveryKey: format === null });
+    const { text } = await opened.prepareRecoveryKey(LEGACY.recoveryKeyId, { password: PASSWORD, secretKey }, signal);
     expect(server.recoveryKeys.get(EMAIL)).toMatchObject({ format: 2, accountKeyId: LEGACY.accountKeyId });
-    expect(await recovered.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
+    expect(await opened.resetupNeeded()).toEqual({ passkey: false, recoveryKey: false });
+
+    expect(title(await recoverWith(text, secretKey))).toBe("GitHub");
   });
 });
 
@@ -200,8 +253,8 @@ describe("v2 のラップ", () => {
     expect(accountKeyId).not.toBe(oldPrf.accountKeyId);
     server.prfWraps.set(EMAIL, { ...oldPrf, accountKeyId });
     server.recoveryKeys.set(EMAIL, { ...oldRecovery, accountKeyId });
-    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => key)).rejects.toThrow(PRF_UNOPENED);
-    await expect(recoverWith(text, key)).rejects.toThrow("復旧キーか Secret Key を確認してください。");
+    await expect(VaultSession.loginWithPasskey(new ApiClient(), async () => key)).rejects.toThrow(PRF_LOGIN_UNOPENED);
+    await expect(recoverWith(text, key)).rejects.toThrow(RECOVERY_UNOPENED);
   });
 });
 

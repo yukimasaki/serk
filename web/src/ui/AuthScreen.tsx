@@ -34,6 +34,7 @@ import { ACCOUNT_KEY_SCOPE } from "../vault/serverRestore";
 import { loadWasm } from "../wasm";
 import {
   AccountChangedError,
+  PRF_LOGIN_UNOPENED,
   PRF_NOT_ENABLED,
   VaultSession,
   checkRegistrationTarget,
@@ -265,7 +266,7 @@ function LoginForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** ［パスキーでログイン］で、ロック解除を有効にしていないパスキーが選ばれた（`prf_not_enabled`）。 */
-  const [prfDisabled, setPrfDisabled] = useState(false);
+  const [prfError, setPrfError] = useState<string | null>(null);
   /**
    * 前にログインしたアカウントと違うので止めた（ADR 0016 の 3-3 の `changed`）。そのメールアドレスと、止めたときに
    * このメールアドレスと組だった前の `account_id`（［この端末から削除］で消すのは、この ID の記録だけ）。
@@ -289,7 +290,7 @@ function LoginForm({
 
   const clearErrors = () => {
     setError(null);
-    setPrfDisabled(false);
+    setPrfError(null);
     setChanged(null);
     setRolledBack(null);
   };
@@ -304,7 +305,8 @@ function LoginForm({
       setRolledBack(null);
       setChanged({ email: err.email, previousId: err.previousId });
     }
-    else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfDisabled(true);
+    else if (err instanceof ApiError && err.code === "prf_not_enabled") setPrfError(PRF_NOT_ENABLED);
+    else if (err instanceof UserError && err.message === PRF_LOGIN_UNOPENED) setPrfError(PRF_LOGIN_UNOPENED);
     else if (!(err instanceof PasskeyCancelledError)) setError(describeAuthError(err));
   };
 
@@ -460,7 +462,7 @@ function LoginForm({
 
   /** ［マスターパスワードでログイン］：パスワードの入力（1 画面目ならメールアドレスの欄）に移る。 */
   const usePassword = () => {
-    setPrfDisabled(false);
+    setPrfError(null);
     focusField(step === "email" ? emailId : passwordId);
   };
 
@@ -511,9 +513,9 @@ function LoginForm({
     <>
       {messages}
       {error && <ErrorMessage>{error}</ErrorMessage>}
-      {prfDisabled && (
+      {prfError !== null && (
         <ErrorWithAction action="マスターパスワードでログイン" onAction={usePassword}>
-          {PRF_NOT_ENABLED}
+          {prfError}
         </ErrorWithAction>
       )}
       {changed !== null && (

@@ -14,7 +14,7 @@ import { WEB_MARKERS_KEY, recordAccount, webAccountKeysKey, webRevisionsKey } fr
 import { KEY_SETTINGS_ROLLED_BACK, type MasterState } from "./kdfState";
 import { KnownAccountKeys, MAX_RETIRED_ACCOUNT_KEYS, readCheckedMasterState, type AccountKeysRecord } from "./knownAccountKeys";
 import {
-  PRF_UNOPENED, VaultSession, forgetChangedAccount, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
+  PRF_LOGIN_UNOPENED, VaultSession, forgetChangedAccount, newSecretKey, openRecoveryKey, recoveryAuthKey, registerAccount,
 } from "./session";
 import { emptyPayload } from "./types";
 
@@ -274,8 +274,8 @@ describe("控えを進める条件", () => {
 
     user().accountKeyId = FAKE_ID;
     server.prfWraps.set(EMAIL, { ...wrap, accountKeyId: FAKE_ID });
-    // 開けてしまう v1 のラップでも進めないことは、`wrapFormat.test.tsx` で確かめる。
-    await expect(passkeyLogin(secretKey)).rejects.toThrow(PRF_UNOPENED);
+    // 読まなくなった v1 のラップでも同じことは、`wrapFormat.test.tsx` で確かめる。
+    await expect(passkeyLogin(secretKey)).rejects.toThrow(PRF_LOGIN_UNOPENED);
     expect(localStorage.getItem(storageKey())).toBe(before);
 
     user().accountKeyId = real;

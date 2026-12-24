@@ -2050,7 +2050,7 @@ async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
         .unwrap()
         .parse()
         .unwrap();
-    let (opened, _) = unwrap_account_key_with_recovery(
+    let opened = unwrap_account_key_with_recovery(
         &keys.wrap_key,
         started.body["recovery_key_id"].as_str().unwrap(),
         &a.account_key_id,
