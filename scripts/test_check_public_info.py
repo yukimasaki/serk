@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,17 +30,22 @@ FOUND = {
         HOME, HOME + "/repo", "path=" + HOME, "/Users/" + NAME + "/x", "C:" + "\\Users\\" + NAME,
         "C:" + "\\\\Users\\\\" + NAME, "c:/users/" + NAME, "/mnt/c/Users/" + NAME, "`" + HOME + "`",
         "場所は" + "、" + HOME, "file://" + HOME, "/home/" + "runner2", "C:" + "\\Users\\" + "山田",
+        "//wsl.localhost/Ubuntu-24.04" + HOME, "\\\\wsl.localhost\\Ubuntu\\home\\" + NAME, "\\\\wsl$\\Ubuntu\\home\\" + NAME,
+        "\\\\\\\\wsl$\\\\Ubuntu\\\\home\\\\" + NAME, "projects/-home-" + NAME + "-repos-x", "projects/C--Users-" + NAME, "/-Users-" + NAME + "-x",
     ],
     "email": [
         MAIL, "<" + MAIL + ">", "連絡先は" + MAIL + "です", "a.b+c@" + "mail.company.co.jp", NAME + "@" + "example.com.evil.jp",
         NAME + "@" + "myexample.com", "1+" + NAME + "@" + "noreply.github.com", NAME + ".noreply@" + "github.com", "noreply@" + "github.com.evil.jp",
+        "git@" + "github.com.evil.jp", "my.git@" + "github.com",
     ],
     "private-address": [
         "192.168" + ".10.20", "10." + "1.2.3", "172." + "31.0.1", "100." + "100.1.2", "http://192.168" + ".1.5:8080/",
         "pc.tail1234" + ".ts.net", "末尾は 10." + "1.2.3.",
     ],
     "machine-name": ["DESKTOP-" + "AB12CD3", "taro-" + "PC", "Machine name: 'taro-" + "PC'"],
-    "credential": ["ghp_" + "a1" * 18, "github_pat_" + "a" * 50, "AKIA" + "A1" * 8, "sk-ant-" + "a" * 30],
+    "credential": ["ghp_" + "a1" * 18, "github_pat_" + "a" * 50, "AKIA" + "A1" * 8, "sk-ant-" + "a" * 30,
+        "-----BEGIN " + "PRIVATE KEY-----", "-----BEGIN OPENSSH " + "PRIVATE KEY-----", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----",
+        '"key": "-----BEGIN ' + "PRIVATE KEY-----\\n" + "Ab1/" * 16 + '\\n"'],
     "agent-session": ["https://claude.ai/code/" + "session_01abc"],
 }
 CLEAN = [
@@ -49,6 +55,8 @@ CLEAN = [
     "eslint@10.16.0", "actions/checkout@v4", "@types/node", "git@github", "10.16.0", "10.0.1", "1.10.2.3.4",
     "192.169.1.1", "203.0.113.7", "127.0.0.1", "100.20.1.2", "172.32.0.1", "<host>.<tailnet>.ts.net", "chrome.storage.local",
     "PC", "WSL2-PC1", "ghp_test", "ghp_abcdef123456", "sk-ant-", "claude.ai/code",
+    "git@github.com:org/repo.git", "//wsl.localhost/Ubuntu/home/user/x", "//wsl.localhost/Ubuntu/etc", "projects/-home-user-repos-x",
+    "nav-home-button", "--home-dir", "-----BEGIN PUBLIC KEY-----", 'k.startsWith("-----BEGIN PRIVATE KEY-----")', r"-----BEGIN PRIVATE KEY-----\ndummy\n", "-----BEGIN CERTIFICATE-----", "-" * 80,
 ]
 
 
@@ -76,6 +84,20 @@ class Rules(unittest.TestCase):
             self.assertTrue(checker.report())
         self.assertNotIn(NAME, out.getvalue())
         self.assertIn("x:1", out.getvalue())
+
+
+    def test_a_value_in_a_file_name_is_hidden(self):
+        for path, expected in [
+            ("logs/taro-" + "PC.txt", "logs/***.txt"), (HOME[1:] + "/x", "home/***/x"), ("a/" + MAIL, "a/***"),
+            ("x/-home-" + NAME + "-repos/y", "x/-home-***/y"), ("docs/ci.md", "docs/ci.md"), ("a\n::error::\udcff", "a?::error::?"),
+        ]:
+            self.assertEqual(check.shown(path), expected)
+
+    def test_long_lines_are_fast(self):
+        start = time.perf_counter()
+        for unit in ["-", "a-", "a.", "-a.", "a@", "a@a.", "/home/", "wsl$/a", "-----BEGIN A "]:
+            rules(unit * (60000 // len(unit)))
+        self.assertLess(time.perf_counter() - start, 10)
 
 
 class ExceptionList(unittest.TestCase):
@@ -178,6 +200,17 @@ class Repository(unittest.TestCase):
         check.check_commits(checker, [head + "..HEAD"], self.root)
         self.assertEqual({rule for _, rule, _ in checker.found}, {"machine-name"})
 
+    def test_a_file_name_is_not_shown(self):
+        files = {"logs/taro-" + "PC.txt": MAIL + "\n", "x" + HOME + "/a": "x\n", MAIL: "x\n", "-home-" + NAME + "-x/a": "x\n"}
+        self.write(files)
+        staged = self.run_check("staged")
+        self.commit("足した", {})
+        for code, out in [staged, self.run_check("files"), self.run_check("commits", self.base + "..HEAD")]:
+            self.assertEqual(code, 1)
+            self.assertNotIn(NAME, out)
+            self.assertIn("logs/***.txt（ファイル名）", out)
+            self.assertIn("logs/***.txt:1", out)
+
     def test_a_line_added_only_by_a_merge(self):
         self.git("switch", "-q", "-c", "side")
         self.commit("side", {"a.txt": "side\n"})
@@ -214,6 +247,12 @@ class Repository(unittest.TestCase):
         with self.assertRaises(check.CheckError):
             self.ci("pull_request", {"pull_request": {**pull, "base": {"sha": "1" * 40}}})
         self.assertNotEqual(bad, fixed)
+        # 手で流したときは、消した行も含めて全部のコミットを見る。
+        code, out = self.ci("workflow_dispatch", {})
+        self.assertEqual(code, 1)
+        self.assertIn("コミット 4 個（HEAD）", out)
+        self.assertIn("コミット 0 個", self.ci("push", {"before": fixed, "after": fixed})[1])
+        self.assertIn("コミット 1 個", self.ci("pull_request", {"pull_request": pull})[1])
 
     def test_text(self):
         body = self.root / "body.md"
