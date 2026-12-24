@@ -339,6 +339,7 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | `このサーバでは承認ログインを利用できません` | サーバがパスキーの承認に対応していない（`SERK_PUBLIC_URL` が未設定など）。パスワードでの `serk login` を利用者のターミナルで流してもらう |
 | 承認ページでパスキーが出ない・承認が通らない | そのアカウントにパスキーが無い、バージョン 2 でない、アカウントの鍵の再生成が途中、のどれか。WebUI の設定でパスキーを登録してもらう。直らなければパスワードでの `serk login` を利用者のターミナルで流してもらう |
 | `Windows サービスに接続できません` | Windows サービスが入っていない・動いていない。5 を済ませる |
+| `アンロック鍵のファイルの形式が違います`・`アンロック鍵を復号できません`・`アンロック鍵の長さが違います`・`keys.json があるのに unlock-key.dpapi がありません` | サービスのアンロック鍵を読めない。管理者が `%ProgramData%\serk\agent\<SID>`（利用者の SID のフォルダ）を確認する。`unlock-key.dpapi` をバックアップから戻せば、鍵を保存し直す必要はない。戻せないときは `unlock-key.dpapi`・`keys.json`・`key-records.json` を退避してロックを解除すると作り直すので、保存した鍵を `serk agent deposit-vault <Vault ID>` か `serk unlock --rekey` で保存し直す |
 | `先に serk agent pair-web で WebUI を登録してください` | WebUI と Windows サービスがペアリングしていない。エージェントが `serk agent pair-web` を流し、利用者が WebUI と Windows Hello で承認する（[6-c](#6-c-windows-サービスと-webui-をペアリングするwindows-hello-を使う-wsl)） |
 | `名前と高機密の設定を確認できていない Vault が … 個あります`（`Vault が見つかりません` に続くこともある）・`serk vault list --json` の `name` が `null` | 鍵は登録済みで、Vault の今の名前だけを確認できていない。エージェントが、表示の `serk vault refresh <Vault ID>` を流す（サーバと同期してから確認するので、オフラインでは失敗する）。毎回の承認の Vault では Windows の承認ウィンドウが出るので、先に利用者に伝える。サーバのデータも高機密の設定も変わらない |
 | `このデバイスに鍵を登録していない Vault が … 個あります` | ロック解除は済んでいる。このデバイスで使わない Vault なら、することは無い。使うなら、エージェントが `serk agent deposit-vault <Vault ID>` を流し、利用者が WebUI と Windows Hello で承認する。すべて登録するなら、利用者のターミナルで `serk unlock --rekey` を流してもらう（マスターパスワードと Secret Key を聞かれる） |
