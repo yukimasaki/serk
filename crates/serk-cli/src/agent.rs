@@ -61,6 +61,30 @@ pub struct Caller {
     pub grant_secs: Option<u64>,
 }
 
+/// つないだ相手の種類（案内の文面を選ぶのに使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPeer {
+    /// Windows サービス（サービスモード、プロトコル v2）。
+    Service,
+    /// user モードのエージェント（プロトコル v1）。
+    UserMode,
+    /// どちらか分からない相手（`v` を返さない・要求と応答の版が合わない古いエージェントなど）。
+    Unknown,
+}
+
+impl AgentPeer {
+    /// 要求の版と応答の版から、相手を確かめる。
+    /// サービスは v2、user モードは v1 で応答する（[`SERVICE_PROTOCOL_VERSION`]、ADR 0011）。
+    /// 版が無いか食い違うときは `Unknown` にして、user モード専用の案内を出さない。
+    fn from_response(sent_version: u32, replied_version: Option<u32>) -> Self {
+        match (sent_version, replied_version) {
+            (SERVICE_PROTOCOL_VERSION, Some(SERVICE_PROTOCOL_VERSION)) => Self::Service,
+            (1, Some(1)) => Self::UserMode,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// エージェントとの連携の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -93,12 +117,9 @@ pub enum AgentError {
          （パスワードで保存した Vault は、`serk unlock --rekey` でも保存し直せます）"
     )]
     KeyNotFound,
-    #[error(
-        "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
-         （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
-         `serk unlock --rekey` で鍵を保存し直してください"
-    )]
-    UnlockKeyUnavailable,
+    /// `message` はエージェントが返した説明（古いエージェントは空のことがある）。
+    #[error("{}", unlock_key_unavailable_detail(.message, .peer))]
+    UnlockKeyUnavailable { message: String, peer: AgentPeer },
     #[error("Windows Hello を使えません: {0}")]
     HelloUnavailable(String),
     #[error("暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）")]
@@ -233,6 +254,12 @@ pub struct Status {
     /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_present: Option<bool>,
+    /// サービスが名前を控えていない Vault（[`Link::status_for`]）。承認なしで開けるもの。古いサービスは返さない。
+    #[serde(default)]
+    pub unnamed_vaults: Option<Vec<String>>,
+    /// 同じく、開くのに承認が要るもの。
+    #[serde(default)]
+    pub unnamed_vaults_needing_approval: Option<Vec<String>>,
 }
 
 impl Status {
@@ -805,7 +832,8 @@ impl Link {
                 }
                 if !parsed.ok {
                     let e = parsed.error.ok_or(AgentError::Malformed)?;
-                    return Err(match map_error(e) {
+                    let peer = AgentPeer::from_response(req.v, parsed.v);
+                    return Err(match map_error(e, peer) {
                         // 署名つきの送り直しは、サービスモード（v2）の要求に対する、同じ相関 ID の
                         // v2 の応答に添えられた署名でだけ行う
                         AgentError::ApprovalRequired(Some(_))
@@ -1042,6 +1070,13 @@ impl Link {
 
     pub fn status(&mut self) -> Result<Status, AgentError> {
         self.typed(Req::new("status"))
+    }
+
+    /// 状態と、`tag` のアカウントの鍵のうち、サービスが名前を控えていない Vault（#414）。
+    pub fn status_for(&mut self, tag: &str) -> Result<Status, AgentError> {
+        let mut req = Req::new("status");
+        req.transfer_account_tag = Some(tag);
+        self.typed(req)
     }
 
     pub fn unlock(&mut self) -> Result<Unlocked, AgentError> {
@@ -1505,6 +1540,33 @@ fn denied_detail(detail: &Option<String>) -> String {
     }
 }
 
+/// `unlock_key_unavailable` のときの案内。サービスではサービスが返した説明をそのまま出し、
+/// user モードと分かっているときだけ今のファイル削除の案内を出す。分からない相手では削除を案内しない。
+fn unlock_key_unavailable_detail(message: &str, peer: &AgentPeer) -> String {
+    match peer {
+        AgentPeer::Service => {
+            if message.trim().is_empty() {
+                "Windows サービスのロック解除用の鍵を取り出せません。サービスが返した説明はありません"
+                    .to_string()
+            } else {
+                message.to_string()
+            }
+        }
+        AgentPeer::UserMode => "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
+             （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
+             `serk unlock --rekey` で鍵を保存し直してください"
+            .to_string(),
+        AgentPeer::Unknown => {
+            if message.trim().is_empty() {
+                "ロック解除用の鍵を取り出せません。エージェントの状態を確認してから、もう一度実行してください"
+                    .to_string()
+            } else {
+                message.to_string()
+            }
+        }
+    }
+}
+
 /// 古いエージェントが知らないコマンドを断ったときの誤りを、分かる文にする。
 fn unsupported(e: AgentError, cmd: &str) -> AgentError {
     match e {
@@ -1523,7 +1585,7 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
     }
 }
 
-fn map_error(e: ErrorBody) -> AgentError {
+fn map_error(e: ErrorBody, peer: AgentPeer) -> AgentError {
     // エージェントのメッセージは秘密を含まない（値を写さない作り）が、長さは切り詰める。
     let message: String = e.message.chars().take(300).collect();
     match e.code.as_str() {
@@ -1542,7 +1604,7 @@ fn map_error(e: ErrorBody) -> AgentError {
         "crypto_failed" => AgentError::CryptoFailed,
         "vault_key_mismatch" => AgentError::VaultKeyMismatch,
         "hello_unavailable" => AgentError::HelloUnavailable(message),
-        "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable,
+        "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable { message, peer },
         "bad_request" if message.contains("line too long") => AgentError::LineTooLong,
         _ => AgentError::Other {
             code: e.code.chars().take(64).collect(),
@@ -2021,12 +2083,15 @@ mod tests {
             AgentError::Other { .. }
         ));
         assert!(matches!(
-            map_error(ErrorBody {
-                code: "bad_request".into(),
-                message: "line too long".into(),
-                approval: None,
-                reason: None,
-            }),
+            map_error(
+                ErrorBody {
+                    code: "bad_request".into(),
+                    message: "line too long".into(),
+                    approval: None,
+                    reason: None,
+                },
+                AgentPeer::Unknown
+            ),
             AgentError::LineTooLong
         ));
     }
@@ -2104,12 +2169,15 @@ mod tests {
     #[test]
     fn errors_map_to_actionable_messages() {
         let e = |code: &str| {
-            map_error(ErrorBody {
-                code: code.into(),
-                message: "m".into(),
-                approval: None,
-                reason: None,
-            })
+            map_error(
+                ErrorBody {
+                    code: code.into(),
+                    message: "m".into(),
+                    approval: None,
+                    reason: None,
+                },
+                AgentPeer::Unknown,
+            )
         };
         assert!(matches!(e("locked"), AgentError::Locked));
         assert!(matches!(e("denied"), AgentError::Denied { detail: None }));
@@ -2118,21 +2186,26 @@ mod tests {
             "承認されませんでした（取り消されたか、拒否されました）"
         );
         // 理由が付いていれば、エージェントの文を出す（制御文字は除く）
-        let d = map_error(ErrorBody {
-            code: "denied".into(),
-            message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
-            reason: Some("timeout".into()),
-            approval: None,
-        });
+        let d = map_error(
+            ErrorBody {
+                code: "denied".into(),
+                message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
+                reason: Some("timeout".into()),
+                approval: None,
+            },
+            AgentPeer::Unknown,
+        );
         assert_eq!(
             d.to_string(),
             "承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
         );
         assert!(matches!(e("not_found"), AgentError::KeyNotFound));
-        assert!(matches!(
-            e("unlock_key_unavailable"),
-            AgentError::UnlockKeyUnavailable
-        ));
+        let u = e("unlock_key_unavailable");
+        assert_eq!(
+            u.to_string(),
+            "m",
+            "分からない相手にはファイルの削除を案内しない"
+        );
         assert!(e("locked").to_string().contains("serk unlock"));
         assert!(matches!(e("not_enrolled"), AgentError::NotEnrolled));
         assert!(matches!(
@@ -2777,5 +2850,85 @@ mod tests {
         assert_eq!(lines.len(), 1);
         // 既定は v1（user モード）
         assert_eq!(lines[0]["v"], 1);
+    }
+
+    /// サービスの `unlock_key_unavailable` では、サービスが返した説明だけを出す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_unlock_key_error_shows_the_service_explanation() {
+        let dir = crate::testing::TempDir::new();
+        let explanation = "keys.json があるのに unlock-key.dpapi がありません。管理者が unlock-key.dpapi と keys.json と key-records.json を退避すると、次のロック解除で作り直します";
+        let reply = format!(
+            r#"{{"v":2,"id":%s,"ok":false,"error":{{"code":"unlock_key_unavailable","message":"{explanation}"}}}}"#
+        );
+        let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), &reply, "unused");
+        let mut link = Link::service(bridge, None, Caller::default());
+        let err = link.ping().unwrap_err();
+        assert_eq!(err.to_string(), explanation);
+        assert!(!err.to_string().contains("削除して"));
+    }
+
+    /// user モードだと分かっているときだけ、今のファイル削除の案内を出す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_mode_unlock_key_error_keeps_the_existing_guidance() {
+        let dir = crate::testing::TempDir::new();
+        let reply =
+            r#"{"v":1,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#;
+        let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), reply, "unused");
+        let mut link = Link::new(bridge, None, Caller::default());
+        let err = link.ping().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
+             （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
+             `serk unlock --rekey` で鍵を保存し直してください"
+        );
+    }
+
+    /// `v` が無い古いエージェントや、要求と応答の版が合わない相手には、ファイルの削除を案内しない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_agent_unlock_key_error_never_advises_deleting_files() {
+        for (service, version, reply) in [
+            // `v` を返さない古いエージェント（user モードの要求）
+            (
+                false,
+                1,
+                r#"{"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":"古いエージェントの理由"}}"#,
+            ),
+            // `v` を返さない古いエージェント（サービスの要求）
+            (
+                true,
+                SERVICE_PROTOCOL_VERSION,
+                r#"{"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+            // 要求と応答の版が合わない相手
+            (
+                false,
+                1,
+                r#"{"v":2,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+            (
+                true,
+                SERVICE_PROTOCOL_VERSION,
+                r#"{"v":1,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+        ] {
+            let dir = crate::testing::TempDir::new();
+            let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), reply, "unused");
+            let mut link = if service {
+                Link::service(bridge, None, Caller::default())
+            } else {
+                Link::new(bridge, None, Caller::default()).with_protocol_version(version)
+            };
+            let err = link.ping().unwrap_err();
+            let text = err.to_string();
+            assert!(!text.contains("削除して"), "{service} {version}: {text}");
+            assert!(
+                !text.contains("%LOCALAPPDATA%"),
+                "{service} {version}: {text}"
+            );
+        }
     }
 }

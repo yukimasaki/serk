@@ -465,7 +465,7 @@ impl<P: Platform> Service<P> {
             Ok((None, _)) => return engine_err(id, &EngineError::NotFound),
             Err(response) => return response,
         };
-        let req = access(
+        let mut req = access(
             Action::Decrypt,
             vault_id.clone(),
             None,
@@ -480,17 +480,27 @@ impl<P: Platform> Service<P> {
             payload_sha256: Some(payload_digest("vault-metadata", envelope.as_bytes())),
             ..Bind::default()
         };
-        if let Err(response) = self.authorize(id, &req, bind, proof) {
-            return response;
+        if let Ok(opened) = envelope.parse() {
+            req.metadata_name =
+                self.core()
+                    .metadata_name(self.now(), generation, &key_id, &vault_id, &opened);
         }
-        match self.core().created_vault_metadata(
+        let allowed = match self.authorize(id, &req, bind, proof) {
+            Ok(allowed) => allowed,
+            Err(response) => return response,
+        };
+        let opened = self.core().created_vault_metadata(
             self.now(),
             generation,
             &key_id,
             &vault_id,
             envelope,
-        ) {
-            Ok(meta) => Response::ok(id, json!({"name": meta.name, "sensitive": meta.sensitive})),
+        );
+        match opened {
+            Ok(meta) => {
+                self.remember_name(&req, &allowed);
+                Response::ok(id, json!({"name": meta.name, "sensitive": meta.sensitive}))
+            }
             Err(err) => engine_err(id, &err),
         }
     }

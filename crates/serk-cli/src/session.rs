@@ -2669,16 +2669,16 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
             adopt_before_deposit(ctx, &link)?;
             let mut account = ctx.home.account()?;
             // 名前だけが変わった Vault は、預けた鍵で確かめれば、パスワードも預け直しも要らない。
-            let mut skipped = Vec::new();
+            let mut checked = approval::NameCheck::default();
             if !rekey && link.is_service() {
                 let names = link_for(ctx, &account)?;
-                skipped = approval::refresh_names(ctx, names, &cache, false)?;
+                checked = approval::refresh_names(ctx, names, &cache, false)?;
                 account = ctx.home.account()?;
             }
             let cfg = account.agent.clone().unwrap_or_default();
             let mut stale = cfg.stale_vaults(&cache);
             // 名前の確認だけを飛ばした Vault の鍵は使えるので、パスワードは要らない。
-            stale.retain(|id| !skipped.iter().any(|skipped| skipped == id));
+            stale.retain(|id| !checked.skipped.iter().any(|skipped| skipped == id));
             // 印を足す前の CLI が封印した名前の一覧には、高機密の印が無い（#125）。預け直して入れる。
             let needs_marks = !cfg.sealed_marks && !cache.vaults.is_empty();
             // 第 2 段を目標に上げる・鍵の階層を版 2 に切り替えるには、マスターパスワードが要る
@@ -2800,6 +2800,9 @@ pub fn unlock(ctx: &Ctx, timeout: u64, rekey: bool) -> anyhow::Result<()> {
                     "注意: Windows サービスが復元できなかった鍵が {} 個あります。`serk unlock --rekey` で保存し直せます（Windows Hello で作った Vault を除く）。",
                     un.unrestored_keys
                 );
+            }
+            if let Ok(cache) = ctx.home.load_cache() {
+                approval::save_names_in_service(ctx, &cache, checked);
             }
         }
     }
@@ -3218,9 +3221,14 @@ pub fn sync_command(ctx: &Ctx) -> anyhow::Result<()> {
                 }
             ));
         }
-        if !unconfirmed.is_empty() {
-            notify(&keys::refresh_guide(&unconfirmed));
-        }
+        approval::save_names_in_service(
+            ctx,
+            &cache,
+            approval::NameCheck {
+                skipped: unconfirmed,
+                failed: Vec::new(),
+            },
+        );
         if let Some(config) = &account.agent {
             print_undeposited(config, &cache);
             notify_unregistered(config, &cache);

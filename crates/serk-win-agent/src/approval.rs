@@ -327,18 +327,21 @@ impl Subject {
     }
 
     /// 拡張に出す Vault の変更を、変更後の本文・元の版・次の版・増える Vault の鍵に結び付ける
-    /// （ADR 0014 の 9-3）。`body_sha256` は変更後の本文の SHA-256。
+    /// （ADR 0014 の 9-3）。`body_sha256` は変更後の本文の SHA-256。`added_metadata` は、増える Vault の
+    /// ID と、画面に出す名前を読んだメタデータを順に並べる。
     pub fn set_extension_vaults(
         from_version: u64,
         next_version: u64,
         body_sha256: [u8; 32],
         added_key_ids: &[String],
+        added_metadata: &[String],
     ) -> Self {
         Self {
             policy_base_version: Some(from_version),
             policy_version: Some(next_version),
             policy_sha256: Some(hex(&body_sha256)),
             targets_sha256: Some(list_digest("set-extension-vaults", added_key_ids)),
+            payload_sha256: Some(list_digest("set-extension-vaults-metadata", added_metadata)),
             ..Self::empty(ApprovalKind::Policy)
         }
     }

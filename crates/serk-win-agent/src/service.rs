@@ -59,7 +59,7 @@ use crate::confirm_text::ConfirmVault;
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
-    KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
+    KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, Via,
     extension_changes, extension_groups, is_deposited_key_id, is_device_key_id, is_device_vault,
     policy_version_item,
 };
@@ -76,6 +76,7 @@ use crate::protocol::{
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
 };
+use crate::vault_names::VaultNames;
 
 /// OS ごとの処理の失敗。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +253,19 @@ pub trait Platform: Send + Sync {
 
     /// ペアリングのやり直しの番号を書く（置き換える）。
     fn save_pairing_numbers(&self, _numbers: &PairingNumbers) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
+    /// 保存した Vault の名前を読む。無ければ空。
+    fn load_vault_names(&self) -> Result<VaultNames, PlatformError> {
+        Ok(VaultNames::default())
+    }
+
+    /// Vault の名前を書く（置き換える）。
+    fn save_vault_names(&self, _names: &VaultNames) -> Result<(), PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
             "サービスモードが必要です",
@@ -493,6 +507,14 @@ impl<P: Platform> Service<P> {
         policy_present: bool,
     ) -> Result<Self, String> {
         self.policy_bytes = None;
+        // 読めなければ空から始める。名前は、次にメタデータを開いたときに控え直す
+        match self.platform.load_vault_names() {
+            Ok(names) => self.core().set_names(names),
+            Err(e) => eprintln!(
+                "serk-win-agent: 保存した Vault の名前を読めません: {}",
+                e.message
+            ),
+        }
         self.mode = ApprovalMode::Signed(Box::new(Signed {
             key,
             user_sid,
@@ -775,7 +797,7 @@ impl<P: Platform> Service<P> {
             Command::LocalCheckpointOffer { origin, request_id } => {
                 self.local_checkpoint_offer(id, &origin, &request_id)
             }
-            Command::Status => self.status(id),
+            Command::Status { account_tag } => self.status(id, account_tag.as_deref()),
             Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
                 Ok(available) => Response::ok(id, json!({"available": available})),
                 Err(e) => engine_err(id, &e),
@@ -1028,7 +1050,7 @@ impl<P: Platform> Service<P> {
         (resp, Control::Continue)
     }
 
-    fn status(&self, id: Option<u64>) -> Response {
+    fn status(&self, id: Option<u64>, account_tag: Option<&str>) -> Response {
         // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
         let policy_version = self
             .signed()
@@ -1044,9 +1066,15 @@ impl<P: Platform> Service<P> {
             core.config().unlock_method.as_str()
         };
         let s = core.status(now);
+        // 名前を控えていない Vault（#414）。CLI は、1 つ目のメタデータの復号を頼み、2 つ目は案内する
+        let unnamed = account_tag
+            .filter(|_| self.signed().is_some())
+            .map(|tag| core.unnamed_vaults(now, tag));
         Response::ok(
             id,
             json!({
+                "unnamed_vaults": unnamed.as_ref().map(|(free, _)| free),
+                "unnamed_vaults_needing_approval": unnamed.as_ref().map(|(_, asks)| asks),
                 "locked": s.locked,
                 "expires_in_secs": s.expires_in.map(|d| d.as_secs()),
                 "unlock_timeout_secs": s.unlock_timeout.as_secs(),
@@ -1212,6 +1240,7 @@ impl<P: Platform> Service<P> {
         let unlocked = self.core().unlock(self.now(), epoch, material);
         if unlocked.is_ok() {
             self.prune_web_key_records();
+            self.prune_names();
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
                 // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
@@ -1390,10 +1419,7 @@ impl<P: Platform> Service<P> {
             }
             vaults
                 .iter()
-                .map(|v| {
-                    let policy = core.config().vault(&v.vault_id);
-                    ConfirmVault::new(&v.vault_id, policy.display_name.as_deref(), 32)
-                })
+                .map(|v| core.shown_vault(&v.vault_id, 32))
                 .collect()
         };
         // 解錠の要求と同じく、承認と解錠のあいだはほかの解錠と並ばせない
@@ -1774,8 +1800,7 @@ impl<P: Platform> Service<P> {
                 continue;
             }
             changed = true;
-            let mut row = ConfirmVault::new(&vault.vault_id, before.display_name.as_deref(), 64)
-                .sensitive(true);
+            let mut row = core.shown_vault(&vault.vault_id, 64).sensitive(true);
             if !before.require_prompt_every_time {
                 row.effects.push("毎回の承認を必須にする".into());
             }
@@ -1816,7 +1841,7 @@ impl<P: Platform> Service<P> {
             }
             return result(false, base);
         }
-        let extension = match extension_groups(&config) {
+        let extension = match extension_groups(core.names(), &config, false) {
             Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
@@ -1891,6 +1916,8 @@ impl<P: Platform> Service<P> {
         let mut next = config.clone();
         // 画面に出す名前と、署名の対象に入れる鍵の ID。
         let mut names: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        // 名前を開いた鍵と、その Vault
+        let mut opened_names: Vec<(String, String)> = Vec::new();
         let mut added_key_ids: Vec<String> = Vec::new();
         let mut changed = false;
 
@@ -1942,9 +1969,11 @@ impl<P: Platform> Service<P> {
                     Ok(choice) => choice,
                     Err(e) => return engine_err(id, &e),
                 };
+                let opened_by;
                 let key = match choice {
                     ExtensionMetadataKey::Key { key_id, key } => {
-                        added_key_ids.push(key_id);
+                        added_key_ids.push(key_id.clone());
+                        opened_by = key_id;
                         key
                     }
                     ExtensionMetadataKey::Missing => {
@@ -1980,6 +2009,7 @@ impl<P: Platform> Service<P> {
                     }
                 };
                 changed = true;
+                opened_names.push((opened_by, v.vault_id.clone()));
                 names.insert(
                     v.vault_id.clone(),
                     Zeroizing::new(metadata.name.to_string()),
@@ -2011,7 +2041,7 @@ impl<P: Platform> Service<P> {
                 json!({"applied": false, "previous_policy_version": base, "policy_version": base}),
             );
         }
-        let groups = match extension_changes(&config, &next, &names, account) {
+        let groups = match extension_changes(&config, &next, core.names(), &names, account) {
             Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
@@ -2034,13 +2064,24 @@ impl<P: Platform> Service<P> {
             use sha2::Digest as _;
             sha2::Sha256::digest(&bytes).into()
         };
+        // 画面の名前はメタデータから読むので、送り直しで替えられないようにする
+        let added_metadata: Vec<String> = add
+            .iter()
+            .flat_map(|v| [v.vault_id.clone(), v.metadata_ciphertext.clone()])
+            .collect();
         // 増える Vault があるときは、解錠の世代に承認を結び付ける（鍵を選んだ状態が変われば断る）。
         // 減らすだけなら、`set_policy` と同じく世代に結び付けず、ロックの世代番号で無効にする。
         let approval_generation = if add.is_empty() { None } else { generation };
         if let Err(resp) = self.signed_gate(
             s,
             id,
-            Subject::set_extension_vaults(base, next_version, body_sha256, &added_key_ids),
+            Subject::set_extension_vaults(
+                base,
+                next_version,
+                body_sha256,
+                &added_key_ids,
+                &added_metadata,
+            ),
             &text,
             None,
             core.lock_epoch(),
@@ -2057,15 +2098,84 @@ impl<P: Platform> Service<P> {
             );
         }
         match self.commit_policy(s, &mut current, &mut core, next_version, &bytes, next) {
-            Ok(()) => Response::ok(
-                id,
-                json!({
-                    "applied": true,
-                    "previous_policy_version": base,
-                    "policy_version": next_version,
-                }),
-            ),
+            Ok(()) => {
+                // 承認ウィンドウに出した名前を控える
+                for (key_id, vault_id) in &opened_names {
+                    if let Some(name) = names.get(vault_id) {
+                        self.save_name(&mut core, key_id, vault_id, name);
+                    }
+                }
+                Response::ok(
+                    id,
+                    json!({
+                        "applied": true,
+                        "previous_policy_version": base,
+                        "policy_version": next_version,
+                    }),
+                )
+            }
             Err(e) => platform_err(id, e),
+        }
+    }
+
+    /// Vault の名前を控える。控えられなくても、呼び出し側の操作は続ける。
+    fn save_name(&self, core: &mut AgentCore, key_id: &str, vault_id: &str, name: &str) {
+        if self.signed().is_none() || !core.holds_key(key_id) {
+            return;
+        }
+        let Some(next) = core.names().with(key_id, vault_id, name) else {
+            return;
+        };
+        match self.platform.save_vault_names(&next) {
+            Ok(()) => core.set_names(next),
+            // 名前はログに出さない
+            Err(e) => eprintln!(
+                "serk-win-agent: Vault の名前を保存できません: {}",
+                e.message
+            ),
+        }
+    }
+
+    /// 開いたか暗号化したメタデータの名前を控える。
+    ///
+    /// 毎回の承認が要る Vault では、名前を出した承認が今回通ったときだけ控える。時間付きの許可の期限内は、
+    /// 承認ウィンドウに名前を出していないので控えない。
+    fn remember_name(&self, req: &AccessRequest, allowed: &Allowed) {
+        let (Some(name), Some(key_id)) = (&req.metadata_name, &req.key_id) else {
+            return;
+        };
+        let mut core = self.core();
+        if allowed.via != Via::Prompt && core.prompts_every_time(&req.vault_id) {
+            return;
+        }
+        self.save_name(&mut core, key_id, &req.vault_id, name);
+    }
+
+    /// 持っていない鍵の名前を消す。鍵を消したあとと、ロックを解除したあとに呼ぶ。
+    fn prune_names(&self) {
+        if self.signed().is_none() {
+            return;
+        }
+        let mut core = self.core();
+        let next = if core.is_unlocked(self.now()) {
+            core.names().retained(|id| core.holds_key(id))
+        } else {
+            match self.platform.load_sealed() {
+                Ok(file) => core
+                    .names()
+                    .retained(|id| file.as_ref().is_some_and(|f| f.keys.contains_key(id))),
+                Err(_) => None,
+            }
+        };
+        if let Some(next) = next {
+            if let Err(e) = self.platform.save_vault_names(&next) {
+                eprintln!(
+                    "serk-win-agent: 削除した鍵の Vault の名前を消せません: {}",
+                    e.message
+                );
+            }
+            // ファイルに残っても、もう画面には出さない。次に消すときに、ファイルからも消える
+            core.set_names(next);
         }
     }
 
@@ -2205,6 +2315,9 @@ impl<P: Platform> Service<P> {
                     result
                 }
             };
+            if outcome.is_ok() {
+                self.prune_names();
+            }
             return match outcome {
                 Ok((f, was_locked, via)) => Response::ok(
                     id,
@@ -2653,6 +2766,7 @@ impl<P: Platform> Service<P> {
         operation: Operation,
         ctx: CallerContext,
         bind: Bind,
+        metadata_name: impl FnOnce(&mut AgentCore, u64, &str, &str) -> Option<Zeroizing<String>>,
         proof: Option<&ApprovalProof>,
     ) -> Result<(AccessRequest, u64, Allowed), Response> {
         let (vault_id, generation) = match self.lookup(id, &key_id)? {
@@ -2666,7 +2780,11 @@ impl<P: Platform> Service<P> {
             Operation::Read => Action::Decrypt,
             Operation::Write => Action::Encrypt,
         };
-        let req = access(
+        // メタデータの名前は、承認ウィンドウに出し、通ったら控える。種別は AAD に入るので、アイテムの値は開けない
+        let name = (kind == RecordKind::VaultMetadata)
+            .then(|| metadata_name(&mut self.core(), generation, &key_id, &vault_id))
+            .flatten();
+        let mut req = access(
             action,
             vault_id,
             (kind != RecordKind::VaultMetadata).then_some(item_id),
@@ -2677,6 +2795,7 @@ impl<P: Platform> Service<P> {
             conn,
             Some(generation),
         );
+        req.metadata_name = name;
         let allowed = self.authorize(id, &req, bind, proof)?;
         Ok((req, generation, allowed))
     }
@@ -2704,7 +2823,7 @@ impl<P: Platform> Service<P> {
                 .map(|_| payload_digest("envelope", envelope.as_bytes())),
             ..Bind::default()
         };
-        let (req, generation, _) = match self.authorize_key_use(
+        let (req, generation, allowed) = match self.authorize_key_use(
             id,
             conn,
             key_id,
@@ -2713,6 +2832,9 @@ impl<P: Platform> Service<P> {
             Operation::Read,
             ctx,
             bind,
+            |core, generation, key_id, vault_id| {
+                core.metadata_name(self.now(), generation, key_id, vault_id, &env)
+            },
             proof,
         ) {
             Ok(r) => r,
@@ -2733,6 +2855,7 @@ impl<P: Platform> Service<P> {
             Ok(p) => p,
             Err(e) => return engine_err(id, &e),
         };
+        self.remember_name(&req, &allowed);
         let max = kind.max_plaintext_len();
         if plaintext.as_bytes().len() > max {
             return Response::err(
@@ -2816,6 +2939,11 @@ impl<P: Platform> Service<P> {
             Operation::Write,
             ctx,
             bind,
+            |_, _, _, _| {
+                serde_json::from_slice::<serk_core::VaultMetadata>(&pt)
+                    .ok()
+                    .map(|m| Zeroizing::new(m.name.clone()))
+            },
             proof,
         ) {
             Ok(r) => r,
@@ -2837,6 +2965,7 @@ impl<P: Platform> Service<P> {
             Ok(e) => e,
             Err(e) => return engine_err(id, &e),
         };
+        self.remember_name(&req, &allowed);
         let (via, grant) = allowed_fields(&allowed);
         Response::ok(
             id,
@@ -2925,6 +3054,7 @@ fn access(
         grant_secs: ctx.grant_secs,
         pipe_client_pid: conn.pipe_client_pid,
         generation,
+        metadata_name: None,
     }
 }
 
@@ -3127,7 +3257,7 @@ mod tests {
             assert!(
                 f.prompts()[1]
                     .message_body()
-                    .contains("毎回の承認（全 1 件）: prod（本番）")
+                    .contains("毎回の承認（全 1 件）: prod（未確認: 本番）")
             );
             let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
             assert_eq!(v["result"]["via"], "session");
@@ -4107,7 +4237,10 @@ mod tests {
             "{m}"
         );
         // ポリシーの一覧にある Vault は、ポリシーの名前を使う（申告で上書きしない）
-        assert!(m.contains("毎回の承認（全 1 件）: prod（本番）"), "{m}");
+        assert!(
+            m.contains("毎回の承認（全 1 件）: prod（未確認: 本番）"),
+            "{m}"
+        );
         assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
         assert!(
             m.contains(
@@ -5337,11 +5470,27 @@ mod tests {
             .svc
             .core()
             .replace_config(signed.svc.now(), restricted);
-        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        let saved = || {
+            signed
+                .mock
+                .st()
+                .vault_names
+                .get(&draft.id)
+                .map(str::to_owned)
+        };
+        assert_eq!(saved().as_deref(), Some("Development"));
+        // 毎回の承認が要るなら、承認が通るまで控えない
+        signed.mock.st().vault_names = Default::default();
+        signed.svc.core().set_names(Default::default());
+        let challenge = signed.challenge(&query.to_string());
+        assert_eq!(challenge.choices, [CHOICE_ONCE]);
+        assert!(prompt_body(&request_of(&challenge)).contains("（Development）"));
+        assert_eq!(saved(), None);
         assert_eq!(
             signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
             "Development"
         );
+        assert_eq!(saved().as_deref(), Some("Development"));
         assert!(
             signed
                 .mock
@@ -7586,12 +7735,20 @@ mod tests {
         );
         let pending_write = f.challenge(write);
 
+        // 控えた名前は、ポリシーの名前より先に使う。制御文字は画面に出さない
+        let names = VaultNames::default()
+            .with("k", "fresh", "偽の\n名前\u{1b}")
+            .unwrap();
+        f.svc.core().set_names(names);
         let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
         let c = f.challenge(&line);
         let req = request_of(&c);
         let summary = prompt_body(&req);
         assert!(summary.contains("prod（本番） — 時間付きの許可を無効にする"));
-        assert!(summary.contains("fresh（既定） — 時間付きの許可を無効にする"));
+        assert!(
+            summary.contains("fresh（偽の 名前） — 時間付きの許可を無効にする"),
+            "{summary}"
+        );
         assert!(summary.contains(
             "browser（ブラウザ用） — 毎回の承認を必須にする — 拡張機能での使用を解除する"
         ));
@@ -7973,7 +8130,7 @@ mod tests {
         let c = f.challenge(&set_policy_line(TIMED_PROD, None));
         let body = prompt_body(&request_of(&c)).to_string();
         assert!(
-            body.contains("高機密の Vault の時間付きの許可（全 1 件）: prod（本番）"),
+            body.contains("高機密の Vault の時間付きの許可（全 1 件）: prod（未確認: 本番）"),
             "{body}"
         );
         f.set_policy(TIMED_PROD);
@@ -8106,6 +8263,306 @@ mod tests {
             body.contains("一覧に無い高機密の Vault の時間付きの許可: あり"),
             "{body}"
         );
+    }
+
+    const NAME_TAG: &str = "aabbccddeeff";
+    const PROMPT_DEV: &str = r#"{"max_grant_secs":300,"vaults":{"dev":{"require_prompt_every_time":true,"allow_timed_grant":true}}}"#;
+
+    /// `serk vault refresh` などが送る、Vault のメタデータの復号。
+    fn metadata_line(key_id: &str, vault: &str, name: &str) -> String {
+        json!({
+            "v": 2, "cmd": "decrypt", "key_id": key_id, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata", "envelope": vault_metadata(vault, name, &[1; 32]),
+            "grant_secs": 300,
+        })
+        .to_string()
+    }
+
+    fn unnamed(f: &Signed, tag: &str) -> (Value, Value) {
+        let line = json!({"v": 2, "cmd": "status", "transfer_account_tag": tag}).to_string();
+        let r = f.send(&line)["result"].clone();
+        (
+            r["unnamed_vaults"].clone(),
+            r["unnamed_vaults_needing_approval"].clone(),
+        )
+    }
+
+    /// メタデータを開いたら名前を控え、次からの承認ウィンドウに出す。ロック中の承認にも出す（#414）。
+    #[test]
+    fn opening_vault_metadata_keeps_the_name_for_later_approvals() {
+        let f = ext_service();
+        let web = format!("acc{}", crate::engine::extension_key_suffix("web", 1, 2));
+        let envelope = serk_core::encrypt_vault_metadata(
+            &SymmetricKey::from_bytes(WEB_KEY),
+            "web",
+            &serk_core::VaultMetadata {
+                name: "ログイン情報".into(),
+                description: String::new(),
+                sensitive: false,
+                extra: Default::default(),
+            },
+        )
+        .unwrap()
+        .to_string();
+        let shown = || {
+            let r = serk_core::transfer::TransferSecret::generate().unwrap();
+            let c = f.challenge(&ext_line(&r.public_key(), WEB_REF));
+            prompt_body(&request_of(&c))
+        };
+        assert!(
+            shown().contains("Vault: web（ウェブ）"),
+            "控えるまではポリシーの名前"
+        );
+        let line = json!({
+            "v": 2, "cmd": "decrypt", "key_id": web, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata", "envelope": envelope,
+        })
+        .to_string();
+        assert_eq!(f.send(&line)["ok"], true);
+        assert!(shown().contains("Vault: web（ログイン情報）"));
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert!(shown().contains("Vault: web（ログイン情報）"));
+    }
+
+    /// 毎回の承認が要る Vault の名前は、その名前を出した承認が通ったときだけ変わる。高機密にする前に作っておいた
+    /// 偽のメタデータを送っても、承認なしでは変わらない（#414）。
+    #[test]
+    fn the_name_of_a_sensitive_vault_changes_only_with_an_approval_that_shows_it() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let saved = || f.mock.st().vault_names.get("dev").map(str::to_owned);
+        // 高機密にする前なら、偽の名前のメタデータを承認なしで作れる
+        let plaintext = b64(json!({"name": "偽の名前"}).to_string().as_bytes());
+        let made = f.send(
+            &json!({
+                "v": 2, "cmd": "encrypt", "key_id": k, "item_id": "", "revision": 0,
+                "record_kind": "vault_metadata", "plaintext": plaintext,
+                "current_metadata": vault_metadata("dev", "本番", &[1; 32]),
+            })
+            .to_string(),
+        );
+        let fake = made["result"]["envelope"].as_str().unwrap().to_owned();
+        assert_eq!(f.send(&metadata_line(&k, "dev", "本番"))["ok"], true);
+        assert_eq!(saved().as_deref(), Some("本番"));
+        f.set_policy(PROMPT_DEV);
+
+        let mut line: Value = serde_json::from_str(&metadata_line(&k, "dev", "")).unwrap();
+        line["envelope"] = fake.into();
+        let line = line.to_string();
+        let c = f.challenge(&line);
+        let body = prompt_body(&request_of(&c));
+        assert!(
+            body.contains("変更前の名前: 本番\nVault: dev（偽の名前）\n"),
+            "{body}"
+        );
+        assert_eq!(
+            saved().as_deref(),
+            Some("本番"),
+            "承認を求めただけでは変えない"
+        );
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(saved().as_deref(), Some("本番"));
+
+        // 送り直しで中身を替えても通らない
+        let real = metadata_line(&k, "dev", "本番 DB");
+        let c = f.challenge(&real);
+        assert_eq!(
+            f.send(&with_proof(&line, &c, key(), CHOICE_ONCE))["ok"],
+            false
+        );
+        assert_eq!(saved().as_deref(), Some("本番"));
+        // 承認すれば、画面に出した名前に変わる
+        let c = f.challenge(&real);
+        assert!(prompt_body(&request_of(&c)).contains("Vault: dev（本番 DB）"));
+        assert_eq!(
+            f.send(&with_proof(&real, &c, key(), CHOICE_ONCE))["ok"],
+            true
+        );
+        assert_eq!(saved().as_deref(), Some("本番 DB"));
+        // 名前が変わらない承認では、時間付きの許可を選べる。期限内は画面を出さないので、名前も変えない
+        assert_eq!(f.approved(&real, key(), "grant:300")["ok"], true);
+        assert_eq!(f.send(&line)["ok"], true);
+        assert_eq!(saved().as_deref(), Some("本番 DB"));
+    }
+
+    /// `serk vault edit` などの暗号化でも、毎回の承認が要る Vault の名前は、承認が通ったときだけ変わる（#414）。
+    #[test]
+    fn encrypting_metadata_of_a_sensitive_vault_saves_the_name_only_after_approval() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(PROMPT_DEV);
+        let saved = || f.mock.st().vault_names.get("dev").map(str::to_owned);
+        let line = json!({
+            "v": 2, "cmd": "encrypt", "key_id": k, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata",
+            "plaintext": b64(json!({"name": "新しい名前"}).to_string().as_bytes()),
+            "current_metadata": vault_metadata("dev", "本番", &[1; 32]),
+        })
+        .to_string();
+        let c = f.challenge(&line);
+        assert!(prompt_body(&request_of(&c)).contains("Vault: dev（新しい名前）"));
+        assert_eq!(saved(), None);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(saved(), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(saved().as_deref(), Some("新しい名前"));
+    }
+
+    /// アイテムの値や、別の Vault のメタデータは、名前として控えない（#414）。
+    #[test]
+    fn only_the_metadata_of_the_vault_is_kept_as_its_name() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let item = serk_core::encrypt(
+            &SymmetricKey::from_bytes([1; 32]),
+            json!({"name": "アイテム"}).to_string().as_bytes(),
+            &Aad::item("dev", "i", 1),
+        )
+        .unwrap()
+        .to_string();
+        let mut line = json!({
+            "v": 2, "cmd": "decrypt", "key_id": k, "item_id": "i", "revision": 1, "envelope": item,
+        });
+        assert_eq!(f.send(&line.to_string())["ok"], true);
+        line["record_kind"] = "vault_metadata".into();
+        line["item_id"] = "".into();
+        line["revision"] = 0.into();
+        assert_ne!(f.send(&line.to_string())["ok"], true);
+        assert_ne!(
+            f.send(&metadata_line(&k, "other", "別の Vault"))["ok"],
+            true
+        );
+        assert!(f.mock.st().vault_names.names.is_empty());
+    }
+
+    /// `status` は、ロック解除中だけ、求めたアカウントの鍵の Vault だけを返す（#414）。
+    #[test]
+    fn status_lists_vaults_without_a_name_for_the_asking_account_only() {
+        let f = Signed::new();
+        f.unlock();
+        let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        store_extension_key(&f, NAME_TAG, "v", "web", 1, 1);
+        store_extension_key(&f, "001122334455", "v", "foreign", 1, 1);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["dev", "web"]), json!([])));
+        f.set_policy(PROMPT_DEV);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["web"]), json!(["dev"])));
+        assert_eq!(unnamed(&f, "001122334455"), (json!(["foreign"]), json!([])));
+        let line = metadata_line(&dev, "dev", "本番");
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["web"]), json!([])));
+        // 求めなければ返さない（古い CLI）
+        assert!(f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["unnamed_vaults"].is_null());
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!([]), json!([])));
+    }
+
+    /// 同じ Vault ID の別の鍵に前に入れた名前は、鍵を消したあとに出てこない（#414 のレビューの指摘 1）。
+    #[test]
+    fn removing_a_key_never_switches_to_a_name_that_was_not_shown() {
+        let f = Signed::new();
+        f.unlock();
+        let other = store_extension_key(&f, "001122334455", "v", "dev", 1, 1);
+        assert_eq!(
+            f.send(&metadata_line(&other, "dev", "テスト用"))["ok"],
+            true
+        );
+        let own = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        assert_eq!(f.send(&metadata_line(&own, "dev", "本番"))["ok"], true);
+        f.set_policy(PROMPT_DEV);
+        let line = json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{NAME_TAG}:")});
+        assert_eq!(
+            f.approved(&line.to_string(), key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        let c = f.challenge(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        let body = prompt_body(&request_of(&c));
+        assert!(body.contains("Vault: dev（本番）"), "{body}");
+    }
+
+    /// ポリシーの名前と違う名前を出す承認では、前の名前も出し、時間付きの許可を選ばせない（#414 のレビューの指摘 2）。
+    #[test]
+    fn a_name_that_replaces_the_shown_one_is_approved_only_once() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(
+            r#"{"max_grant_secs":300,"vaults":{"dev":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"本番"}}}"#,
+        );
+        let line = metadata_line(&k, "dev", "テスト用");
+        let c = f.challenge(&line);
+        let body = prompt_body(&request_of(&c));
+        assert!(
+            body.contains("変更前の名前: 本番\nVault: dev（テスト用）\n"),
+            "{body}"
+        );
+        assert_eq!(c.choices, [CHOICE_ONCE]);
+        assert_ne!(
+            f.send(&with_proof(&line, &c, key(), "grant:300"))["ok"],
+            true
+        );
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        // 保存したあとは名前が変わらないので、時間付きの許可を選べる
+        assert_eq!(f.challenge(&line).choices, [CHOICE_ONCE, "grant:300"]);
+    }
+
+    /// 承認の画面に出した名前と違うメタデータに替えて送り直すと、断る（#414 のレビューの指摘 3）。
+    #[test]
+    fn set_extension_vaults_refuses_metadata_replaced_after_the_approval_was_shown() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version();
+        store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let line = |name: &str| {
+            extension_change_line(&[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))], &[])
+        };
+        let shown = line("開発用");
+        let c = f.challenge(&shown);
+        let replaced = with_proof(&line("別の名前"), &c, key(), CHOICE_ONCE);
+        assert_ne!(f.send(&replaced)["result"]["applied"], true);
+        assert_eq!(f.policy_version(), version);
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(
+            f.approved(&shown, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
+    }
+
+    /// 鍵を消したら名前も消す。ロック中に消しても残さない。保存に失敗しても、元の操作は続ける（#414）。
+    #[test]
+    fn names_are_removed_with_their_keys_and_never_block_an_operation() {
+        for locked in [false, true] {
+            let f = Signed::new();
+            f.unlock();
+            let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+            let web = store_extension_key(&f, "001122334455", "v", "web", 1, 1);
+            f.send(&metadata_line(&dev, "dev", "開発"));
+            f.send(&metadata_line(&web, "web", "ウェブ"));
+            assert_eq!(f.mock.st().vault_names.names.len(), 2);
+            if locked {
+                f.send(r#"{"v":2,"cmd":"lock"}"#);
+            }
+            let line = json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{NAME_TAG}:")});
+            assert_eq!(f.send(&line.to_string())["result"]["forgotten"], 1);
+            let names = f.mock.st().vault_names.clone();
+            assert_eq!((names.get("dev"), names.get("web")), (None, Some("ウェブ")));
+        }
+        let f = Signed::new();
+        f.unlock();
+        let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.mock.st().fail_names_save = true;
+        assert_eq!(f.send(&metadata_line(&dev, "dev", "開発"))["ok"], true);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["dev"]), json!([])));
     }
 
     /// 拡張に出す Vault の ID（相手ごとに 1 つ）。
@@ -8251,6 +8708,7 @@ mod tests {
         let c = f.challenge(&line);
         assert_eq!(f.policy_version().as_u64().unwrap(), version);
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
         let req = request_of(&c);
         assert_eq!(req["subject"]["kind"], "policy");
         assert_eq!(req["subject"]["policy_base_version"], version);
@@ -8285,6 +8743,8 @@ mod tests {
                 .check_keys(*f.now.lock().unwrap(), &[key_id])
                 .unwrap()
         );
+        // 画面に出した名前を控える
+        assert_eq!(f.mock.st().vault_names.get("dev"), Some("開発用"));
         // 変更が無ければ承認を出さず、何も変えない
         let v = f.send(&line);
         assert_eq!(v["result"]["applied"], false, "{v}");
@@ -9138,7 +9598,7 @@ mod tests {
         let body = prompt_body(&request_of(&c)).to_string();
         assert!(
             body.contains(&format!(
-                "サーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}\n拡張機能で使う Vault（全 2 件中 2 件）: web（ウェブ）、\u{200B}web2"
+                "サーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}\n拡張機能で使う Vault（全 2 件中 2 件）: web（未確認: ウェブ）、\u{200B}web2"
             )),
             "{body}"
         );

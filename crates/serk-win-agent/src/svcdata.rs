@@ -31,6 +31,8 @@ pub const UNLOCK_KEY_FILE: &str = "unlock-key.dpapi";
 pub const SEALED_FILE: &str = "keys.json";
 /// 預かった鍵の記録（ADR 0020 の「記録の守り方」）。アンロック鍵で封印し、`keys.json` とは分ける。
 pub const KEY_RECORDS_FILE: &str = "key-records.json";
+/// 保存した Vault の名前（DPAPI。[`crate::vault_names`]）。
+pub const VAULT_NAMES_FILE: &str = "vault-names.dpapi";
 pub const POLICY_FILE: &str = "policy.json";
 /// `policy.json` の版番号（ADR 0011 の 4）。`set_policy` は今の版より大きい版番号だけを受け付ける。
 ///
@@ -133,6 +135,7 @@ pub fn is_secret_file(name: &str) -> bool {
     name == UNLOCK_KEY_FILE
         || name == SEALED_FILE
         || name == KEY_RECORDS_FILE
+        || name == VAULT_NAMES_FILE
         || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
             && name.ends_with(".dpapi"))
 }
