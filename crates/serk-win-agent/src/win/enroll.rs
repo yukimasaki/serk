@@ -60,12 +60,12 @@ fn run(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--recreate" => mode.recreate = true,
             "--setup" => mode.setup = true,
-            "--policy" => policy = Some(it.next().ok_or("--policy には値が要ります")?.clone()),
+            "--policy" => policy = Some(it.next().ok_or("--policy には値が必要です")?.clone()),
             _ => return Err(USAGE.into()),
         }
     }
     if !is_elevated()? {
-        return Err("自分のアカウントのまま、管理者として（昇格して）流してください".into());
+        return Err("自分のアカウントのまま、管理者として（昇格して）実行してください".into());
     }
     // 登録されているかは SCM で確かめる（仮想アカウントの名前は、サービスを消したあとも引けることがある）
     if !svcctl::is_registered()? {
@@ -95,7 +95,7 @@ fn run(args: &[String]) -> Result<(), String> {
     // 黙って待ち続けないため）
     let Some(_lock) = svcdir::lock_file(&agent, &enroll_lock_file_name(&sid))? else {
         return Err(
-            "この Windows ユーザーの enroll が、ほかにも流れています。終わってから流し直してください".into(),
+            "この Windows ユーザーの enroll が、ほかにも実行されています。終わってから再実行してください".into(),
         );
     };
 
@@ -105,7 +105,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some(d) => match svcdir::read_file(&d, ENROLLMENT_FILE, &service_sid)? {
             Some(bytes) => Some(parse_enrollment_spki(&bytes, &sid).map_err(|e| {
                 format!(
-                    "{}: {e}（読めない登録は書き直しません。管理者が確かめてください）",
+                    "{}: {e}（読めない登録は書き直しません。管理者が確認してください）",
                     dir.join(ENROLLMENT_FILE).display()
                 )
             })?),
@@ -156,7 +156,7 @@ fn run(args: &[String]) -> Result<(), String> {
             hello::open_or_create(&sid, APPROVAL_KEY_NAME, None).map_err(|e| e.message)?;
         if !created {
             return Err(format!(
-                "鍵 {APPROVAL_KEY_NAME} を作る前に、ほかのプログラムが作りました。もう一度 --recreate を付けて流してください"
+                "鍵 {APPROVAL_KEY_NAME} を作る前に、ほかのプログラムが作りました。もう一度 --recreate を付けて実行してください"
             ));
         }
         credential

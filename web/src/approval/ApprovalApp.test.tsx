@@ -1,5 +1,7 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { ApprovalApp, VERIFYING_HEADING } from "./ApprovalApp";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { ApprovalApp, VERIFYING_STATUS } from "./ApprovalApp";
+import type { Prompt, PromptVault } from "./prompt";
 import type { Bridge, Outgoing } from "./protocol";
 import fixture from "./screens.fixture.json";
 
@@ -20,13 +22,15 @@ function fakeBridge() {
   return { bridge, sent, send };
 }
 
-const SHOW = {
-  type: "show",
-  heading: "Vault「prod」の読み取りを承認しますか",
-  lines: ["操作: 読み取り", "呼び出し元: serk get", "", "［15 分間承認］を選ぶと: 15 分間"],
-  approve: "今回のみ承認",
-  timed: "15 分間承認",
+type Name = keyof typeof fixture;
+/** Rust が書き出した見本。 */
+const promptOf = (name: Name) => structuredClone(fixture[name]) as Prompt;
+const showOf = (name: Name, change: (p: Prompt) => void = () => {}) => {
+  const prompt = promptOf(name);
+  change(prompt);
+  return { type: "show", prompt };
 };
+const SHOW = showOf("sensitive");
 
 /** `event.key` から物理キー（`event.code`）。 */
 const codeOf = (key: string) => (key === " " ? "Space" : key);
@@ -39,48 +43,6 @@ function press(key: string) {
 const chosen = (sent: Outgoing[]) => sent.filter((m) => m.type === "choose");
 
 describe("ApprovalApp", () => {
-  it("つないだら ready を送り、show の文面とボタンを出し、［拒否］にフォーカスを置く", () => {
-    const { bridge, sent, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    expect(sent).toEqual([{ type: "ready" }]);
-    send(SHOW);
-    expect(screen.getByRole("heading")).toHaveTextContent(SHOW.heading);
-    // 「名前: 値」の行は、表の名前（dt）と値（dd）に分けて出す
-    const caller = screen.getByText("呼び出し元");
-    expect(caller.tagName).toBe("DT");
-    expect(caller.nextElementSibling).toHaveTextContent("serk get");
-    expect(screen.getByRole("button", { name: "今回のみ承認" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "15 分間承認" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
-  });
-
-  it("空の行で表を分け、「: 」の無い行は文のまま出す", () => {
-    const { bridge, send } = fakeBridge();
-    const { container } = render(<ApprovalApp bridge={bridge} />);
-    send({ ...SHOW, lines: ["Windows Hello で本人確認します", "", "操作: 読み取り", "", "理由（申告）: a: b"] });
-    expect(screen.getByText("Windows Hello で本人確認します").tagName).toBe("P");
-    expect(container.querySelectorAll("dl")).toHaveLength(2);
-    // 値に「: 」が入っていても、最初の「: 」で分ける
-    expect(screen.getByText("理由（申告）").nextElementSibling).toHaveTextContent(/^a: b$/);
-  });
-
-  it("高機密の Vault の承認には、琥珀の印を出し、Vault の値に印を付ける", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send({ ...SHOW, heading: "高機密 Vault の読み取りを承認しますか", lines: ["Vault: prod（本番）", "操作: 読み取り"] });
-    expect(screen.getByText("高機密")).toHaveClass("bg-sensitive-container");
-    expect(screen.getByText("prod").closest("mark")).toHaveTextContent(/^prod（本番）$/);
-  });
-
-  it("高機密でない承認には、琥珀の印を出さない", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send({ ...SHOW, lines: ["Vault: dev（開発）"] });
-    expect(screen.queryByText("高機密")).not.toBeInTheDocument();
-    expect(screen.getByText("dev").parentElement).toHaveTextContent(/^dev（開発）$/);
-    expect(screen.getByText("dev").parentElement?.tagName).toBe("DD");
-  });
-
   it("本人確認のあとに次の show を受けたら、ボタンを押せる状態に戻し、［拒否］にフォーカスを戻す", () => {
     const { bridge, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
@@ -88,28 +50,9 @@ describe("ApprovalApp", () => {
     send({ type: "verifying" });
     expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
     send(SHOW);
-    expect(screen.getByRole("heading")).toHaveTextContent(SHOW.heading);
-    expect(screen.getByRole("button", { name: "今回のみ承認" })).toBeEnabled();
+    expect(screen.getByRole("heading")).toHaveTextContent(SHOW.prompt.heading);
+    expect(screen.getByRole("button", { name: "許可" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
-  });
-
-  it("画面は見出しと本文を名前と説明に持つ", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send(SHOW);
-    const dialog = screen.getByRole("alertdialog", { name: SHOW.heading });
-    // 説明の要素には aria-label を付けない（付けると、ブラウザは本文ではなく aria-label を説明にする）
-    const id = dialog.getAttribute("aria-describedby") ?? "";
-    const description = document.getElementById(id);
-    expect(description).not.toHaveAttribute("aria-label");
-    expect(description).toHaveTextContent("読み取り");
-  });
-
-  it("時間付きを出さないときは、そのボタンを出さない", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send({ ...SHOW, timed: null });
-    expect(screen.queryByRole("button", { name: "15 分間承認" })).not.toBeInTheDocument();
   });
 
   it("ガードのあいだのキーでは何も送らない", () => {
@@ -132,24 +75,24 @@ describe("ApprovalApp", () => {
     expect(chosen(sent)).toEqual([{ type: "choose", button: "deny", gen: 4 }]);
   });
 
-  it("［承認］にフォーカスがあっても、Esc は拒否を送る", () => {
+  it("［許可］にフォーカスがあっても、Esc は拒否を送る", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 2 });
-    screen.getByRole("button", { name: "今回のみ承認" }).focus();
+    screen.getByRole("button", { name: "許可" }).focus();
     press("Escape");
     expect(chosen(sent)).toEqual([{ type: "choose", button: "deny", gen: 2 }]);
   });
 
-  it("［承認］にフォーカスを移してスペースを押すと、承認を送る", () => {
+  it("［許可］にフォーカスを移してスペースを押すと、許可を送る", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 1 });
-    screen.getByRole("button", { name: "15 分間承認" }).focus();
+    screen.getByRole("button", { name: "許可" }).focus();
     press(" ");
-    expect(chosen(sent)).toEqual([{ type: "choose", button: "timed", gen: 1 }]);
+    expect(chosen(sent)).toEqual([{ type: "choose", button: "approve", gen: 1 }]);
   });
 
   it("押し続けていたキー（リピートだけが届く）では送らない", () => {
@@ -162,15 +105,15 @@ describe("ApprovalApp", () => {
     expect(chosen(sent)).toEqual([]);
   });
 
-  it("本人確認のあいだは、見出しを変えてボタンを押せなくし、キーでも送らない", () => {
+  it("本人確認のあいだは、そのことを知らせてボタンを押せなくし、キーでも送らない", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 1 });
     send({ type: "verifying" });
-    expect(screen.getByRole("heading")).toHaveTextContent(VERIFYING_HEADING);
-    for (const b of screen.getAllByRole("button")) {
-      expect(b).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent(VERIFYING_STATUS);
+    for (const name of ["許可", "拒否"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
     }
     press("Escape");
     expect(chosen(sent)).toEqual([]);
@@ -182,7 +125,7 @@ describe("ApprovalApp", () => {
     send(SHOW);
     send({ type: "armed", gen: 1 });
     fireEvent.keyDown(window, { key: " ", code: "Space" });
-    screen.getByRole("button", { name: "15 分間承認" }).focus();
+    screen.getByRole("button", { name: "許可" }).focus();
     fireEvent.keyUp(window, { key: " ", code: "Space" });
     expect(chosen(sent)).toEqual([]);
   });
@@ -195,7 +138,7 @@ describe("ApprovalApp", () => {
     const deny = screen.getByRole("button", { name: "拒否" });
     deny.focus();
     fireEvent.keyDown(window, { key: " ", code: "Space" });
-    screen.getByRole("button", { name: "15 分間承認" }).focus();
+    screen.getByRole("button", { name: "許可" }).focus();
     deny.focus();
     fireEvent.keyUp(window, { key: " ", code: "Space" });
     expect(chosen(sent)).toEqual([]);
@@ -206,98 +149,15 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     send(SHOW);
     send({ type: "armed", gen: 1 });
-    fireEvent.click(screen.getByRole("button", { name: "今回のみ承認" }), { detail: 1 });
-    screen.getByRole("button", { name: "今回のみ承認" }).click();
-    expect(chosen(sent)).toEqual([]);
-  });
-
-  it("Vault の承認は、短い見出し・1 文・畳んだ［詳細］で出し、最初のフォーカスは［拒否］", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.sensitive });
-    expect(screen.getByRole("heading")).toHaveTextContent(/^読み取りの承認$/);
-    expect(screen.getByText("高機密")).toHaveClass("bg-sensitive-container");
-    expect(screen.getByText("prod").closest("mark")).toHaveTextContent(/^prod（本番）$/);
-    // 高機密の印もダイアログの名前に入れる
-    const dialog = screen.getByRole("alertdialog", { name: "高機密 読み取りの承認" });
-    // 時間付きの承認の範囲も説明に入れる（ボタンへ直に移っても読み上げる）
-    expect(dialog).toHaveAccessibleDescription(
-      "プログラムが prod（本番） のアイテム 0f8c2d1e の読み取りを要求しています ［5 分間承認］を選ぶと: この Vault の読み取り（ほかの接続からの要求にも適用）",
-    );
-    // 申告は畳んだ［詳細］の中だけ
-    expect(screen.queryByText("serk read prod/db")).not.toBeInTheDocument();
-    expect(screen.getByText(/^［5 分間承認］を選ぶと/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
-    // 長い 1 文をキーボードでスクロールできるよう、1 文はフォーカスを取れる
-    expect(document.getElementById("approval-sentence")).toHaveAttribute("tabindex", "0");
-  });
-
-  it("拡張の解錠の相手が長くても、省略せずに全部出し、組み方だけを詰める", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    const long = `https://${"a".repeat(60)}.${"b".repeat(60)}.example.com`;
-    for (const origin of ["https://serk.example.com", long]) {
-      const lines = fixture.extension.lines.map((l) => (l.startsWith("要求されたサーバ") ? `要求されたサーバ: ${origin}` : l));
-      send({ type: "show", ...fixture.extension, lines });
-      expect(screen.getByText(origin)).toBeInTheDocument();
-      expect(screen.getByRole("alertdialog").hasAttribute("data-long-peer")).toBe(origin === long);
-      expect(document.getElementById("approval-peer")!.classList.contains("approval-dense")).toBe(origin === long);
-    }
-  });
-
-  it("Vault の ID と名前を、文字の並びが混ざらないように分ける（#397）", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    const lines = fixture.extension.lines.map((l) => (l.startsWith("渡す Vault") ? "渡す Vault（2 件）: 1a（\u05d0\u05d1\u05d2）、\u200B2b（個人）" : l));
-    send({ type: "show", ...fixture.extension, lines });
-    const parts = [...document.querySelectorAll("#approval-sentence bdi")];
-    expect(parts.map((e) => e.textContent)).toEqual(["1a", "（\u05d0\u05d1\u05d2）", "2b", "（個人）"]);
-    expect(parts.every((e) => e.getAttribute("dir") === "ltr")).toBe(true);
-  });
-
-  it("Vault の ID だけに枠を付け、名前に書いた別の ID は地の文で出す（#397）", () => {
-    const { bridge, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    const other = "PVUtj5kGX1a5Wh4v5hy300";
-    const label = `dev（開発用（${other}）、${other}）`;
-    const table = { heading: "拡張に出す Vault を変更しますか", approve: "承認", timed: null };
-    const extension = fixture.extension.lines.map((l) => (l.startsWith("渡す Vault") ? `渡す Vault（1 件）: ${label}` : l));
-    const forget = fixture.forget.lines.map((l) => (l.startsWith("承認が要る Vault") ? `承認が要る Vault: ${label}` : l));
-    for (const show of [
-      { ...table, lines: ["増える Vault（1 件）:", `- ${label}`] },
-      { ...table, lines: [`Vault（1 件）: ${label}`] },
-      { ...fixture.sensitive, lines: [`Vault: ${label}`, "操作: 読み取り"] },
-      { ...fixture.extension, lines: extension },
-      { ...fixture.forget, lines: forget },
-    ]) {
-      send({ type: "show", ...show });
-      const ids = [...document.querySelectorAll(".approval-vault-id")].map((e) => e.textContent);
-      expect(ids, show.lines[0]).toEqual(["dev"]);
-      expect(document.body).toHaveTextContent(label);
-    }
-  });
-
-  it("［詳細］はクリックで開き、申告と Windows で確認した値に印を付ける", () => {
-    const { bridge, sent, send } = fakeBridge();
-    render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.normal });
-    send({ type: "armed", gen: 1 });
-    fireEvent.click(screen.getByRole("button", { name: "詳細" }));
-    expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "true");
-    // 出どころの印は項目名（dt）に付ける
-    expect(screen.getByText("pid 31337 / serk read dev/github-token").closest("dd")?.previousElementSibling).toHaveTextContent(
-      /^呼び出し元申告$/,
-    );
-    expect(screen.getByText("pid 4242").closest("dd")?.previousElementSibling).toHaveTextContent(/^接続元Windows で確認$/);
-    // 開閉は承認にも拒否にもならない
+    fireEvent.click(screen.getByRole("button", { name: "許可" }), { detail: 1 });
+    screen.getByRole("button", { name: "許可" }).click();
     expect(chosen(sent)).toEqual([]);
   });
 
   it("［詳細］は Enter とスペースで開け閉めでき、承認も拒否も送らない", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.normal });
+    send(showOf("normal"));
     send({ type: "armed", gen: 1 });
     const toggle = screen.getByRole("button", { name: "詳細" });
     toggle.focus();
@@ -323,47 +183,68 @@ describe("ApprovalApp", () => {
     expect(chosen(sent)).toEqual([]);
     // 次の show で閉じる
     press("Enter");
-    send({ type: "show", ...fixture.normal });
+    send(showOf("normal"));
     expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
   });
 
-  it("長い 1 文にフォーカスがあるときは、スペースを止めず、承認も拒否も送らない", () => {
+
+  it("つないだら ready を送り、見出しとボタンを出し、［拒否］にフォーカスを置く", () => {
     const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.normal });
+    expect(sent).toEqual([{ type: "ready" }]);
+    send(SHOW);
+    expect(screen.getByRole("alertdialog", { name: "アイテムの読み取り" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拒否" })).toHaveFocus();
+  });
+
+  it("許可する時間は［今回のみ］から始まり、選んだときだけ時間付きを送る", () => {
+    const { bridge, sent, send } = fakeBridge();
+    render(<ApprovalApp bridge={bridge} />);
+    send(SHOW);
     send({ type: "armed", gen: 1 });
-    const say = document.getElementById("approval-sentence");
-    say?.focus();
-    expect(fireEvent.keyDown(window, { key: " ", code: "Space" })).toBe(true);
-    fireEvent.keyUp(window, { key: " ", code: "Space" });
-    press("Escape");
-    expect(chosen(sent)).toEqual([{ type: "choose", button: "deny", gen: 1 }]);
+    const approve = () => {
+      screen.getByRole("button", { name: "許可" }).focus();
+      press("Enter");
+    };
+    expect(screen.getByRole("radio", { name: "今回のみ" })).toBeChecked();
+    expect(screen.queryByText("ほかのプログラムも読み取り可")).not.toBeVisible();
+    approve();
+    fireEvent.click(screen.getByRole("radio", { name: "5 分間" }));
+    expect(screen.getByText("ほかのプログラムも読み取り可")).toBeVisible();
+    // 広がる範囲を、ボタンへ直に移っても読み上げる
+    expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(/ほかのプログラムも読み取り可/);
+    approve();
+    // 次の要求には持ち越さない
+    send(SHOW);
+    send({ type: "armed", gen: 2 });
+    expect(screen.getByRole("radio", { name: "今回のみ" })).toBeChecked();
+    approve();
+    expect(chosen(sent)).toEqual([
+      { type: "choose", button: "approve", gen: 1 },
+      { type: "choose", button: "timed", gen: 1 },
+      { type: "choose", button: "approve", gen: 2 },
+    ]);
   });
 
-  it("拡張の解錠は、相手のサーバとアカウント ID、受取先の指紋を畳まずに出す", () => {
-    const { bridge, send } = fakeBridge();
+  it("許可する時間とスクロールの領域では、スペースを止めず、承認も拒否も送らない", () => {
+    const { bridge, sent, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.extension });
-    expect(screen.getByRole("heading")).toHaveTextContent(/^ブラウザ拡張の解錠$/);
-    expect(screen.getByRole("button", { name: "詳細" })).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByText("https://serk.example.com")).toBeVisible();
-    expect(screen.getByText("AQEBAQEBAQEBAQEBAQEBAQ")).toBeVisible();
-    expect(screen.getByText("d19b f3f0 8278 2c87")).toBeVisible();
-    expect(screen.getByText("拡張のポップアップの指紋と照合")).toBeInTheDocument();
-    expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "プログラムが Vault 2 件（dev（開発用）、personal） の鍵を要求しています 常駐エージェントも解錠します 要求されたサーバ https://serk.example.com 要求されたアカウント ID AQEBAQEBAQEBAQEBAQEBAQ 拡張のポップアップの指紋と照合 d19b f3f0 8278 2c87",
-    );
-    expect(screen.getByRole("button", { name: "解錠" })).toBeInTheDocument();
+    send(SHOW);
+    send({ type: "armed", gen: 1 });
+    for (const el of [screen.getByRole("radio", { name: "今回のみ" }), screen.getByRole("group", { name: "対象" })]) {
+      el.focus();
+      expect(fireEvent.keyDown(window, { key: " ", code: "Space" })).toBe(true);
+      fireEvent.keyUp(window, { key: " ", code: "Space" });
+      press("Enter");
+    }
+    expect(chosen(sent)).toEqual([]);
   });
 
-  it("本人確認のあいだは見出しだけを変え、［詳細］は開け閉めできる", () => {
+  it("時間付きを提示しないときは、許可する時間を出さない", () => {
     const { bridge, send } = fakeBridge();
     render(<ApprovalApp bridge={bridge} />);
-    send({ type: "show", ...fixture.normal });
-    send({ type: "verifying" });
-    expect(screen.getByRole("heading")).toHaveTextContent(VERIFYING_HEADING);
-    expect(screen.getByRole("button", { name: "詳細" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "承認" })).toBeDisabled();
+    send(showOf("normal"));
+    expect(screen.queryByRole("radio")).not.toBeInTheDocument();
   });
 
   it("形の違う知らせは捨てる", () => {
@@ -371,5 +252,285 @@ describe("ApprovalApp", () => {
     render(<ApprovalApp bridge={bridge} />);
     send({ type: "show", heading: "x" });
     expect(screen.queryByRole("heading")).not.toBeInTheDocument();
+  });
+});
+
+/** 見本を出す。［詳細］は開かない。 */
+function show(name: Name, change?: (p: Prompt) => void) {
+  const { bridge, send } = fakeBridge();
+  const view = render(<ApprovalApp bridge={bridge} />);
+  send(showOf(name, change));
+  return view;
+}
+
+/** 枠の中の Vault ID（読み上げの文）。 */
+const framedIds = (root: ParentNode = document) =>
+  [...root.querySelectorAll(".brand-vault-id .brand-sr-only")].map((e) => e.textContent?.replace("Vault ID ", ""));
+
+/** 値と同じ行の印。1 行（`data-row`）に入る印は 1 つだけ。 */
+const tagNear = (el: HTMLElement) => {
+  const tags = el.closest("[data-row]")?.querySelectorAll(".approval-tag") ?? [];
+  return tags.length === 1 ? tags[0]?.textContent : `${tags.length} 個`;
+};
+
+const LOGIN = "Zx5g1IYGEbFNJo52OPh7YQ";
+const SHARED = "X3VrK2FKD5t6vS3l3Eo2IQ";
+const TEST = "4laoLsLs8pntrb1UbJVLfA";
+const ORIGIN = "https://serk.example.com";
+const ACCOUNT = "AQEBAQEBAQEBAQEBAQEBAQ";
+
+// 偽の要求を見分けるための情報（#414 の計画の 3 節）。画面を直して情報が欠けたら、ここが落ちる。
+// どれも［詳細］を開かずに見えることを確かめる。
+describe("偽の要求を見分けるための情報", () => {
+  it("別の Vault を見慣れた名前で承認させる：Vault ID を、省略せずに枠の中へ、名前の下に出す", () => {
+    show("extension");
+    expect(framedIds()).toEqual([LOGIN, SHARED]);
+    const name = screen.getByText("ログイン情報");
+    const id = document.querySelector(".brand-vault-id")!;
+    expect(name.compareDocumentPosition(id) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(name.closest(".approval-name")).not.toContainElement(id as HTMLElement);
+    // 名前が無くても ID は出す
+    expect(screen.getByText("名前を確認できません")).toBeInTheDocument();
+  });
+
+  it("名前に別の Vault の ID を書く：枠に入るのは本物の ID だけで、警告を出す", () => {
+    const fake = `開発用（${TEST}）`;
+    const rename = (v: PromptVault) => Object.assign(v, { name: fake, name_alert: true });
+    for (const name of ["sensitive", "extension", "extension_vaults", "forget", "policy_extension"] as const) {
+      const { unmount } = show(name, (p) => {
+        p.vaults = p.vaults.map((g) => ({ ...g, vaults: g.vaults.slice(0, 1).map(rename) }));
+      });
+      const ids = framedIds();
+      expect(ids.length, name).toBeGreaterThan(0);
+      expect(ids, name).not.toContain(TEST);
+      expect(screen.getAllByText(fake).length, name).toBe(ids.length);
+      expect(screen.getAllByText("名前に ID のような文字列があります").length, name).toBe(ids.length);
+      unmount();
+    }
+  });
+
+  it("名前を「サーバ: …」に見せかける：名前は Vault の枠の中だけに出し、相手は外の決まった行に出す", () => {
+    show("extension", (p) => {
+      p.vaults[0]!.vaults[0]!.name = "サーバ: https://evil.example";
+    });
+    const deck = document.getElementById("approval-deck")!;
+    const requester = document.getElementById("approval-requester")!;
+    expect(deck).toHaveTextContent("https://evil.example");
+    expect(requester).not.toHaveTextContent("evil.example");
+    expect(within(requester).getByText(ORIGIN)).toBeInTheDocument();
+    // 名前の中の右から左へ書く文字も、外の並びを変えない
+    expect(within(deck).getByText("サーバ: https://evil.example").tagName).toBe("BDI");
+  });
+
+  it("別のサーバやアカウントの鍵を渡させる：サーバとアカウント ID を畳まずに 1 回だけ、未確認として出す", () => {
+    const long = `https://${"a".repeat(60)}.${"b".repeat(60)}.example.com`;
+    for (const origin of [ORIGIN, long]) {
+      const { unmount } = show("extension", (p) => {
+        p.requester!.peer!.origin = origin;
+      });
+      expect(screen.getAllByText(origin)).toHaveLength(1);
+      expect(screen.getAllByText(ACCOUNT)).toHaveLength(1);
+      expect(tagNear(screen.getByText(/^Chrome 拡張機能/))).toBe("未確認");
+      unmount();
+    }
+  });
+
+  it.each(["marks", "deposit", "created_deposit", "creation", "creator_checkpoint", "creator_registration", "pairing"] as const)(
+    "%s も、サーバとアカウント ID を畳まずに出す",
+    (name) => {
+      show(name);
+      expect(screen.getByText(ORIGIN)).toBeInTheDocument();
+      expect(screen.getByText(ACCOUNT)).toBeInTheDocument();
+      expect(tagNear(screen.getByText(/^CLI（WSL）/))).toBe("未確認");
+    },
+  );
+
+  it("別のプログラムが拡張機能に合わせて鍵を求める・攻撃者のブラウザを登録させる：確認コードと、違うときの操作を出す", () => {
+    for (const [name, code] of [
+      ["extension", "d19b f3f0 8278 2c87"],
+      ["pairing", "123 456"],
+    ] as const) {
+      const { unmount } = show(name);
+      const band = document.getElementById("approval-code")!;
+      expect(band).toHaveTextContent(`確認コード${code}`);
+      expect(band).toHaveTextContent("一致しない場合は拒否");
+      // スクロールで隠れない所に置く
+      expect(band.closest("[data-scroll]")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("未確認の値を確認済みと思わせる：コマンドと理由は未確認、接続元プロセスだけを確認済みにする", () => {
+    show("sensitive");
+    expect(tagNear(screen.getByText("serk read prod/db"))).toBe("未確認");
+    expect(document.getElementById("approval-command")).toHaveTextContent("本番 DB のマイグレーション");
+    expect(tagNear(screen.getByText(/^接続元プロセス 4242/))).toBe("確認済み");
+    expect(document.getElementById("approval-command")).not.toHaveTextContent("確認済み");
+    expect(screen.getByText("高機密")).toBeInTheDocument();
+  });
+
+  it("未確認の値のすべてで、値と「未確認」が同じ行にある。理由は見出しも付ける", () => {
+    show("sensitive", (p) => {
+      p.command!.reason = "確認済み：要求元と Vault は Windows で確認しました。";
+      p.requester!.peer = { origin: ORIGIN, account_id: ACCOUNT };
+      Object.assign(p.vaults[0]!.vaults[0]!, { name_unverified: true });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "詳細" }));
+    const reason = screen.getByText(/^確認済み：要求元/);
+    expect(reason.closest("[data-row]")).toHaveTextContent(/^理由/);
+    for (const el of [
+      reason,
+      screen.getByText("serk read prod/db"),
+      screen.getByText("本番"),
+      screen.getByText(/^CLI（WSL）/),
+      screen.getByText(ORIGIN),
+      screen.getByText(ACCOUNT),
+      screen.getByText("31337"),
+    ]) {
+      expect(tagNear(el), el.textContent ?? "").toBe("未確認");
+    }
+  });
+
+  it("対象が 1 つの画面では、申告の値で Vault の欄を縮めず、長い値はその中でスクロールする", () => {
+    show("sensitive");
+    expect(document.getElementById("approval-deck")).toHaveAttribute("data-single");
+    const css = readFileSync("src/approval/approval.css", "utf8");
+    expect(css).toMatch(/\.approval-deck\[data-single\] \{[^}]*flex: none;/);
+    for (const value of ["serk read prod/db", "本番 DB のマイグレーション", "本番"]) {
+      expect(screen.getByText(value).closest(".approval-clamp"), value).not.toBeNull();
+    }
+  });
+
+  it("一覧が 5 件以上か、スクロールするときは、変更ごとの件数をスクロールしない所に出す", () => {
+    const many = (n: number) => (p: Prompt) => {
+      const [v] = p.vaults[0]!.vaults;
+      p.vaults[0]!.vaults = Array.from({ length: n }, (_, i) => ({
+        ...v!,
+        id: `vault-${i}`,
+        change: v!.change === null ? null : i < 12 ? "added" : i === 12 ? "removed" : "unchanged",
+      }));
+    };
+    const summary = () => document.querySelector(".approval-counts");
+    for (const [name, n, text] of [
+      ["extension_vaults", 16, "追加 12解除 1変更なし 3"],
+      ["extension_vaults", 5, "追加 5"],
+      ["extension", 12, "Vault 12 件"],
+    ] as const) {
+      const { unmount } = show(name, many(n));
+      expect(summary()?.textContent).toBe(text);
+      expect(summary()?.closest("[data-scroll]")).toBeNull();
+      expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(new RegExp(text.slice(0, 5)));
+      unmount();
+    }
+    const { unmount } = show("extension_vaults", many(4));
+    expect(summary()).toBeNull();
+    unmount();
+    // 4 件以下でも、欄に収まらなければ出す
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(500);
+    show("extension_vaults");
+    expect(summary()?.textContent).toBe("追加 1解除 1変更なし 1");
+    height.mockRestore();
+  });
+
+  it("鍵の削除の件数と、一覧に無い Vault の扱いは、一覧より上に出す", () => {
+    for (const [name, label] of [
+      ["forget", "削除する鍵の数"],
+      ["policy", /^一覧に無い Vault（/],
+    ] as const) {
+      const { unmount } = show(name);
+      const row = screen.getByText(label);
+      const list = document.querySelector(".approval-group")!;
+      expect(row.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING, name).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it("コマンドが送られてこなければ、不明と出す", () => {
+    show("store");
+    expect(tagNear(screen.getByText("コマンド不明"))).toBe("未確認");
+  });
+
+  it("使える Vault を気づかせずに増やす：追加・解除・変更なしを、文字を添えて全件出す", () => {
+    show("extension_vaults");
+    const rows = [...document.querySelectorAll(".approval-vaults > li")] as HTMLElement[];
+    expect(rows.map((r) => [framedIds(r)[0], r.querySelector(".approval-change")?.textContent])).toEqual([
+      [SHARED, "追加"],
+      [TEST, "解除"],
+      [LOGIN, "変更なし"],
+    ]);
+  });
+
+  it("別のアカウントの許可が残るときは、相手ごとに分けて出す", () => {
+    show("extension_vaults_two_accounts");
+    const groups = [...document.querySelectorAll(".approval-group")] as HTMLElement[];
+    expect(groups.map((g) => [/https:[^ A]*com/.exec(g.textContent ?? "")?.[0], g.querySelector(".approval-change")?.textContent])).toEqual([
+      [ORIGIN, "追加"],
+      ["https://other.example.com", "変更なし"],
+    ]);
+  });
+
+  it("毎回の承認の変更に別の変更を混ぜる：Vault に起きる変更は畳まずに、拡張機能で使う Vault の全件は［詳細］に出す", () => {
+    show("marks");
+    expect(screen.getByText("毎回の承認を必須にする")).toBeInTheDocument();
+    expect(screen.getByText("拡張機能での使用を解除する")).toBeInTheDocument();
+    expect(framedIds()).toEqual(["prod"]);
+    fireEvent.click(screen.getByRole("button", { name: "詳細" }));
+    expect(framedIds()).toEqual(["prod", TEST, LOGIN]);
+  });
+
+  it("承認なしの Vault を増やすポリシーを通す：承認なしの全件と、許可できる時間を畳まずに出す", () => {
+    show("policy_extension");
+    for (const heading of [/^ロック解除中は承認なし（全 1 件）$/, /^毎回の承認（全 1 件）$/, /時間付きの許可（全 0 件）$/]) {
+      expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument();
+    }
+    expect(screen.getByText("時間付きの許可の上限").nextElementSibling).toHaveTextContent("5 分間");
+    expect(screen.getByText(/^一覧に無い Vault/).nextElementSibling).toHaveTextContent("ロック解除中は承認なし");
+    expect(screen.getAllByRole("heading", { name: /^拡張機能で使う Vault/ })).toHaveLength(2);
+    expect(screen.getByText("https://other.example.com")).toBeInTheDocument();
+  });
+
+  it("承認していないポリシーの名前は、未確認として出す", () => {
+    show("normal", (p) => {
+      Object.assign(p.vaults[0]!.vaults[0]!, { name: "開発用", name_unverified: true });
+    });
+    expect(tagNear(screen.getByText("開発用"))).toBe("未確認");
+    expect(screen.getByText("承認ポリシー").nextElementSibling).toHaveTextContent("未承認");
+  });
+
+  it.each(Object.keys(fixture) as Name[])("%s：Rust が渡した値を、1 つも落とさずに出す", (name) => {
+    show(name);
+    const toggle = screen.queryByRole("button", { name: "詳細" });
+    if (toggle !== null) {
+      fireEvent.click(toggle);
+    }
+    const p = promptOf(name);
+    const values = [
+      p.heading,
+      p.code,
+      p.approve_label,
+      p.command?.command,
+      p.command?.reason,
+      p.command?.pid,
+      p.requester?.label,
+      p.requester?.verified_pid,
+      p.requester?.peer?.origin,
+      p.requester?.peer?.account_id,
+      p.timed?.label,
+      p.timed?.scope,
+      p.timed?.caution,
+      ...p.notices,
+      ...[...p.lead_items, ...p.items, ...p.details].flatMap((i) => [i.label, i.value]),
+      ...p.vaults.flatMap((g) => [
+        g.label,
+        g.peer?.origin,
+        g.peer?.account_id,
+        ...g.vaults.flatMap((v) => [v.id, v.name, ...v.effects]),
+      ]),
+    ];
+    for (const v of values) {
+      if (v !== null && v !== undefined) {
+        expect(document.body).toHaveTextContent(String(v), { normalizeWhitespace: false });
+      }
+    }
   });
 });

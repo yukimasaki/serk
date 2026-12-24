@@ -210,7 +210,7 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
 ```text
 → {"v":2,"id":1,"cmd":"unlock"}
 ← {"v":2,"id":1,"ok":false,"error":{"code":"approval_required","message":"…",
-     "approval":{"request":"{\"format\":\"serk-approval-request/v1\",…}","nonce":"<32 桁の 16 進>","choices":["once"],"expires_in_secs":120}}}
+     "approval":{"request":"{\"format\":\"serk-approval-request/v2\",…}","nonce":"<32 桁の 16 進>","choices":["once"],"expires_in_secs":120}}}
 → {"v":2,"id":2,"cmd":"unlock","approval":{"nonce":"<同じノンス>","choice":"once","signature":"<base64>"}}
 ← {"v":2,"id":2,"ok":true,"result":{"unlocked":true,…}}
 ```
@@ -277,7 +277,7 @@ message table（`res/serk-agent-messages.mc`。ID 1 の本文は `%1`）を埋�
   （`vault_id`・`generation`・`key_epoch` の一覧、1〜100 件）・`transfer_origin` と `transfer_account_id`（拡張のログイン中の
   サーバの origin とアカウント ID。無いか正規の形でなければ `bad_request`）。相手の 2 つは承認の画面と署名の対象に入り、包んだ鍵の
   AAD にも入る（形 3。`transfer_formats` は `[2, 3]`）。この相手の拡張に出さない Vault を含めば、承認を求めずに `denied`。承認の要求の形は
-  `serk-extension-unlock-request/v2`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
+  `serk-extension-unlock-request/v3`（署名の区切りもほかの承認と別）。署名つきの送り直しで、署名の対象の公開鍵で鍵を包み、
   `vaults[].wrapped` に返す（鍵が無い世代は `null`）。ロック中なら、同じ承認で常駐エージェントも解錠する（`agent_unlocked`）
 - ホストは `serk-native-host.exe`。MSI が `%ProgramFiles%\serk\serk-native-host.json` を置き、
   `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\serk.agent` に登録する。user モード（`HKCU`）の登録は作らない
@@ -311,7 +311,7 @@ CLI ─▶ ブリッジ ─▶ サービス   {"v":2,"id":2,"cmd":"unlock","appr
   ヘルパーが残らないようにする
 - ヘルパーは、画面に出す文面も、署名する範囲も、正規化した要求（`request`）からだけ取る。`request` の外の `nonce`・
   `choices` が `request` の中の値と違う、`request` の利用者の SID が自分と違う、期限が過ぎている、形の名前が
-  `serk-approval-request/v1` でない、同じキーが 2 回ある、のどれかなら署名せずに断る。確認のウィンドウを出しているあいだに
+  `serk-approval-request/v2` でない、同じキーが 2 回ある、のどれかなら署名せずに断る。確認のウィンドウを出しているあいだに
   期限が過ぎたら（鍵を開いたあと、署名させる直前にも確かめる）、署名させずに `denied`（`timeout`）
 - 時間付きのボタン（［N 分間承認］）は、選択肢に `grant:<秒>` があり、文面に時間付きのボタンの文があるときだけ出す。
   高機密の Vault（`once` だけ）では［今回のみ承認］と［拒否］だけになる

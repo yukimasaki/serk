@@ -38,9 +38,9 @@ pub const APPROVER_EXE: &str = "serk-approver.exe";
 /// ブリッジとヘルパーのあいだの受け渡しの版。
 pub const HELPER_VERSION: u32 = 1;
 /// 正規化した要求の上限（バイト）。サービスが作る要求は数 KiB に収まる。
-pub const MAX_REQUEST_LEN: usize = 32 * 1024;
+pub const MAX_REQUEST_LEN: usize = 128 * 1024;
 /// ブリッジとヘルパーのあいだの 1 行の上限（バイト）。
-pub const MAX_HELPER_LINE: usize = 64 * 1024;
+pub const MAX_HELPER_LINE: usize = 384 * 1024;
 /// 時間付きの許可の選択肢の接頭辞（`grant:<秒>`）。
 const GRANT_PREFIX: &str = "grant:";
 /// ヘルパーの文を応答に写すときの上限（文字）。
@@ -100,7 +100,7 @@ impl HelperReply {
         let r: Self = serde_json::from_slice(trim_ascii(line))
             .map_err(|_| "承認ヘルパーの出力を解釈できません".to_string())?;
         if r.v != HELPER_VERSION {
-            return Err(format!("承認ヘルパーの版が違います（{}）", r.v));
+            return Err(format!("承認ヘルパーのバージョンが違います（{}）", r.v));
         }
         Ok(r)
     }
@@ -119,7 +119,7 @@ impl HelperRequest {
         let r: Self = serde_json::from_slice(trim_ascii(line))
             .map_err(|_| "承認の要求を解釈できません".to_string())?;
         if r.v != HELPER_VERSION {
-            return Err(format!("承認の要求の版が違います（{}）", r.v));
+            return Err(format!("承認の要求のバージョンが違います（{}）", r.v));
         }
         Ok(r)
     }
@@ -147,15 +147,7 @@ struct CanonicalView {
     nonce: String,
     expires_at: u64,
     choices: Vec<String>,
-    prompt: PromptView,
-}
-
-#[derive(Deserialize)]
-struct PromptView {
-    heading: String,
-    body: String,
-    approve_label: String,
-    timed_label: Option<String>,
+    prompt: ConfirmText,
 }
 
 /// 確かめた承認の要求：画面に出す文面と、署名する範囲。
@@ -241,24 +233,17 @@ pub fn check_request(
         return Err("承認の要求の期限が切れています".into());
     }
     let timed_choice = timed_choice_of(&view.choices)?;
-    let p = view.prompt;
-    if p.heading.trim().is_empty() || p.approve_label.trim().is_empty() {
-        return Err("承認の要求に、見出しかボタンの文がありません".into());
-    }
+    let mut text = view.prompt;
+    text.check()?;
     // 時間付きのボタンは、時間付きの許可を提示したときだけ出す
-    let timed_label = match (&timed_choice, p.timed_label) {
-        (Some(_), Some(l)) if !l.trim().is_empty() => Some(l),
-        _ => None,
-    };
+    text.timed = text
+        .timed
+        .take()
+        .filter(|t| timed_choice.is_some() && !t.label.trim().is_empty());
     Ok(CheckedRequest {
-        text: ConfirmText {
-            heading: p.heading,
-            body: p.body,
-            approve_label: p.approve_label,
-            timed_label: timed_label.clone(),
-        },
         // ボタンを出さない時間付きの許可は、選ばせない
-        timed_choice: timed_choice.filter(|_| timed_label.is_some()),
+        timed_choice: timed_choice.filter(|_| text.timed.is_some()),
+        text,
         expires_at: view.expires_at,
         format,
         request: req.request.as_bytes().to_vec(),
@@ -452,6 +437,7 @@ pub fn reply_with_outcome(
 
 #[cfg(test)]
 mod tests {
+    use crate::confirm_text::{ConfirmOperation, ConfirmVault, TimedText};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -483,12 +469,13 @@ mod tests {
     }
 
     fn timed_text() -> ConfirmText {
-        ConfirmText {
-            heading: "見出し".into(),
-            body: "本文".into(),
-            approve_label: "今回のみ承認".into(),
-            timed_label: Some("5 分間承認".into()),
-        }
+        let mut text = ConfirmText::new(ConfirmOperation::VaultAccess, "見出し", "許可");
+        text.timed = Some(TimedText {
+            label: "5 分間".into(),
+            scope: "この Vault の読み取り".into(),
+            caution: "ほかのプログラムも読み取り可".into(),
+        });
+        text
     }
 
     /// サービスの応答の 1 行を、ブリッジに渡したときと同じ形で作る。
@@ -518,7 +505,7 @@ mod tests {
             let req = HelperRequest::parse(&line).unwrap();
             let checked = check_request(&req, SID, now()).unwrap();
             assert_eq!(checked.text.heading, "見出し");
-            assert_eq!(checked.text.timed_label.as_deref(), Some("5 分間承認"));
+            assert_eq!(checked.text.timed_button().as_deref(), Some("5 分間許可"));
             let (choice, message) = checked.choice_and_message(timed).unwrap();
             let signature = B64.encode(key().sign(&message));
             let out = HelperReply::new(HelperOutcome::Approved {
@@ -570,7 +557,7 @@ mod tests {
         .unwrap();
         let subject = Subject::extension_unlock(&[7u8; 32], "n", &vaults, &peer, false);
         let text = ConfirmText::extension_unlock(
-            &["web".to_string()],
+            vec![ConfirmVault::new("web", None, 32)],
             &peer,
             false,
             "0000 0000 0000 0000",
@@ -594,7 +581,7 @@ mod tests {
         let req = HelperRequest::parse(&found.request.to_line().unwrap()).unwrap();
         let checked = check_request(&req, SID, now()).unwrap();
         assert_eq!(checked.format, crate::approval::EXTENSION_REQUEST_FORMAT);
-        assert_eq!(checked.text.heading, "ブラウザ拡張を解錠しますか");
+        assert_eq!(checked.text.heading, "拡張機能のロック解除");
         let (choice, message) = checked.choice_and_message(false).unwrap();
         assert!(message.starts_with(crate::approval::EXTENSION_SIGNATURE_DOMAIN));
         let proof = ApprovalProof {
@@ -694,7 +681,7 @@ mod tests {
         let (_t, c) = issue(None, &text);
         let r = challenge_in_reply(&service_reply(&c)).unwrap().request;
         let checked = check_request(&r, SID, now()).unwrap();
-        assert_eq!(checked.text.timed_label, None);
+        assert_eq!(checked.text.timed, None);
         assert_eq!(checked.timed_choice, None);
         assert!(checked.choice_and_message(true).is_none());
         assert_eq!(checked.choice_and_message(false).unwrap().0, "once");

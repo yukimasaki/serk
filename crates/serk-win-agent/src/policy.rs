@@ -161,11 +161,11 @@ pub enum PolicyError {
     #[error("display_name は 1〜{MAX_DISPLAY_NAME_CHARS} 文字で、制御文字を含めないでください")]
     DisplayName,
     #[error(
-        "default_vault に extension_accounts は書けません（拡張に出す Vault は vaults に ID で書いてください）"
+        "default_vault に extension_accounts は書けません（拡張機能で使う Vault は vaults に ID で書いてください）"
     )]
     DefaultExtension,
     #[error(
-        "拡張に出す Vault（extension_accounts）は、相手ごとに数えて {MAX_EXTENSION_VAULTS} 件までです"
+        "拡張機能で使う Vault（extension_accounts）は、相手ごとに数えて {MAX_EXTENSION_VAULTS} 件までです"
     )]
     TooManyExtensionVaults,
 }

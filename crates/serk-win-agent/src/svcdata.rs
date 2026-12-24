@@ -290,7 +290,7 @@ pub fn parse_enrollment_spki(bytes: &[u8], expected_sid: &str) -> Result<Vec<u8>
         serde_json::from_slice(bytes).map_err(|_| format!("{ENROLLMENT_FILE} を解釈できません"))?;
     if e.version != ENROLLMENT_VERSION {
         return Err(format!(
-            "{ENROLLMENT_FILE} の版（{}）に対応していません",
+            "{ENROLLMENT_FILE} のバージョン（{}）に対応していません",
             e.version
         ));
     }

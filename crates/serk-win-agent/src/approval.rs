@@ -27,7 +27,7 @@ use crate::engine::{AccessRequest, ConfirmText, ForgetRequest};
 use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind};
 
 /// 正規化した承認の要求の形の名前。形を変えたら上げる（承認ヘルパーはこれを見て断れる）。
-pub const REQUEST_FORMAT: &str = "serk-approval-request/v1";
+pub const REQUEST_FORMAT: &str = "serk-approval-request/v2";
 /// 承認の鍵の名前（`KeyCredentialManager`）。`enroll` が作り、承認ヘルパーが署名に使う。
 pub const APPROVAL_KEY_NAME: &str = "serk-approval-v1";
 /// 署名の対象の先頭に置く区切り。ほかの用途の署名と取り違えないため。
@@ -36,7 +36,7 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
 ///
 /// 拡張の解錠の署名は、ほかの承認（[`REQUEST_FORMAT`]）と形の名前も署名の区切りも分ける。鍵を外へ
 /// 渡す承認なので、ほかの承認の署名を流用されないようにし、承認ヘルパーも形の名前で見分ける。
-pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v2";
+pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v3";
 /// ブラウザ拡張の解錠の署名の区切り。
 pub const EXTENSION_SIGNATURE_DOMAIN: &[u8] = b"serk-extension-unlock/v1\n";
 /// 承認の要求の期限。
@@ -458,15 +458,6 @@ pub struct ApprovalChallenge {
     pub expires_in_secs: u64,
 }
 
-/// 確認のウィンドウに出す文面（正規化した要求の一部）。
-#[derive(Serialize)]
-struct PromptSer<'a> {
-    heading: &'a str,
-    body: &'a str,
-    approve_label: &'a str,
-    timed_label: Option<&'a str>,
-}
-
 /// 正規化した要求。フィールドの順と型を固定し、空白なしの JSON にする（浮動小数を使わない）。
 #[derive(Serialize)]
 struct Canonical<'a> {
@@ -480,7 +471,8 @@ struct Canonical<'a> {
     generation: Option<u64>,
     subject: &'a Subject,
     choices: &'a [String],
-    prompt: PromptSer<'a>,
+    /// 承認ウィンドウの中身。画面に出すものは、すべてここに入れて署名の対象にする。
+    prompt: &'a ConfirmText,
 }
 
 /// 保留中の承認の要求。
@@ -543,14 +535,14 @@ impl ApprovalError {
             }
             ApprovalError::Expired => "承認の要求の期限が切れました。やり直してください",
             ApprovalError::Locked => {
-                "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
+                "承認のあいだにロックされたので、中止しました。ロックを解除してからやり直してください"
             }
             ApprovalError::SessionChanged => {
-                "承認のあいだにロック・再解錠されたか、ポリシーが変わったので、取りやめました。やり直してください"
+                "承認中にロックまたは再度ロック解除されたか、ポリシーが変更されたため、中止しました。やり直してください"
             }
             ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
             ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
-            ApprovalError::BadSignature => "承認の署名を確かめられません",
+            ApprovalError::BadSignature => "承認の署名を確認できません",
         }
     }
 }
@@ -619,12 +611,7 @@ impl PendingTable {
             generation: issue.generation,
             subject: &issue.subject,
             choices: &issue.choices,
-            prompt: PromptSer {
-                heading: &issue.prompt.heading,
-                body: &issue.prompt.body,
-                approve_label: &issue.prompt.approve_label,
-                timed_label: issue.prompt.timed_label.as_deref(),
-            },
+            prompt: issue.prompt,
         })
         .map_err(|e| format!("承認の要求を作れません: {e}"))?;
         let request = String::from_utf8(canonical.clone())
@@ -854,12 +841,12 @@ mod tests {
         assert_eq!(v["generation"], 7);
         assert_eq!(v["subject"]["kind"], "unlock");
         assert_eq!(v["choices"], serde_json::json!(["once", "grant:300"]));
-        assert_eq!(v["prompt"]["approve_label"], "解錠");
+        assert_eq!(v["prompt"]["approve_label"], "ロックを解除");
         assert_eq!(c.nonce.len(), NONCE_LEN * 2);
         // 空白を入れない。キーの順は固定（format が先頭）
         assert!(
             c.request
-                .starts_with(r#"{"format":"serk-approval-request/v1","user_sid":"#)
+                .starts_with(r#"{"format":"serk-approval-request/v2","user_sid":"#)
         );
         assert!(!c.request.contains(": "));
     }

@@ -160,17 +160,18 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 
 ```jsonc
 // Rust → 画面
-{ "type": "show", "heading": "…", "lines": ["…", "…"], "approve": "今回のみ承認", "timed": "15 分間承認" /* 無ければ null */ }
+{ "type": "show", "prompt": { … } }   // 中身は ConfirmText（crates/serk-win-agent/src/confirm_text.rs）の構造データ（#414）
 { "type": "guard", "gen": 3 }   // INPUT_GUARD を始めた。gen はガードの世代（7-1）
 { "type": "armed", "gen": 3 }   // INPUT_GUARD が明けた（7-1）
-{ "type": "verifying" }   // 本人確認のあいだ。ボタンを押せなくし、見出しを「Windows Hello で本人確認しています」にする
+{ "type": "verifying" }   // 本人確認のあいだ。ボタンを押せなくし、ボタンの所に Windows Hello を待っていることを出す
 
 // 画面 → Rust
 { "type": "ready" }
 { "type": "choose", "button": "approve" | "timed" | "deny", "gen": 3 }   // gen は押したときの armed の世代
 ```
 
-- 本文は、今の `ConfirmText::body` を改行で分けた行の配列で渡す。行を「ラベル：値」の表に分けるのは、画面の見た目の作業（#93 のあと）で決める。そのとき、`ConfirmText` に構造を足すかもここで決める
+- 中身は、Vault・確認コード・未確認の値・確認済みの値を分けた構造データで渡し、画面は文を読み取らない（#414。それまでは、本文を改行で分けた行の配列だった）。項目に過不足がある `show` は捨てる
+- ［5 分間］などの許可する時間は、画面で選ぶ。承認のボタンを押したとき、選んでいれば `timed`、選んでいなければ `approve` を送る。既定は［今回のみ］で、`show` を受けるたびに戻す
 - 形の違う JSON、知らない `type`・`button`、`timed` を出していないのに届いた `timed` は捨てる（拒否にもしない。窓を閉じるのは、Rust が拒否と決めたときだけ）
 
 ### 6-3. Rust の側の状態

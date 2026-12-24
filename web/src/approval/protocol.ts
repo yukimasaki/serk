@@ -4,9 +4,11 @@
 // 画面が受け取るのは表示する文面と状態だけで、画面から送るのは `ready` と押したボタンの種類だけ。
 // 鍵・署名・ノンス・`choice` の値は扱わない。形の違うメッセージは捨てる。
 
+import { isPrompt, type Prompt } from "./prompt";
+
 /** Rust から受け取るメッセージ。 */
 export type Incoming =
-  | { type: "show"; heading: string; lines: string[]; approve: string; timed: string | null }
+  | { type: "show"; prompt: Prompt }
   | { type: "guard"; gen: number }
   | { type: "armed"; gen: number }
   | { type: "verifying" };
@@ -31,19 +33,8 @@ export function parseIncoming(data: unknown): Incoming | null {
     return null;
   }
   switch (data.type) {
-    case "show": {
-      const { heading, lines, approve, timed } = data;
-      if (
-        typeof heading !== "string" ||
-        !Array.isArray(lines) ||
-        !lines.every((l) => typeof l === "string") ||
-        typeof approve !== "string" ||
-        !(typeof timed === "string" || timed === null)
-      ) {
-        return null;
-      }
-      return { type: "show", heading, lines: lines as string[], approve, timed };
-    }
+    case "show":
+      return isPrompt(data.prompt) ? { type: "show", prompt: data.prompt } : null;
     case "guard":
     case "armed":
       return isGen(data.gen) ? { type: data.type, gen: data.gen } : null;

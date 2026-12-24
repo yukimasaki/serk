@@ -288,6 +288,7 @@ fn mime_of(file: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
         _ => panic!("埋め込む種類が決まっていない拡張子です（{file}）"),
     }
 }

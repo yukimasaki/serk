@@ -72,8 +72,8 @@ impl Agent {
                 zero_and_clear(&mut self.reply);
                 Ok(out)
             }
-            LineRead::Eof => Err("常駐エージェントが接続を閉じました".into()),
-            LineRead::TooLong => Err("常駐エージェントの応答が上限を超えました".into()),
+            LineRead::Eof => Err("Windows サービスが接続を閉じました".into()),
+            LineRead::TooLong => Err("Windows サービスの応答が上限を超えました".into()),
         }
     }
 
@@ -88,12 +88,12 @@ fn run() -> Result<(), String> {
     // 起動できる）が、登録した拡張でなければ何もせずに終わる
     let origin = std::env::args().nth(1).unwrap_or_default();
     if !origin_allowed(&origin, EXTENSION_ID) {
-        return Err("登録した拡張から起動されていません".into());
+        return Err("登録した拡張機能から起動されていません".into());
     }
     let dir = verify_bridge_location()?;
     let service_sid = lookup_account_sid(SERVICE_ACCOUNT)
         .map_err(|e| format!("サービスのアカウントを引けません: {e}"))?;
-    let pipe = connect_service()?.ok_or("常駐エージェントのサービスが動いていません")?;
+    let pipe = connect_service()?.ok_or("Windows サービスが動いていません")?;
     if !owner_is_service(&pipe, &service_sid)? {
         return Err("パイプの所有者がサービスではないので、何も送らずに終了します".into());
     }
@@ -224,7 +224,7 @@ fn poll(agent: &mut Agent, tracker: &mut StatusTracker, stdout: &mut File) -> Re
     let id = agent.id();
     let reply = agent.exchange(&agent_line(&ExtensionRequest::Status, id))?;
     let status = AgentStatus::from_reply(&reply)
-        .ok_or("常駐エージェントの状態を読めません（未登録など）")?;
+        .ok_or("Windows サービスの状態を読めません（未登録など）")?;
     if let Some(ev) = tracker.observe(status) {
         send(stdout, &ev)?;
     }
@@ -254,7 +254,7 @@ fn handle(
         return Ok(Some(Handled::Reply(error_message(
             id,
             "busy",
-            "ほかの解錠の承認を待っています",
+            "ほかのロック解除の承認を待っています",
         ))));
     }
     let service_id = agent.id();
@@ -268,7 +268,7 @@ fn handle(
         return Ok(Some(Handled::Reply(error_message(
             id,
             "busy",
-            "ほかの解錠の承認を待っています",
+            "ほかのロック解除の承認を待っています",
         ))));
     }
     // サービスが承認を求めた：承認ヘルパーの署名を付けて送り直す（ブリッジと CLI の役目をまとめて持つ）
@@ -298,5 +298,5 @@ fn send(stdout: &mut File, v: &Value) -> Result<(), String> {
     stdout
         .write_all(&out)
         .and_then(|()| stdout.flush())
-        .map_err(|e| format!("拡張に書けません: {e}"))
+        .map_err(|e| format!("拡張機能に書けません: {e}"))
 }

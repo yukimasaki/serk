@@ -184,7 +184,7 @@ impl Platform for ServicePlatform {
         let Some(bytes) = self.read(&checkpoint_file(scope)?)? else {
             return Ok(None);
         };
-        let corrupt = || internal("署名鍵一覧の確認値を読み込めません");
+        let corrupt = || internal("署名鍵一覧のチェックポイントを読み込めません");
         let pin: CreatorRegistryPin = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
         if pin.validate().is_err()
             || pin.account_id != scope.account_id
@@ -210,7 +210,7 @@ impl Platform for ServicePlatform {
             PlatformError::new(
                 ErrorCode::UnlockKeyUnavailable,
                 format!(
-                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
+                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次のロック解除で作り直します（保存した鍵は保存し直す必要があります）"
                 ),
             )
         };
