@@ -72,6 +72,8 @@ export type FakePlatform = Platform & {
   session: FakeArea;
   clock: { now: number };
   lockAt: number | null;
+  /** 端末がロックされているか（`chrome.idle.queryState` の代わり）。 */
+  locked: boolean;
   /** クリップボードを確かめて消した記録（渡した照合の値）と、次に消す時刻。 */
   clipboard: ClipboardPlatform & { cleared: ClipboardDigest[][]; at: number | null };
 };
@@ -82,6 +84,7 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
     session,
     clock,
     lockAt: null,
+    locked: false,
     now: () => clock.now,
     loadWasm: async () => undefined,
     scheduleLock: (at) => {
@@ -105,6 +108,7 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
       cancel: () => {
         platform.clipboard.at = null;
       },
+      isDeviceLocked: async () => platform.locked,
     },
   };
   return platform;

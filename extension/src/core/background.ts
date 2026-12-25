@@ -32,6 +32,7 @@ export function startBackground(): void {
       clearIfMatches: clearClipboardIfMatches,
       schedule: (at) => void chrome.alarms.create(CLIPBOARD_ALARM, { when: at }),
       cancel: () => void chrome.alarms.clear(CLIPBOARD_ALARM),
+      isDeviceLocked: async () => (await chrome.idle.queryState(60)) === "locked",
     },
     // 2 段階認証の承認の画面（ADR 0015 の 3-2）
     openTab: async (url) => {
@@ -92,6 +93,7 @@ export function startBackground(): void {
   });
   chrome.idle.onStateChanged.addListener((state) => {
     if (state === "locked") void controller.onDeviceLocked();
+    if (state === "active") void controller.onDeviceActive();
   });
   void chrome.alarms.get(TICK_ALARM).then((alarm) => {
     if (!alarm) void chrome.alarms.create(TICK_ALARM, { periodInMinutes: 1 });

@@ -16,8 +16,12 @@ import type { RestrictableArea } from "./storage";
 
 /** コピーした値を消すまでの時間（WebUI の既定と同じ）。`chrome.alarms` の最短も 30 秒。 */
 export const CLIPBOARD_CLEAR_MS = 30 * 1000;
-/** 読めないか、消せなかったときに、やり直すのをやめるまでの時間。 */
+/** 読めないか、消せなかったときに、やり直すのをやめるまでの時間。端末のロック中は進めない。 */
 export const CLIPBOARD_GIVE_UP_MS = 5 * 60 * 1000;
+/** 端末のロックが解除されたあと、最初に失敗したときに数秒おきにやり直す間隔。 */
+export const CLIPBOARD_ACTIVE_RETRY_MS = 3 * 1000;
+/** 上のやり直しの回数。タイマーが失われても、1 分ごとの定期の確認が続ける。 */
+export const CLIPBOARD_ACTIVE_RETRIES = 4;
 export const SESSION_CLIPBOARD = "clipboardClear";
 
 export type ClipboardPlatform = {
@@ -29,6 +33,8 @@ export type ClipboardPlatform = {
   /** `at`（ミリ秒）に `check` を呼ぶよう予約する（`chrome.alarms`）。 */
   schedule(at: number): void;
   cancel(): void;
+  /** 端末がロックされているか（`chrome.idle.queryState`）。 */
+  isDeviceLocked(): Promise<boolean>;
 };
 
 type Copy = {
@@ -64,6 +70,9 @@ export class ClipboardClearer {
   private pending: Pending | null | undefined;
   /** 読み書きと消去を 1 つずつ行う（消している途中に、新しいコピーを始めさせない）。 */
   private queue: Promise<unknown> = Promise.resolve();
+  /** ロック解除後の再試行のタイマーと、残りの回数。 */
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retriesLeft = 0;
 
   constructor(
     private readonly session: RestrictableArea,
@@ -93,11 +102,26 @@ export class ClipboardClearer {
 
   /** 期限が来ていれば消す（アラームと、定期の確認から呼ぶ）。 */
   check(): Promise<void> {
-    return this.enqueue(() => this.clearIfDue());
+    return this.enqueue(async () => {
+      await this.clearIfDue();
+    });
+  }
+
+  /** 端末のロックが解除された（`chrome.idle` の `active`）。消す予定をすぐ確かめ、失敗したら数秒おきにやり直す。 */
+  onDeviceActive(): Promise<void> {
+    return this.enqueue(async () => {
+      const pending = await this.load();
+      if (pending === null || pending.at > this.now()) return;
+      // ロック中の失敗ではあきらめる時間を進めていないので、解除の時点から数え直す。
+      await this.save({ ...pending, at: this.now() });
+      if (await this.clearIfDue()) this.stopRetries();
+      else this.startRetries();
+    });
   }
 
   /** 期限を待たずに消す（ロックとログアウト）。消す予定が無ければ、何もしない。 */
   expire(): Promise<void> {
+    this.stopRetries();
     // 呼び出し側がこのあと `chrome.storage.session` を消しても間に合うよう、読むのは待たせずに始める。
     const loaded = this.load();
     return this.enqueue(async () => {
@@ -115,16 +139,52 @@ export class ClipboardClearer {
     });
   }
 
-  private async clearIfDue(): Promise<void> {
+  /** 消せた（または消す予定が無い・期限前）なら `true`。失敗して予定を残したなら `false`。 */
+  private async clearIfDue(): Promise<boolean> {
     const pending = await this.load();
-    if (pending === null || pending.at > this.now()) return;
+    if (pending === null || pending.at > this.now()) return true;
     try {
       await this.platform.clearIfMatches(digestsOf(pending));
     } catch {
+      // 端末がロックされているあいだの失敗では、あきらめる時間を進めない（解除のあとにやり直す）。
+      let locked = true;
+      try {
+        locked = await this.platform.isDeviceLocked();
+      } catch {
+        // 確かめられなければ、あきらめずに予定を残す。
+      }
+      if (locked) return false;
       // 次の定期の確認でやり直す。
-      if (this.now() - pending.at < CLIPBOARD_GIVE_UP_MS) return;
+      if (this.now() - pending.at < CLIPBOARD_GIVE_UP_MS) return false;
     }
     await this.save(null);
+    return true;
+  }
+
+  private startRetries(): void {
+    this.stopRetries();
+    this.retriesLeft = CLIPBOARD_ACTIVE_RETRIES;
+    this.scheduleRetry();
+  }
+
+  private scheduleRetry(): void {
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.enqueue(async () => {
+        if (await this.clearIfDue()) {
+          this.stopRetries();
+          return;
+        }
+        this.retriesLeft -= 1;
+        if (this.retriesLeft > 0) this.scheduleRetry();
+      }).catch(() => undefined);
+    }, CLIPBOARD_ACTIVE_RETRY_MS);
+  }
+
+  private stopRetries(): void {
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.retriesLeft = 0;
   }
 
   private async load(): Promise<Pending | null> {
@@ -139,6 +199,7 @@ export class ClipboardClearer {
   private async save(pending: Pending | null): Promise<void> {
     this.pending = pending;
     if (pending === null) {
+      this.stopRetries();
       this.platform.cancel();
       await this.session.remove([SESSION_CLIPBOARD]);
     } else {
