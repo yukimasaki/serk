@@ -51,9 +51,9 @@ const OLD_MAX_PLAINTEXT: usize = 32 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 
 /// 1 回のバッチで扱うアイテムの数の上限（エージェントと同じ）。
-const MAX_BATCH_ITEMS: usize = 10_000;
+const MAX_BATCH_ITEMS: usize = 100_000;
 /// `batch_manifest` の 1 チャンクの合計バイト上限（エージェントと同じ）。
-const MAX_MANIFEST_BYTES: usize = MAX_ENVELOPE;
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 /// `batch_manifest` / `batch_chunks` の 1 チャンクの件数上限（エージェントと同じ）。
 const MAX_CHUNK_ITEMS: usize = 512;
 /// `batch_chunks` の 1 チャンクの暗号文の合計バイト上限（エージェントと同じ）。
@@ -1529,6 +1529,7 @@ impl Link {
         target_title: &str,
         items: &[BatchItem<'_>],
     ) -> Result<BatchFindResult, AgentError> {
+        self.require_batch_query()?;
         if target_title.len() > MAX_TITLE_LEN {
             return Err(AgentError::BatchRefused(
                 "検索するタイトルが長すぎます".into(),
@@ -1562,6 +1563,12 @@ impl Link {
         items: &[BatchItem<'_>],
     ) -> Result<BatchQueryOutcome, AgentError> {
         self.require_batch_query()?;
+        if items.len() > MAX_BATCH_ITEMS {
+            return Err(AgentError::BatchRefused(format!(
+                "アイテムの数が一括検索の上限（{MAX_BATCH_ITEMS} 件）を超えています。\
+                 アイテムの ID を指定して個別に読み取ってください"
+            )));
+        }
         if items.is_empty() {
             return Ok(match mode {
                 "find_by_title" => BatchQueryOutcome::Find(BatchFindResult::NotFound),
@@ -1775,7 +1782,8 @@ impl Link {
                         if offset != 0 || found.is_some() {
                             return Err(AgentError::Malformed);
                         }
-                        let mut bytes = Zeroizing::new(Vec::with_capacity(f.plaintext.len()));
+                        let cap = base64::decoded_len_estimate(f.plaintext.len());
+                        let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
                         B64.decode_vec(f.plaintext.as_bytes(), &mut bytes)
                             .map_err(|_| AgentError::Malformed)?;
                         found = Some(BatchFindResult::Found {

@@ -862,12 +862,19 @@ while IFS= read -r line; do
     batch_begin)
       count=$(printf '%s' "$line" | sed -n 's/.*"item_count":\([0-9]*\).*/\1/p')
       printf '%s' "$count" > '{d}/batch-count'
+      : > '{d}/batch-received'
+      : > '{d}/batch-meta'
       mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
       printf '%s' "$mode" > '{d}/batch-mode'
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"batch_id":"00000000000000000000000000000000","item_count":%s,"expires_in_secs":120}}}}\n' "$id" "$count" ;;
     batch_manifest)
       count=$(cat '{d}/batch-count' 2>/dev/null || echo 0)
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":true}}}}\n' "$id" "$count" "$count" ;;
+      received=0; [ -f '{d}/batch-received' ] && received=$(cat '{d}/batch-received')
+      added=$(printf '%s' "$line" | grep -o '"sha256":"' | wc -l)
+      received=$((received + added))
+      printf '%s' "$received" > '{d}/batch-received'
+      if [ "$received" -ge "$count" ]; then ready=true; else ready=false; fi
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":%s}}}}\n' "$id" "$received" "$count" "$ready" ;;
     batch_approve)
       if [ -f '{d}/old' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
@@ -875,7 +882,6 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"approved","via":"session"}}}}\n' "$id"
       fi ;;
     batch_chunks)
-      : > '{d}/batch-meta'
       for iid in $(printf '%s' "$line" | grep -o '"item_id":"[^"]*"' | cut -d'"' -f4); do
         title=''; kind=''
         if [ -f "{d}/pt-$iid" ]; then

@@ -358,7 +358,7 @@ const MAX_PENDING_BATCHES: usize = 4;
 /// バッチの有効時間（承認の要求と同じ。承認から結果取得まで通して使う）。
 const BATCH_TTL: Duration = APPROVAL_TTL;
 /// バッチが結果として保持するメタ情報・ID の合計バイト上限。
-const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
 /// バッチの現在の段階。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
