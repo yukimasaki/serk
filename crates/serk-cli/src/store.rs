@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use serk_core::{Field, ItemPayload};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keys::Keys;
 use crate::resolver::{ResolveError, SecretResolver};
@@ -39,6 +39,14 @@ pub struct Found {
     pub vault: CachedVault,
     pub item: CachedItem,
     pub payload: ItemPayload,
+}
+
+/// 一覧や重複確認に必要なメタ情報だけ（フィールドの値や `notes` は持たない）。
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct ItemMetadata {
+    pub title: String,
+    pub kind: String,
+    pub tags: Vec<String>,
 }
 
 /// キャッシュと鍵。
