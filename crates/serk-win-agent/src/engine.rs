@@ -27,7 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::key_records::{
     CreatorMetadata, CreatorState, KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac,
 };
-use crate::policy::{PolicyConfig, VaultPolicy};
+use crate::policy::{MAX_DISPLAY_NAME_CHARS, PolicyConfig, VaultPolicy};
 use crate::protocol::{
     BatchMode, DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind,
     is_hidden_char, is_valid_id,
@@ -1815,7 +1815,7 @@ impl AgentCore {
             .iter()
             .filter(|(id, _)| !is_device_vault(id))
             .map(|(id, p)| {
-                let vault = named_vault(&self.names, c, id, 32, true);
+                let vault = proposed_vault(&self.names, c, id);
                 (id.as_str(), (p.require_prompt_every_time, vault))
             })
             .collect();
@@ -2397,7 +2397,7 @@ fn timed_grants(
         .vaults
         .iter()
         .filter(|(_, p)| timed(p))
-        .map(|(id, _)| named_vault(names, c, id, 32, true))
+        .map(|(id, _)| proposed_vault(names, c, id))
         .collect();
     if listed.len() > MAX_POLICY_SUMMARY_VAULTS {
         return Err(format!(
@@ -2438,6 +2438,36 @@ fn named_vault(
     }
 }
 
+const POLICY_NAME_CHARS: usize = 32;
+
+/// これから承認するポリシーの画面に出す Vault（#437）。
+///
+/// 控えた名前とポリシーの `display_name` が違うときは、両方を出す。片方だけ出すと、あとで鍵を削除して
+/// 控えた名前が消えたときに、利用者が一度も承認画面で見ていない名前が確認済みの名前として出てしまう。
+fn proposed_vault(names: &VaultNames, policy: &PolicyConfig, id: &str) -> ConfirmVault {
+    let mut vault = named_vault(names, policy, id, POLICY_NAME_CHARS, true);
+    if let (Some(saved), Some(written)) = (
+        names.get(id).filter(|n| !n.is_empty()),
+        policy.vault(id).display_name.as_deref(),
+    ) {
+        // 等価判定は切り詰め前で行う。画面の名前を 32 文字で切ると、先頭だけ同じ別名が隠れる。
+        // 隠し文字の除去は [`sanitize_for_prompt`] で行う。
+        let saved = sanitize_for_prompt(saved, usize::MAX);
+        let sanitized = sanitize_for_prompt(written, usize::MAX);
+        if !saved.is_empty() && !sanitized.is_empty() && saved != sanitized {
+            // ID らしさは [`ConfirmVault::new`] と同じく未切り詰めの生文字列で判定する。
+            if crate::confirm_text::looks_like_id(written) {
+                vault.name_alert = true;
+            }
+            let shown = sanitize_for_prompt(written, MAX_DISPLAY_NAME_CHARS);
+            vault
+                .effects
+                .push(format!("ポリシーの名前（未確認）: {shown}"));
+        }
+    }
+    vault
+}
+
 /// ポリシーのバージョンの行。
 pub(crate) fn policy_version_item(current: u64, new: u64) -> ConfirmItem {
     ConfirmItem::text("ポリシー", format!("バージョン {current} から {new}"))
@@ -2468,7 +2498,11 @@ pub(crate) fn extension_groups(
     }
     let mut by_account: Vec<(&ServerAccount, Vec<ConfirmVault>)> = Vec::new();
     for (id, account) in c.extension_permissions() {
-        let vault = named_vault(names, c, id, 32, proposed);
+        let vault = if proposed {
+            proposed_vault(names, c, id)
+        } else {
+            named_vault(names, c, id, 32, false)
+        };
         match by_account.iter_mut().find(|(a, _)| *a == account) {
             Some((_, vaults)) => vaults.push(vault),
             None => by_account.push((account, vec![vault])),
@@ -4739,6 +4773,263 @@ mod tests {
             core.policy_summary_with(&BTreeMap::new(), &many[..MAX_POLICY_SUMMARY_VAULTS])
                 .is_ok()
         );
+    }
+
+    /// ポリシーの要約で、控えた名前と違う `display_name` が書かれていたら両方出す（#437）。
+    /// あとで鍵を削除しても、利用者が承認画面で見ていない名前が確認済みとして出ないようにする。
+    #[test]
+    fn policy_approval_shows_saved_and_policy_names_when_they_differ() {
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().allow_timed_grant = true;
+        c.vaults.insert(
+            "dev".into(),
+            VaultPolicy {
+                require_prompt_every_time: false,
+                display_name: Some("開発".into()),
+                extension_accounts: vec![test_account().clone()],
+                ..VaultPolicy::default()
+            },
+        );
+        let mut core = AgentCore::new(c.clone());
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "保存済みの本番")
+                .unwrap()
+                .with("acc:v:2", "dev", "保存済みの開発")
+                .unwrap(),
+        );
+        fn find<'a>(text: &'a ConfirmText, id: &str) -> Vec<&'a ConfirmVault> {
+            text.vaults
+                .iter()
+                .flat_map(|g| &g.vaults)
+                .filter(|v| v.id == id)
+                .collect()
+        }
+
+        for text in [
+            core.policy_summary(&BTreeMap::new()).unwrap(),
+            core.policy_change_summary(&c, 1, 2).unwrap(),
+        ] {
+            assert_eq!(text.operation, ConfirmOperation::Policy);
+            for (id, saved, written) in [
+                ("prod", "保存済みの本番", "本番"),
+                ("dev", "保存済みの開発", "開発"),
+            ] {
+                let rows = find(&text, id);
+                assert!(!rows.is_empty(), "{id} が出ていない");
+                for v in rows {
+                    assert_eq!(v.name.as_deref(), Some(saved), "{id}");
+                    assert!(!v.name_unverified, "{id}");
+                    assert_eq!(
+                        v.effects,
+                        vec![format!("ポリシーの名前（未確認）: {written}")],
+                        "{id}"
+                    );
+                }
+            }
+            let body = text.body();
+            assert!(body.contains("prod（保存済みの本番）"), "{}", body.as_str());
+            assert!(
+                body.contains("ポリシーの名前（未確認）: 本番"),
+                "{}",
+                body.as_str()
+            );
+            assert!(body.contains("dev（保存済みの開発）"), "{}", body.as_str());
+            assert!(
+                body.contains("ポリシーの名前（未確認）: 開発"),
+                "{}",
+                body.as_str()
+            );
+        }
+        // 変更の画面では、時間付きの許可と拡張機能の一覧にも両方の名前が出る
+        let body = core.policy_change_summary(&c, 1, 2).unwrap().body();
+        assert!(
+            body.contains(
+                "時間付きの許可（全 1 件）: prod（保存済みの本番） — ポリシーの名前（未確認）: 本番"
+            ),
+            "{}",
+            body.as_str()
+        );
+        assert!(
+            body.contains("拡張機能で使う Vault（全 1 件中 1 件）: dev（保存済みの開発） — ポリシーの名前（未確認）: 開発"),
+            "{}",
+            body.as_str()
+        );
+    }
+
+    /// ポリシーの `display_name` が ID らしいときは、控えた名前が出ていても警告を出す。
+    #[test]
+    fn policy_approval_flags_an_id_like_policy_name() {
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().display_name = Some("Zx5g1IYGEbFNJo52OPh7YQ".into());
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "保存済みの名前")
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert!(v.name_alert);
+        assert_eq!(
+            v.effects,
+            vec!["ポリシーの名前（未確認）: Zx5g1IYGEbFNJo52OPh7YQ"]
+        );
+    }
+
+    /// 先頭 31 文字が同じでも、32 文字目以降が違えばポリシー側の名前を 64 文字まで出す（#437）。
+    #[test]
+    fn policy_approval_shows_policy_name_beyond_the_prefix() {
+        let prefix = "あ".repeat(31);
+        let saved = format!("{prefix}保存済みの本番データベース");
+        let written = format!("{}{}", prefix, "別".repeat(33));
+        assert_eq!(written.chars().count(), MAX_DISPLAY_NAME_CHARS);
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().display_name = Some(written.clone());
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", &saved)
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert_eq!(
+            v.name.as_deref(),
+            Some(sanitize_for_prompt(&saved, POLICY_NAME_CHARS).as_str())
+        );
+        assert_eq!(
+            v.effects,
+            vec![format!("ポリシーの名前（未確認）: {written}")]
+        );
+        assert!(
+            text.body()
+                .contains(&format!("ポリシーの名前（未確認）: {written}"))
+        );
+    }
+
+    /// 33 文字目以降に ID らしい文字列がある `display_name` でも警告する（#437）。
+    #[test]
+    fn policy_approval_flags_an_id_like_policy_name_after_the_prefix() {
+        let written = format!("{}{}", "あ".repeat(32), "Zx5g1IYGEbFNJo52OPh7YQ");
+        assert!(written.chars().count() <= MAX_DISPLAY_NAME_CHARS);
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().display_name = Some(written.clone());
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "保存済みの名前")
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert!(v.name_alert);
+        assert_eq!(
+            v.effects,
+            vec![format!("ポリシーの名前（未確認）: {written}")]
+        );
+    }
+
+    /// 控えた名前と同じ `display_name` なら重複して出さない。
+    #[test]
+    fn policy_approval_does_not_duplicate_the_same_name() {
+        let mut core = unlocked(Instant::now());
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "本番")
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert_eq!(v.name.as_deref(), Some("本番"));
+        assert!(v.effects.is_empty());
+        assert_eq!(
+            text.body().matches("本番").count(),
+            1,
+            "{}",
+            text.body().as_str()
+        );
+    }
+
+    /// 控えた名前か `display_name` のどちらか、または両方が無いときの既存の挙動を保つ。
+    #[test]
+    fn policy_approval_keeps_behavior_when_either_name_is_missing() {
+        let mut c = config();
+        c.vaults.insert(
+            "dev".into(),
+            VaultPolicy {
+                display_name: None,
+                ..VaultPolicy::default()
+            },
+        );
+        c.vaults.insert(
+            "other".into(),
+            VaultPolicy {
+                display_name: Some("別の名前".into()),
+                ..VaultPolicy::default()
+            },
+        );
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "保存済みの本番")
+                .unwrap()
+                .with("acc:v:2", "dev", "保存済みの開発")
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let get = |id: &str| {
+            text.vaults
+                .iter()
+                .flat_map(|g| &g.vaults)
+                .find(|v| v.id == id)
+                .unwrap()
+        };
+        // ポリシーに名前が無いときは、控えた名前だけを出す
+        assert_eq!(get("dev").name.as_deref(), Some("保存済みの開発"));
+        assert!(get("dev").effects.is_empty());
+        // 控えた名前が無いときは、ポリシーの名前を未確認として出す
+        assert_eq!(get("other").name.as_deref(), Some("別の名前"));
+        assert!(get("other").name_unverified);
+        assert!(get("other").effects.is_empty());
+        // どちらも無いときは名前を出さない
+        let mut c = config();
+        c.vaults.insert(
+            "empty".into(),
+            VaultPolicy {
+                display_name: None,
+                ..VaultPolicy::default()
+            },
+        );
+        let text = AgentCore::new(c).policy_summary(&BTreeMap::new()).unwrap();
+        let empty = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "empty")
+            .unwrap();
+        assert_eq!(empty.name, None);
+        assert!(empty.effects.is_empty());
     }
 
     #[test]

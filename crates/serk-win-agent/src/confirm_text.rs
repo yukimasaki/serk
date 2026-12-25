@@ -188,6 +188,9 @@ pub struct ConfirmVault {
 impl Drop for ConfirmVault {
     fn drop(&mut self) {
         self.name.zeroize();
+        for e in &mut self.effects {
+            e.zeroize();
+        }
     }
 }
 
