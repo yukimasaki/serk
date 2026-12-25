@@ -1487,11 +1487,16 @@ fn unlocking_does_not_ask_for_names_of_prompted_vaults() {
     assert_eq!(world.agent.take_approvals(), ["unlock"]);
     assert_eq!(device.names(&id).unwrap(), (None, None));
 
-    let reads = |approvals: Vec<String>| approvals.iter().filter(|cmd| *cmd == "decrypt").count();
+    let reads = |approvals: Vec<String>| {
+        approvals
+            .iter()
+            .filter(|cmd| *cmd == "batch_approve")
+            .count()
+    };
     device.write(&id, "first").unwrap();
     let first = reads(world.agent.take_approvals());
     device.write(&id, "second").unwrap();
-    // 既にあるアイテムのタイトルを読む承認は、アイテムが 1 つ増えたぶんだけ増える。
+    // 既にあるアイテムのタイトルの確認は、件数によらず 1 回の承認で済む。
     assert_eq!(reads(world.agent.take_approvals()), first);
 }
 
@@ -3480,7 +3485,7 @@ fn checking_the_key_does_not_add_approvals() {
     let created = count(&|ctx| items::item_create(ctx, Some(&id), "api", &options("a")));
     assert_eq!(created, ["encrypt"]);
     let edited = count(&|ctx| items::item_edit(ctx, Some(&id), "api", &options("b")));
-    assert_eq!(edited, ["decrypt", "encrypt", "encrypt"]);
+    assert_eq!(edited, ["batch_approve", "encrypt", "encrypt"]);
     let copied = count(&|ctx| {
         let options = crate::transfer::TransferOptions {
             dry_run: false,

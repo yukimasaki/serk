@@ -1238,7 +1238,7 @@ pub(crate) fn item_rows(
     for v in vaults {
         let name = store.keys().vault_name(&v)?;
         let label = store.vault_label(&v)?;
-        for (item, payload) in store.items(&v, trash)? {
+        for (item, mut meta) in store.items(&v, trash)? {
             if trash != item.deleted_at.is_some() {
                 continue;
             }
@@ -1247,9 +1247,9 @@ pub(crate) fn item_rows(
                 vault_id: v.id.clone(),
                 vault: name.clone(),
                 vault_label: label.clone(),
-                title: payload.title.clone(),
-                kind: payload.kind.clone(),
-                tags: payload.tags.clone(),
+                title: core::mem::take(&mut meta.title),
+                kind: core::mem::take(&mut meta.kind),
+                tags: core::mem::take(&mut meta.tags),
                 deleted_at: item.deleted_at,
             });
         }
@@ -1495,8 +1495,8 @@ fn ensure_title_free(
     title: &str,
     except: Option<&str>,
 ) -> anyhow::Result<()> {
-    for (item, payload) in store.items(vault, false)? {
-        if payload.title == title && Some(item.id.as_str()) != except {
+    for (item, meta) in store.items(vault, false)? {
+        if meta.title == title && Some(item.id.as_str()) != except {
             anyhow::bail!(
                 "同じタイトルのアイテムが Vault にあります（{}）。別のタイトルにしてください",
                 item.id
