@@ -29,8 +29,8 @@ use crate::key_records::{
 };
 use crate::policy::{PolicyConfig, VaultPolicy};
 use crate::protocol::{
-    DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind, is_hidden_char,
-    is_valid_id,
+    BatchMode, DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind,
+    is_hidden_char, is_valid_id,
 };
 use serk_core::local_transfer::{ServerAccount, legacy_vault_key_digest, vault_key_digest};
 
@@ -217,6 +217,8 @@ pub enum Action {
     Decrypt,
     /// `encrypt`。
     Encrypt,
+    /// バッチ検索・一覧（`batch_approve`）。
+    BatchQuery(BatchMode),
 }
 
 impl Action {
@@ -227,8 +229,19 @@ impl Action {
             Action::StoreKey => "鍵の保存",
             Action::Decrypt => "復号",
             Action::Encrypt => "暗号化",
+            Action::BatchQuery(BatchMode::FindByTitle) => "アイテムの検索",
+            Action::BatchQuery(BatchMode::ListMetadata) => "アイテムの一覧取得",
         }
     }
+}
+
+/// バッチの承認に結び付ける事前ハッシュの一覧の要約。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchBind {
+    pub mode: BatchMode,
+    pub target_title: Option<String>,
+    pub item_count: usize,
+    pub list_digest: String,
 }
 
 /// 承認を求める操作。
@@ -253,6 +266,8 @@ pub struct AccessRequest {
     pub generation: Option<u64>,
     /// Vault のメタデータを開く・暗号化する操作で、承認のあとに控える名前。画面には、これを出す。
     pub metadata_name: Option<Zeroizing<String>>,
+    /// `batch_approve` のときの、封印済みの一覧の要約。
+    pub batch: Option<BatchBind>,
 }
 
 /// [`AgentCore::policy_mark_keys`] の結果。
@@ -2722,6 +2737,38 @@ fn vault_text(
             "Vault の鍵の保存",
             "鍵を保存",
         ),
+        Action::BatchQuery(mode) => {
+            let mut text = ConfirmText::new(
+                ConfirmOperation::VaultAccess,
+                match mode {
+                    BatchMode::FindByTitle => "アイテムの検索",
+                    BatchMode::ListMetadata => "アイテムの一覧取得",
+                },
+                "許可",
+            );
+            if mode == BatchMode::FindByTitle {
+                let title = req
+                    .batch
+                    .as_ref()
+                    .and_then(|b| b.target_title.as_deref())
+                    .unwrap_or("");
+                text.lead_items.push(ConfirmItem::mono(
+                    "対象のタイトル",
+                    sanitize_for_prompt(title, MAX_PROMPT_FIELD_CHARS),
+                ));
+            }
+            let count = req.batch.as_ref().map_or(0, |b| b.item_count);
+            text.lead_items
+                .push(ConfirmItem::text("対象の暗号文", format!("{count} 件")));
+            text.lead_items.push(ConfirmItem::text(
+                "返す内容",
+                match mode {
+                    BatchMode::FindByTitle => "一致した 1 件（重複時は ID のみ）",
+                    BatchMode::ListMetadata => "ID・タイトル・種別・タグ",
+                },
+            ));
+            text
+        }
         _ => ConfirmText::new(
             ConfirmOperation::VaultAccess,
             // 今回のみの許可は 1 つのアイテムに効く。Vault 全体の要求と、見出しで見分けられるようにする
@@ -2793,6 +2840,7 @@ fn device_text(req: &AccessRequest) -> (ConfirmText, String, &'static str) {
         (Action::Decrypt, _) => (format!("{target}の復号"), "許可"),
         (Action::Encrypt, _) => (format!("{target}の暗号化"), "許可"),
         (Action::Authorize, op) => (format!("デバイスの鍵の{}", op.label()), "許可"),
+        (Action::BatchQuery(_), op) => (format!("デバイスの鍵の{}", op.label()), "許可"),
     };
     let mut text = ConfirmText::new(ConfirmOperation::DeviceKey, heading, approve);
     // 時間付き許可はこの ID ごとに効くので、どのアカウントの鍵かが分かるように出す
@@ -2851,6 +2899,7 @@ mod tests {
             pipe_client_pid: 4242,
             generation: None,
             metadata_name: None,
+            batch: None,
         }
     }
 
@@ -3508,6 +3557,58 @@ mod tests {
         let m = p.text.message(false);
         assert!(m.contains("コマンド（未確認）: serk run -- deploy"));
         assert!(m.contains("理由（未確認）: 本番 DB のマイグレーション"));
+    }
+
+    #[test]
+    fn batch_query_text_shows_scope_without_item_ids() {
+        let cfg = config();
+        let mut find = req("prod", Operation::Read);
+        find.action = Action::BatchQuery(BatchMode::FindByTitle);
+        find.key_id = Some("acc:v:1".into());
+        find.batch = Some(BatchBind {
+            mode: BatchMode::FindByTitle,
+            target_title: Some("db\u{200B}名".into()),
+            item_count: 200,
+            list_digest: "f".repeat(64),
+        });
+        let text = prompt_text(&cfg, true, &find, None).confirm_text();
+        assert_eq!(text.operation, ConfirmOperation::VaultAccess);
+        assert_eq!(text.heading, "アイテムの検索");
+        assert_eq!(text.approve_label, "許可");
+        assert_eq!(text.lead_items.len(), 3);
+        assert_eq!(text.lead_items[0].label, "対象のタイトル");
+        assert!(text.lead_items[0].mono);
+        assert_eq!(text.lead_items[0].value, "db 名");
+        assert_eq!(text.lead_items[1].label, "対象の暗号文");
+        assert_eq!(text.lead_items[1].value, "200 件");
+        assert_eq!(text.lead_items[2].label, "返す内容");
+        assert_eq!(
+            text.lead_items[2].value,
+            "一致した 1 件（重複時は ID のみ）"
+        );
+        assert!(text.notices.is_empty());
+        assert!(text.details.iter().all(|i| i.label != "アイテム ID"));
+        let body = text.body().to_string();
+        assert!(body.contains("対象のタイトル: db 名"));
+        assert!(body.contains("200 件"));
+        assert!(!body.contains('\u{200B}'));
+
+        let mut list = req("prod", Operation::Read);
+        list.action = Action::BatchQuery(BatchMode::ListMetadata);
+        list.batch = Some(BatchBind {
+            mode: BatchMode::ListMetadata,
+            target_title: None,
+            item_count: 200,
+            list_digest: "a".repeat(64),
+        });
+        let text = prompt_text(&cfg, true, &list, None).confirm_text();
+        assert_eq!(text.heading, "アイテムの一覧取得");
+        assert_eq!(text.lead_items.len(), 2);
+        assert_eq!(text.lead_items[0].label, "対象の暗号文");
+        assert_eq!(text.lead_items[0].value, "200 件");
+        assert_eq!(text.lead_items[1].label, "返す内容");
+        assert_eq!(text.lead_items[1].value, "ID・タイトル・種別・タグ");
+        assert!(text.notices.is_empty());
     }
 
     #[test]
@@ -5048,6 +5149,50 @@ mod tests {
                     Some("登録済みのブラウザとの接続を解除します".into()),
                     peer(),
                 ),
+                None,
+            ),
+            (
+                "batch_find_by_title",
+                prompt_text(
+                    &cfg,
+                    true,
+                    &{
+                        let mut find = req("prod", Operation::Read);
+                        find.action = Action::BatchQuery(BatchMode::FindByTitle);
+                        find.declared_caller = declared(31337, "serk item get db");
+                        find.batch = Some(BatchBind {
+                            mode: BatchMode::FindByTitle,
+                            target_title: Some("db".into()),
+                            item_count: 200,
+                            list_digest: "f".repeat(64),
+                        });
+                        find
+                    },
+                    None,
+                )
+                .confirm_text(),
+                None,
+            ),
+            (
+                "batch_list_metadata",
+                prompt_text(
+                    &cfg,
+                    true,
+                    &{
+                        let mut list = req("prod", Operation::Read);
+                        list.action = Action::BatchQuery(BatchMode::ListMetadata);
+                        list.declared_caller = declared(31337, "serk item list");
+                        list.batch = Some(BatchBind {
+                            mode: BatchMode::ListMetadata,
+                            target_title: None,
+                            item_count: 200,
+                            list_digest: "a".repeat(64),
+                        });
+                        list
+                    },
+                    None,
+                )
+                .confirm_text(),
                 None,
             ),
         ]

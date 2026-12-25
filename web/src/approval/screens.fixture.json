@@ -1,4 +1,113 @@
 {
+  "batch_find_by_title": {
+    "approve_label": "許可",
+    "code": null,
+    "command": {
+      "command": "serk item get db",
+      "pid": 31337,
+      "reason": null
+    },
+    "details": [],
+    "heading": "アイテムの検索",
+    "items": [],
+    "lead_items": [
+      {
+        "label": "対象のタイトル",
+        "mono": true,
+        "value": "db"
+      },
+      {
+        "label": "対象の暗号文",
+        "mono": false,
+        "value": "200 件"
+      },
+      {
+        "label": "返す内容",
+        "mono": false,
+        "value": "一致した 1 件（重複時は ID のみ）"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_access",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      }
+    ]
+  },
+  "batch_list_metadata": {
+    "approve_label": "許可",
+    "code": null,
+    "command": {
+      "command": "serk item list",
+      "pid": 31337,
+      "reason": null
+    },
+    "details": [],
+    "heading": "アイテムの一覧取得",
+    "items": [],
+    "lead_items": [
+      {
+        "label": "対象の暗号文",
+        "mono": false,
+        "value": "200 件"
+      },
+      {
+        "label": "返す内容",
+        "mono": false,
+        "value": "ID・タイトル・種別・タグ"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_access",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": null,
+      "verified_pid": 4242
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "prod",
+            "name": "本番",
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": true
+          }
+        ]
+      }
+    ]
+  },
   "created_deposit": {
     "approve_label": "鍵を保存",
     "code": null,

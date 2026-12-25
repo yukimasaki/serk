@@ -35,10 +35,10 @@ mod mock;
 pub mod test_support;
 mod vault_creation;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -48,16 +48,16 @@ use serk_core::creator::CreatorSigningKey;
 use serk_core::local_transfer::{Scope, ServerAccount, Subject as TransferSubject};
 use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 use serk_core::{Envelope, SymmetricKey};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::approval::{
-    ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable, Subject,
-    choices_for, new_instance_id, payload_digest,
+    APPROVAL_TTL, ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable,
+    Subject, batch_list_digest, choices_for, new_instance_id, payload_digest,
 };
 use crate::approver::MAX_REQUEST_LEN;
 use crate::confirm_text::ConfirmVault;
 use crate::engine::{
-    AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
+    AccessRequest, Action, AgentCore, Allowed, BatchBind, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
     KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, Via,
     extension_changes, extension_groups, is_deposited_key_id, is_device_key_id, is_device_vault,
@@ -67,11 +67,12 @@ use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecord
 use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultAdd,
-    ExtensionVaultRef, KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN,
-    MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request, Response,
-    SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len, is_valid_id,
-    parse_request_version,
+    BatchChunkEntry, BatchManifestEntry, BatchMode, CallerContext, Command, DecryptedPayload,
+    DenyReason, ErrorCode, ExtensionVaultAdd, ExtensionVaultRef, KeySelector, MAX_LINE_BYTES,
+    MAX_PAGE_BYTES, MAX_PAGE_ENTRIES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION,
+    MAX_TAG_LEN, MAX_TAGS, MAX_TITLE_LEN, Operation, PROTOCOL_VERSION, Payload, RecordKind,
+    Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN,
+    base64_len, is_valid_id, parse_request_version, serialized_json_len,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -343,12 +344,146 @@ struct Opened {
     skipped: usize,
 }
 
-/// 承認の対象に、コマンドから足す値（[`Subject::access`]）。
+/// 承認の対象に、コマンドから足す値（[`Subject::access`] / [`Subject::batch`]）。
 #[derive(Default)]
 struct Bind {
     revision: Option<u64>,
     persist: Option<bool>,
     payload_sha256: Option<String>,
+    batch: Option<BatchBind>,
+}
+
+/// 利用者 SID ごとに保留できるバッチの数。
+const MAX_PENDING_BATCHES: usize = 4;
+/// バッチの有効時間（承認の要求と同じ。承認から結果取得まで通して使う）。
+const BATCH_TTL: Duration = APPROVAL_TTL;
+/// バッチが結果として保持するメタ情報・ID の合計バイト上限。
+const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+
+/// バッチの現在の段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchPhase {
+    /// 事前ハッシュの一覧を受け取っている。
+    Manifest,
+    /// 一覧を封印し、承認を待っている。
+    Sealed,
+    /// 承認済み。暗号文のチャンクを受け取っている。
+    Approved,
+    /// 結果が揃い、`batch_result` を返せる。
+    Result,
+    /// 期限切れ。中身はゼロ化済みで、次に触られたとき `batch_expired` を返して消える。
+    Expired,
+}
+
+/// バッチを束縛する接続と解錠の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchOwner {
+    user_sid: String,
+    pipe_client_pid: u32,
+    lock_epoch: u64,
+    generation: Option<u64>,
+}
+
+impl BatchOwner {
+    fn matches(&self, sid: &str, pid: u32, epoch: u64, generation: Option<u64>) -> bool {
+        self.user_sid == sid
+            && self.pipe_client_pid == pid
+            && self.lock_epoch == epoch
+            && self.generation == generation
+    }
+}
+
+/// `list_metadata` の 1 件。破棄時に値をゼロ化する。
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+struct BatchItemMeta {
+    item_id: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+}
+
+/// バッチの結果。破棄時に平文・メタ情報をゼロ化する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchResult {
+    Found(DecryptedPayload),
+    NotFound,
+    Ambiguous(Vec<String>),
+    Metadata(Vec<BatchItemMeta>),
+}
+
+impl Drop for BatchResult {
+    fn drop(&mut self) {
+        match self {
+            BatchResult::Found(p) => p.plaintext_b64.zeroize(),
+            BatchResult::Ambiguous(ids) => {
+                for id in ids {
+                    id.zeroize();
+                }
+            }
+            BatchResult::Metadata(items) => {
+                for item in items {
+                    item.zeroize();
+                }
+            }
+            BatchResult::NotFound => {}
+        }
+    }
+}
+
+/// 保留中のバッチ。`Drop` で結果と一覧をゼロ化する。
+struct Batch {
+    owner: BatchOwner,
+    key_id: String,
+    vault_id: String,
+    mode: BatchMode,
+    target_title: Option<String>,
+    item_count: usize,
+    expires: Instant,
+    phase: BatchPhase,
+    /// 次に受け付ける `chunk_index`（manifest と chunks で別に数える）。
+    manifest_next: usize,
+    chunk_next: usize,
+    /// `(item_id, revision)` の昇順に封印した一覧。
+    entries: Vec<BatchManifestEntry>,
+    /// 暗号文を受信済みか（`entries` と同じ順）。
+    received: Vec<bool>,
+    list_digest: String,
+    result: Option<BatchResult>,
+    result_offset: usize,
+    result_bytes: usize,
+    approved_via: &'static str,
+}
+
+impl Batch {
+    /// 一覧の ID・暗号文ハッシュをゼロ化してから空にする。
+    fn clear_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.item_id.zeroize();
+            entry.sha256.zeroize();
+        }
+        self.entries.clear();
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.list_digest.zeroize();
+        if let Some(title) = &mut self.target_title {
+            title.zeroize();
+        }
+        self.clear_entries();
+        self.result.take();
+    }
+}
+
+/// バッチの要求を検証するときに取り出す、平文を含まない要約。
+#[derive(Debug, Clone)]
+struct BatchMeta {
+    generation: u64,
+    key_id: String,
+    vault_id: String,
+    mode: BatchMode,
+    bind: BatchBind,
 }
 
 fn approval_err(id: Option<u64>, e: ApprovalError) -> Response {
@@ -371,6 +506,8 @@ pub struct Service<P> {
     sealed_lock: Mutex<()>,
     creator_lock: Mutex<()>,
     vault_drafts: Mutex<vault_creation::Drafts>,
+    /// 保留中のバッチ（`batch_id` → 状態）。全接続から共有し、要求ごとに束縛を確かめる。
+    batches: Mutex<HashMap<String, Batch>>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -487,6 +624,7 @@ impl<P: Platform> Service<P> {
             sealed_lock: Mutex::new(()),
             creator_lock: Mutex::new(()),
             vault_drafts: Mutex::default(),
+            batches: Mutex::default(),
             policy_bytes,
             platform,
             clock,
@@ -550,6 +688,7 @@ impl<P: Platform> Service<P> {
     /// `lock` では捨てない。ロックの世代番号が変わるので、保留中の要求に付けた署名は `locked` で
     /// 断られる（捨てると、理由の分からない `denied` になる）。
     fn drop_pending(&self) {
+        lock_ignoring_poison(&self.batches).clear();
         lock_ignoring_poison(&self.vault_drafts).clear();
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
@@ -698,6 +837,15 @@ impl<P: Platform> Service<P> {
             (core.tick(now), core.generation(now).ok())
         };
         self.expire_vault_drafts(now, generation);
+        // 期限切れのバッチを消し、ロックしたなら進行中のバッチもすべてゼロ化する
+        {
+            let mut batches = lock_ignoring_poison(&self.batches);
+            if locked {
+                batches.clear();
+            } else {
+                batches.retain(|_, b| now < b.expires);
+            }
+        }
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
             let mut transfers = lock_ignoring_poison(&s.local_transfers);
@@ -738,6 +886,7 @@ impl<P: Platform> Service<P> {
         let now = self.now();
         let generation = self.core().generation(now).ok();
         self.expire_vault_drafts(now, generation);
+        self.sweep_batches(now);
         if proof.is_some() && self.signed().is_none() {
             // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
             return (
@@ -764,6 +913,8 @@ impl<P: Platform> Service<P> {
                     "encrypt_checks_current_metadata": true,
                     // Vault の鍵の ID に、サーバとアカウントを入れた形を使うか（#368）
                     "scoped_key_ids": true,
+                    // batch_begin からの 6 コマンドに対応するか（古いエージェントには無い）
+                    "batch_query": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -867,6 +1018,7 @@ impl<P: Platform> Service<P> {
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                lock_ignoring_poison(&self.batches).clear();
                 lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
@@ -1026,6 +1178,7 @@ impl<P: Platform> Service<P> {
                 // サービスはほかの利用者のものでもあるので止めない。この利用者の状態だけをロックする
                 let was = self.core().lock();
                 // lock と同じく、作りかけの Vault の平文の鍵と、承認済みの預託の平文の鍵も消す
+                lock_ignoring_poison(&self.batches).clear();
                 lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
@@ -1045,6 +1198,41 @@ impl<P: Platform> Service<P> {
                     ),
                     Control::Shutdown,
                 );
+            }
+            Command::BatchBegin {
+                key_id,
+                vault_id,
+                batch_mode,
+                target_title,
+                item_count,
+            } => self.batch_begin(
+                id,
+                conn,
+                proof.is_some(),
+                key_id,
+                vault_id,
+                batch_mode,
+                target_title,
+                item_count,
+            ),
+            Command::BatchManifest {
+                batch_id,
+                chunk_index,
+                entries,
+            } => self.batch_manifest(id, conn, proof.is_some(), batch_id, chunk_index, entries),
+            Command::BatchApprove { batch_id, ctx } => {
+                self.batch_approve(id, conn, batch_id, ctx, proof)
+            }
+            Command::BatchChunks {
+                batch_id,
+                chunk_index,
+                entries,
+            } => self.batch_chunks(id, conn, proof.is_some(), batch_id, chunk_index, entries),
+            Command::BatchResult { batch_id, offset } => {
+                self.batch_result(id, conn, proof.is_some(), batch_id, offset)
+            }
+            Command::BatchAbort { batch_id } => {
+                self.batch_abort(id, conn, proof.is_some(), batch_id)
             }
         };
         (resp, Control::Continue)
@@ -2227,13 +2415,20 @@ impl<P: Platform> Service<P> {
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
             _ => None,
         };
-        let subject = || {
-            Subject::access(
+        let subject = || match &bind.batch {
+            Some(b) => Subject::batch(
+                req,
+                b,
+                bind.revision,
+                bind.persist,
+                bind.payload_sha256.clone(),
+            ),
+            None => Subject::access(
                 req,
                 bind.revision,
                 bind.persist,
                 bind.payload_sha256.clone(),
-            )
+            ),
         };
         // 承認なしで通る判定でも、署名つきの送り直し（サービスモード）は、署名と対象を確かめてから
         // 実行する。承認の要求と違う Vault・鍵に差し替えた送り直しを、そのまま通さないため
@@ -3055,9 +3250,825 @@ fn access(
         pipe_client_pid: conn.pipe_client_pid,
         generation,
         metadata_name: None,
+        batch: None,
     }
 }
 
+impl<P: Platform> Service<P> {
+    /// バッチを束縛する利用者 SID（user モードは空）。
+    fn batch_sid(&self) -> String {
+        self.signed()
+            .map(|s| s.user_sid.clone())
+            .unwrap_or_default()
+    }
+
+    /// 期限切れのバッチの中身をその場でゼロ化し、次に触られたとき `batch_expired` を返す状態にする。
+    fn sweep_batches(&self, now: Instant) {
+        let mut batches = lock_ignoring_poison(&self.batches);
+        for b in batches.values_mut() {
+            if now >= b.expires && b.phase != BatchPhase::Expired {
+                b.phase = BatchPhase::Expired;
+                b.result = None;
+                b.clear_entries();
+                b.received.clear();
+            }
+        }
+    }
+
+    /// バッチを操作する前に、接続・解錠の世代・段階を確かめる。成功したら今の解錠の世代を返す。
+    fn batch_check_in(
+        &self,
+        batches: &mut HashMap<String, Batch>,
+        id: Option<u64>,
+        batch_id: &str,
+        conn: &ConnectionInfo,
+        want: Option<BatchPhase>,
+        now: Instant,
+    ) -> Result<u64, Response> {
+        let (epoch, generation) = {
+            let mut core = self.core();
+            match core.generation(now) {
+                Ok(g) => (core.lock_epoch(), g),
+                Err(e) => {
+                    batches.clear();
+                    return Err(engine_err(id, &e));
+                }
+            }
+        };
+        let sid = self.batch_sid();
+        if batches
+            .get(batch_id)
+            .is_some_and(|b| b.phase == BatchPhase::Expired)
+        {
+            batches.remove(batch_id);
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchExpired,
+                "バッチの期限が切れました",
+            ));
+        }
+        let Some(b) = batches.get(batch_id) else {
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            ));
+        };
+        if !b
+            .owner
+            .matches(&sid, conn.pipe_client_pid, epoch, Some(generation))
+        {
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            ));
+        }
+        if let Some(want) = want {
+            if b.phase != want {
+                return Err(Response::err(
+                    id,
+                    ErrorCode::BatchState,
+                    "バッチの段階が違います",
+                ));
+            }
+        }
+        Ok(generation)
+    }
+
+    fn batch_meta(b: &Batch, generation: u64) -> BatchMeta {
+        BatchMeta {
+            generation,
+            key_id: b.key_id.clone(),
+            vault_id: b.vault_id.clone(),
+            mode: b.mode,
+            bind: BatchBind {
+                mode: b.mode,
+                target_title: b.target_title.clone(),
+                item_count: b.item_count,
+                list_digest: b.list_digest.clone(),
+            },
+        }
+    }
+
+    /// 不整合が起きたらバッチごと破棄してゼロ化する。
+    fn batch_fail(
+        batches: &mut HashMap<String, Batch>,
+        id: Option<u64>,
+        batch_id: &str,
+        code: ErrorCode,
+        message: &'static str,
+    ) -> Response {
+        batches.remove(batch_id);
+        Response::err(id, code, message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_begin(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        key_id: String,
+        vault_id: String,
+        mode: BatchMode,
+        target_title: Option<String>,
+        item_count: usize,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let (owner_vault, generation, epoch) = {
+            let mut core = self.core();
+            match core.key_lookup(now, &key_id) {
+                Ok((Some(v), g)) => (v, g, core.lock_epoch()),
+                Ok((None, _)) => return engine_err(id, &EngineError::NotFound),
+                Err(e) => return engine_err(id, &e),
+            }
+        };
+        if owner_vault != vault_id {
+            return Response::err(id, ErrorCode::NotFound, "鍵と Vault の組み合わせが違います");
+        }
+        if is_device_vault(&vault_id) {
+            return bad(id, "batch_query requires a Vault key");
+        }
+        let batch_id = match new_batch_id() {
+            Ok(v) => v,
+            Err(m) => return Response::err(id, ErrorCode::Internal, m),
+        };
+        let owner = BatchOwner {
+            user_sid: self.batch_sid(),
+            pipe_client_pid: conn.pipe_client_pid,
+            lock_epoch: epoch,
+            generation: Some(generation),
+        };
+        let mut batches = lock_ignoring_poison(&self.batches);
+        let live = batches
+            .values()
+            .filter(|b| b.phase != BatchPhase::Expired && b.owner.user_sid == owner.user_sid)
+            .count();
+        if live >= MAX_PENDING_BATCHES {
+            return Response::err(
+                id,
+                ErrorCode::BatchTooLarge,
+                "保留中のバッチが上限に達しました",
+            );
+        }
+        batches.insert(
+            batch_id.clone(),
+            Batch {
+                owner,
+                key_id,
+                vault_id,
+                mode,
+                target_title,
+                item_count,
+                expires: now + BATCH_TTL,
+                phase: BatchPhase::Manifest,
+                manifest_next: 0,
+                chunk_next: 0,
+                entries: Vec::new(),
+                received: Vec::new(),
+                list_digest: String::new(),
+                result: None,
+                result_offset: 0,
+                result_bytes: 0,
+                approved_via: "session",
+            },
+        );
+        Response::ok(
+            id,
+            json!({
+                "batch_id": batch_id,
+                "item_count": item_count,
+                "expires_in_secs": BATCH_TTL.as_secs(),
+            }),
+        )
+    }
+
+    fn batch_manifest(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchManifestEntry>,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Manifest),
+            now,
+        ) {
+            return resp;
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if chunk_index != batch.manifest_next {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "チャンクの番号が連番ではありません",
+            );
+        }
+        if batch.entries.len() + entries.len() > batch.item_count {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchMismatch,
+                "バッチの件数が一致しません",
+            );
+        }
+        let mut seen: HashSet<&str> = batch.entries.iter().map(|e| e.item_id.as_str()).collect();
+        for e in &entries {
+            if !seen.insert(e.item_id.as_str()) {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "同じアイテムが重複しています",
+                );
+            }
+        }
+        batch.entries.extend(entries);
+        batch.manifest_next += 1;
+        let received = batch.entries.len();
+        let expected = batch.item_count;
+        let ready = received == expected;
+        if ready {
+            batch
+                .entries
+                .sort_by(|a, b| (&a.item_id, a.revision).cmp(&(&b.item_id, b.revision)));
+            batch.list_digest = batch_list_digest(
+                batch.mode,
+                &batch.vault_id,
+                batch.target_title.as_deref(),
+                &batch.entries,
+            );
+            batch.received = vec![false; batch.entries.len()];
+            batch.phase = BatchPhase::Sealed;
+        }
+        Response::ok(
+            id,
+            json!({"received": received, "expected": expected, "ready": ready}),
+        )
+    }
+
+    fn batch_approve(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        batch_id: String,
+        ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let now = self.now();
+        let meta = {
+            let mut batches = lock_ignoring_poison(&self.batches);
+            let generation = match self.batch_check_in(
+                &mut batches,
+                id,
+                &batch_id,
+                conn,
+                Some(BatchPhase::Sealed),
+                now,
+            ) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
+            let Some(b) = batches.get(&batch_id) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchNotFound,
+                    "バッチが見つかりません",
+                );
+            };
+            Self::batch_meta(b, generation)
+        };
+        let mut req = access(
+            Action::BatchQuery(meta.mode),
+            meta.vault_id.clone(),
+            None,
+            Some(meta.key_id.clone()),
+            Some(RecordKind::Item),
+            Operation::Read,
+            ctx,
+            conn,
+            Some(meta.generation),
+        );
+        req.batch = Some(meta.bind.clone());
+        let bind = Bind {
+            batch: Some(meta.bind),
+            ..Bind::default()
+        };
+        let allowed = match self.authorize(id, &req, bind, proof) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        // 承認のあいだにロックや期限切れが起きていないか確かめる
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Sealed),
+            now,
+        ) {
+            return resp;
+        }
+        if let Some(b) = batches.get_mut(&batch_id) {
+            b.phase = BatchPhase::Approved;
+            b.approved_via = allowed.via.as_str();
+        }
+        Response::ok(
+            id,
+            json!({"status": "approved", "via": allowed.via.as_str()}),
+        )
+    }
+
+    fn batch_chunks(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchChunkEntry>,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        let generation = match self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Approved),
+            now,
+        ) {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
+        let Some(next) = batches.get(&batch_id).map(|b| b.chunk_next) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if chunk_index != next {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "チャンクの番号が連番ではありません",
+            );
+        }
+        for entry in entries {
+            let Some(batch) = batches.get(&batch_id) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchNotFound,
+                    "バッチが見つかりません",
+                );
+            };
+            let idx = match batch.entries.binary_search_by(|e| {
+                (&e.item_id, e.revision).cmp(&(&entry.item_id, entry.revision))
+            }) {
+                Ok(i) => i,
+                Err(_) => {
+                    return Self::batch_fail(
+                        &mut batches,
+                        id,
+                        &batch_id,
+                        ErrorCode::BatchMismatch,
+                        "封印した一覧に無いアイテムです",
+                    );
+                }
+            };
+            if batch.received[idx] {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "同じアイテムを二重に受け取りました",
+                );
+            }
+            let expected = batch.entries[idx].sha256.clone();
+            let key_id = batch.key_id.clone();
+            let vault_id = batch.vault_id.clone();
+            let mode = batch.mode;
+            let target_title = batch.target_title.clone();
+            let digest = payload_digest("envelope", entry.envelope.expose().as_bytes());
+            if digest != expected {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "暗号文が承認した一覧と一致しません",
+                );
+            }
+            let Ok(env) = Envelope::from_str(entry.envelope.expose()) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "エンベロープの形が違います",
+                );
+            };
+            let plaintext = match self.core().decrypt(
+                now,
+                generation,
+                &key_id,
+                &vault_id,
+                &entry.item_id,
+                RecordKind::Item,
+                entry.revision,
+                &env,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = engine_err(id, &e);
+                    batches.remove(&batch_id);
+                    return resp;
+                }
+            };
+            if plaintext.as_bytes().len() > RecordKind::Item.max_plaintext_len() {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchTooLarge,
+                    "平文が上限を超えています",
+                );
+            }
+            // 借用ベースで読み、必要な面上だけを結果へ写す（notes・sections は即ドロップしてゼロ化する）
+            let mut payload: serk_core::ItemPayload =
+                match serde_json::from_slice(plaintext.as_bytes()) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Self::batch_fail(
+                            &mut batches,
+                            id,
+                            &batch_id,
+                            ErrorCode::BatchMismatch,
+                            "復号した中身の形が違います",
+                        );
+                    }
+                };
+            let mut bytes = batches.get(&batch_id).map_or(0, |b| b.result_bytes);
+            match mode {
+                BatchMode::FindByTitle => {
+                    if target_title.as_deref() == Some(payload.title.as_str()) {
+                        let mut b64 = Zeroizing::new(String::with_capacity(base64_len(
+                            plaintext.as_bytes().len(),
+                        )));
+                        B64.encode_string(plaintext.as_bytes(), &mut b64);
+                        let found = DecryptedPayload {
+                            key_id: key_id.clone(),
+                            vault_id: vault_id.clone(),
+                            item_id: entry.item_id.clone(),
+                            plaintext_b64: b64,
+                        };
+                        if let Some(batch) = batches.get_mut(&batch_id) {
+                            let prev = batch.result.take();
+                            batch.result = Some(match prev {
+                                None | Some(BatchResult::NotFound) => BatchResult::Found(found),
+                                Some(mut prev) => match &mut prev {
+                                    BatchResult::Found(first) => {
+                                        let first_id = std::mem::take(&mut first.item_id);
+                                        bytes = bytes
+                                            .saturating_add(batch_entry_json_len(&first_id, false))
+                                            .saturating_add(batch_entry_json_len(
+                                                &entry.item_id,
+                                                true,
+                                            ));
+                                        BatchResult::Ambiguous(vec![
+                                            first_id,
+                                            entry.item_id.clone(),
+                                        ])
+                                    }
+                                    BatchResult::Ambiguous(ids) => {
+                                        bytes = bytes.saturating_add(batch_entry_json_len(
+                                            &entry.item_id,
+                                            !ids.is_empty(),
+                                        ));
+                                        ids.push(entry.item_id.clone());
+                                        prev
+                                    }
+                                    _ => prev,
+                                },
+                            });
+                        }
+                    }
+                }
+                BatchMode::ListMetadata => {
+                    let meta = BatchItemMeta {
+                        item_id: entry.item_id.clone(),
+                        title: clip_bytes(std::mem::take(&mut payload.title), MAX_TITLE_LEN),
+                        kind: clip_bytes(std::mem::take(&mut payload.kind), MAX_TITLE_LEN),
+                        tags: std::mem::take(&mut payload.tags)
+                            .into_iter()
+                            .take(MAX_TAGS)
+                            .map(|t| clip_bytes(t, MAX_TAG_LEN))
+                            .collect(),
+                    };
+                    let meta_json = batch_meta_json(&meta);
+                    if let Some(batch) = batches.get_mut(&batch_id) {
+                        match &mut batch.result {
+                            Some(BatchResult::Metadata(list)) => {
+                                bytes = bytes.saturating_add(batch_entry_json_len(
+                                    &meta_json,
+                                    !list.is_empty(),
+                                ));
+                                list.push(meta);
+                            }
+                            _ => {
+                                bytes =
+                                    bytes.saturating_add(batch_entry_json_len(&meta_json, false));
+                                batch.result = Some(BatchResult::Metadata(vec![meta]));
+                            }
+                        }
+                    }
+                }
+            }
+            drop(payload);
+            drop(plaintext);
+            if bytes > MAX_RESULT_BYTES {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchTooLarge,
+                    "結果が上限を超えました",
+                );
+            }
+            if let Some(batch) = batches.get_mut(&batch_id) {
+                batch.result_bytes = bytes;
+                batch.received[idx] = true;
+            }
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        batch.chunk_next += 1;
+        if batch.received.iter().all(|&r| r) {
+            batch.result.get_or_insert(BatchResult::NotFound);
+            batch.phase = BatchPhase::Result;
+        }
+        let total = match &batch.result {
+            Some(BatchResult::Found(_)) => 1,
+            Some(BatchResult::NotFound) | None => 0,
+            Some(BatchResult::Ambiguous(ids)) => ids.len(),
+            Some(BatchResult::Metadata(items)) => items.len(),
+        };
+        Response::ok(id, json!({"status": "ready", "total": total}))
+    }
+
+    fn batch_result(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        offset: usize,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Result),
+            now,
+        ) {
+            return resp;
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if offset != batch.result_offset {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "ページの番号が連番ではありません",
+            );
+        }
+        let page_len;
+        let resp = match batch.result.as_ref() {
+            Some(BatchResult::Found(p)) => {
+                if offset != 0 {
+                    return Response::err(id, ErrorCode::BatchState, "ページの番号が違います");
+                }
+                page_len = 1;
+                Response::batch_found(id, true, offset, p.clone())
+            }
+            Some(BatchResult::NotFound) => {
+                if offset != 0 {
+                    return Response::err(id, ErrorCode::BatchState, "ページの番号が違います");
+                }
+                page_len = 1;
+                Response::ok(
+                    id,
+                    json!({"done": true, "offset": offset, "status": "not_found"}),
+                )
+            }
+            Some(BatchResult::Ambiguous(ids)) => {
+                let mut page = Vec::new();
+                let mut bytes = batch_page_overhead(id, offset, "ambiguous_ids");
+                for item in ids.iter().skip(offset) {
+                    let size = batch_entry_json_len(item, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のIDがページの上限を超えました",
+                            );
+                        }
+                        break;
+                    }
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    page.push(item.clone());
+                }
+                page_len = page.len();
+                let done = offset + page_len >= ids.len();
+                Response::ok(
+                    id,
+                    json!({"done": done, "offset": offset, "ambiguous_ids": page}),
+                )
+            }
+            Some(BatchResult::Metadata(items)) => {
+                let mut page = Vec::new();
+                let mut bytes = batch_page_overhead(id, offset, "items");
+                for item in items.iter().skip(offset) {
+                    let item_json = batch_meta_json(item);
+                    let size = batch_entry_json_len(&item_json, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のメタ情報がページの上限を超えました",
+                            );
+                        }
+                        break;
+                    }
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    page.push(item_json);
+                }
+                page_len = page.len();
+                let done = offset + page_len >= items.len();
+                Response::ok(id, json!({"done": done, "offset": offset, "items": page}))
+            }
+            None => {
+                return Response::err(id, ErrorCode::BatchState, "バッチの結果がありません");
+            }
+        };
+        let done = match &resp.body {
+            Ok(Payload::Json(v)) => v["done"].as_bool().unwrap_or(false),
+            Ok(Payload::BatchFound { done, .. }) => *done,
+            _ => false,
+        };
+        if done {
+            batches.remove(&batch_id);
+        } else if let Some(b) = batches.get_mut(&batch_id) {
+            b.result_offset += page_len;
+        }
+        resp
+    }
+
+    fn batch_abort(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        match self.batch_check_in(&mut batches, id, &batch_id, conn, None, now) {
+            Ok(_) => {
+                batches.remove(&batch_id);
+            }
+            Err(Response {
+                body: Err(ref e), ..
+            }) if e.code == ErrorCode::BatchExpired => {
+                batches.remove(&batch_id);
+            }
+            Err(_) => {}
+        }
+        Response::ok(id, json!({"aborted": true}))
+    }
+}
+
+/// `list_metadata` の 1 件を JSON にしたもの。
+fn batch_meta_json(meta: &BatchItemMeta) -> Value {
+    json!({
+        "item_id": meta.item_id,
+        "title": meta.title,
+        "kind": meta.kind,
+        "tags": meta.tags,
+    })
+}
+
+/// 空ページの応答の実バイト数（外側の JSON と配列の括弧を含む）。
+/// `done: false` とサービスモードの版で数えるので、実際のページより大きく見積もる。
+fn batch_page_overhead(id: Option<u64>, offset: usize, key: &str) -> usize {
+    let mut body = json!({"done": false, "offset": offset});
+    body[key] = json!([]);
+    Response::ok(id, body)
+        .serialized_len(SERVICE_PROTOCOL_VERSION)
+        .unwrap_or(usize::MAX)
+}
+
+/// 配列の 1 件を JSON に直列化した実バイト数（直前の要素とのカンマ 1 バイトを含む）。
+/// 直列化に失敗したら上限超過として扱う。
+fn batch_entry_json_len<T: serde::Serialize>(value: &T, separator: bool) -> usize {
+    match serialized_json_len(value) {
+        Some(n) => n.saturating_add(usize::from(separator)),
+        None => usize::MAX,
+    }
+}
+
+/// 上限を超えないよう、UTF-8 の境界で文字列を切り詰める。
+fn clip_bytes(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        // 切り落とす末尾を未使用容量に残さないよう、長さを縮める前にゼロ化する
+        s[end..].zeroize();
+        s.truncate(end);
+    }
+    s
+}
+
+fn new_batch_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|_| "乱数を取れません".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
 #[cfg(test)]
 mod tests {
     /// 承認の要求の中身を、標準のダイアログに出す文にしたもの。
@@ -10629,5 +11640,428 @@ mod tests {
         let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
         let body = prompt_body(&request_of(&challenge)).to_owned();
         assert!(body.ends_with(notice), "{body}");
+    }
+
+    // ---------------------------------------------------------------------
+    // バッチ検索・一覧（#442 PR1）
+    // ---------------------------------------------------------------------
+
+    struct BatchCase {
+        f: Fixture,
+        vault: &'static str,
+        batch_id: String,
+    }
+
+    impl BatchCase {
+        fn new(vault: &'static str, mode: &str, title: Option<&str>, count: usize) -> Self {
+            let f = Fixture::new();
+            assert_eq!(f.call(r#"{"v":1,"cmd":"unlock"}"#)["ok"], true);
+            if vault == "prod" {
+                f.approve(APPROVE_ONCE);
+            }
+            assert_eq!(f.store("k", vault, false)["ok"], true);
+            let mut begin = json!({
+                "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": vault,
+                "batch_mode": mode, "item_count": count,
+            });
+            if let Some(t) = title {
+                begin["target_title"] = json!(t);
+            }
+            let r = f.call(&begin.to_string());
+            assert_eq!(r["ok"], true, "{r}");
+            let batch_id = r["result"]["batch_id"].as_str().unwrap().to_string();
+            assert_eq!(batch_id.len(), 32);
+            Self { f, vault, batch_id }
+        }
+
+        fn pair(&self, item: &str, payload: &[u8]) -> (Value, Value) {
+            let env = self.f.envelope(self.vault, item, payload);
+            let sha = payload_digest("envelope", env.as_bytes());
+            (
+                json!({"item_id": item, "revision": 1, "sha256": sha}),
+                json!({"item_id": item, "revision": 1, "envelope": env}),
+            )
+        }
+
+        fn manifest(&self, chunk: usize, entries: Vec<Value>) -> Value {
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_manifest", "batch_id": self.batch_id,
+                    "chunk_index": chunk, "entries": entries,
+                })
+                .to_string(),
+            )
+        }
+
+        fn approve(&self) -> Value {
+            if self.vault == "prod" {
+                self.f.approve(APPROVE_ONCE);
+            }
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_approve", "batch_id": self.batch_id,
+                    "declared_caller": {"pid": 42, "command": "serk item get x"},
+                })
+                .to_string(),
+            )
+        }
+
+        fn chunks(&self, chunk: usize, entries: Vec<Value>) -> Value {
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_chunks", "batch_id": self.batch_id,
+                    "chunk_index": chunk, "entries": entries,
+                })
+                .to_string(),
+            )
+        }
+
+        fn result_response(&self, offset: usize) -> Response {
+            let line = json!({
+                "v": 1, "cmd": "batch_result", "batch_id": self.batch_id, "offset": offset,
+            })
+            .to_string();
+            self.f
+                .svc
+                .handle_line(
+                    line.as_bytes(),
+                    &ConnectionInfo {
+                        pipe_client_pid: 555,
+                    },
+                )
+                .0
+        }
+
+        fn result_line(&self, offset: usize) -> Zeroizing<Vec<u8>> {
+            self.result_response(offset).to_line()
+        }
+
+        fn result(&self, offset: usize) -> Value {
+            serde_json::from_slice(&self.result_line(offset)).unwrap()
+        }
+    }
+
+    fn batch_large_meta_payload() -> Vec<u8> {
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "login",
+            "title": escaped,
+            "tags": vec![escaped; MAX_TAGS],
+            "notes": "notes",
+            "sections": [],
+        }))
+        .unwrap()
+    }
+
+    fn batch_item_payload(title: &str, notes: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "login",
+            "title": title,
+            "tags": ["tag1"],
+            "notes": notes,
+            "sections": [{"name": "s", "fields": [{"name": "password", "value": "field-secret"}]}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_find_by_title_returns_only_the_match() {
+        let b = BatchCase::new("prod", "find_by_title", Some("db"), 3);
+        let (m1, c1) = b.pair("a", &batch_item_payload("other", "secret-a"));
+        let target = batch_item_payload("db", "top-secret");
+        let (m2, c2) = b.pair("b", &target);
+        let (m3, c3) = b.pair("c", &batch_item_payload("other2", "secret-c"));
+        let r = b.manifest(0, vec![m1, m2, m3]);
+        assert_eq!(r["result"]["ready"], true, "{r}");
+        assert_eq!(r["result"]["received"], 3);
+        assert_eq!(b.approve()["result"]["via"], "prompt");
+        let r = b.chunks(0, vec![c1, c2, c3]);
+        assert_eq!(r["result"]["total"], 1, "{r}");
+        let r = b.result(0);
+        assert_eq!(r["result"]["done"], true);
+        assert_eq!(r["result"]["found"]["item_id"], "b");
+        assert_eq!(r["result"]["found"]["plaintext"], B64.encode(&target));
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_find_by_title_zero_and_duplicate_never_expose_plaintext() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 1);
+        let (m, c) = b.pair("a", &batch_item_payload("other", "secret-a"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c])["result"]["total"], 0);
+        let r = b.result(0);
+        assert_eq!(r["result"]["done"], true);
+        assert_eq!(r["result"]["status"], "not_found");
+
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("db", "secret-a"));
+        let (m2, c2) = b.pair("b", &batch_item_payload("db", "secret-b"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c1, c2])["result"]["total"], 2);
+        let raw = b.result_line(0);
+        let line = String::from_utf8_lossy(&raw);
+        assert!(!line.contains(&B64.encode(b"secret-a")), "{line}");
+        assert!(!line.contains(&B64.encode(b"secret-b")), "{line}");
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["result"]["ambiguous_ids"], json!(["a", "b"]));
+        assert!(r["result"].get("found").is_none());
+    }
+
+    #[test]
+    fn batch_list_metadata_excludes_sections_and_notes() {
+        let b = BatchCase::new("dev", "list_metadata", None, 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("first", "note-secret"));
+        let (m2, c2) = b.pair("b", &batch_item_payload("second", "other-note"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c1, c2])["result"]["total"], 2);
+        let raw = b.result_line(0);
+        let line = String::from_utf8_lossy(&raw);
+        assert!(!line.contains("note-secret"), "{line}");
+        assert!(!line.contains("field-secret"), "{line}");
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["result"]["done"], true);
+        let items = r["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["item_id"], "a");
+        assert_eq!(items[0]["title"], "first");
+        assert_eq!(items[0]["kind"], "login");
+        assert_eq!(items[0]["tags"], json!(["tag1"]));
+        for item in items {
+            assert!(item.get("notes").is_none());
+            assert!(item.get("sections").is_none());
+            assert!(item.get("fields").is_none());
+        }
+    }
+
+    #[test]
+    fn batch_ciphertext_swap_discards_the_whole_batch() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("other", "s1"));
+        let (m2, _) = b.pair("b", &batch_item_payload("db", "s2"));
+        let (_, swapped) = b.pair("b", &batch_item_payload("db", "evil"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        let r = b.chunks(0, vec![c1, swapped]);
+        assert_eq!(code(&r), "batch_mismatch", "{r}");
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+        let r = b.f.call(
+            &json!({
+                "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": "dev",
+                "batch_mode": "list_metadata", "item_count": 1,
+            })
+            .to_string(),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn batch_approved_then_lock_returns_locked() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 1);
+        let (m, c) = b.pair("a", &batch_item_payload("db", "s"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.f.call(r#"{"v":1,"cmd":"lock"}"#)["ok"], true);
+        assert_eq!(code(&b.chunks(0, vec![c])), "locked");
+    }
+
+    #[test]
+    fn batch_expires_after_ttl() {
+        let b = BatchCase::new("dev", "list_metadata", None, 1);
+        let (m, _) = b.pair("a", &batch_item_payload("t", "s"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        b.f.advance(BATCH_TTL.as_secs() + 1);
+        assert_eq!(code(&b.approve()), "batch_expired");
+        assert_eq!(code(&b.approve()), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_pending_limit_is_four_per_sid() {
+        let f = Fixture::new();
+        assert_eq!(f.call(r#"{"v":1,"cmd":"unlock"}"#)["ok"], true);
+        assert_eq!(f.store("k", "dev", false)["ok"], true);
+        let begin = |f: &Fixture| {
+            f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": "dev",
+                    "batch_mode": "list_metadata", "item_count": 1,
+                })
+                .to_string(),
+            )
+        };
+        let mut ids = Vec::new();
+        for _ in 0..MAX_PENDING_BATCHES {
+            let v = begin(&f);
+            assert_eq!(v["ok"], true, "{v}");
+            ids.push(v["result"]["batch_id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(code(&begin(&f)), "batch_too_large");
+        let v = f.call(&json!({"v":1,"cmd":"batch_abort","batch_id":ids[0]}).to_string());
+        assert_eq!(v["result"]["aborted"], true);
+        assert_eq!(begin(&f)["ok"], true);
+        assert_eq!(code(&begin(&f)), "batch_too_large");
+    }
+
+    #[test]
+    fn batch_result_over_max_result_bytes_discards_batch() {
+        let b = BatchCase::new("dev", "list_metadata", None, 1);
+        let (m, c) = b.pair("a", &batch_item_payload("title", "notes"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        {
+            let mut batches = lock_ignoring_poison(&b.f.svc.batches);
+            if let Some(batch) = batches.get_mut(&b.batch_id) {
+                batch.result_bytes = MAX_RESULT_BYTES - 16;
+            }
+        }
+        assert_eq!(code(&b.chunks(0, vec![c])), "batch_too_large");
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_entry_json_len_counts_escapes_and_separator() {
+        let id = "\"\\".repeat(8);
+        assert_eq!(batch_entry_json_len(&id, false), 34);
+        assert_eq!(batch_entry_json_len(&id, true), 35);
+    }
+
+    #[test]
+    fn batch_result_paginates_escaped_metadata_within_max_line_bytes() {
+        let count = 31;
+        let payload = batch_large_meta_payload();
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        let b = BatchCase::new("dev", "list_metadata", None, count);
+        let mut pairs = Vec::new();
+        for i in 0..count {
+            pairs.push(b.pair(&format!("item-{i:03}"), &payload));
+        }
+        let entries: Vec<Value> = pairs.iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(b.manifest(0, entries)["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        for (chunk, group) in pairs.chunks(8).enumerate() {
+            let c: Vec<Value> = group.iter().map(|(_, c)| c.clone()).collect();
+            let v = b.chunks(chunk, c);
+            assert_eq!(v["ok"], true, "{v}");
+        }
+
+        let mut offset = 0;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let resp = b.result_response(offset);
+            let line = resp.to_line();
+            assert!(line.len() <= MAX_LINE_BYTES, "line {}", line.len());
+            let v: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(v["ok"], true, "offset {offset}: {}", code(&v));
+            let line2 = resp.to_line_version(SERVICE_PROTOCOL_VERSION);
+            assert!(line2.len() <= MAX_LINE_BYTES, "line2 {}", line2.len());
+            let v2: Value = serde_json::from_slice(&line2).unwrap();
+            assert_eq!(v2["ok"], true, "offset {offset}: {}", code(&v2));
+            assert_eq!(v2["result"], v["result"]);
+            let done = v["result"]["done"].as_bool().unwrap();
+            assert_eq!(v["result"]["offset"], offset);
+            for item in v["result"]["items"].as_array().unwrap() {
+                assert_eq!(item["title"], escaped);
+                assert_eq!(item["tags"].as_array().unwrap().len(), MAX_TAGS);
+                assert!(
+                    item["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|t| t == &escaped)
+                );
+                seen.push(item["item_id"].as_str().unwrap().to_string());
+            }
+            pages += 1;
+            if done {
+                break;
+            }
+            offset += v["result"]["items"].as_array().unwrap().len();
+        }
+        assert!(pages >= 2, "expected multiple pages, got {pages}");
+        assert_eq!(seen.len(), count);
+        for i in 0..count {
+            assert!(seen.contains(&format!("item-{i:03}")));
+        }
+    }
+
+    #[test]
+    fn batch_approve_respects_allow_timed_grant() {
+        let f = Signed::new();
+        f.unlock();
+        let v = f.approved(STORE_PROD, key(), CHOICE_ONCE);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let env = prod_envelope("a", &batch_item_payload("t", "n"));
+        let sha = payload_digest("envelope", env.as_bytes());
+
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"list_metadata","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        let manifest = f.send(
+            &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                .to_string(),
+        );
+        assert_eq!(manifest["result"]["ready"], true, "{manifest}");
+        let approve_line =
+            format!(r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}","grant_secs":300}}"#);
+        let c = f.challenge(&approve_line);
+        assert_eq!(c.choices, vec![CHOICE_ONCE.to_string()]);
+        assert_eq!(request_of(&c)["format"], "serk-approval-request/v2");
+        assert_eq!(request_of(&c)["subject"]["batch_mode"], "list_metadata");
+        assert_eq!(request_of(&c)["subject"]["item_count"], 1);
+        assert_eq!(
+            request_of(&c)["subject"]["list_digest"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            f.send(&with_proof(&approve_line, &c, key(), CHOICE_ONCE))["result"]["via"],
+            "prompt"
+        );
+
+        f.set_policy(TIMED_PROD);
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"find_by_title","target_title":"t","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        let manifest = f.send(
+            &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                .to_string(),
+        );
+        assert_eq!(manifest["result"]["ready"], true, "{manifest}");
+        let approve_line =
+            format!(r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}","grant_secs":300}}"#);
+        let c = f.challenge(&approve_line);
+        assert_eq!(
+            c.choices,
+            vec![CHOICE_ONCE.to_string(), "grant:300".to_string()]
+        );
+        assert_eq!(request_of(&c)["subject"]["target_title"], "t");
+        let v = f.send(&with_proof(&approve_line, &c, key(), "grant:300"));
+        assert_eq!(v["result"]["status"], "approved", "{v}");
+
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"list_metadata","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            f.send(
+                &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                    .to_string()
+            )["result"]["ready"],
+            true
+        );
+        let v = f.send(&format!(
+            r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}"}}"#
+        ));
+        assert_eq!(v["result"]["via"], "grant", "{v}");
     }
 }
