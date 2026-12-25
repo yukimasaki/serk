@@ -1564,10 +1564,11 @@ impl Link {
     ) -> Result<BatchQueryOutcome, AgentError> {
         self.require_batch_query()?;
         if items.len() > MAX_BATCH_ITEMS {
-            return Err(AgentError::BatchRefused(format!(
-                "アイテムの数が一括検索の上限（{MAX_BATCH_ITEMS} 件）を超えています。\
+            return Err(AgentError::BatchRefused(
+                "アイテムの数が一括検索の上限（100,000 件）を超えています。\
                  アイテムの ID を指定して個別に読み取ってください"
-            )));
+                    .into(),
+            ));
         }
         if items.is_empty() {
             return Ok(match mode {
@@ -3630,7 +3631,73 @@ mod tests {
             matches!(err, AgentError::Unsupported("まとめての検索と一覧")),
             "{err:?}"
         );
+        // タイトル長の検査より能力判定が先（入れ替えの案内が出る）。
+        let long_title = "t".repeat(MAX_TITLE_LEN + 1);
+        let err = link
+            .batch_query_find_by_title("t:v:x", "v", &long_title, &items)
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Unsupported("まとめての検索と一覧")),
+            "{err:?}"
+        );
         assert!(!agent.log().iter().any(|l| l.contains("batch_begin")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_query_refuses_over_limit_before_sending_anything() {
+        let dir = crate::testing::TempDir::new();
+        let fake = crate::testing::FakeAgent::new(dir.path());
+        let mut link = Link::new(fake.script.clone(), None, Caller::default());
+        link.ping().unwrap();
+        let items = vec![
+            BatchItem {
+                item_id: "i",
+                revision: 1,
+                envelope: "v1:AAAA:BBBB:CCCC",
+            };
+            MAX_BATCH_ITEMS + 1
+        ];
+        let err = link
+            .batch_query_list_metadata("t:v:x", "v", &items)
+            .err()
+            .unwrap();
+        let AgentError::BatchRefused(text) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            text.contains("100,000") && text.contains("ID を指定して"),
+            "{text}"
+        );
+        assert!(!fake.log().iter().any(|l| l.starts_with("batch_begin")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_too_large_aborts_and_guides_to_read_by_id() {
+        let dir = crate::testing::TempDir::new();
+        let fake = crate::testing::FakeAgent::new(dir.path());
+        fake.fail_with("user", "batch_chunks", "batch_too_large");
+        let mut link = Link::new(fake.script.clone(), None, Caller::default());
+        link.ping().unwrap();
+        let items = [BatchItem {
+            item_id: "i",
+            revision: 1,
+            envelope: "v1:AAAA:BBBB:CCCC",
+        }];
+        let err = link
+            .batch_query_find_by_title("t:v:x", "v", "title", &items)
+            .err()
+            .unwrap();
+        let AgentError::BatchRefused(text) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(text.contains("ID を指定して"), "{text}");
+        assert!(
+            fake.log().iter().any(|l| l.starts_with("batch_abort")),
+            "{:?}",
+            fake.log()
+        );
     }
 
     /// 本物の常駐サービスに 200 件を渡し、承認 1 回で検索・一覧が終わることを確かめる。

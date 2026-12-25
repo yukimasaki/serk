@@ -614,6 +614,10 @@ mod tests {
             }
 
             fn add_items(&self, count: usize) {
+                self.add_items_with_note(count, 0);
+            }
+
+            fn add_items_with_note(&self, count: usize, note_len: usize) {
                 let cache = self.f.home.load_cache().unwrap();
                 let vault = &cache.vaults[&self.vault_id];
                 for i in 0..count {
@@ -624,6 +628,9 @@ mod tests {
                     };
                     let mut payload = ItemPayload::new("secret_bundle", &title);
                     payload.tags.push("tag".into());
+                    if note_len > 0 {
+                        payload.notes = "n".repeat(note_len);
+                    }
                     payload.sections.push(Section {
                         name: String::new(),
                         fields: vec![Field {
@@ -846,6 +853,62 @@ mod tests {
                 !w.new_log(before)
                     .iter()
                     .any(|l| l.starts_with("svc decrypt"))
+            );
+        }
+
+        #[test]
+        fn large_vault_find_and_list_use_multiple_chunks_and_pages_with_one_approval() {
+            let w = World::new();
+            w.add_items_with_note(600, 4000);
+            let total: usize =
+                w.f.home
+                    .load_cache()
+                    .unwrap()
+                    .items
+                    .values()
+                    .flat_map(|vault_items| vault_items.values())
+                    .map(|i| i.encrypted_payload.len())
+                    .sum();
+            assert!(total > 2 * 1024 * 1024, "{total}");
+            let store = w.store();
+            let v = store.vault(Some(&w.vault_id)).unwrap();
+
+            let before = w.agent.log().len();
+            let found = store.item(&v, "target", false).unwrap();
+            assert_eq!(found.item.id, "i137");
+            assert_eq!(
+                found.payload.field("", "token").unwrap().value,
+                "target-token"
+            );
+            assert_eq!(w.agent.take_approvals(), ["batch_approve"]);
+            let log = w.new_log(before);
+            assert!(
+                log.iter()
+                    .filter(|l| l.starts_with("svc batch_manifest"))
+                    .count()
+                    >= 2,
+                "{log:?}"
+            );
+            assert!(
+                log.iter()
+                    .filter(|l| l.starts_with("svc batch_chunks"))
+                    .count()
+                    >= 2,
+                "{log:?}"
+            );
+
+            let before = w.agent.log().len();
+            let rows = store.items(&v, false).unwrap();
+            assert_eq!(rows.len(), 600);
+            assert_eq!(rows[137].1.title, "target");
+            assert_eq!(w.agent.take_approvals(), ["batch_approve"]);
+            let log = w.new_log(before);
+            assert!(
+                log.iter()
+                    .filter(|l| l.starts_with("svc batch_result"))
+                    .count()
+                    >= 2,
+                "{log:?}"
             );
         }
     }

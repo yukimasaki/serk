@@ -665,7 +665,7 @@ pub struct FakeAgent {
 }
 
 impl FakeAgent {
-    fn new(base: &Path) -> Self {
+    pub fn new(base: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = base.join("fake-agent");
         std::fs::create_dir_all(&dir).unwrap();
@@ -864,8 +864,8 @@ while IFS= read -r line; do
       printf '%s' "$count" > '{d}/batch-count'
       : > '{d}/batch-received'
       : > '{d}/batch-meta'
-      mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
-      printf '%s' "$mode" > '{d}/batch-mode'
+      bt_mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
+      printf '%s' "$bt_mode" > '{d}/batch-mode'
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"batch_id":"00000000000000000000000000000000","item_count":%s,"expires_in_secs":120}}}}\n' "$id" "$count" ;;
     batch_manifest)
       count=$(cat '{d}/batch-count' 2>/dev/null || echo 0)
@@ -893,8 +893,8 @@ while IFS= read -r line; do
       done
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"ready","total":0}}}}\n' "$id" ;;
     batch_result)
-      mode=$(cat '{d}/batch-mode' 2>/dev/null)
-      if [ "$mode" = list_metadata ]; then
+      bt_mode=$(cat '{d}/batch-mode' 2>/dev/null)
+      if [ "$bt_mode" = list_metadata ]; then
         items=$(paste -sd, '{d}/batch-meta' 2>/dev/null)
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"items":[%s]}}}}\n' "$id" "$items"
       else
@@ -951,6 +951,11 @@ done
 
     pub fn deny(&self, deny: bool) {
         self.flag("deny", deny);
+    }
+
+    /// 指定したモード（`user`／`svc`）の `cmd` に、エラーコードを返させる。
+    pub fn fail_with(&self, mode: &str, cmd: &str, code: &str) {
+        std::fs::write(self.dir.join(format!("err-{mode}-{cmd}")), code).unwrap();
     }
 
     /// 受けた要求（`cmd item_id`）。
