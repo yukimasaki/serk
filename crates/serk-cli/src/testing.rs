@@ -665,7 +665,7 @@ pub struct FakeAgent {
 }
 
 impl FakeAgent {
-    fn new(base: &Path) -> Self {
+    pub fn new(base: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = base.join("fake-agent");
         std::fs::create_dir_all(&dir).unwrap();
@@ -862,12 +862,19 @@ while IFS= read -r line; do
     batch_begin)
       count=$(printf '%s' "$line" | sed -n 's/.*"item_count":\([0-9]*\).*/\1/p')
       printf '%s' "$count" > '{d}/batch-count'
-      mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
-      printf '%s' "$mode" > '{d}/batch-mode'
+      : > '{d}/batch-received'
+      : > '{d}/batch-meta'
+      bt_mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
+      printf '%s' "$bt_mode" > '{d}/batch-mode'
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"batch_id":"00000000000000000000000000000000","item_count":%s,"expires_in_secs":120}}}}\n' "$id" "$count" ;;
     batch_manifest)
       count=$(cat '{d}/batch-count' 2>/dev/null || echo 0)
-      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":true}}}}\n' "$id" "$count" "$count" ;;
+      received=0; [ -f '{d}/batch-received' ] && received=$(cat '{d}/batch-received')
+      added=$(printf '%s' "$line" | grep -o '"sha256":"' | wc -l)
+      received=$((received + added))
+      printf '%s' "$received" > '{d}/batch-received'
+      if [ "$received" -ge "$count" ]; then ready=true; else ready=false; fi
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":%s}}}}\n' "$id" "$received" "$count" "$ready" ;;
     batch_approve)
       if [ -f '{d}/old' ]; then
         printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
@@ -875,7 +882,6 @@ while IFS= read -r line; do
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"approved","via":"session"}}}}\n' "$id"
       fi ;;
     batch_chunks)
-      : > '{d}/batch-meta'
       for iid in $(printf '%s' "$line" | grep -o '"item_id":"[^"]*"' | cut -d'"' -f4); do
         title=''; kind=''
         if [ -f "{d}/pt-$iid" ]; then
@@ -887,8 +893,8 @@ while IFS= read -r line; do
       done
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"ready","total":0}}}}\n' "$id" ;;
     batch_result)
-      mode=$(cat '{d}/batch-mode' 2>/dev/null)
-      if [ "$mode" = list_metadata ]; then
+      bt_mode=$(cat '{d}/batch-mode' 2>/dev/null)
+      if [ "$bt_mode" = list_metadata ]; then
         items=$(paste -sd, '{d}/batch-meta' 2>/dev/null)
         printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"items":[%s]}}}}\n' "$id" "$items"
       else
@@ -945,6 +951,11 @@ done
 
     pub fn deny(&self, deny: bool) {
         self.flag("deny", deny);
+    }
+
+    /// 指定したモード（`user`／`svc`）の `cmd` に、エラーコードを返させる。
+    pub fn fail_with(&self, mode: &str, cmd: &str, code: &str) {
+        std::fs::write(self.dir.join(format!("err-{mode}-{cmd}")), code).unwrap();
     }
 
     /// 受けた要求（`cmd item_id`）。

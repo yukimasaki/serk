@@ -45,12 +45,22 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 | `forget_keys` | `key_ids`（`key_id` の配列、1〜1024 件）か `key_prefix`（`:` で終わる 2 文字以上）のどちらか一方、共通の引数 | 解錠中に高機密 Vault の鍵を含むときだけ出る。時間付きの書き込みの許可があっても毎回出る（許可の範囲に鍵の削除は含まない）。ロック中は出ない |
 | `shutdown` | なし | 出ない |
 | `set_policy` | `policy`（`policy.json` の本文の文字列）、`policy_version`? | サービスモードだけ（user モードは `unsupported`） |
+| `batch_begin` | `key_id`、`vault_id`、`batch_mode`（`find_by_title`／`list_metadata`）、`target_title`（`find_by_title` のとき必須、1,024 バイトまで）、`item_count`（1〜100,000 件）、共通の引数 | 出ない |
+| `batch_manifest` | `batch_id`、`chunk_index`（0 から連番）、`entries`（`item_id`・`revision`・`sha256` の配列。1 チャンク 512 件、合計 16 MiB まで）。全件揃うと一覧を封印し、以降の要求は断る | 出ない |
+| `batch_approve` | `batch_id`、共通の引数（v2 は `approval` の署名つき再送） | 高機密 Vault のときだけ出る（読み取りとして。署名はこの 1 回だけ） |
+| `batch_chunks` | `batch_id`、`chunk_index`（0 から連番）、`entries`（`item_id`・`revision`・`envelope` の配列。1 チャンク 512 件、合計 1.5 MiB まで。封印済みの `sha256` と全件照合） | 出ない |
+| `batch_result` | `batch_id`、`offset`（0 から連番。1 ページ 512 件まで。`done` が真のページを返したあとバッチを破棄） | 出ない |
+| `batch_abort` | `batch_id` | 出ない |
+
+6 つの `batch_*` コマンドは v1（user モード）と v2（サービスモード）のどちらでも使える。
+事前ハッシュを送って承認を受けてから暗号文を送るため、タイトル検索とメタ情報一覧は承認 1 回で終わる。
 
 共通の引数は `declared_caller`?（`pid`?、`command`?）、`intent`?、`grant_secs`?。
 
 応答は `{"v":1,"id":…,"ok":true,"result":{…}}` か `{"v":1,"id":…,"ok":false,"error":{"code":…,"message":…}}`。
 `code` は `bad_request`・`unsupported_version`・`locked`・`denied`・`not_found`・`crypto_failed`・`vault_key_mismatch`・
-`hello_unavailable`・`unlock_key_unavailable`・`internal`。
+`hello_unavailable`・`unlock_key_unavailable`・`batch_not_found`・`batch_expired`・`batch_mismatch`・
+`batch_too_large`・`batch_state`・`internal`。
 
 `denied` には、承認されなかった理由の `reason` を添える（`message` はその理由を利用者向けに書いた文。エージェントの標準エラーにも 1 行出す）。
 
@@ -78,7 +88,8 @@ WSL2 の serk ──stdin/stdout──▶ serk-wsl-bridge.exe ──Named Pipe�
 - 秘密のフィールド（`material`・`plaintext`）は、エスケープ（`\`）を含まない JSON の文字列で送る。エスケープを含む表記は `bad_request`（展開すると、ゼロ化できない内部バッファに値が書かれるため。base64 はエスケープを要しない）
 - `item_id` は承認画面に省略せずに出す。見えない文字（制御文字、半角スペース以外の空白類、双方向・幅の無い書式文字）と前後の空白を含む `item_id` は `bad_request`
 - `ping` の結果には、受け付ける平文と 1 行の上限（`max_plaintext_bytes`・`max_line_bytes`）が入る（古いエージェントには無い）。`encrypt_checks_current_metadata` は、`encrypt` の `current_metadata` を確かめるエージェントだけが `true` を返す。`scoped_key_ids` は、
-  Vault の鍵の `key_id` にサーバの origin とアカウント ID を入れた形を使うエージェントだけが `true` を返す（CLI は、無ければ鍵を預けない）
+  Vault の鍵の `key_id` にサーバの origin とアカウント ID を入れた形を使うエージェントだけが `true` を返す（CLI は、無ければ鍵を預けない）。
+  `"batch_query": true` は、上の 6 つの `batch_*` コマンドを使えるエージェントだけが返す（CLI は、無ければ古いエージェントへの入れ替えを案内して止まる）
 - `unlock` は、要求を受けた時点より後に `lock` が来たら、順番待ちのあいだでもダイアログの最中でも取りやめる
 - ブリッジとエージェントの `--pipe` は、ローカルの Named Pipe の名前（`\\.\pipe\<英数字と - _ .>`）だけを受け付ける。ブリッジは開いたハンドルが Named Pipe のクライアント側であることも確かめ、違えば何も書かずに閉じる
 
@@ -123,6 +134,9 @@ CLI の `serk logout` と `serk purge` は、ログアウトの印を保存し�
 | エンベロープ（`decrypt` の要求・`encrypt` の応答） | 1,572,864 バイト（1.5 MiB） | サーバがアイテムの暗号文に受け付ける上限（`serk-server` の `MAX_ITEM_ENVELOPE_LEN`）と同じ |
 | 平文（`encrypt` の要求・`decrypt` の応答） | 1,179,591 バイト | 暗号化したエンベロープ（`v1:xchacha20poly1305:` + nonce + 暗号文とタグの base64）が 1.5 MiB に収まる最大 |
 | 1 行 | 1,589,248 バイト（1.5 MiB + 16 KiB） | 最大のエンベロープと、エンベロープ以外の部分（ID と申告を `\uXXXX` で書いて 6 倍に膨らませても 9 KiB 未満）が収まる |
+| 1 回のバッチのアイテム数 | 100,000 件 | サーバのアカウントごとのアイテム上限（ADR 0008）と同じ |
+| `batch_manifest` の 1 チャンクの事前ハッシュ | 512 件、16 MiB | 1 行の上限に収め、100,000 件の事前ハッシュを分割して送れるようにするため |
+| バッチの結果として保持するメタ情報と ID | 32 MiB | `batch_result` のページングで返し、保存する結果のメモリを抑えるため |
 
 上限を上げても、メモリとゼロ化の扱いは変えていない。
 

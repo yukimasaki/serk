@@ -91,10 +91,10 @@ pub const MAX_PLAINTEXT_LEN: usize = max_plaintext_for_envelope(MAX_ENVELOPE_LEN
 /// 1 回の要求に指定する鍵 ID の数の上限。
 pub const MAX_KEY_IDS: usize = 1024;
 
-/// 1 回のバッチで扱うアイテムの数の上限（PR1）。
-pub const MAX_BATCH_ITEMS: usize = 10_000;
+/// 1 回のバッチで扱うアイテムの数の上限（ADR 0008 のアカウント上限）。
+pub const MAX_BATCH_ITEMS: usize = 100_000;
 /// `batch_manifest` の 1 チャンクの合計バイト上限。
-pub const MAX_MANIFEST_BYTES: usize = MAX_ENVELOPE_LEN;
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 /// `batch_manifest` / `batch_chunks` の 1 チャンクの件数上限。
 pub const MAX_CHUNK_ITEMS: usize = 512;
 /// `batch_chunks` の 1 チャンクの暗号文の合計バイト上限。
