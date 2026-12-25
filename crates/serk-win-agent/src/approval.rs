@@ -23,7 +23,7 @@ use rsa::traits::PublicKeyParts;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::engine::{AccessRequest, ConfirmText, ForgetRequest};
+use crate::engine::{AccessRequest, BatchBind, ConfirmText, ForgetRequest};
 use crate::protocol::{
     BatchManifestEntry, BatchMode, DeclaredCaller, KeySelector, Operation, RecordKind,
 };
@@ -353,6 +353,23 @@ impl Subject {
             intent: req.intent.clone(),
             grant_secs: req.grant_secs,
             ..Self::empty(ApprovalKind::Access)
+        }
+    }
+
+    /// バッチ検索・一覧。`Subject::access` の末尾に、封印済み一覧の要約を 4 フィールド足す。
+    pub fn batch(
+        req: &AccessRequest,
+        bind: &BatchBind,
+        revision: Option<u64>,
+        persist: Option<bool>,
+        payload_sha256: Option<String>,
+    ) -> Self {
+        Self {
+            batch_mode: Some(bind.mode),
+            target_title: bind.target_title.clone(),
+            item_count: Some(bind.item_count),
+            list_digest: Some(bind.list_digest.clone()),
+            ..Self::access(req, revision, persist, payload_sha256)
         }
     }
 
@@ -897,6 +914,7 @@ mod tests {
             pipe_client_pid: 555,
             generation: Some(7),
             metadata_name: None,
+            batch: None,
         }
     }
 

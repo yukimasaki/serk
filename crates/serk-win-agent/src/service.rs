@@ -3061,6 +3061,7 @@ fn access(
         pipe_client_pid: conn.pipe_client_pid,
         generation,
         metadata_name: None,
+        batch: None,
     }
 }
 
