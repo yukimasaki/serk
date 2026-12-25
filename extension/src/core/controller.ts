@@ -1075,6 +1075,11 @@ export class Controller {
     await this.clipboard?.check();
   }
 
+  /** 端末のロックが解除された（`chrome.idle` の `active`）。消す予定をすぐ確かめる。 */
+  async onDeviceActive(): Promise<void> {
+    await this.clipboard?.onDeviceActive();
+  }
+
   /** 端末がロックされた（`chrome.idle` の `locked`）。 */
   async onDeviceLocked(): Promise<void> {
     // 消す予定も session にあるので、下で session を消す前に読み始める。

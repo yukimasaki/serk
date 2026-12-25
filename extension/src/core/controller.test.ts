@@ -51,7 +51,7 @@ import {
   recoveryNotice,
   revokedNotice,
 } from "./controller";
-import { CLIPBOARD_CLEAR_MS, CLIPBOARD_GIVE_UP_MS, SESSION_CLIPBOARD } from "./clipboard";
+import { CLIPBOARD_ACTIVE_RETRIES, CLIPBOARD_ACTIVE_RETRY_MS, CLIPBOARD_CLEAR_MS, CLIPBOARD_GIVE_UP_MS, SESSION_CLIPBOARD } from "./clipboard";
 import type { Request, Response } from "./messages";
 import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_APPROVAL, SESSION_LAST_ACTIVE, SESSION_UNLOCK, MAX_HELD_DEPTH, heldAccounts, parseAccount, parseUnlock } from "./storage";
 
@@ -1088,6 +1088,175 @@ describe("コピーした値を消す（#430）", () => {
     expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
     platform.clock.now += CLIPBOARD_GIVE_UP_MS;
     await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+});
+
+describe("端末のロック中に消せなかった値を、解除のあとに消す（#441）", () => {
+  const digest = { salt: "ab".repeat(16), hash: "cd".repeat(32) };
+  const begin = { type: "clipboard", step: "begin", digest } as const;
+  const done = { type: "clipboard", step: "done" } as const;
+
+  /** `onDeviceLocked` が待たずに始めた消去のキューを、片付けられるまで待つ。 */
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  /** 端末のロック中と同じく、クリップボードを読めない状態をまねる。 */
+  const failClear = () => {
+    platform.clipboard.clearIfMatches = async () => {
+      throw new Error("offscreen");
+    };
+  };
+  /** クリップボードが読めるようになった状態に戻す。 */
+  const restoreClear = () => {
+    platform.clipboard.clearIfMatches = async (digests) => {
+      platform.clipboard.cleared.push(digests);
+    };
+  };
+
+  it("ロック中に失敗しても消す予定が session に残り、解除で消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    // `chrome.storage.session.clear()` のあとに、消す予定が書き戻される。
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: false, previous: null });
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("10 分ロックしてもあきらめず、解除のあとに消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.clock.now += 10 * 60 * 1000;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("service worker が止まって起き直しても、消す予定が残って解除で消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    // 端末のロックを、起き直したあとの service worker で受ける。
+    await new Controller(platform).onDeviceLocked();
+    await settle();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: false });
+    expect(platform.clipboard.cleared).toEqual([]);
+    // 解除も、さらに起き直したあとの service worker で受ける。
+    platform.locked = false;
+    restoreClear();
+    await new Controller(platform).onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("解除のあと最初に失敗したら、数秒おきに数回やり直す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let attempts = 0;
+    platform.clipboard.clearIfMatches = async (digests) => {
+      attempts += 1;
+      if (attempts < 3) throw new Error("offscreen");
+      platform.clipboard.cleared.push(digests);
+    };
+    await c.onDeviceActive();
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS);
+    expect(attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS);
+    expect(attempts).toBe(3);
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS * (CLIPBOARD_ACTIVE_RETRIES + 2));
+    expect(attempts).toBe(3);
+  });
+
+  it("解除のあとのやり直しは数回で止まり、それ以降は定期の確認に任せる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let attempts = 0;
+    platform.clipboard.clearIfMatches = async () => {
+      attempts += 1;
+      throw new Error("offscreen");
+    };
+    await c.onDeviceActive();
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS * (CLIPBOARD_ACTIVE_RETRIES + 3));
+    expect(attempts).toBe(CLIPBOARD_ACTIVE_RETRIES + 1);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
+  });
+
+  it("ロック中に別のものがコピーされていたら、解除しても残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    // 中身が違うので消さない（"kept"）。
+    platform.clipboard.clearIfMatches = async () => undefined;
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("書き込みの途中でロックし、ポップアップが閉じたままでも、解除のあとに消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: true });
+    platform.clock.now += CLIPBOARD_CLEAR_MS;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: true });
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
     expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
   });
 });
