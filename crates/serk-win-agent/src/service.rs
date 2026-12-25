@@ -1046,6 +1046,12 @@ impl<P: Platform> Service<P> {
                     Control::Shutdown,
                 );
             }
+            Command::BatchBegin { .. }
+            | Command::BatchManifest { .. }
+            | Command::BatchApprove { .. }
+            | Command::BatchChunks { .. }
+            | Command::BatchResult { .. }
+            | Command::BatchAbort { .. } => Response::err(id, ErrorCode::Unsupported, "not yet"),
         };
         (resp, Control::Continue)
     }

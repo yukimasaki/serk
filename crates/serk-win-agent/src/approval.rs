@@ -24,7 +24,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::engine::{AccessRequest, ConfirmText, ForgetRequest};
-use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind};
+use crate::protocol::{
+    BatchManifestEntry, BatchMode, DeclaredCaller, KeySelector, Operation, RecordKind,
+};
 
 /// 正規化した承認の要求の形の名前。形を変えたら上げる（承認ヘルパーはこれを見て断れる）。
 pub const REQUEST_FORMAT: &str = "serk-approval-request/v2";
@@ -90,6 +92,36 @@ fn list_digest(label: &str, items: &[String]) -> String {
     for i in items {
         h.update((i.len() as u64).to_be_bytes());
         h.update(i.as_bytes());
+    }
+    hex(&h.finalize())
+}
+
+/// バッチで承認する暗号文の一覧の SHA-256（16 進）。
+///
+/// `(item_id, revision)` の昇順にそろえ、長さ前置で結合する（走査順の違いを区別し、境界を一意にする）。
+/// [`payload_digest`] や [`list_digest`] とドメインを分ける。
+pub fn batch_list_digest(
+    mode: BatchMode,
+    vault_id: &str,
+    target_title: Option<&str>,
+    entries: &[BatchManifestEntry],
+) -> String {
+    let mut sorted: Vec<&BatchManifestEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| (&a.item_id, a.revision).cmp(&(&b.item_id, b.revision)));
+    let mut h = Sha256::new();
+    h.update(b"serk-approval/batch-list/v1\0");
+    h.update(mode.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(vault_id.as_bytes());
+    h.update(b"\0");
+    h.update(target_title.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update((sorted.len() as u64).to_be_bytes());
+    for e in sorted {
+        h.update((e.item_id.len() as u64).to_be_bytes());
+        h.update(e.item_id.as_bytes());
+        h.update(e.revision.to_be_bytes());
+        h.update(e.sha256.as_bytes());
     }
     hex(&h.finalize())
 }
@@ -203,6 +235,18 @@ pub struct Subject {
     pub unlock_agent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creator_account_id: Option<String>,
+    /// `batch_approve` の処理の種別（`find_by_title` / `list_metadata`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_mode: Option<BatchMode>,
+    /// `find_by_title` の検索対象の生のタイトル。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    /// 封印した一覧の件数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<usize>,
+    /// 封印した一覧のダイジェスト（[`batch_list_digest`]）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_digest: Option<String>,
 }
 
 impl Subject {
@@ -233,6 +277,10 @@ impl Subject {
             extension_account_id: None,
             unlock_agent: None,
             creator_account_id: None,
+            batch_mode: None,
+            target_title: None,
+            item_count: None,
+            list_digest: None,
         }
     }
 
@@ -830,6 +878,135 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    fn access_req() -> AccessRequest {
+        AccessRequest {
+            action: crate::engine::Action::Decrypt,
+            vault_id: "prod".into(),
+            item_id: None,
+            key_id: Some("acc:v:1".into()),
+            record_kind: Some(RecordKind::Item),
+            operation: Operation::Read,
+            declared_caller: Some(DeclaredCaller {
+                pid: Some(42),
+                command: Some("serk item get db".into()),
+            }),
+            intent: Some("確認".into()),
+            grant_secs: Some(300),
+            pipe_client_pid: 555,
+            generation: Some(7),
+            metadata_name: None,
+        }
+    }
+
+    #[test]
+    fn batch_list_digest_binds_mode_vault_title_and_sorted_entries() {
+        let a = BatchManifestEntry {
+            item_id: "a".into(),
+            revision: 1,
+            sha256: "a".repeat(64),
+        };
+        let b = BatchManifestEntry {
+            item_id: "b".into(),
+            revision: 2,
+            sha256: "b".repeat(64),
+        };
+        let one = batch_list_digest(
+            BatchMode::FindByTitle,
+            "prod",
+            Some("db"),
+            &[a.clone(), b.clone()],
+        );
+        // 並べ替え順に依存しない
+        assert_eq!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("db"),
+                &[b.clone(), a.clone()]
+            )
+        );
+        assert_eq!(one.len(), 64);
+        // モード・Vault・タイトル・一覧のどれが変わっても別の値になる
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::ListMetadata,
+                "prod",
+                None,
+                &[a.clone(), b.clone()]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "dev",
+                Some("db"),
+                &[a.clone(), b.clone()]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("other"),
+                &[a.clone(), b]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(BatchMode::FindByTitle, "prod", Some("db"), &[a])
+        );
+        // 既存の list_digest とドメインが違う
+        assert_ne!(
+            one,
+            list_digest("batch", &["a\x001\0{}".into(), "b\x002\0{}".into()])
+        );
+    }
+
+    #[test]
+    fn batch_subject_keeps_v2_format_and_existing_canonical_is_unchanged() {
+        let mut t = PendingTable::default();
+        let now = Instant::now();
+        let req = access_req();
+        let plain = Subject::access(&req, None, None, None);
+        let c = issue(&mut t, now, plain);
+        let v: serde_json::Value = serde_json::from_str(&c.request).unwrap();
+        assert_eq!(v["format"], REQUEST_FORMAT);
+        assert_eq!(v["subject"]["kind"], "access");
+        assert!(v["subject"].get("batch_mode").is_none());
+        assert!(v["subject"].get("target_title").is_none());
+        assert!(v["subject"].get("item_count").is_none());
+        assert!(v["subject"].get("list_digest").is_none());
+        assert!(c.request.starts_with(
+            r#"{"format":"serk-approval-request/v2","user_sid":"S-1-5-21-1-2-3-1001""#
+        ));
+
+        let batch = Subject {
+            batch_mode: Some(BatchMode::FindByTitle),
+            target_title: Some("db".into()),
+            item_count: Some(200),
+            list_digest: Some(batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("db"),
+                &[],
+            )),
+            ..Subject::access(&req, None, None, None)
+        };
+        let c = issue(&mut t, now, batch);
+        let v: serde_json::Value = serde_json::from_str(&c.request).unwrap();
+        assert_eq!(v["format"], REQUEST_FORMAT);
+        assert_eq!(v["subject"]["batch_mode"], "find_by_title");
+        assert_eq!(v["subject"]["target_title"], "db");
+        assert_eq!(v["subject"]["item_count"], 200);
+        assert_eq!(v["subject"]["list_digest"].as_str().unwrap().len(), 64);
+        assert_eq!(v["subject"]["key_id"], "acc:v:1");
+        assert_eq!(request_format(c.request.as_bytes()), Some(REQUEST_FORMAT));
     }
 
     #[test]
