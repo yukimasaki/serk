@@ -1034,6 +1034,13 @@ impl fmt::Debug for DecryptedPayload {
 pub enum Payload {
     Json(Value),
     Decrypted(DecryptedPayload),
+    /// `batch_result` で一致 1 件の平文を返す（`done` と `offset` を添える）。
+    BatchFound {
+        done: bool,
+        offset: usize,
+        /// `Response` の大きさを既存のままに保つため箱に入れる。
+        found: Box<DecryptedPayload>,
+    },
 }
 
 /// エージェントから CLI への応答。
@@ -1055,6 +1062,23 @@ impl Response {
         Self {
             id,
             body: Ok(Payload::Decrypted(p)),
+        }
+    }
+
+    /// `batch_result` の一致 1 件。平文を [`serde_json::Value`] に写さずに返す。
+    pub fn batch_found(
+        id: Option<u64>,
+        done: bool,
+        offset: usize,
+        found: DecryptedPayload,
+    ) -> Self {
+        Self {
+            id,
+            body: Ok(Payload::BatchFound {
+                done,
+                offset,
+                found: Box::new(found),
+            }),
         }
     }
 
@@ -1183,6 +1207,21 @@ impl Serialize for Versioned<'_> {
                 map.serialize_entry("ok", &true)?;
                 map.serialize_entry("result", &DecryptedSer(p))?;
             }
+            Ok(Payload::BatchFound {
+                done,
+                offset,
+                found,
+            }) => {
+                map.serialize_entry("ok", &true)?;
+                map.serialize_entry(
+                    "result",
+                    &BatchFoundSer {
+                        done: *done,
+                        offset: *offset,
+                        found,
+                    },
+                )?;
+            }
             Err(e) => {
                 map.serialize_entry("ok", &false)?;
                 map.serialize_entry("error", &ErrorSer(e))?;
@@ -1201,6 +1240,22 @@ impl Serialize for DecryptedSer<'_> {
         map.serialize_entry("vault_id", &self.0.vault_id)?;
         map.serialize_entry("item_id", &self.0.item_id)?;
         map.serialize_entry("plaintext", self.0.plaintext_b64.as_str())?;
+        map.end()
+    }
+}
+
+struct BatchFoundSer<'a> {
+    done: bool,
+    offset: usize,
+    found: &'a DecryptedPayload,
+}
+
+impl Serialize for BatchFoundSer<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(3))?;
+        map.serialize_entry("done", &self.done)?;
+        map.serialize_entry("offset", &self.offset)?;
+        map.serialize_entry("found", &DecryptedSer(self.found))?;
         map.end()
     }
 }
