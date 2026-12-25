@@ -1126,6 +1126,11 @@ impl Response {
         self.body.as_ref().err().map(|e| e.code)
     }
 
+    /// 1 行に直列化したときのバイト数（改行を含まない）。中身を確保せずに数える。
+    pub(crate) fn serialized_len(&self, version: u32) -> Option<usize> {
+        serialized_json_len(&Versioned(self, version))
+    }
+
     /// 改行で終わる 1 行の JSON にする。平文を含み得るので、ゼロ化するバッファで返す。
     ///
     /// 直列化に失敗したときと、上限（[`MAX_LINE_BYTES`]）を超えたときは、固定の `internal` エラーを返す。
@@ -1166,6 +1171,13 @@ fn internal_error_line(version: u32) -> Zeroizing<Vec<u8>> {
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
     buf
+}
+
+/// JSON に直列化した実バイト数を、バッファを確保せずに数える。
+pub(crate) fn serialized_json_len<T: Serialize>(value: &T) -> Option<usize> {
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value).ok()?;
+    Some(count.0)
 }
 
 /// 書かれたバイト数だけを数える（中身は捨てる）。

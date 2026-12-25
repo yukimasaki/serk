@@ -72,7 +72,7 @@ use crate::protocol::{
     MAX_PAGE_BYTES, MAX_PAGE_ENTRIES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION,
     MAX_TAG_LEN, MAX_TAGS, MAX_TITLE_LEN, Operation, PROTOCOL_VERSION, Payload, RecordKind,
     Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN,
-    base64_len, is_valid_id, parse_request_version,
+    base64_len, is_valid_id, parse_request_version, serialized_json_len,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
@@ -454,16 +454,24 @@ struct Batch {
     approved_via: &'static str,
 }
 
+impl Batch {
+    /// 一覧の ID・暗号文ハッシュをゼロ化してから空にする。
+    fn clear_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.item_id.zeroize();
+            entry.sha256.zeroize();
+        }
+        self.entries.clear();
+    }
+}
+
 impl Drop for Batch {
     fn drop(&mut self) {
         self.list_digest.zeroize();
         if let Some(title) = &mut self.target_title {
             title.zeroize();
         }
-        for entry in &mut self.entries {
-            entry.item_id.zeroize();
-            entry.sha256.zeroize();
-        }
+        self.clear_entries();
         self.result.take();
     }
 }
@@ -3261,7 +3269,7 @@ impl<P: Platform> Service<P> {
             if now >= b.expires && b.phase != BatchPhase::Expired {
                 b.phase = BatchPhase::Expired;
                 b.result = None;
-                b.entries.clear();
+                b.clear_entries();
                 b.received.clear();
             }
         }
@@ -3759,14 +3767,22 @@ impl<P: Platform> Service<P> {
                                 Some(mut prev) => match &mut prev {
                                     BatchResult::Found(first) => {
                                         let first_id = std::mem::take(&mut first.item_id);
-                                        bytes += first_id.len() + entry.item_id.len() + 16;
+                                        bytes = bytes
+                                            .saturating_add(batch_entry_json_len(&first_id, false))
+                                            .saturating_add(batch_entry_json_len(
+                                                &entry.item_id,
+                                                true,
+                                            ));
                                         BatchResult::Ambiguous(vec![
                                             first_id,
                                             entry.item_id.clone(),
                                         ])
                                     }
                                     BatchResult::Ambiguous(ids) => {
-                                        bytes += entry.item_id.len() + 16;
+                                        bytes = bytes.saturating_add(batch_entry_json_len(
+                                            &entry.item_id,
+                                            !ids.is_empty(),
+                                        ));
                                         ids.push(entry.item_id.clone());
                                         prev
                                     }
@@ -3787,15 +3803,21 @@ impl<P: Platform> Service<P> {
                             .map(|t| clip_bytes(t, MAX_TAG_LEN))
                             .collect(),
                     };
-                    bytes += meta.item_id.len()
-                        + meta.title.len()
-                        + meta.kind.len()
-                        + meta.tags.iter().map(|t| t.len()).sum::<usize>()
-                        + 48;
+                    let meta_json = batch_meta_json(&meta);
                     if let Some(batch) = batches.get_mut(&batch_id) {
                         match &mut batch.result {
-                            Some(BatchResult::Metadata(list)) => list.push(meta),
-                            _ => batch.result = Some(BatchResult::Metadata(vec![meta])),
+                            Some(BatchResult::Metadata(list)) => {
+                                bytes = bytes.saturating_add(batch_entry_json_len(
+                                    &meta_json,
+                                    !list.is_empty(),
+                                ));
+                                list.push(meta);
+                            }
+                            _ => {
+                                bytes =
+                                    bytes.saturating_add(batch_entry_json_len(&meta_json, false));
+                                batch.result = Some(BatchResult::Metadata(vec![meta]));
+                            }
                         }
                     }
                 }
@@ -3899,15 +3921,25 @@ impl<P: Platform> Service<P> {
             }
             Some(BatchResult::Ambiguous(ids)) => {
                 let mut page = Vec::new();
-                let mut bytes = 0usize;
+                let mut bytes = batch_page_overhead(id, offset, "ambiguous_ids");
                 for item in ids.iter().skip(offset) {
-                    let size = item.len() + 16;
-                    if !page.is_empty()
-                        && (page.len() >= MAX_PAGE_ENTRIES || bytes + size > MAX_PAGE_BYTES)
-                    {
+                    let size = batch_entry_json_len(item, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のIDがページの上限を超えました",
+                            );
+                        }
                         break;
                     }
-                    bytes += size;
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
                     page.push(item.clone());
                 }
                 page_len = page.len();
@@ -3919,34 +3951,27 @@ impl<P: Platform> Service<P> {
             }
             Some(BatchResult::Metadata(items)) => {
                 let mut page = Vec::new();
-                let mut bytes = 0usize;
+                let mut bytes = batch_page_overhead(id, offset, "items");
                 for item in items.iter().skip(offset) {
-                    let size = item.item_id.len()
-                        + item.title.len()
-                        + item.kind.len()
-                        + item.tags.iter().map(|t| t.len()).sum::<usize>()
-                        + 48;
-                    if !page.is_empty()
-                        && (page.len() >= MAX_PAGE_ENTRIES || bytes + size > MAX_PAGE_BYTES)
-                    {
+                    let item_json = batch_meta_json(item);
+                    let size = batch_entry_json_len(&item_json, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のメタ情報がページの上限を超えました",
+                            );
+                        }
                         break;
                     }
-                    if size > MAX_PAGE_BYTES {
-                        return Self::batch_fail(
-                            &mut batches,
-                            id,
-                            &batch_id,
-                            ErrorCode::BatchTooLarge,
-                            "1 件のメタ情報がページの上限を超えました",
-                        );
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
                     }
-                    bytes += size;
-                    page.push(json!({
-                        "item_id": item.item_id,
-                        "title": item.title,
-                        "kind": item.kind,
-                        "tags": item.tags,
-                    }));
+                    bytes = bytes.saturating_add(size);
+                    page.push(item_json);
                 }
                 page_len = page.len();
                 let done = offset + page_len >= items.len();
@@ -3996,6 +4021,35 @@ impl<P: Platform> Service<P> {
     }
 }
 
+/// `list_metadata` の 1 件を JSON にしたもの。
+fn batch_meta_json(meta: &BatchItemMeta) -> Value {
+    json!({
+        "item_id": meta.item_id,
+        "title": meta.title,
+        "kind": meta.kind,
+        "tags": meta.tags,
+    })
+}
+
+/// 空ページの応答の実バイト数（外側の JSON と配列の括弧を含む）。
+/// `done: false` とサービスモードの版で数えるので、実際のページより大きく見積もる。
+fn batch_page_overhead(id: Option<u64>, offset: usize, key: &str) -> usize {
+    let mut body = json!({"done": false, "offset": offset});
+    body[key] = json!([]);
+    Response::ok(id, body)
+        .serialized_len(SERVICE_PROTOCOL_VERSION)
+        .unwrap_or(usize::MAX)
+}
+
+/// 配列の 1 件を JSON に直列化した実バイト数（直前の要素とのカンマ 1 バイトを含む）。
+/// 直列化に失敗したら上限超過として扱う。
+fn batch_entry_json_len<T: serde::Serialize>(value: &T, separator: bool) -> usize {
+    match serialized_json_len(value) {
+        Some(n) => n.saturating_add(usize::from(separator)),
+        None => usize::MAX,
+    }
+}
+
 /// 上限を超えないよう、UTF-8 の境界で文字列を切り詰める。
 fn clip_bytes(mut s: String, max: usize) -> String {
     if s.len() > max {
@@ -4003,6 +4057,8 @@ fn clip_bytes(mut s: String, max: usize) -> String {
         while !s.is_char_boundary(end) {
             end -= 1;
         }
+        // 切り落とす末尾を未使用容量に残さないよう、長さを縮める前にゼロ化する
+        s[end..].zeroize();
         s.truncate(end);
     }
     s
@@ -11660,7 +11716,7 @@ mod tests {
             )
         }
 
-        fn result_line(&self, offset: usize) -> Zeroizing<Vec<u8>> {
+        fn result_response(&self, offset: usize) -> Response {
             let line = json!({
                 "v": 1, "cmd": "batch_result", "batch_id": self.batch_id, "offset": offset,
             })
@@ -11674,12 +11730,28 @@ mod tests {
                     },
                 )
                 .0
-                .to_line()
+        }
+
+        fn result_line(&self, offset: usize) -> Zeroizing<Vec<u8>> {
+            self.result_response(offset).to_line()
         }
 
         fn result(&self, offset: usize) -> Value {
             serde_json::from_slice(&self.result_line(offset)).unwrap()
         }
+    }
+
+    fn batch_large_meta_payload() -> Vec<u8> {
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "login",
+            "title": escaped,
+            "tags": vec![escaped; MAX_TAGS],
+            "notes": "notes",
+            "sections": [],
+        }))
+        .unwrap()
     }
 
     fn batch_item_payload(title: &str, notes: &str) -> Vec<u8> {
@@ -11849,6 +11921,73 @@ mod tests {
         }
         assert_eq!(code(&b.chunks(0, vec![c])), "batch_too_large");
         assert_eq!(code(&b.result(0)), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_entry_json_len_counts_escapes_and_separator() {
+        let id = "\"\\".repeat(8);
+        assert_eq!(batch_entry_json_len(&id, false), 34);
+        assert_eq!(batch_entry_json_len(&id, true), 35);
+    }
+
+    #[test]
+    fn batch_result_paginates_escaped_metadata_within_max_line_bytes() {
+        let count = 31;
+        let payload = batch_large_meta_payload();
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        let b = BatchCase::new("dev", "list_metadata", None, count);
+        let mut pairs = Vec::new();
+        for i in 0..count {
+            pairs.push(b.pair(&format!("item-{i:03}"), &payload));
+        }
+        let entries: Vec<Value> = pairs.iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(b.manifest(0, entries)["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        for (chunk, group) in pairs.chunks(8).enumerate() {
+            let c: Vec<Value> = group.iter().map(|(_, c)| c.clone()).collect();
+            let v = b.chunks(chunk, c);
+            assert_eq!(v["ok"], true, "{v}");
+        }
+
+        let mut offset = 0;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let resp = b.result_response(offset);
+            let line = resp.to_line();
+            assert!(line.len() <= MAX_LINE_BYTES, "line {}", line.len());
+            let v: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(v["ok"], true, "offset {offset}: {}", code(&v));
+            let line2 = resp.to_line_version(SERVICE_PROTOCOL_VERSION);
+            assert!(line2.len() <= MAX_LINE_BYTES, "line2 {}", line2.len());
+            let v2: Value = serde_json::from_slice(&line2).unwrap();
+            assert_eq!(v2["ok"], true, "offset {offset}: {}", code(&v2));
+            assert_eq!(v2["result"], v["result"]);
+            let done = v["result"]["done"].as_bool().unwrap();
+            assert_eq!(v["result"]["offset"], offset);
+            for item in v["result"]["items"].as_array().unwrap() {
+                assert_eq!(item["title"], escaped);
+                assert_eq!(item["tags"].as_array().unwrap().len(), MAX_TAGS);
+                assert!(
+                    item["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|t| t == &escaped)
+                );
+                seen.push(item["item_id"].as_str().unwrap().to_string());
+            }
+            pages += 1;
+            if done {
+                break;
+            }
+            offset += v["result"]["items"].as_array().unwrap().len();
+        }
+        assert!(pages >= 2, "expected multiple pages, got {pages}");
+        assert_eq!(seen.len(), count);
+        for i in 0..count {
+            assert!(seen.contains(&format!("item-{i:03}")));
+        }
     }
 
     #[test]
