@@ -16,9 +16,12 @@ use serk_core::local_transfer::ServerAccount;
 use serk_core::{Envelope, ItemPayload, MasterKey, SymmetricKey};
 use zeroize::Zeroizing;
 
-use crate::agent::{AgentError, Kind, Link};
+use crate::agent::{AgentError, BatchFindResult, BatchItem, Kind, Link};
 use crate::masterkdf::{Masters, WrapKey};
-use crate::state::{Account, AgentConfig, CachedVault, Home, KeyMatch, Mode, StoredVault};
+use crate::state::{
+    Account, AgentConfig, CachedItem, CachedVault, Home, KeyMatch, Mode, StoredVault,
+};
+use crate::store::ItemMetadata;
 
 pub fn deposited_vault_key_id(
     account: &ServerAccount,
@@ -1268,7 +1271,18 @@ fn parse_env(s: &str) -> anyhow::Result<Envelope> {
     s.parse().context("暗号文の形式が不正です")
 }
 
-fn parse_payload(plaintext: &serk_core::Plaintext) -> anyhow::Result<ItemPayload> {
+fn batch_items(items: &[CachedItem]) -> Vec<BatchItem<'_>> {
+    items
+        .iter()
+        .map(|i| BatchItem {
+            item_id: &i.id,
+            revision: u64::try_from(i.revision).unwrap_or(0),
+            envelope: &i.encrypted_payload,
+        })
+        .collect()
+}
+
+pub(crate) fn parse_payload(plaintext: &serk_core::Plaintext) -> anyhow::Result<ItemPayload> {
     let payload: ItemPayload = serde_json::from_slice(plaintext.as_bytes())
         .map_err(|_| anyhow::anyhow!("アイテムの形式が不正です"))?;
     anyhow::ensure!(
@@ -1381,6 +1395,114 @@ impl Keys {
                     .decrypt(&key, item_id, Kind::Item(revision), envelope)
                     .map_err(|e| a.item_unreadable(e, &reason, &key, vault))?;
                 parse_payload(&pt)
+            }
+        }
+    }
+
+    /// タイトルで 1 件を探す（通常 Vault でも新バッチを使い、承認は 1 回だけ）。
+    pub fn batch_find_by_title(
+        &mut self,
+        vault: &CachedVault,
+        title: &str,
+        items: &[CachedItem],
+    ) -> anyhow::Result<BatchFindResult> {
+        let batch_items = batch_items(items);
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                let mut found: Option<(String, serk_core::Plaintext)> = None;
+                let mut ids = Vec::new();
+                for item in items {
+                    let revision = u64::try_from(item.revision).unwrap_or(0);
+                    let payload = serk_core::decrypt_item(
+                        key,
+                        &vault.id,
+                        &item.id,
+                        revision,
+                        &parse_env(&item.encrypted_payload)?,
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "アイテム {}（バージョン {revision}）を復号できません",
+                            item.id
+                        )
+                    })?;
+                    if payload.title == title {
+                        if found.is_some() || !ids.is_empty() {
+                            if let Some((first_id, _)) = found.take() {
+                                ids.push(first_id);
+                            }
+                            ids.push(item.id.clone());
+                        } else {
+                            let mut json = payload_json(&payload)?;
+                            found = Some((
+                                item.id.clone(),
+                                serk_core::Plaintext::new(core::mem::take(&mut *json)),
+                            ));
+                        }
+                    }
+                }
+                Ok(match found {
+                    Some((item_id, plaintext)) => BatchFindResult::Found { item_id, plaintext },
+                    None if !ids.is_empty() => BatchFindResult::Ambiguous(ids),
+                    None => BatchFindResult::NotFound,
+                })
+            }
+            Keys::Agent(a) => {
+                a.ensure_same_key(vault)?;
+                let key = a.deposited_key_id(vault)?;
+                let reason = "アイテムを検索できません。暗号文が改ざんされた疑いがあります";
+                Ok(a.link
+                    .batch_query_find_by_title(&key, &vault.id, title, &batch_items)
+                    .map_err(|e| a.item_unreadable(e, reason, &key, vault))?)
+            }
+        }
+    }
+
+    /// 1 回のバッチで、ID・タイトル・種別・タグだけを一覧する。
+    pub fn batch_list_metadata(
+        &mut self,
+        vault: &CachedVault,
+        items: &[CachedItem],
+    ) -> anyhow::Result<Vec<(String, ItemMetadata)>> {
+        let batch_items = batch_items(items);
+        match self {
+            Keys::Local(k) => {
+                let key = k.vault_key(vault)?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let revision = u64::try_from(item.revision).unwrap_or(0);
+                    let mut payload = serk_core::decrypt_item(
+                        key,
+                        &vault.id,
+                        &item.id,
+                        revision,
+                        &parse_env(&item.encrypted_payload)?,
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "アイテム {}（バージョン {revision}）を復号できません",
+                            item.id
+                        )
+                    })?;
+                    out.push((
+                        item.id.clone(),
+                        ItemMetadata {
+                            title: core::mem::take(&mut payload.title),
+                            kind: core::mem::take(&mut payload.kind),
+                            tags: core::mem::take(&mut payload.tags),
+                        },
+                    ));
+                }
+                Ok(out)
+            }
+            Keys::Agent(a) => {
+                a.ensure_same_key(vault)?;
+                let key = a.deposited_key_id(vault)?;
+                let reason = "アイテムの一覧を取得できません。暗号文が改ざんされた疑いがあります";
+                Ok(a.link
+                    .batch_query_list_metadata(&key, &vault.id, &batch_items)
+                    .map_err(|e| a.item_unreadable(e, reason, &key, vault))?)
             }
         }
     }

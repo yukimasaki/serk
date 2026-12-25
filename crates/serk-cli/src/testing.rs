@@ -724,12 +724,12 @@ while IFS= read -r line; do
   case "$cmd" in
     ping)
       if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true,"scoped_key_ids":true}}}}\n' "$id"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true,"scoped_key_ids":true,"batch_query":true}}}}\n' "$id"
       elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
         checks=true; [ ! -f '{d}/old' ] || checks=false
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s,"scoped_key_ids":%s}}}}\n' "$id" "$checks" "$checks"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s,"scoped_key_ids":%s,"batch_query":%s}}}}\n' "$id" "$checks" "$checks" "$checks"
       fi ;;
     status)
       n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")
@@ -859,6 +859,43 @@ while IFS= read -r line; do
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"status":"%s"}}}}\n' "$id" "$status" ;;
     pair_cancel|pair_commit|pair_reveal)
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"cancelled":true}}}}\n' "$id" ;;
+    batch_begin)
+      count=$(printf '%s' "$line" | sed -n 's/.*"item_count":\([0-9]*\).*/\1/p')
+      printf '%s' "$count" > '{d}/batch-count'
+      mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
+      printf '%s' "$mode" > '{d}/batch-mode'
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"batch_id":"00000000000000000000000000000000","item_count":%s,"expires_in_secs":120}}}}\n' "$id" "$count" ;;
+    batch_manifest)
+      count=$(cat '{d}/batch-count' 2>/dev/null || echo 0)
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":true}}}}\n' "$id" "$count" "$count" ;;
+    batch_approve)
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"approved","via":"session"}}}}\n' "$id"
+      fi ;;
+    batch_chunks)
+      : > '{d}/batch-meta'
+      for iid in $(printf '%s' "$line" | grep -o '"item_id":"[^"]*"' | cut -d'"' -f4); do
+        title=''; kind=''
+        if [ -f "{d}/pt-$iid" ]; then
+          plain=$(base64 -d "{d}/pt-$iid" 2>/dev/null)
+          title=$(printf '%s' "$plain" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
+          kind=$(printf '%s' "$plain" | sed -n 's/.*"kind":"\([^"]*\)".*/\1/p')
+        fi
+        printf '{{"item_id":"%s","title":"%s","kind":"%s","tags":[]}}\n' "$iid" "$title" "$kind" >> '{d}/batch-meta'
+      done
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"ready","total":0}}}}\n' "$id" ;;
+    batch_result)
+      mode=$(cat '{d}/batch-mode' 2>/dev/null)
+      if [ "$mode" = list_metadata ]; then
+        items=$(paste -sd, '{d}/batch-meta' 2>/dev/null)
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"items":[%s]}}}}\n' "$id" "$items"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"status":"not_found"}}}}\n' "$id"
+      fi ;;
+    batch_abort)
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"aborted":true}}}}\n' "$id" ;;
     *)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id" ;;
   esac
