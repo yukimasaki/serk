@@ -27,7 +27,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::key_records::{
     CreatorMetadata, CreatorState, KeyRecord, KeyRecords, RecordRoute, SealedRecords, record_mac,
 };
-use crate::policy::{PolicyConfig, VaultPolicy};
+use crate::policy::{MAX_DISPLAY_NAME_CHARS, PolicyConfig, VaultPolicy};
 use crate::protocol::{
     BatchMode, DeclaredCaller, ExtensionVaultRef, KeySelector, Operation, RecordKind,
     is_hidden_char, is_valid_id,
@@ -2450,15 +2450,19 @@ fn proposed_vault(names: &VaultNames, policy: &PolicyConfig, id: &str) -> Confir
         names.get(id).filter(|n| !n.is_empty()),
         policy.vault(id).display_name.as_deref(),
     ) {
-        let saved = sanitize_for_prompt(saved, POLICY_NAME_CHARS);
-        let written = sanitize_for_prompt(written, POLICY_NAME_CHARS);
-        if !saved.is_empty() && !written.is_empty() && saved != written {
-            if crate::confirm_text::looks_like_id(&written) {
+        // 等価判定は切り詰め前で行う。画面の名前を 32 文字で切ると、先頭だけ同じ別名が隠れる。
+        // 隠し文字の除去は [`sanitize_for_prompt`] で行う。
+        let saved = sanitize_for_prompt(saved, usize::MAX);
+        let sanitized = sanitize_for_prompt(written, usize::MAX);
+        if !saved.is_empty() && !sanitized.is_empty() && saved != sanitized {
+            // ID らしさは [`ConfirmVault::new`] と同じく未切り詰めの生文字列で判定する。
+            if crate::confirm_text::looks_like_id(written) {
                 vault.name_alert = true;
             }
+            let shown = sanitize_for_prompt(written, MAX_DISPLAY_NAME_CHARS);
             vault
                 .effects
-                .push(format!("ポリシーの名前（未確認）: {written}"));
+                .push(format!("ポリシーの名前（未確認）: {shown}"));
         }
     }
     vault
@@ -4875,6 +4879,69 @@ mod tests {
         assert_eq!(
             v.effects,
             vec!["ポリシーの名前（未確認）: Zx5g1IYGEbFNJo52OPh7YQ"]
+        );
+    }
+
+    /// 先頭 31 文字が同じでも、32 文字目以降が違えばポリシー側の名前を 64 文字まで出す（#437）。
+    #[test]
+    fn policy_approval_shows_policy_name_beyond_the_prefix() {
+        let prefix = "あ".repeat(31);
+        let saved = format!("{prefix}保存済みの本番データベース");
+        let written = format!("{}{}", prefix, "別".repeat(33));
+        assert_eq!(written.chars().count(), MAX_DISPLAY_NAME_CHARS);
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().display_name = Some(written.clone());
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", &saved)
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert_eq!(
+            v.name.as_deref(),
+            Some(sanitize_for_prompt(&saved, POLICY_NAME_CHARS).as_str())
+        );
+        assert_eq!(
+            v.effects,
+            vec![format!("ポリシーの名前（未確認）: {written}")]
+        );
+        assert!(
+            text.body()
+                .contains(&format!("ポリシーの名前（未確認）: {written}"))
+        );
+    }
+
+    /// 33 文字目以降に ID らしい文字列がある `display_name` でも警告する（#437）。
+    #[test]
+    fn policy_approval_flags_an_id_like_policy_name_after_the_prefix() {
+        let written = format!("{}{}", "あ".repeat(32), "Zx5g1IYGEbFNJo52OPh7YQ");
+        assert!(written.chars().count() <= MAX_DISPLAY_NAME_CHARS);
+        let mut c = config();
+        c.vaults.get_mut("prod").unwrap().display_name = Some(written.clone());
+        let mut core = AgentCore::new(c);
+        core.set_names(
+            VaultNames::default()
+                .with("acc:v:1", "prod", "保存済みの名前")
+                .unwrap(),
+        );
+        let text = core.policy_summary(&BTreeMap::new()).unwrap();
+        let v = text
+            .vaults
+            .iter()
+            .flat_map(|g| &g.vaults)
+            .find(|v| v.id == "prod")
+            .unwrap();
+        assert!(v.name_alert);
+        assert_eq!(
+            v.effects,
+            vec![format!("ポリシーの名前（未確認）: {written}")]
         );
     }
 
