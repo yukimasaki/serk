@@ -202,12 +202,13 @@ fn modal(mut options: RequestChallengeResponse) -> RequestChallengeResponse {
     options
 }
 
-/// PRF と復旧キーのラップの形式の番号を確かめる。省略（番号を送らない古いクライアント）か 2 だけを
-/// 受け付ける。クライアントの申告なので、設定し直しの案内にだけ使う（ADR 0017 の 1）。
+/// PRF と復旧キーのラップの形式の番号を確かめる。受け付けるのは 2 だけ。番号を送らない古いクライアントの
+/// ラップはどのクライアントも開けないので、保存する前に断る（ADR 0017 の 6）。クライアントの申告なので、
+/// 2 と書いてあっても v2 のラップとは限らない。
 pub(crate) fn validate_wrap_format(format: Option<i64>) -> ApiResult<()> {
     match format {
-        None | Some(2) => Ok(()),
-        Some(_) => Err(ApiError::BadRequest("invalid_wrap_format")),
+        Some(2) => Ok(()),
+        _ => Err(ApiError::BadRequest("invalid_wrap_format")),
     }
 }
 
@@ -219,7 +220,7 @@ pub struct EnablePrf {
     pub assertion: ClientCredential<PublicKeyCredential>,
     /// PRF Wrap Key で包んだ Account Key（エンベロープ。AAD の `record_kind` は `account_key_prf_v2`）。
     pub prf_wrapped_account_key: String,
-    /// ラップの形式の番号。省略したら NULL にする（前の番号を残さない）。
+    /// ラップの形式の番号（[`validate_wrap_format`]）。省略も `invalid_wrap_format` で断るため `Option` で受ける。
     pub wrap_format: Option<i64>,
     /// 包んだ Account Key の ID。今の `users.account_key_id` と照らす。
     pub account_key_id: String,

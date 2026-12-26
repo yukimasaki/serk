@@ -113,7 +113,7 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 
 - WebUI と同じ `web/` のパッケージに、別の入口（`web/approval.html` と `web/src/approval/`）を足し、Vite の設定を分けてビルドする（例：`bun run build:approval`、出力は `web/dist-approval/`）。WebUI と同じ React・Tailwind CSS・shadcn-m3e の部品を import する
 - 承認の画面は `serk-wasm` を import しない（暗号を扱わない）。ESLint の `no-restricted-imports` で、`web/src/approval/` から `wasm`・`api`・`vault` を読めないようにする
-- フォントは同梱しない。`font-family` は Windows の UI のフォント（`"Segoe UI Variable", "Segoe UI", "Yu Gothic UI", sans-serif`）にする。shadcn-m3e の部品が Web フォント（Roboto Flex など）を前提にしていても、承認の画面では読み込まない（5-3 の CSP で、外のフォントは読めない）
+- フォントは、WebUI・拡張と共通の LINE Seed JP と Spline Sans Mono を同梱する（#414。`web/src/brand/fonts.css`）。5-3 の CSP で外のフォントは読めないので、WOFF2 のファイルを HTML・JS・CSS と同じく実行ファイルに埋め込む（合わせて約 3 MB）。`build.rs` の `mime_of` に `woff2` が要る。どちらの書体にも無い文字は、Windows のフォント（`"BIZ UDPGothic"` など）で出す
 - 出力は、ハッシュの付いた JS・CSS と HTML の数ファイルにする。1 ファイルにまとめる plugin は足さない
 - 入口の HTML は、Vite の出力では `approval.html` という名前になる。埋め込むときもこの名前のまま使い、配るパス（`https://approval.serk.invalid/approval.html`）と、WebView2 で最初に開く URL を、`build.rs` が書く同じ定数から取る。`index.html` に名前を変えるなどの読み替えはしない
 
@@ -160,17 +160,18 @@ WebView2 の環境とコントローラーを作るのは非同期で、実行�
 
 ```jsonc
 // Rust → 画面
-{ "type": "show", "heading": "…", "lines": ["…", "…"], "approve": "今回のみ承認", "timed": "15 分間承認" /* 無ければ null */ }
+{ "type": "show", "prompt": { … } }   // 中身は ConfirmText（crates/serk-win-agent/src/confirm_text.rs）の構造データ（#414）
 { "type": "guard", "gen": 3 }   // INPUT_GUARD を始めた。gen はガードの世代（7-1）
 { "type": "armed", "gen": 3 }   // INPUT_GUARD が明けた（7-1）
-{ "type": "verifying" }   // 本人確認のあいだ。ボタンを押せなくし、見出しを「Windows Hello で本人確認しています」にする
+{ "type": "verifying" }   // 本人確認のあいだ。ボタンを押せなくし、ボタンの所に Windows Hello を待っていることを出す
 
 // 画面 → Rust
 { "type": "ready" }
 { "type": "choose", "button": "approve" | "timed" | "deny", "gen": 3 }   // gen は押したときの armed の世代
 ```
 
-- 本文は、今の `ConfirmText::body` を改行で分けた行の配列で渡す。行を「ラベル：値」の表に分けるのは、画面の見た目の作業（#93 のあと）で決める。そのとき、`ConfirmText` に構造を足すかもここで決める
+- 中身は、Vault・確認コード・未確認の値・確認済みの値を分けた構造データで渡し、画面は文を読み取らない（#414。それまでは、本文を改行で分けた行の配列だった）。項目に過不足がある `show` は捨てる
+- ［5 分間］などの許可する時間は、画面で選ぶ。承認のボタンを押したとき、選んでいれば `timed`、選んでいなければ `approve` を送る。既定は［今回のみ］で、`show` を受けるたびに戻す
 - 形の違う JSON、知らない `type`・`button`、`timed` を出していないのに届いた `timed` は捨てる（拒否にもしない。窓を閉じるのは、Rust が拒否と決めたときだけ）
 
 ### 6-3. Rust の側の状態

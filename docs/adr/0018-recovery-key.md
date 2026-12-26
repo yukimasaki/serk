@@ -52,9 +52,9 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 - **Secret Key を混ぜる**：復旧キーだけが漏れても（印刷した紙を見られた、など）、Secret Key が無ければ開けない。ADR 0003 の二要素の鍵導出と、ADR 0017 の 3（PRF Wrap Key に Secret Key を混ぜる）にそろえる
 - **Recovery Auth Key**：Auth Key（ADR 0007）と同じく、包む鍵とは別のラベルで作る。サーバは Recovery Auth Key から Recovery Wrap Key を作れない
 - ラップの AAD は `record_kind = account_key_recovery`、`vault_id` は空、`item_id` に復旧キーの ID（`recovery_key_id`、作るたびにクライアントが作る 16 バイトの乱数）を入れる（ADR 0017 の 1 の `account_key_prf` と同じ形）
-- **ラップの v2**（2026-12-22 追記、#330）：上の AAD（v1）には Account Key の ID が入っていないので、`vault_id` に Account Key の ID を入れ、`record_kind` を `account_key_recovery_v2` にした v2 を足す。新しく作るラップは v2 だけで、v2 を作れるのは ID を確かめた Account Key だけ。見分け方と、戻せない更新であることは、ADR 0017 の 1 のとおり
-  - v1 の復旧キーでの復旧（5）は、v1 を読む処理を消すまで、今までどおりできる。復旧に使った復旧キーは無効になるので、次に作る復旧キーから v2 になる
-  - **v1 を読む処理を消すまでの制約**：v1 の復旧キーで復旧すると、ID を確かめていない Account Key を新しい Master Key で包む。そのラップから開き直した鍵は、確かめた鍵として扱われ、v2 のラップも作れる。サーバが「今の ID ＋ 古いラップ」を返していれば、古い Account Key が今の ID で固定される。復旧ではマスターパスワードのラップを開けず、照らす相手が無いので避けられない。この例外は復旧の完了だけが使う操作（鍵束の `wrap_recovered_account_key_for`）に閉じ込め、v1 を読む処理と一緒に消す。ほかの操作では、確かめていない鍵を Master Key で包めない。復旧の前に防ぐには、使える Master Key があるうちに復旧キーを作り直しておく
+- **ラップの v2**（2026-12-22 追記、#330）：上の AAD（v1）には Account Key の ID が入っていないので、`vault_id` に Account Key の ID を入れ、`record_kind` を `account_key_recovery_v2` にした v2 を足す。作るのも読むのも v2 だけ（2026-12-24 改訂）。サーバの申告を使わないことと、戻せない更新であることは、ADR 0017 の 1 のとおり
+  - **v1 の復旧キーでは復旧できない**（2026-12-24 改訂）：復旧の画面は、新しいマスターパスワードを決める前に止まり、マスターパスワードでのログインと復旧キーの作り直しを案内する。サーバのデータは変えない。マスターパスワードも忘れていると開けないので、使っているアカウントに v1 の復旧キーが無いことを確かめてから、v1 を読む処理を消した。ほかのサーバをこの版に上げるときは、先に、利用者がマスターパスワードでログインできることを確かめる（[serk-server をコンテナで動かす](../server-container.md)の「版を上げる」）
+  - v1 を読んでいたあいだは、ID を確かめていない Account Key を、復旧の完了のときだけ新しい Master Key で包んでいた（鍵束の `wrap_recovered_account_key_for`）。サーバが「今の ID ＋ 古いラップ」を返すと、古い Account Key が今の ID で固定されるので、v1 を読む処理と一緒に消した
 
 ### 3. サーバに置くもの
 
@@ -73,7 +73,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 | `recovery_attempts` テーブル | 復旧の試み（5） |
 | `sessions.revoked_reason`、`sessions.revoked_at` | 失効の理由（`recovery` / `password_changed` など）と時刻（6） |
 
-- **形式の番号**（2026-12-22 追記、#330）：復旧キーの平文が無いとラップを開けないので、設定の画面で v1 か v2 かを確かめられない。そこで、作ったクライアントが番号を申告する。`PUT` の本文に `wrap_format`（省略できる。受け付ける値は 2 だけ）を足し、`GET` が `recovery_wrap_format` を返す。省略した `PUT` は保留の番号を NULL にし、`confirm` は保留の番号を今の列に写す。ラップを消すときは番号も消す。番号は作り直しの案内にだけ使い、鍵を開く判断には使わない（ADR 0017 の 6）
+- **形式の番号**（2026-12-22 追記、#330）：復旧キーの平文が無いとラップを開けないので、設定の画面で v1 か v2 かを確かめられない。そこで、作ったクライアントが番号を申告する。`PUT` の本文に `wrap_format`（受け付ける値は 2 だけ。ほかの値と省略は 400 `invalid_wrap_format`。省略は 2026-12-24 から断る）を足し、`GET` が `recovery_wrap_format` を返す。`confirm` は保留の番号を今の列に写す。前の版が置いた番号の無い保留は、`confirm` でも 400 で断り、今の復旧キーを残す。番号の無い既存の復旧キーは、そのまま読む。ラップを消すときは番号も消す。番号は作り直しの案内にだけ使い、鍵を開く判断には使わない（ADR 0017 の 6）
   - 採らなかった案：作った端末のブラウザに控える（ほかの端末では分からず、作り直した人にも案内が出続ける）。作った日時を配布の日と比べる（サーバごとに更新の日が違い、古い WebUI を開いたままのタブが v1 を作ることもある）。復旧キーの ID の形で見分ける（ID は乱数と決めてある）
 - 検証子は SHA-256 1 回でよい。Recovery Auth Key は 256 ビットの値で、総当たりできない（復旧コードの保存と同じ考え方。ADR 0015 の 5）
 - サーバが受け取るのは、ラップ（暗号文）と Recovery Auth Key だけで、復旧キー・Secret Key・Recovery Wrap Key・Account Key は受け取らない
@@ -83,7 +83,7 @@ Recovery Auth Key  = HKDF-Expand(prk_r, "serk/v1/recovery-auth-key")   … 復�
 | メソッドと route | 認証 | すること |
 |---|---|---|
 | `GET /account/recovery-key` | 普通のセッション | 復旧キーの ID（`recovery_key_id`。無ければ null）、作った日、最後に使った日 |
-| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
+| `PUT /account/recovery-key` | 普通のセッション＋本人の確かめ | 作る・作り直す（保留）。本文（`SecretJson`）は `{ "current_auth_key", "expected_recovery_key_id", "recovery_key_id", "recovery_wrapped_account_key", "wrap_format", "account_key_id", "recovery_auth_key" }`。保留の列（`recovery_pending_*`）に置くだけで、今の復旧キーは使えるまま |
 | `POST /account/recovery-key/confirm` | 普通のセッション | 本文 `{ "recovery_key_id" }`。保留のものを今の復旧キーに切り替える |
 | `DELETE /account/recovery-key` | 普通のセッション＋本人の確かめ | 無効にする。列を NULL にする |
 

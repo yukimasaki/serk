@@ -76,7 +76,7 @@ pub fn check_base(kdf: &serk_core::KdfParams) -> anyhow::Result<()> {
     base_range().check(&kdf.cost()).map_err(|_| {
         anyhow::anyhow!(
             "サーバが返した鍵導出のコスト（第 1 段: {} KiB・{} 回・並列度 {}）が、このクライアントの受け付ける範囲の外なので、\
-             鍵を導出しません（サーバの設定か、クライアントの版を確かめてください）",
+             鍵を導出しません（サーバの設定か、クライアントのバージョンを確認してください）",
             kdf.memory_kib,
             kdf.iterations,
             kdf.parallelism
@@ -89,7 +89,7 @@ pub fn check_master(cost: &KdfCost) -> anyhow::Result<()> {
     master_range().check(cost).map_err(|_| {
         anyhow::anyhow!(
             "サーバが返した鍵導出のコスト（第 2 段: {} KiB・{} 回・並列度 {}）が、このクライアントの受け付ける範囲の外なので、\
-             鍵を導出しません（サーバの設定か、クライアントの版を確かめてください）",
+             鍵を導出しません（サーバの設定か、クライアントのバージョンを確認してください）",
             cost.memory_kib,
             cost.iterations,
             cost.parallelism
@@ -393,7 +393,7 @@ impl Masters {
             })),
             AccountSlot::Opened(id, key) => Ok(Some(WrapKey::Account { id, key })),
             AccountSlot::Unopened => Err(anyhow::anyhow!(
-                "Account Key を開けません（マスターパスワードか Secret Key が違うか、account.json の控えが壊れています）"
+                "アカウントの鍵を開けません（マスターパスワードか Secret Key が違うか、account.json の控えが壊れています）"
             )),
         }
     }
@@ -568,10 +568,10 @@ pub fn rewrap_account_key(
     let wrapped = serk_core::wrap_account_key_with_master(new_master, id, key)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let back = serk_core::unwrap_account_key_with_master(new_master, id, &wrapped)
-        .map_err(|_| anyhow::anyhow!("包み直した Account Key を取り出せません"))?;
+        .map_err(|_| anyhow::anyhow!("包み直したアカウントの鍵を取り出せません"))?;
     anyhow::ensure!(
         back == *key,
-        "包み直した Account Key が元の鍵と一致しません"
+        "包み直したアカウントの鍵が元の鍵と一致しません"
     );
     Ok(AccountKeyRewrap {
         account_key_id: id.to_owned(),
@@ -597,10 +597,10 @@ fn known_of(state: &MasterKdfState) -> anyhow::Result<KnownMasterKdf> {
         (2, Some(id), Some(wrapped), Some(kdf)) => {
             anyhow::ensure!(
                 is_account_key_id(id),
-                "サーバの応答が不正です（Account Key の ID の形が違います）"
+                "サーバの応答が不正です（アカウントの鍵の ID の形が違います）"
             );
             wrapped.parse::<Envelope>().map_err(|_| {
-                anyhow::anyhow!("サーバの応答が不正です（包んだ Account Key の形が違います）")
+                anyhow::anyhow!("サーバの応答が不正です（包んだアカウントの鍵の形が違います）")
             })?;
             KnownMasterKdf::v2(
                 state.master_key_generation,
@@ -619,10 +619,12 @@ fn known_of(state: &MasterKdfState) -> anyhow::Result<KnownMasterKdf> {
         (Some(id), Some(wrapped)) if known.key_hierarchy == 2 => {
             anyhow::ensure!(
                 is_account_key_id(id) && known.account_key_id.as_deref() != Some(id),
-                "サーバの応答が不正です（保留の Account Key の ID の形が違います）"
+                "サーバの応答が不正です（保留のアカウントの鍵の ID の形が違います）"
             );
             wrapped.parse::<Envelope>().map_err(|_| {
-                anyhow::anyhow!("サーバの応答が不正です（包んだ保留の Account Key の形が違います）")
+                anyhow::anyhow!(
+                    "サーバの応答が不正です（包んだ保留のアカウントの鍵の形が違います）"
+                )
             })?;
             Some((id.to_owned(), wrapped.to_owned()))
         }
@@ -648,7 +650,7 @@ pub type Verify<'a> = &'a dyn Fn(&KnownMasterKdf) -> bool;
 /// （鍵が無い・開けない）。マスターパスワードを入れたあとに、確かめてから取り込む。
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "サーバが返した新しい Account Key を、この端末の鍵で確かめられないので受け付けません。`serk unlock` で解錠し直してください"
+    "サーバが返した新しいアカウントの鍵を、このデバイスの鍵で確認できないので受け付けません。`serk unlock` でロックを解除し直してください"
 )]
 pub struct UnverifiedAccountKey;
 
@@ -721,13 +723,13 @@ pub fn reconcile_seen(
         for id in incoming.account_key_ids() {
             anyhow::ensure!(
                 !a.discarded_account_key_ids.contains(id),
-                "サーバが、捨てた Account Key（{id}）を出し直しました。巻き戻しの疑いがあるので受け付けません"
+                "サーバが、破棄したアカウントの鍵（{id}）を出し直しました。巻き戻しの疑いがあるので受け付けません"
             );
         }
         let newest = a.newest_known();
         anyhow::ensure!(
             generation >= newest.generation,
-            "サーバが返した鍵導出の世代（{generation}）が、手元で確かめた世代（{}）より古いので受け付けません\
+            "サーバが返した鍵導出の世代（{generation}）が、手元で確認した世代（{}）より古いので受け付けません\
              （巻き戻しの疑いがあります）",
             newest.generation
         );
@@ -749,19 +751,19 @@ pub fn reconcile_seen(
                 (Some(mine), Some(theirs)) => {
                     anyhow::ensure!(
                         mine.id == theirs.id,
-                        "サーバが返した Account Key の ID が、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
+                        "サーバが返したアカウントの鍵の ID が、同じ世代（{generation}）で手元に控えたものと違うので受け付けません"
                     );
                     // 作り直しの保留（ADR 0019）は、始める・取りやめるときに世代を変えずに変わる。
                     take_pending(home, a, generation, &incoming)?;
                 }
                 (Some(_), None) => anyhow::bail!(
-                    "サーバが返した鍵の階層が、同じ世代（{generation}）で手元に控えた版 2 から版 1 に戻っているので受け付けません"
+                    "サーバが返した鍵の階層が、同じ世代（{generation}）で手元に控えたバージョン 2 からバージョン 1 に戻っているので受け付けません"
                 ),
             }
         } else {
             anyhow::ensure!(
                 newest.account_key()?.is_none() || incoming.account_key()?.is_some(),
-                "サーバが鍵の階層を版 2 から版 1 に戻しました。受け付けません"
+                "サーバが鍵の階層をバージョン 2 からバージョン 1 に戻しました。受け付けません"
             );
             // 版 2 になったあと世代が進んで Account Key の ID が変わるのは、Account Key の作り直しの確定
             // （ADR 0019 の 1）。新しい Account Key をその世代の Master Key で開けたときだけ受け付ける。手元の

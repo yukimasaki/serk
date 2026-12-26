@@ -601,6 +601,7 @@ impl Fixture {
             sealed_vault_names: None,
             sealed_by_service: false,
             sealed_marks: true,
+            unregistered_all: false,
             stored: cache
                 .vaults
                 .values()
@@ -664,7 +665,7 @@ pub struct FakeAgent {
 }
 
 impl FakeAgent {
-    fn new(base: &Path) -> Self {
+    pub fn new(base: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = base.join("fake-agent");
         std::fs::create_dir_all(&dir).unwrap();
@@ -723,12 +724,12 @@ while IFS= read -r line; do
   case "$cmd" in
     ping)
       if [ -f '{d}/vault-edit-envelope' ] && [ ! -f '{d}/old' ]; then
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true,"scoped_key_ids":true}}}}\n' "$id"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"vault_metadata":true,"encrypt_checks_current_metadata":true,"scoped_key_ids":true,"batch_query":true}}}}\n' "$id"
       elif [ "$mode" = svc ] && [ -f '{d}/not-enrolled' ]; then
         printf '{{"v":2,"id":%s,"ok":true,"result":{{"enrolled":false}}}}\n' "$id"
       else
         checks=true; [ ! -f '{d}/old' ] || checks=false
-        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s,"scoped_key_ids":%s}}}}\n' "$id" "$checks" "$checks"
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false,"encrypt_checks_current_metadata":%s,"scoped_key_ids":%s,"batch_query":%s}}}}\n' "$id" "$checks" "$checks" "$checks"
       fi ;;
     status)
       n=0; [ -f "{d}/stored-$mode" ] && n=$(wc -l < "{d}/stored-$mode")
@@ -858,6 +859,49 @@ while IFS= read -r line; do
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"status":"%s"}}}}\n' "$id" "$status" ;;
     pair_cancel|pair_commit|pair_reveal)
       printf '{{"v":2,"id":%s,"ok":true,"result":{{"cancelled":true}}}}\n' "$id" ;;
+    batch_begin)
+      count=$(printf '%s' "$line" | sed -n 's/.*"item_count":\([0-9]*\).*/\1/p')
+      printf '%s' "$count" > '{d}/batch-count'
+      : > '{d}/batch-received'
+      : > '{d}/batch-meta'
+      bt_mode=$(printf '%s' "$line" | sed -n 's/.*"batch_mode":"\([^"]*\)".*/\1/p')
+      printf '%s' "$bt_mode" > '{d}/batch-mode'
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"batch_id":"00000000000000000000000000000000","item_count":%s,"expires_in_secs":120}}}}\n' "$id" "$count" ;;
+    batch_manifest)
+      count=$(cat '{d}/batch-count' 2>/dev/null || echo 0)
+      received=0; [ -f '{d}/batch-received' ] && received=$(cat '{d}/batch-received')
+      added=$(printf '%s' "$line" | grep -o '"sha256":"' | wc -l)
+      received=$((received + added))
+      printf '%s' "$received" > '{d}/batch-received'
+      if [ "$received" -ge "$count" ]; then ready=true; else ready=false; fi
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"received":%s,"expected":%s,"ready":%s}}}}\n' "$id" "$received" "$count" "$ready" ;;
+    batch_approve)
+      if [ -f '{d}/old' ]; then
+        printf '{{"v":1,"id":%s,"ok":false,"error":{{"code":"bad_request","message":"invalid request: unknown command"}}}}\n' "$id"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"approved","via":"session"}}}}\n' "$id"
+      fi ;;
+    batch_chunks)
+      for iid in $(printf '%s' "$line" | grep -o '"item_id":"[^"]*"' | cut -d'"' -f4); do
+        title=''; kind=''
+        if [ -f "{d}/pt-$iid" ]; then
+          plain=$(base64 -d "{d}/pt-$iid" 2>/dev/null)
+          title=$(printf '%s' "$plain" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
+          kind=$(printf '%s' "$plain" | sed -n 's/.*"kind":"\([^"]*\)".*/\1/p')
+        fi
+        printf '{{"item_id":"%s","title":"%s","kind":"%s","tags":[]}}\n' "$iid" "$title" "$kind" >> '{d}/batch-meta'
+      done
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"status":"ready","total":0}}}}\n' "$id" ;;
+    batch_result)
+      bt_mode=$(cat '{d}/batch-mode' 2>/dev/null)
+      if [ "$bt_mode" = list_metadata ]; then
+        items=$(paste -sd, '{d}/batch-meta' 2>/dev/null)
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"items":[%s]}}}}\n' "$id" "$items"
+      else
+        printf '{{"v":1,"id":%s,"ok":true,"result":{{"done":true,"offset":0,"status":"not_found"}}}}\n' "$id"
+      fi ;;
+    batch_abort)
+      printf '{{"v":1,"id":%s,"ok":true,"result":{{"aborted":true}}}}\n' "$id" ;;
     *)
       printf '{{"v":1,"id":%s,"ok":true,"result":{{"locked":false}}}}\n' "$id" ;;
   esac
@@ -907,6 +951,11 @@ done
 
     pub fn deny(&self, deny: bool) {
         self.flag("deny", deny);
+    }
+
+    /// 指定したモード（`user`／`svc`）の `cmd` に、エラーコードを返させる。
+    pub fn fail_with(&self, mode: &str, cmd: &str, code: &str) {
+        std::fs::write(self.dir.join(format!("err-{mode}-{cmd}")), code).unwrap();
     }
 
     /// 受けた要求（`cmd item_id`）。

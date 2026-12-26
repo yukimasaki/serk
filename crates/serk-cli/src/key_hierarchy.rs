@@ -173,7 +173,7 @@ pub(crate) fn switch_after_password(
             masters
                 .get(expected)
                 .cloned()
-                .context("今の世代の鍵がありません。`serk unlock` で解錠し直してください")?
+                .context("今の世代の鍵がありません。`serk unlock` でロックを解除し直してください")?
         } else {
             first
                 .master_key_v2(&params)
@@ -217,7 +217,7 @@ pub(crate) fn switch_after_password(
                     a.kdf_candidate = None;
                     Ok(())
                 })?;
-                eprintln!("鍵の階層を版 2 に切り替えました。");
+                eprintln!("鍵の階層をバージョン 2 に切り替えました。");
                 // 新しいラップの入ったキャッシュを保存し、保存できたら旧い世代を消す（`sync_now`）。
                 if let Err(e) = session::sync_now(home, &home.account()?) {
                     eprintln!(
@@ -270,7 +270,7 @@ pub(crate) fn switch_after_password(
             }
         }
     }
-    anyhow::bail!("ほかの端末の変更が続いたので、鍵の階層を切り替えられませんでした")
+    anyhow::bail!("ほかのデバイスの変更が続いたので、鍵の階層を切り替えられませんでした")
 }
 
 /// 新しい Account Key を作って `new_master` で包み、全 Vault の Vault Key を Account Key でラップし直す。

@@ -52,7 +52,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
 fn require_admin_or_system() -> Result<(), String> {
     if !is_elevated()? && current_user_sid_string()? != SID_SYSTEM {
-        return Err("管理者として（昇格して）か、SYSTEM で流してください".into());
+        return Err("管理者として（昇格して）か、SYSTEM で実行してください".into());
     }
     Ok(())
 }
@@ -93,7 +93,7 @@ fn cleanup() -> Result<(), String> {
         println!("{} は空でないので、残します", dir.display());
         return Ok(());
     }
-    std::fs::remove_dir(&dir).map_err(|e| format!("{} を消せません: {e}", dir.display()))
+    std::fs::remove_dir(&dir).map_err(|e| format!("{} を削除できません: {e}", dir.display()))
 }
 
 /// `installer verify`：MSI がファイルを置いたあと、サービスを登録して起動する前に流す（ADR 0011 の段取り 6 の
@@ -117,7 +117,7 @@ fn verify(msi_dir: Option<&str>) -> Result<(), String> {
             return Err(format!("{} がありません", dir.join(name).display()));
         }
     }
-    println!("{} と、置いたファイルを確かめました", dir.display());
+    println!("{} と、置いたファイルを確認しました", dir.display());
     Ok(())
 }
 
@@ -137,7 +137,7 @@ fn prepare(msi_dir: Option<&str>) -> Result<(), String> {
     for name in &names {
         svcdir::verify_install(&dir.join(name), false)?;
     }
-    println!("{} を確かめました", dir.display());
+    println!("{} を確認しました", dir.display());
 
     // 2. データのフォルダ
     let service_sid = virtual_account_sid(SERVICE_NAME)?;
@@ -152,9 +152,9 @@ fn prepare(msi_dir: Option<&str>) -> Result<(), String> {
     let agent = svcdir::agent_dir()?;
     let root = agent.parent().ok_or("agent のフォルダの親がありません")?;
     svcdir::create_protected_dir(root, &service_sid)
-        .map_err(|e| format!("{e}（中身は消していません）"))?;
+        .map_err(|e| format!("{e}（中身は削除していません）"))?;
     svcdir::create_protected_dir(&agent, &service_sid)
-        .map_err(|e| format!("{e}（中身は消していません）"))?;
+        .map_err(|e| format!("{e}（中身は削除していません）"))?;
     println!("{} を用意しました", agent.display());
     Ok(())
 }

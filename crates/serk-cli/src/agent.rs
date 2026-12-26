@@ -50,6 +50,21 @@ const OLD_MAX_PLAINTEXT: usize = 32 * 1024;
 /// 応答を読むときに、1 回に読む大きさ。
 const READ_CHUNK: usize = 64 * 1024;
 
+/// 1 回のバッチで扱うアイテムの数の上限（エージェントと同じ）。
+const MAX_BATCH_ITEMS: usize = 100_000;
+/// `batch_manifest` の 1 チャンクの合計バイト上限（エージェントと同じ）。
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// `batch_manifest` / `batch_chunks` の 1 チャンクの件数上限（エージェントと同じ）。
+const MAX_CHUNK_ITEMS: usize = 512;
+/// `batch_chunks` の 1 チャンクの暗号文の合計バイト上限（エージェントと同じ）。
+const MAX_CHUNK_BYTES: usize = MAX_ENVELOPE;
+/// エンベロープ 1 行の上限（エージェントの `MAX_ITEM_LINE_BYTES` と同じ）。
+const MAX_ITEM_LINE: usize = MAX_ENVELOPE + 16 * 1024;
+/// バッチの要求 1 行の実バイト上限（エージェントと同じ）。
+const MAX_BATCH_LINE: usize = MAX_ITEM_LINE - 2048;
+/// 検索対象のタイトルの長さ上限（エージェントと同じ）。
+const MAX_TITLE_LEN: usize = 1024;
+
 /// 承認画面に出る、要求の出どころ。
 #[derive(Debug, Clone, Default)]
 pub struct Caller {
@@ -61,86 +76,107 @@ pub struct Caller {
     pub grant_secs: Option<u64>,
 }
 
+/// つないだ相手の種類（案内の文面を選ぶのに使う）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPeer {
+    /// Windows サービス（サービスモード、プロトコル v2）。
+    Service,
+    /// user モードのエージェント（プロトコル v1）。
+    UserMode,
+    /// どちらか分からない相手（`v` を返さない・要求と応答の版が合わない古いエージェントなど）。
+    Unknown,
+}
+
+impl AgentPeer {
+    /// 要求の版と応答の版から、相手を確かめる。
+    /// サービスは v2、user モードは v1 で応答する（[`SERVICE_PROTOCOL_VERSION`]、ADR 0011）。
+    /// 版が無いか食い違うときは `Unknown` にして、user モード専用の案内を出さない。
+    fn from_response(sent_version: u32, replied_version: Option<u32>) -> Self {
+        match (sent_version, replied_version) {
+            (SERVICE_PROTOCOL_VERSION, Some(SERVICE_PROTOCOL_VERSION)) => Self::Service,
+            (1, Some(1)) => Self::UserMode,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// エージェントとの連携の失敗。
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error(
-        "Windows の常駐エージェント（serk-win-agent.exe）が動いていません。\
+        "user モードのエージェント（serk-win-agent.exe）が動いていません。\
          Windows 側でエージェントを起動してから、もう一度実行してください"
     )]
     NotRunning,
     #[error(
-        "エージェントのパイプの所有者が、いまの Windows のユーザーではありません。\
+        "user モードのエージェントのパイプの所有者が、現在の Windows のユーザーではありません。\
          別のユーザーか別のプログラムが同じ名前のパイプを作っている可能性があるので、何も送らずに止めました。\
          Windows を再起動するか、正しいエージェントを起動してから実行してください"
     )]
     OwnerMismatch,
     #[error(
         "ブリッジ（{exe}）を起動できません（{reason}）。WSL から Windows の実行ファイルを起動できない状態です。\
-         WSL の interop が無効になっていないか、Smart App Control がブロックしていないかを確かめてください。\
+         WSL の interop が無効になっていないか、Smart App Control がブロックしていないかを確認してください。\
          一時的な失敗（WSL のメモリの断片化など）なら、少し待ってからやり直すと通ることがあります"
     )]
     Spawn { exe: String, reason: String },
     #[error("ブリッジが終了しました（終了コード {code:?}）: {message}")]
     Bridge { code: Option<i32>, message: String },
-    #[error("エージェントがロックされています。`serk unlock` を実行してください")]
+    #[error("ロックされています。`serk unlock` を実行してください")]
     Locked,
     /// `detail` は、エージェントが理由（`reason`）を添えたときの文（古いエージェントは添えない）。
-    #[error("エージェントで承認されませんでした{}", denied_detail(.detail))]
+    #[error("承認されませんでした{}", denied_detail(.detail))]
     Denied { detail: Option<String> },
     #[error(
-        "エージェントにこの Vault の鍵がありません。`serk agent deposit-vault <Vault ID>` で預けてください\
-         （パスワードで預けた Vault は、`serk unlock --rekey` でも預け直せます）"
+        "この Vault の鍵が保存されていません。`serk agent deposit-vault <Vault ID>` で保存してください\
+         （パスワードで保存した Vault は、`serk unlock --rekey` でも保存し直せます）"
     )]
     KeyNotFound,
-    #[error(
-        "エージェントのアンロック鍵を取り出せません。エージェントのデータのフォルダ\
-         （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を消してエージェントを起動し直し、\
-         `serk unlock --rekey` で鍵を預け直してください"
-    )]
-    UnlockKeyUnavailable,
+    /// `message` はエージェントが返した説明（古いエージェントは空のことがある）。
+    #[error("{}", unlock_key_unavailable_detail(.message, .peer))]
+    UnlockKeyUnavailable { message: String, peer: AgentPeer },
     #[error("Windows Hello を使えません: {0}")]
     HelloUnavailable(String),
-    #[error(
-        "エージェントで暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）"
-    )]
+    #[error("暗号化・復号できませんでした（鍵・アイテム・暗号文のいずれかが合いません）")]
     CryptoFailed,
     #[error(
-        "エージェントに預けた鍵で、Vault の今の名前を開けません\
+        "保存した鍵で、Vault の今の名前を開けません\
          （鍵が入れ替わったか、サーバが別の暗号文を返した疑いがあります）"
     )]
     VaultKeyMismatch,
-    #[error("エージェントがエラーを返しました（{code}）: {message}")]
+    #[error(
+        "Windows サービスか user モードのエージェントがエラーを返しました（{code}）: {message}"
+    )]
     Other { code: String, message: String },
     /// エージェントが、利用者に伝える理由を付けて断った。
     #[error("{0}")]
     Refused(String),
-    #[error("エージェントの応答の形式が不正です")]
+    #[error("Windows サービスか user モードのエージェントの応答の形式が不正です")]
     Malformed,
-    #[error("暗号化する中身が大きすぎます（エージェント経由では {MAX_PLAINTEXT} バイトまで）")]
+    #[error("暗号化する中身が大きすぎます（Windows サービス経由では {MAX_PLAINTEXT} バイトまで）")]
     TooLarge,
-    #[error("Vault のメタデータがエージェントのサイズ上限を超えています")]
+    #[error("Vault のメタデータが Windows サービスのサイズ上限を超えています")]
     VaultMetadataTooLarge,
     #[error(
-        "暗号化する中身と、Vault の今の名前と説明を合わせた大きさが、エージェントの上限を超えています。\
+        "暗号化する中身と、Vault の今の名前と説明を合わせた大きさが、Windows サービスの上限を超えています。\
          Vault の説明を短くしてから、もう一度実行してください"
     )]
     TooLargeWithMetadata,
     #[error(
-        "要求がエージェントの 1 行の上限を超えました。Windows のエージェント（serk-win-agent.exe）か\
-         ブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じ版に入れ替えてください"
+        "要求が 1 行の上限を超えました。Windows サービスか user モードのエージェント（serk-win-agent.exe）、\
+         またはブリッジ（serk-wsl-bridge.exe）が古い可能性があります。serk と同じバージョンに入れ替えてください"
     )]
     LineTooLong,
     #[error(
-        "Windows のエージェント（serk-win-agent.exe）が古く、この操作（{0}）に対応していません。\
-         serk と同じ版のエージェントに入れ替えてください"
+        "Windows サービスか user モードのエージェント（serk-win-agent.exe）が古く、\
+         この操作（{0}）に対応していません。serk と同じバージョンの serk-win-agent.exe に入れ替えてください"
     )]
     Unsupported(&'static str),
     /// サービスが承認を求めたが、送り直せる署名が無い（ブリッジが承認ヘルパーを使えない・古い）か、
     /// 送り直したあとにも承認を求められた。
     #[error(
         "サービスが承認を求めましたが、承認ヘルパー（serk-approver.exe）の署名を得られませんでした。\
-         serk-wsl-bridge.exe と serk-approver.exe が、サービスと同じフォルダの同じ版か確かめてください"
+         serk-wsl-bridge.exe と serk-approver.exe が、サービスと同じフォルダの同じバージョンか確認してください"
     )]
     ApprovalRequired(Option<ApprovalProof>),
     #[error(
@@ -149,7 +185,7 @@ pub enum AgentError {
     )]
     NotEnrolled,
     #[error(
-        "Windows のサービス（serk-agent）が動いていません。サービスが登録された端末では、\
+        "Windows サービス（serk-agent）が動いていません。サービスが登録されたデバイスでは、\
          user モードのエージェントには切り替えません。サービスを起動してから、もう一度実行してください"
     )]
     ServiceNotRunning,
@@ -162,16 +198,19 @@ pub enum AgentError {
     /// サービスモードのブリッジが、自分の置き場所かサービスの登録を確かめられなかった。
     #[error(
         "サービスモードのブリッジを使えません（{0}）。serk-wsl-bridge.exe が、サービスと同じ \
-         %ProgramFiles%\\serk のフォルダにあるか確かめてください"
+         %ProgramFiles%\\serk のフォルダにあるか確認してください"
     )]
     ServiceBridge(String),
     /// サービスモードでしか使えない操作を、user モードで頼んだ。
     #[error(
-        "{0}は、Windows のサービス（サービスモード）でしか使えません。この端末にはサービスが登録されていないか、\
-         この Windows ユーザーがサービスに登録されていません。user モードのポリシーは、エージェントのフォルダの \
+        "{0}は、Windows サービス（サービスモード）でしか使えません。このデバイスにはサービスが登録されていないか、\
+         この Windows ユーザーがサービスに登録されていません。user モードのポリシーは、user モードのエージェントのフォルダの \
          policy.json を書き換え、`serk agent approve-policy` で承認します"
     )]
     ServiceModeOnly(&'static str),
+    /// バッチ検索・一覧の要求を、常駐エージェントが受け付けなかった。
+    #[error("{0}")]
+    BatchRefused(String),
 }
 
 /// 承認ヘルパーの署名（ブリッジが `error.approval.proof` に添える）。送り直す要求の `approval` に入れる。
@@ -233,6 +272,12 @@ pub struct Status {
     /// サービスモードで、利用者のフォルダに policy.json があるか。user モードと古いサービスは返さない。
     #[serde(default)]
     pub policy_present: Option<bool>,
+    /// サービスが名前を控えていない Vault（[`Link::status_for`]）。承認なしで開けるもの。古いサービスは返さない。
+    #[serde(default)]
+    pub unnamed_vaults: Option<Vec<String>>,
+    /// 同じく、開くのに承認が要るもの。
+    #[serde(default)]
+    pub unnamed_vaults_needing_approval: Option<Vec<String>>,
 }
 
 impl Status {
@@ -350,6 +395,49 @@ pub(crate) struct CreatedVaultMetadata {
     pub sensitive: bool,
 }
 
+/// バッチに投入する 1 件（暗号文のまま）。
+#[derive(Debug, Clone, Copy)]
+pub struct BatchItem<'a> {
+    pub item_id: &'a str,
+    pub revision: u64,
+    pub envelope: &'a str,
+}
+
+/// バッチ検索で一致した 1 件、または 0 件・重複。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchFindResult {
+    Found {
+        item_id: String,
+        /// アイテムの JSON（復号済み）。ドロップ時にゼロ化する。
+        plaintext: serk_core::Plaintext,
+    },
+    NotFound,
+    Ambiguous(Vec<String>),
+}
+
+/// `batch_manifest` の 1 件。
+#[derive(Clone, Serialize)]
+struct BatchManifestEntryArg<'a> {
+    item_id: &'a str,
+    revision: u64,
+    sha256: &'a str,
+}
+
+/// `batch_chunks` の 1 件。
+#[derive(Clone, Serialize)]
+struct BatchChunkEntryArg<'a> {
+    item_id: &'a str,
+    revision: u64,
+    envelope: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BatchEntries<'a> {
+    Manifest(Vec<BatchManifestEntryArg<'a>>),
+    Chunk(Vec<BatchChunkEntryArg<'a>>),
+}
+
 #[derive(Serialize)]
 struct Req<'a> {
     v: u32,
@@ -439,6 +527,20 @@ struct Req<'a> {
     /// `set_extension_vaults` で拡張に出すのをやめる Vault の ID。
     #[serde(skip_serializing_if = "Option::is_none")]
     remove: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries: Option<BatchEntries<'a>>,
 }
 
 #[derive(Serialize)]
@@ -547,6 +649,13 @@ impl<'a> Req<'a> {
             vaults: None,
             add: None,
             remove: None,
+            batch_id: None,
+            batch_mode: None,
+            target_title: None,
+            item_count: None,
+            chunk_index: None,
+            offset: None,
+            entries: None,
         }
     }
 
@@ -580,6 +689,8 @@ pub struct Link {
     /// `encrypt` の `current_metadata` を確かめるエージェントか（`ping` の応答）。
     checks_current_metadata: bool,
     scoped_key_ids: bool,
+    /// `ping` の `"batch_query": true` を見たか（バッチ検索・一覧に対応するエージェントか）。
+    batch_query: bool,
 }
 
 struct Proc {
@@ -612,6 +723,7 @@ impl Link {
             vault_metadata: false,
             checks_current_metadata: false,
             scoped_key_ids: false,
+            batch_query: false,
         }
     }
 
@@ -657,8 +769,9 @@ impl Link {
         self.vault_metadata = false;
         self.checks_current_metadata = false;
         self.scoped_key_ids = false;
+        self.batch_query = false;
         eprintln!(
-            "注意: Windows のサービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
+            "注意: Windows サービス（serk-agent）に、この Windows ユーザーの承認の鍵が登録されていないので、\
              user モードのエージェント（同じユーザーのコードからは守られていません）を使います"
         );
     }
@@ -690,7 +803,7 @@ impl Link {
             let _ = child.kill();
             return Err(AgentError::Spawn {
                 exe: self.bridge.display().to_string(),
-                reason: "標準入出力をつなげません".into(),
+                reason: "標準入出力を接続できません".into(),
             });
         };
         Ok(Proc {
@@ -805,7 +918,8 @@ impl Link {
                 }
                 if !parsed.ok {
                     let e = parsed.error.ok_or(AgentError::Malformed)?;
-                    return Err(match map_error(e) {
+                    let peer = AgentPeer::from_response(req.v, parsed.v);
+                    return Err(match map_error(e, peer) {
                         // 署名つきの送り直しは、サービスモード（v2）の要求に対する、同じ相関 ID の
                         // v2 の応答に添えられた署名でだけ行う
                         AgentError::ApprovalRequired(Some(_))
@@ -879,12 +993,28 @@ impl Link {
             encrypt_checks_current_metadata: bool,
             #[serde(default)]
             scoped_key_ids: bool,
+            #[serde(default)]
+            batch_query: bool,
         }
         let capabilities = serde_json::from_slice::<Capabilities>(&pong).ok();
         self.vault_metadata = capabilities.as_ref().is_some_and(|c| c.vault_metadata);
         self.scoped_key_ids = capabilities.as_ref().is_some_and(|c| c.scoped_key_ids);
-        self.checks_current_metadata =
-            capabilities.is_some_and(|c| c.encrypt_checks_current_metadata);
+        self.checks_current_metadata = capabilities
+            .as_ref()
+            .is_some_and(|c| c.encrypt_checks_current_metadata);
+        self.batch_query = capabilities.is_some_and(|c| c.batch_query);
+        Ok(())
+    }
+
+    /// バッチ検索・一覧に対応したエージェントか。古いエージェントには N 回の承認が出る経路へ
+    /// 黙って落とさず、入れ替えを案内する。
+    pub(crate) fn require_batch_query(&mut self) -> Result<(), AgentError> {
+        if !self.batch_query {
+            self.ping()?;
+        }
+        if !self.batch_query {
+            return Err(AgentError::Unsupported("まとめての検索と一覧"));
+        }
         Ok(())
     }
 
@@ -1044,6 +1174,13 @@ impl Link {
         self.typed(Req::new("status"))
     }
 
+    /// 状態と、`tag` のアカウントの鍵のうち、サービスが名前を控えていない Vault（#414）。
+    pub fn status_for(&mut self, tag: &str) -> Result<Status, AgentError> {
+        let mut req = Req::new("status");
+        req.transfer_account_tag = Some(tag);
+        self.typed(req)
+    }
+
     pub fn unlock(&mut self) -> Result<Unlocked, AgentError> {
         self.typed(Req::new("unlock"))
     }
@@ -1121,7 +1258,7 @@ impl Link {
     ) -> Result<AppliedPolicyMarks, AgentError> {
         const CMD: &str = "set_policy_from_marks";
         if !self.service {
-            return Err(AgentError::ServiceModeOnly("高機密の印の反映"));
+            return Err(AgentError::ServiceModeOnly("高機密の設定の反映"));
         }
         let mut req = Req::new(CMD);
         req.transfer_origin = Some(account.origin());
@@ -1153,7 +1290,7 @@ impl Link {
     ) -> Result<AppliedExtensionVaults, AgentError> {
         const CMD: &str = "set_extension_vaults";
         if !self.service {
-            return Err(AgentError::ServiceModeOnly("拡張に出す Vault の変更"));
+            return Err(AgentError::ServiceModeOnly("拡張機能で使う Vault の変更"));
         }
         let mut req = Req::new(CMD);
         req.transfer_origin = account.map(|a| a.origin());
@@ -1383,6 +1520,436 @@ impl Link {
         })?;
         Ok(r.envelope)
     }
+
+    /// タイトルで 1 件を探す（承認は 1 回だけ）。
+    pub fn batch_query_find_by_title(
+        &mut self,
+        key_id: &str,
+        vault_id: &str,
+        target_title: &str,
+        items: &[BatchItem<'_>],
+    ) -> Result<BatchFindResult, AgentError> {
+        self.require_batch_query()?;
+        if target_title.len() > MAX_TITLE_LEN {
+            return Err(AgentError::BatchRefused(
+                "検索するタイトルが長すぎます".into(),
+            ));
+        }
+        match self.batch_query("find_by_title", key_id, vault_id, Some(target_title), items)? {
+            BatchQueryOutcome::Find(r) => Ok(r),
+            _ => Err(AgentError::Malformed),
+        }
+    }
+
+    /// ID・タイトル・種別・タグだけを一覧する（承認は 1 回だけ）。
+    pub fn batch_query_list_metadata(
+        &mut self,
+        key_id: &str,
+        vault_id: &str,
+        items: &[BatchItem<'_>],
+    ) -> Result<Vec<(String, crate::store::ItemMetadata)>, AgentError> {
+        match self.batch_query("list_metadata", key_id, vault_id, None, items)? {
+            BatchQueryOutcome::Metadata(list) => Ok(list),
+            _ => Err(AgentError::Malformed),
+        }
+    }
+
+    fn batch_query(
+        &mut self,
+        mode: &'static str,
+        key_id: &str,
+        vault_id: &str,
+        target_title: Option<&str>,
+        items: &[BatchItem<'_>],
+    ) -> Result<BatchQueryOutcome, AgentError> {
+        self.require_batch_query()?;
+        if items.len() > MAX_BATCH_ITEMS {
+            return Err(AgentError::BatchRefused(
+                "アイテムの数が一括検索の上限（100,000 件）を超えています。\
+                 アイテムの ID を指定して個別に読み取ってください"
+                    .into(),
+            ));
+        }
+        if items.is_empty() {
+            return Ok(match mode {
+                "find_by_title" => BatchQueryOutcome::Find(BatchFindResult::NotFound),
+                "list_metadata" => BatchQueryOutcome::Metadata(Vec::new()),
+                _ => return Err(AgentError::Malformed),
+            });
+        }
+        let batch_id = self.batch_begin(key_id, vault_id, mode, target_title, items.len())?;
+        let result = self.batch_run(&batch_id, mode, items);
+        if result.is_err() {
+            // ベストエフォート。サービスが既に破棄していても成功として扱う。
+            self.batch_abort(&batch_id);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_begin(
+        &mut self,
+        key_id: &str,
+        vault_id: &str,
+        mode: &'static str,
+        target_title: Option<&str>,
+        item_count: usize,
+    ) -> Result<String, AgentError> {
+        #[derive(Deserialize)]
+        struct Begun {
+            batch_id: String,
+        }
+        let mut req = Req::new("batch_begin");
+        req.key_id = Some(key_id);
+        req.vault_id = Some(vault_id);
+        req.batch_mode = Some(mode);
+        req.target_title = target_title;
+        req.item_count = Some(item_count);
+        let r: Begun = self.typed(req).map_err(|e| unsupported(e, "batch_begin"))?;
+        if r.batch_id.is_empty() || r.batch_id.len() != 32 {
+            return Err(AgentError::Malformed);
+        }
+        Ok(r.batch_id)
+    }
+
+    fn batch_run(
+        &mut self,
+        batch_id: &str,
+        mode: &'static str,
+        items: &[BatchItem<'_>],
+    ) -> Result<BatchQueryOutcome, AgentError> {
+        // 事前に暗号文のハッシュの一覧を送り、封印してから 1 回だけ承認を受ける。
+        let digests: Vec<String> = items.iter().map(|i| envelope_digest(i.envelope)).collect();
+        let manifest: Vec<BatchManifestEntryArg<'_>> = items
+            .iter()
+            .zip(&digests)
+            .map(|(i, digest)| BatchManifestEntryArg {
+                item_id: i.item_id,
+                revision: i.revision,
+                sha256: digest,
+            })
+            .collect();
+        let overhead = self.batch_line_overhead("batch_manifest", batch_id)?;
+        let lines = manifest
+            .iter()
+            .map(serialized_len)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = pack_chunks(
+            manifest.len(),
+            &lines,
+            overhead,
+            MAX_BATCH_LINE,
+            MAX_MANIFEST_BYTES,
+            MAX_CHUNK_ITEMS,
+            |i| {
+                manifest[i]
+                    .item_id
+                    .len()
+                    .saturating_add(manifest[i].sha256.len())
+                    .saturating_add(48)
+            },
+        )?;
+        let mut received = 0usize;
+        for (index, (start, end)) in ranges.iter().enumerate() {
+            #[derive(Deserialize)]
+            struct ManifestReply {
+                received: usize,
+                expected: usize,
+                ready: bool,
+            }
+            let mut req = Req::new("batch_manifest");
+            req.batch_id = Some(batch_id);
+            req.chunk_index = Some(index);
+            req.entries = Some(BatchEntries::Manifest(manifest[*start..*end].to_vec()));
+            let r: ManifestReply = self
+                .typed(req)
+                .map_err(|e| unsupported(e, "batch_manifest"))?;
+            if r.expected != items.len() || r.received != *end || r.ready != (*end == items.len()) {
+                return Err(AgentError::Malformed);
+            }
+            received = r.received;
+        }
+        if received != items.len() {
+            return Err(AgentError::Malformed);
+        }
+
+        let mut approve = Req::new("batch_approve");
+        approve.batch_id = Some(batch_id);
+        let raw = self
+            .roundtrip_once(&mut approve)
+            .map_err(|e| unsupported(e, "batch_approve"))?;
+        #[derive(Deserialize)]
+        struct Approved {
+            status: String,
+        }
+        let approved: Approved = serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
+        if approved.status != "approved" {
+            return Err(AgentError::Malformed);
+        }
+
+        let chunks: Vec<BatchChunkEntryArg<'_>> = items
+            .iter()
+            .map(|i| BatchChunkEntryArg {
+                item_id: i.item_id,
+                revision: i.revision,
+                envelope: i.envelope,
+            })
+            .collect();
+        let overhead = self.batch_line_overhead("batch_chunks", batch_id)?;
+        let lines = chunks
+            .iter()
+            .map(serialized_len)
+            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = pack_chunks(
+            chunks.len(),
+            &lines,
+            overhead,
+            MAX_BATCH_LINE,
+            MAX_CHUNK_BYTES,
+            MAX_CHUNK_ITEMS,
+            |i| chunks[i].envelope.len(),
+        )?;
+        for (index, (start, end)) in ranges.iter().enumerate() {
+            #[derive(Deserialize)]
+            struct ChunksReply {
+                status: String,
+            }
+            let mut req = Req::new("batch_chunks");
+            req.batch_id = Some(batch_id);
+            req.chunk_index = Some(index);
+            req.entries = Some(BatchEntries::Chunk(chunks[*start..*end].to_vec()));
+            let r: ChunksReply = self
+                .typed(req)
+                .map_err(|e| unsupported(e, "batch_chunks"))?;
+            if r.status != "ready" {
+                return Err(AgentError::Malformed);
+            }
+        }
+
+        self.batch_pages(batch_id, mode)
+    }
+
+    fn batch_pages(
+        &mut self,
+        batch_id: &str,
+        mode: &'static str,
+    ) -> Result<BatchQueryOutcome, AgentError> {
+        #[derive(Deserialize)]
+        struct FoundPage {
+            item_id: String,
+            #[serde(deserialize_with = "serk_core::json::secret_zeroizing_string")]
+            plaintext: Zeroizing<String>,
+        }
+        #[derive(Deserialize)]
+        struct ItemMeta {
+            item_id: String,
+            title: String,
+            kind: String,
+            tags: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct ResultPage {
+            done: bool,
+            offset: usize,
+            #[serde(default)]
+            status: Option<String>,
+            #[serde(default)]
+            found: Option<FoundPage>,
+            #[serde(default)]
+            ambiguous_ids: Option<Vec<String>>,
+            #[serde(default)]
+            items: Option<Vec<ItemMeta>>,
+        }
+
+        let mut offset = 0usize;
+        let mut ambiguous = Vec::new();
+        let mut metas: Vec<(String, crate::store::ItemMetadata)> = Vec::new();
+        let mut found: Option<BatchFindResult> = None;
+        loop {
+            let mut req = Req::new("batch_result");
+            req.batch_id = Some(batch_id);
+            req.offset = Some(offset);
+            let raw = self
+                .roundtrip(req)
+                .map_err(|e| unsupported(e, "batch_result"))?;
+            let page: ResultPage =
+                serde_json::from_slice(&raw).map_err(|_| AgentError::Malformed)?;
+            if page.offset != offset {
+                return Err(AgentError::Malformed);
+            }
+            let page_len = match mode {
+                "find_by_title" => {
+                    if let Some(f) = page.found {
+                        if offset != 0 || found.is_some() {
+                            return Err(AgentError::Malformed);
+                        }
+                        let cap = base64::decoded_len_estimate(f.plaintext.len());
+                        let mut bytes = Zeroizing::new(Vec::with_capacity(cap));
+                        B64.decode_vec(f.plaintext.as_bytes(), &mut bytes)
+                            .map_err(|_| AgentError::Malformed)?;
+                        found = Some(BatchFindResult::Found {
+                            item_id: f.item_id,
+                            plaintext: serk_core::Plaintext::new(core::mem::take(&mut *bytes)),
+                        });
+                        1
+                    } else if page.status.as_deref() == Some("not_found") {
+                        if offset != 0 || found.is_some() {
+                            return Err(AgentError::Malformed);
+                        }
+                        found = Some(BatchFindResult::NotFound);
+                        1
+                    } else if let Some(ids) = page.ambiguous_ids {
+                        if found.is_some() {
+                            return Err(AgentError::Malformed);
+                        }
+                        let n = ids.len();
+                        ambiguous.extend(ids);
+                        n
+                    } else {
+                        return Err(AgentError::Malformed);
+                    }
+                }
+                "list_metadata" => {
+                    if found.is_some() {
+                        return Err(AgentError::Malformed);
+                    }
+                    if let Some(items) = page.items {
+                        let n = items.len();
+                        metas.extend(items.into_iter().map(|i| {
+                            (
+                                i.item_id,
+                                crate::store::ItemMetadata {
+                                    title: i.title,
+                                    kind: i.kind,
+                                    tags: i.tags,
+                                },
+                            )
+                        }));
+                        n
+                    } else {
+                        return Err(AgentError::Malformed);
+                    }
+                }
+                _ => return Err(AgentError::Malformed),
+            };
+            // 空ページは最後のページだけ許す（無限ループを避けるため、途中の空ページは不正）。
+            if (page_len == 0 && !page.done) || offset.saturating_add(page_len) > MAX_BATCH_ITEMS {
+                return Err(AgentError::Malformed);
+            }
+            offset += page_len;
+            if page.done {
+                break;
+            }
+        }
+        Ok(match mode {
+            "find_by_title" => BatchQueryOutcome::Find(match found {
+                Some(r) => r,
+                None if !ambiguous.is_empty() => BatchFindResult::Ambiguous(ambiguous),
+                None => return Err(AgentError::Malformed),
+            }),
+            "list_metadata" => BatchQueryOutcome::Metadata(metas),
+            _ => return Err(AgentError::Malformed),
+        })
+    }
+
+    fn batch_abort(&mut self, batch_id: &str) {
+        let mut req = Req::new("batch_abort");
+        req.batch_id = Some(batch_id);
+        let _ = self.roundtrip(req);
+    }
+
+    /// `batch_manifest` / `batch_chunks` の 1 行のうち、エントリ以外の固定部分の長さ。
+    /// 実際より少し大きく見積もって、後から伸びないようにする。
+    fn batch_line_overhead(&self, cmd: &'static str, batch_id: &str) -> Result<usize, AgentError> {
+        let mut req = Req::new(cmd);
+        req.v = self.version;
+        req.id = u64::MAX;
+        req.declared_caller = Some(DeclaredCaller {
+            pid: u32::MAX,
+            command: self.caller.command.clone(),
+        });
+        req.intent = self.caller.intent.clone();
+        req.grant_secs = self.caller.grant_secs;
+        req.batch_id = Some(batch_id);
+        req.chunk_index = Some(usize::MAX);
+        req.entries = Some(BatchEntries::Manifest(Vec::new()));
+        serialized_len(&req)
+    }
+}
+
+enum BatchQueryOutcome {
+    Find(BatchFindResult),
+    Metadata(Vec<(String, crate::store::ItemMetadata)>),
+}
+
+/// `serk-win-agent::approval::payload_digest("envelope", ...)` と同じ値（小文字 16 進）。
+fn envelope_digest(envelope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"serk-approval/payload/v1\0envelope\0");
+    h.update(envelope.as_bytes());
+    let mut s = String::with_capacity(64);
+    for b in h.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// 直列化したときの実バイト数（バッファを確保せずに数える）。
+fn serialized_len<T: Serialize>(value: &T) -> Result<usize, AgentError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|_| AgentError::Malformed)?;
+    Ok(count.0)
+}
+
+/// 1 行の実バイト数・チャンクの合計バイト数・件数の 3 つをすべて満たす範囲に分ける。
+fn pack_chunks(
+    len: usize,
+    item_lines: &[usize],
+    fixed_line: usize,
+    max_line: usize,
+    max_bytes: usize,
+    max_items: usize,
+    item_bytes: impl Fn(usize) -> usize,
+) -> Result<Vec<(usize, usize)>, AgentError> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < len {
+        let mut end = start;
+        let mut line = fixed_line;
+        let mut bytes = 0usize;
+        while end < len && end - start < max_items {
+            let next_line = line
+                .saturating_add(usize::from(end > start))
+                .saturating_add(item_lines[end]);
+            let next_bytes = bytes.saturating_add(item_bytes(end));
+            if next_line > max_line || next_bytes > max_bytes {
+                break;
+            }
+            line = next_line;
+            bytes = next_bytes;
+            end += 1;
+        }
+        if end == start {
+            return Err(AgentError::BatchRefused(
+                "アイテム 1 件がバッチのチャンクの上限を超えています".into(),
+            ));
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    Ok(ranges)
 }
 
 /// 要求を 1 行（末尾の改行を含む）にする。
@@ -1505,6 +2072,33 @@ fn denied_detail(detail: &Option<String>) -> String {
     }
 }
 
+/// `unlock_key_unavailable` のときの案内。サービスではサービスが返した説明をそのまま出し、
+/// user モードと分かっているときだけ今のファイル削除の案内を出す。分からない相手では削除を案内しない。
+fn unlock_key_unavailable_detail(message: &str, peer: &AgentPeer) -> String {
+    match peer {
+        AgentPeer::Service => {
+            if message.trim().is_empty() {
+                "Windows サービスのロック解除用の鍵を取り出せません。サービスが返した説明はありません"
+                    .to_string()
+            } else {
+                message.to_string()
+            }
+        }
+        AgentPeer::UserMode => "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
+             （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
+             `serk unlock --rekey` で鍵を保存し直してください"
+            .to_string(),
+        AgentPeer::Unknown => {
+            if message.trim().is_empty() {
+                "ロック解除用の鍵を取り出せません。エージェントの状態を確認してから、もう一度実行してください"
+                    .to_string()
+            } else {
+                message.to_string()
+            }
+        }
+    }
+}
+
 /// 古いエージェントが知らないコマンドを断ったときの誤りを、分かる文にする。
 fn unsupported(e: AgentError, cmd: &str) -> AgentError {
     match e {
@@ -1512,18 +2106,20 @@ fn unsupported(e: AgentError, cmd: &str) -> AgentError {
             ref code,
             ref message,
         } if code == "bad_request" && message.contains("unknown command") => match cmd {
-            "forget_keys" => AgentError::Unsupported("預けた鍵の削除"),
-            "check_keys" => AgentError::Unsupported("預けた鍵の確認"),
+            "forget_keys" => AgentError::Unsupported("保存した鍵の削除"),
+            "check_keys" => AgentError::Unsupported("保存した鍵の確認"),
             "vault_key_ids" => AgentError::Unsupported("Vault を指定した鍵の削除"),
-            "set_policy_from_marks" => AgentError::Unsupported("高機密の印の反映"),
-            "set_extension_vaults" => AgentError::Unsupported("拡張に出す Vault の変更"),
+            "set_policy_from_marks" => AgentError::Unsupported("高機密の設定の反映"),
+            "set_extension_vaults" => AgentError::Unsupported("拡張機能で使う Vault の変更"),
+            "batch_begin" | "batch_manifest" | "batch_approve" | "batch_chunks"
+            | "batch_result" | "batch_abort" => AgentError::Unsupported("まとめての検索と一覧"),
             _ => AgentError::Unsupported("この要求"),
         },
         e => e,
     }
 }
 
-fn map_error(e: ErrorBody) -> AgentError {
+fn map_error(e: ErrorBody, peer: AgentPeer) -> AgentError {
     // エージェントのメッセージは秘密を含まない（値を写さない作り）が、長さは切り詰める。
     let message: String = e.message.chars().take(300).collect();
     match e.code.as_str() {
@@ -1542,8 +2138,23 @@ fn map_error(e: ErrorBody) -> AgentError {
         "crypto_failed" => AgentError::CryptoFailed,
         "vault_key_mismatch" => AgentError::VaultKeyMismatch,
         "hello_unavailable" => AgentError::HelloUnavailable(message),
-        "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable,
+        "unlock_key_unavailable" => AgentError::UnlockKeyUnavailable { message, peer },
         "bad_request" if message.contains("line too long") => AgentError::LineTooLong,
+        "batch_not_found" => AgentError::BatchRefused(
+            "検索のバッチが見つかりませんでした。もう一度実行してください".into(),
+        ),
+        "batch_expired" => AgentError::BatchRefused(
+            "検索のバッチの期限が切れました。もう一度実行してください".into(),
+        ),
+        "batch_mismatch" => AgentError::BatchRefused(
+            "検索のバッチの内容が一致しませんでした。`serk sync` で同期を取り直してから、もう一度実行してください".into(),
+        ),
+        "batch_too_large" => AgentError::BatchRefused(
+            "検索のバッチが上限を超えました。アイテムの ID を指定して読み取ってください".into(),
+        ),
+        "batch_state" => AgentError::BatchRefused(
+            "検索のバッチの段階が一致しませんでした。もう一度実行してください".into(),
+        ),
         _ => AgentError::Other {
             code: e.code.chars().take(64).collect(),
             message,
@@ -1576,7 +2187,7 @@ pub fn open_link(
         AgentMode::Service { bridge } => {
             if std::env::var_os("SERK_AGENT_BRIDGE").is_some_and(|v| !v.is_empty()) {
                 eprintln!(
-                    "注意: Windows のサービス（serk-agent）が登録されているので、SERK_AGENT_BRIDGE の指定を使わず、\
+                    "注意: Windows サービス（serk-agent）が登録されているので、SERK_AGENT_BRIDGE の指定を使わず、\
                      サービスのフォルダのブリッジ（{}）を使います",
                     bridge.display()
                 );
@@ -1610,7 +2221,7 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
         let out = run_system_tool(&mounts, "reg.exe", &["query", &key])?;
         anyhow::ensure!(
             out.status.code() == Some(1) && out.stdout.trim_ascii().is_empty(),
-            "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe と reg.exe の結果が合いません）"
+            "サービス（{SERVICE_NAME}）の登録を確認できません（sc.exe と reg.exe の結果が合いません）"
         );
         return Ok(AgentMode::User);
     };
@@ -1621,7 +2232,7 @@ fn detect_mode_with_sc() -> anyhow::Result<AgentMode> {
     let out = run_system_tool(&mounts, "reg.exe", &["query", key, "/v", "ProgramFilesDir"])?;
     anyhow::ensure!(
         out.status.success(),
-        "%ProgramFiles% の場所（ProgramFilesDir）を読めないので、サービスのフォルダを確かめられません"
+        "%ProgramFiles% の場所（ProgramFilesDir）を読めないので、サービスのフォルダを確認できません"
     );
     let pf = reg_sz_value(&out.stdout, "ProgramFilesDir")?;
     check_service_dir(&dir, &pf)?;
@@ -1635,7 +2246,7 @@ fn run_system_tool(mounts: &str, exe: &str, args: &[&str]) -> anyhow::Result<std
     let path = drvfs_path(mounts, &format!(r"C:\Windows\System32\{exe}"))?;
     anyhow::ensure!(
         path.is_file(),
-        "Windows のシステムのフォルダに {exe} が見つからないので、サービスの登録を確かめられません"
+        "Windows のシステムのフォルダに {exe} が見つからないので、サービスの登録を確認できません"
     );
     Command::new(&path)
         .args(args)
@@ -1784,7 +2395,7 @@ fn sc_qc_image_path(code: Option<i32>, stdout: &[u8]) -> anyhow::Result<Option<S
     let not_found = matches!(code, Some(36) | Some(1060));
     anyhow::ensure!(
         not_found,
-        "サービス（{SERVICE_NAME}）の登録を確かめられません（sc.exe の終了コード {code:?}）"
+        "サービス（{SERVICE_NAME}）の登録を確認できません（sc.exe の終了コード {code:?}）"
     );
     Ok(None)
 }
@@ -2021,12 +2632,15 @@ mod tests {
             AgentError::Other { .. }
         ));
         assert!(matches!(
-            map_error(ErrorBody {
-                code: "bad_request".into(),
-                message: "line too long".into(),
-                approval: None,
-                reason: None,
-            }),
+            map_error(
+                ErrorBody {
+                    code: "bad_request".into(),
+                    message: "line too long".into(),
+                    approval: None,
+                    reason: None,
+                },
+                AgentPeer::Unknown
+            ),
             AgentError::LineTooLong
         ));
     }
@@ -2104,35 +2718,43 @@ mod tests {
     #[test]
     fn errors_map_to_actionable_messages() {
         let e = |code: &str| {
-            map_error(ErrorBody {
-                code: code.into(),
-                message: "m".into(),
-                approval: None,
-                reason: None,
-            })
+            map_error(
+                ErrorBody {
+                    code: code.into(),
+                    message: "m".into(),
+                    approval: None,
+                    reason: None,
+                },
+                AgentPeer::Unknown,
+            )
         };
         assert!(matches!(e("locked"), AgentError::Locked));
         assert!(matches!(e("denied"), AgentError::Denied { detail: None }));
         assert_eq!(
             e("denied").to_string(),
-            "エージェントで承認されませんでした（取り消されたか、拒否されました）"
+            "承認されませんでした（取り消されたか、拒否されました）"
         );
         // 理由が付いていれば、エージェントの文を出す（制御文字は除く）
-        let d = map_error(ErrorBody {
-            code: "denied".into(),
-            message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
-            reason: Some("timeout".into()),
-            approval: None,
-        });
+        let d = map_error(
+            ErrorBody {
+                code: "denied".into(),
+                message: "承認の画面が 2 分で時間切れになりました\x1b[2J".into(),
+                reason: Some("timeout".into()),
+                approval: None,
+            },
+            AgentPeer::Unknown,
+        );
         assert_eq!(
             d.to_string(),
-            "エージェントで承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
+            "承認されませんでした: 承認の画面が 2 分で時間切れになりました[2J"
         );
         assert!(matches!(e("not_found"), AgentError::KeyNotFound));
-        assert!(matches!(
-            e("unlock_key_unavailable"),
-            AgentError::UnlockKeyUnavailable
-        ));
+        let u = e("unlock_key_unavailable");
+        assert_eq!(
+            u.to_string(),
+            "m",
+            "分からない相手にはファイルの削除を案内しない"
+        );
         assert!(e("locked").to_string().contains("serk unlock"));
         assert!(matches!(e("not_enrolled"), AgentError::NotEnrolled));
         assert!(matches!(
@@ -2777,5 +3399,361 @@ mod tests {
         assert_eq!(lines.len(), 1);
         // 既定は v1（user モード）
         assert_eq!(lines[0]["v"], 1);
+    }
+
+    /// サービスの `unlock_key_unavailable` では、サービスが返した説明だけを出す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_unlock_key_error_shows_the_service_explanation() {
+        let dir = crate::testing::TempDir::new();
+        let explanation = "keys.json があるのに unlock-key.dpapi がありません。管理者が unlock-key.dpapi と keys.json と key-records.json を退避すると、次のロック解除で作り直します";
+        let reply = format!(
+            r#"{{"v":2,"id":%s,"ok":false,"error":{{"code":"unlock_key_unavailable","message":"{explanation}"}}}}"#
+        );
+        let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), &reply, "unused");
+        let mut link = Link::service(bridge, None, Caller::default());
+        let err = link.ping().unwrap_err();
+        assert_eq!(err.to_string(), explanation);
+        assert!(!err.to_string().contains("削除して"));
+    }
+
+    /// user モードだと分かっているときだけ、今のファイル削除の案内を出す。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_mode_unlock_key_error_keeps_the_existing_guidance() {
+        let dir = crate::testing::TempDir::new();
+        let reply =
+            r#"{"v":1,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#;
+        let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), reply, "unused");
+        let mut link = Link::new(bridge, None, Caller::default());
+        let err = link.ping().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "user モードのエージェントのロック解除用の鍵を取り出せません。エージェントのデータのフォルダ\
+             （%LOCALAPPDATA%\\serk\\agent）の unlock-key.dpapi と keys.json を削除してエージェントを起動し直し、\
+             `serk unlock --rekey` で鍵を保存し直してください"
+        );
+    }
+
+    /// `v` が無い古いエージェントや、要求と応答の版が合わない相手には、ファイルの削除を案内しない。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_agent_unlock_key_error_never_advises_deleting_files() {
+        for (service, version, reply) in [
+            // `v` を返さない古いエージェント（user モードの要求）
+            (
+                false,
+                1,
+                r#"{"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":"古いエージェントの理由"}}"#,
+            ),
+            // `v` を返さない古いエージェント（サービスの要求）
+            (
+                true,
+                SERVICE_PROTOCOL_VERSION,
+                r#"{"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+            // 要求と応答の版が合わない相手
+            (
+                false,
+                1,
+                r#"{"v":2,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+            (
+                true,
+                SERVICE_PROTOCOL_VERSION,
+                r#"{"v":1,"id":%s,"ok":false,"error":{"code":"unlock_key_unavailable","message":""}}"#,
+            ),
+        ] {
+            let dir = crate::testing::TempDir::new();
+            let bridge = scripted_bridge(dir.path(), &dir.path().join("log"), reply, "unused");
+            let mut link = if service {
+                Link::service(bridge, None, Caller::default())
+            } else {
+                Link::new(bridge, None, Caller::default()).with_protocol_version(version)
+            };
+            let err = link.ping().unwrap_err();
+            let text = err.to_string();
+            assert!(!text.contains("削除して"), "{service} {version}: {text}");
+            assert!(
+                !text.contains("%LOCALAPPDATA%"),
+                "{service} {version}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_error_codes_become_actionable_refusals() {
+        for code in [
+            "batch_not_found",
+            "batch_expired",
+            "batch_mismatch",
+            "batch_too_large",
+            "batch_state",
+        ] {
+            let err = map_error(
+                ErrorBody {
+                    code: code.into(),
+                    message: "raw".into(),
+                    approval: None,
+                    reason: None,
+                },
+                AgentPeer::Service,
+            );
+            let AgentError::BatchRefused(text) = &err else {
+                panic!("{code}: {err:?}");
+            };
+            assert!(text.contains("バッチ"), "{code}: {text}");
+            assert!(!text.contains("raw"), "{code}: {text}");
+        }
+        for cmd in [
+            "batch_begin",
+            "batch_manifest",
+            "batch_approve",
+            "batch_chunks",
+            "batch_result",
+            "batch_abort",
+        ] {
+            let err = unsupported(
+                AgentError::Other {
+                    code: "bad_request".into(),
+                    message: "invalid request: unknown command".into(),
+                },
+                cmd,
+            );
+            assert!(
+                matches!(err, AgentError::Unsupported("まとめての検索と一覧")),
+                "{cmd}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn envelope_digest_matches_the_agent_domain() {
+        let env = "v1:AAAA:BBBB:CCCC";
+        assert_eq!(
+            envelope_digest(env),
+            serk_win_agent::approval::payload_digest("envelope", env.as_bytes())
+        );
+        assert_eq!(envelope_digest(env).len(), 64);
+        assert!(
+            envelope_digest(env)
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+
+    #[test]
+    fn batch_packing_respects_line_bytes_and_item_count() {
+        let digests = vec!["a".repeat(64); MAX_CHUNK_ITEMS + 3];
+        let ids: Vec<String> = (0..digests.len()).map(|i| format!("item-{i:04}")).collect();
+        let entries: Vec<BatchManifestEntryArg<'_>> = ids
+            .iter()
+            .zip(&digests)
+            .map(|(id, d)| BatchManifestEntryArg {
+                item_id: id,
+                revision: 1,
+                sha256: d,
+            })
+            .collect();
+        let lines: Vec<usize> = entries
+            .iter()
+            .map(serialized_len)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let overhead = 500;
+        let ranges = pack_chunks(
+            entries.len(),
+            &lines,
+            overhead,
+            MAX_BATCH_LINE,
+            MAX_MANIFEST_BYTES,
+            MAX_CHUNK_ITEMS,
+            |i| {
+                entries[i]
+                    .item_id
+                    .len()
+                    .saturating_add(entries[i].sha256.len())
+                    .saturating_add(48)
+            },
+        )
+        .unwrap();
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, entries.len());
+        for w in ranges.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        for (start, end) in ranges {
+            assert!(end - start <= MAX_CHUNK_ITEMS);
+            let mut line = overhead;
+            let mut bytes = 0usize;
+            for (n, e) in entries[start..end].iter().enumerate() {
+                line += usize::from(n > 0) + lines[start + n];
+                bytes += e.item_id.len() + e.sha256.len() + 48;
+            }
+            assert!(line <= MAX_BATCH_LINE, "{line}");
+            assert!(bytes <= MAX_MANIFEST_BYTES, "{bytes}");
+            // 実際の要求 1 行も上限以下
+            let mut req = Req::new("batch_manifest");
+            req.declared_caller = Some(DeclaredCaller {
+                pid: u32::MAX,
+                command: "x".repeat(200),
+            });
+            req.batch_id = Some("0123456789abcdef0123456789abcdef");
+            req.chunk_index = Some(usize::MAX);
+            req.entries = Some(BatchEntries::Manifest(entries[start..end].to_vec()));
+            let encoded = encode_line(&req).unwrap();
+            assert!(encoded.len() - 1 <= MAX_ITEM_LINE);
+            assert!(encoded.len() - 1 <= MAX_BATCH_LINE);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_query_capability_is_required_before_sending_commands() {
+        let dir = crate::testing::TempDir::new();
+        let agent = crate::testing::service::ServiceAgent::new(dir.path());
+        agent.use_service();
+        let mut link = Link::service(agent.script.clone(), None, Caller::default());
+        link.ping().unwrap();
+        assert!(link.batch_query);
+        agent.hide_capability("batch_query");
+        link.ping().unwrap();
+        assert!(!link.batch_query);
+        let items = [BatchItem {
+            item_id: "i",
+            revision: 1,
+            envelope: "v1:AAAA:BBBB:CCCC",
+        }];
+        let err = link
+            .batch_query_find_by_title("t:v:x", "v", "title", &items)
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Unsupported("まとめての検索と一覧")),
+            "{err:?}"
+        );
+        // タイトル長の検査より能力判定が先（入れ替えの案内が出る）。
+        let long_title = "t".repeat(MAX_TITLE_LEN + 1);
+        let err = link
+            .batch_query_find_by_title("t:v:x", "v", &long_title, &items)
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Unsupported("まとめての検索と一覧")),
+            "{err:?}"
+        );
+        assert!(!agent.log().iter().any(|l| l.contains("batch_begin")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_query_refuses_over_limit_before_sending_anything() {
+        let dir = crate::testing::TempDir::new();
+        let fake = crate::testing::FakeAgent::new(dir.path());
+        let mut link = Link::new(fake.script.clone(), None, Caller::default());
+        link.ping().unwrap();
+        let items = vec![
+            BatchItem {
+                item_id: "i",
+                revision: 1,
+                envelope: "v1:AAAA:BBBB:CCCC",
+            };
+            MAX_BATCH_ITEMS + 1
+        ];
+        let err = link
+            .batch_query_list_metadata("t:v:x", "v", &items)
+            .err()
+            .unwrap();
+        let AgentError::BatchRefused(text) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            text.contains("100,000") && text.contains("ID を指定して"),
+            "{text}"
+        );
+        assert!(!fake.log().iter().any(|l| l.starts_with("batch_begin")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_too_large_aborts_and_guides_to_read_by_id() {
+        let dir = crate::testing::TempDir::new();
+        let fake = crate::testing::FakeAgent::new(dir.path());
+        fake.fail_with("user", "batch_chunks", "batch_too_large");
+        let mut link = Link::new(fake.script.clone(), None, Caller::default());
+        link.ping().unwrap();
+        let items = [BatchItem {
+            item_id: "i",
+            revision: 1,
+            envelope: "v1:AAAA:BBBB:CCCC",
+        }];
+        let err = link
+            .batch_query_find_by_title("t:v:x", "v", "title", &items)
+            .err()
+            .unwrap();
+        let AgentError::BatchRefused(text) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(text.contains("ID を指定して"), "{text}");
+        assert!(
+            fake.log().iter().any(|l| l.starts_with("batch_abort")),
+            "{:?}",
+            fake.log()
+        );
+    }
+
+    /// 本物の常駐サービスに 200 件を渡し、承認 1 回で検索・一覧が終わることを確かめる。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_query_uses_one_approval_for_200_items() {
+        let dir = crate::testing::TempDir::new();
+        let agent = crate::testing::service::ServiceAgent::new(dir.path());
+        agent.use_service();
+        agent
+            .service
+            .install_policy(1, br#"{"vaults":{"v":{"require_prompt_every_time":true}}}"#)
+            .unwrap();
+        let mut link = Link::service(agent.script.clone(), None, Caller::default());
+        link.unlock().unwrap();
+        let vk = serk_core::generate_vault_key().unwrap();
+        link.store_key("t:v:x", "v", &vk, true).unwrap();
+        agent.take_approvals();
+
+        let mut items = Vec::new();
+        let mut envelopes = Vec::new();
+        for i in 0..200 {
+            let title = if i == 137 { "target" } else { "other" };
+            let mut payload = serk_core::ItemPayload::new("secret_bundle", title);
+            payload.tags.push("tag".into());
+            let env = serk_core::encrypt_item(&vk, "v", &format!("i{i:03}"), 1, &payload)
+                .unwrap()
+                .to_string();
+            envelopes.push(env);
+        }
+        let ids: Vec<String> = (0..200).map(|i| format!("i{i:03}")).collect();
+        for (i, env) in envelopes.iter().enumerate() {
+            items.push(BatchItem {
+                item_id: &ids[i],
+                revision: 1,
+                envelope: env,
+            });
+        }
+
+        let found = link
+            .batch_query_find_by_title("t:v:x", "v", "target", &items)
+            .unwrap();
+        let BatchFindResult::Found { item_id, plaintext } = found else {
+            panic!("{found:?}");
+        };
+        assert_eq!(item_id, "i137");
+        let parsed: serk_core::ItemPayload = serde_json::from_slice(plaintext.as_bytes()).unwrap();
+        assert_eq!(parsed.title, "target");
+        assert_eq!(agent.take_approvals(), ["batch_approve"]);
+
+        let metas = link
+            .batch_query_list_metadata("t:v:x", "v", &items)
+            .unwrap();
+        assert_eq!(metas.len(), 200);
+        assert_eq!(metas[137].1.title, "target");
+        assert_eq!(metas[137].1.tags, ["tag"]);
+        assert_eq!(agent.take_approvals(), ["batch_approve"]);
     }
 }

@@ -16,12 +16,12 @@ use crate::state::KeyMatch;
 pub(super) const LOGIN_AGAIN: &str =
     "サーバのセッションが切れました。`serk login --approval` でログインし直してください";
 pub(crate) const USE_WEBUI: &str = "WebUI でパスキーによる本人確認を行い、操作を完了してください";
-const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を預けてください。パスワードで預ける場合は `serk unlock --rekey` を使ってください（Windows Hello で作った Vault の鍵は、パスワードでは預けられません）";
+const DEPOSIT_KEYS: &str = "`serk agent deposit-vault <Vault ID>` で Vault の鍵を保存してください。パスワードで保存する場合は `serk unlock --rekey` を使ってください（Windows Hello で作った Vault の鍵は、パスワードでは保存できません）";
 
 pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         choose_mode(args.no_agent) == Mode::Agent && !args.recovery_code,
-        "承認ログインには WSL2 の Windows 常駐エージェントが必要です"
+        "承認ログインには WSL2 の Windows サービスが必要です"
     );
     let server = normalize_server(&args.server)?;
     let previous = ctx.home.load_account()?;
@@ -40,7 +40,7 @@ pub fn login(ctx: &Ctx, args: LoginArgs) -> anyhow::Result<()> {
         Mode::Agent,
         previous.as_ref().and_then(|account| account.agent.as_ref()),
     )?
-    .context("エージェントに接続できません")?;
+    .context("Windows サービスに接続できません")?;
     login_to_agent(
         ctx,
         &Client::new(&server),
@@ -77,16 +77,16 @@ fn login_to_agent(
                     .split_once('?')
                     .is_some_and(|(_, query)| query == "flow=cli")
         })
-        .context("サーバが返した承認画面の URL が不正です")?;
+        .context("サーバが返した承認ページの URL が不正です")?;
     anyhow::ensure!(
         valid_user_code(&pending.user_code)
             && !device.is_empty()
             && !device.chars().any(char::is_control),
-        "サーバが返した端末名か確認コードが不正です"
+        "サーバが返したデバイス名か確認コードが不正です"
     );
     eprintln!("WebUI でログインを承認してください");
     eprintln!("{page}");
-    eprintln!("端末名  {device}");
+    eprintln!("デバイス名  {device}");
     eprintln!("コード  {}", pending.user_code.as_str());
     eprintln!("承認待ち…");
     let approved = wait_for_approval(
@@ -95,7 +95,9 @@ fn login_to_agent(
         || client.poll_cli_approval(&pending),
     )?;
     install_session(ctx, client, email, device, config, approved)?;
-    println!("ログインしました。Windows Hello で解錠するには `serk unlock` を実行してください。");
+    println!(
+        "ログインしました。Windows Hello でロックを解除するには `serk unlock` を実行してください。"
+    );
     Ok(())
 }
 
@@ -128,11 +130,11 @@ fn install_session(
                 Some(previous) => {
                     anyhow::ensure!(
                         previous.server == server && previous.email == email,
-                        "この端末には別のアカウントが設定されています"
+                        "このデバイスには別のアカウントが設定されています"
                     );
                     anyhow::ensure!(
                         previous.account_id.as_deref() == Some(account_id.as_str()),
-                        "この端末のアカウント ID を確認できません。パスワードでログインするには `serk login` を実行してください"
+                        "このデバイスのアカウント ID を確認できません。パスワードでログインするには `serk login` を実行してください"
                     );
                     previous
                 }
@@ -252,26 +254,98 @@ pub(super) fn unlock(ctx: &Ctx, account: &Account) -> anyhow::Result<()> {
     for batch in key_ids.chunks(128) {
         anyhow::ensure!(link.check_keys(batch)?, "{DEPOSIT_KEYS}");
     }
-    let unchecked = refresh_names(ctx, link, &cache, names_lost)?;
-    if unchecked > 0 {
-        eprintln!(
-            "名前と高機密の印を確かめていない Vault が {unchecked} 個あります。次に書き込むときに確かめます"
-        );
-    }
-    println!("エージェントを解錠しました。");
+    let checked = refresh_names(ctx, link, &cache, names_lost)?;
+    save_names_in_service(ctx, &cache, checked);
+    println!("Windows サービスのロックを解除しました。");
     Ok(())
 }
 
-/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。確かめなかった Vault の数を返す。
+/// 名前を確かめた結果。
+#[derive(Default)]
+pub(super) struct NameCheck {
+    /// 承認が要るかもしれないので飛ばした Vault。[`save_names_in_service`] が、確かめるコマンドを案内する。
+    pub skipped: Vec<String>,
+    /// 確かめられなかった Vault。同じコマンドの中では、もう頼まない。
+    pub failed: Vec<String>,
+}
+
+/// 1 回のコマンドで、サービスに名前を控えさせる Vault の数。残りは、次の同期かロック解除で頼む。
+const MAX_NAMES_PER_RUN: usize = 20;
+
+/// サービスが名前を控えていない Vault のメタデータを開かせ、承認ウィンドウに名前が出るようにする（#414）。
+///
+/// サービスは、メタデータを開いたときに名前を控える。この CLI で名前を確かめ済みの Vault は、ほかに開く機会が
+/// 無いので、`serk sync` と `serk unlock` の終わりに頼む。承認が要る Vault は頼まず、`checked` で飛ばした
+/// ものと合わせて、確かめるコマンドを 1 回だけ案内する。頼めなくても、同期とロックの解除は成功とする。
+pub(super) fn save_names_in_service(ctx: &Ctx, cache: &Cache, checked: NameCheck) {
+    let NameCheck {
+        skipped: mut ask,
+        failed,
+    } = checked;
+    let missing = (|| -> anyhow::Result<Vec<String>> {
+        let account = ctx.home.account()?;
+        let config = account.agent.clone().unwrap_or_default();
+        if !config.sealed_by_service {
+            return Ok(Vec::new());
+        }
+        let mut link =
+            crate::agent::open_link(ctx.caller.clone(), super::agent_pipe(Some(&config)), || {
+                anyhow::bail!("サービスが登録されていません")
+            })?;
+        let status = link.status_for(&account.tag)?;
+        let mut keys = crate::keys::AgentKeys::new(
+            link,
+            account.tag.clone(),
+            account.server_account(),
+            &config,
+        )
+        .with_home(ctx.home.clone());
+        let usable = |id: &String| {
+            cache.vaults.get(id).filter(|vault| {
+                config
+                    .stored
+                    .get(id)
+                    .is_some_and(|stored| stored.key_match(vault) != KeyMatch::Changed)
+            })
+        };
+        let unnamed = status.unnamed_vaults.unwrap_or_default();
+        for vault in unnamed
+            .iter()
+            .filter(|id| !ask.contains(id) && !failed.contains(id))
+            .filter_map(usable)
+            .take(MAX_NAMES_PER_RUN)
+        {
+            // 名前が出ないだけなので、開けなくても知らせない。鍵が違うときは、鍵を使うときに分かる
+            let _ = keys.confirm_metadata(vault);
+        }
+        Ok(status
+            .unnamed_vaults_needing_approval
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| usable(id).is_some())
+            .collect())
+    })()
+    .unwrap_or_default();
+    for id in missing {
+        if !ask.contains(&id) {
+            ask.push(id);
+        }
+    }
+    if !ask.is_empty() {
+        super::notify(&crate::keys::refresh_guide(&ask));
+    }
+}
+
+/// 名前と印を確かめていない Vault を、預けた鍵で確かめる。
 ///
 /// 毎回の承認にしていないと分かる Vault だけを確かめる。解錠のあとに、予告の無い承認の画面を
-/// 続けて出さないため。ほかの Vault は、書き込みか編集のときに確かめる。
+/// 続けて出さないため。ほかの Vault には、確かめるコマンドを案内する。
 pub(super) fn refresh_names(
     ctx: &Ctx,
     link: Link,
     cache: &Cache,
     names_lost: bool,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<NameCheck> {
     let account = ctx.home.account()?;
     let config = account.agent.clone().unwrap_or_default();
     let mut keys =
@@ -286,24 +360,61 @@ pub(super) fn refresh_names(
         .cloned()
         .collect();
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(NameCheck::default());
     }
     let status = keys.link.status()?;
-    let mut unchecked = 0;
+    let mut checked = NameCheck::default();
     for vault in pending {
         if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
-            unchecked += 1;
+            checked.skipped.push(vault.id);
             continue;
         }
         if let Err(e) = keys.confirm_metadata(&vault).and_then(|(_, saved)| saved) {
             eprintln!(
-                "警告: Vault {} の名前と高機密の印を確かめられませんでした（{e:#}）",
+                "警告: Vault {} の名前と高機密の設定を確認できませんでした（{e:#}）",
                 vault.id
             );
-            unchecked += 1;
+            checked.failed.push(vault.id);
         }
     }
-    Ok(unchecked)
+    Ok(checked)
+}
+
+/// 鍵を預けたばかりの Vault の名前と印を、その鍵で確かめる（#418）。
+///
+/// 利用者が選んで承認した Vault なので、毎回の承認の Vault でも、先に知らせてから確かめる。
+/// 確かめられなくても、鍵は預けてあるので、預託は失敗にしない。
+pub(crate) fn confirm_deposited(ctx: &Ctx, link: Link, vault: &crate::state::CachedVault) {
+    let account = match ctx.home.account() {
+        Ok(account) => account,
+        Err(e) => {
+            return super::notify(&format!("警告: デバイスの設定を読めませんでした（{e:#}）"));
+        }
+    };
+    let config = account.agent.clone().unwrap_or_default();
+    let mut keys =
+        crate::keys::AgentKeys::new(link, account.tag.clone(), account.server_account(), &config)
+            .with_home(ctx.home.clone());
+    if keys.unconfirmed(std::iter::once(vault)).is_empty() {
+        return;
+    }
+    let confirmed = (|| {
+        let status = keys.link.status()?;
+        if !never_prompts(&status, account.policy_marks.as_ref(), &vault.id) {
+            super::notify(&format!(
+                "Vault {} の名前を確認します。Windows の承認ウィンドウが表示されたら、承認してください",
+                vault.id
+            ));
+        }
+        keys.confirm_metadata(vault).and_then(|(_, saved)| saved)
+    })();
+    if let Err(e) = confirmed {
+        super::notify(&format!(
+            "警告: 鍵は登録しましたが、名前を確認できませんでした（{e:#}）。{}",
+            crate::keys::refresh_guide(std::slice::from_ref(&vault.id))
+        ));
+        super::forget_after_logout(&ctx.home, &mut keys.link, &account.tag);
+    }
 }
 
 /// この Vault の読み取りで承認の画面が出ないと分かるか。サービスは Vault ごとのポリシーを返さない
@@ -407,11 +518,11 @@ pub(crate) fn adopt_service_keys(
                 .agent
                 .as_mut()
                 .filter(|current| same && *current == config)
-                .context("エージェントの設定が変わりました。もう一度実行してください")?;
+                .context("Windows サービスの設定が変わりました。もう一度実行してください")?;
             current.sealed_by_service = true;
             Ok(())
         })?
-        .context("端末の設定が消えました")
+        .context("デバイスの設定が消えました")
 }
 
 #[cfg(test)]

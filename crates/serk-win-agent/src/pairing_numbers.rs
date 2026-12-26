@@ -72,7 +72,7 @@ impl PairingNumbers {
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let n: Self = serde_json::from_slice(bytes).map_err(|_| "形式が不正です".to_owned())?;
         if n.version != PAIRING_NUMBERS_VERSION {
-            return Err("版が違います".to_owned());
+            return Err("バージョンが違います".to_owned());
         }
         Ok(n)
     }

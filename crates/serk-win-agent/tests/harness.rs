@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "harness/batch_query.rs"]
+mod batch_query;
 #[path = "harness/fake_pairing.rs"]
 mod fake_pairing;
 #[path = "harness/other_accounts.rs"]

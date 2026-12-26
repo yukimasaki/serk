@@ -385,7 +385,7 @@ describe("鍵の階層の版 2", () => {
     expect(posts("/account/master-kdf")).toHaveLength(1);
   });
 
-  it("ほかの端末が第 2 段を切り替えたら、ロックし、ロックの解除で新しい世代の Account Key を開く", async () => {
+  it("ほかのデバイスが第 2 段を切り替えたら、ロックし、ロックの解除で新しい世代の Account Key を開く", async () => {
     const { secretKey, vaultId, itemId } = await v2Account();
     const session = await login(secretKey);
     server.kdfTarget = HIGHER;
@@ -399,7 +399,7 @@ describe("鍵の階層の版 2", () => {
     expect(session.item(vaultId, itemId)?.payload?.title).toBe("GitHub");
   });
 
-  it("ログインの処理のあいだにほかの端末が第 2 段を切り替えたら、ロックせずに新しい世代の Master Key に入れ替える", async () => {
+  it("ログインの処理のあいだにほかのデバイスが第 2 段を切り替えたら、ロックせずに新しい世代の Master Key に入れ替える", async () => {
     const { secretKey, vaultId, itemId } = await v2Account();
     const release = server.hold((m, p) => m === "GET" && p === "/api/v1/sync");
     const loggingIn = login(secretKey);
@@ -420,7 +420,7 @@ describe("鍵の階層の版 2", () => {
     expect(posts("/account/master-kdf")).toHaveLength(1);
   });
 
-  it("版 1 のセッションのあいだにほかの端末が版 2 に切り替えたら、ロックし、ロックの解除で版 2 として開く", async () => {
+  it("版 1 のセッションのあいだにほかのデバイスが版 2 に切り替えたら、ロックし、ロックの解除で版 2 として開く", async () => {
     server.kdfTarget = TARGET;
     const secretKey = newSecretKey();
     await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);
@@ -443,7 +443,7 @@ describe("鍵の階層の版 2", () => {
     expect(posts("/vaults").at(-1)!.body).toMatchObject({ key_hierarchy: 2, account_key_id: accountKeyId });
   });
 
-  it("版 1 の Vault の作成で版 2 の欄を断られたら（ほかの端末が版 2 にした）、同期で気づいてロックする", async () => {
+  it("版 1 の Vault の作成で版 2 の欄を断られたら（ほかのデバイスが版 2 にした）、同期で気づいてロックする", async () => {
     server.kdfTarget = TARGET;
     const secretKey = newSecretKey();
     await registerAccount(new ApiClient(), EMAIL, PASSWORD, secretKey);

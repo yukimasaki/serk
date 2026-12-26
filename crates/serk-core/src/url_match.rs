@@ -5,6 +5,8 @@
 //!
 //! - アイテムとページの URL は WHATWG URL の規則（`url` クレート）で解釈し、ホストを ASCII（Punycode）にして比べる。
 //!   パス・クエリ・フラグメント・ユーザー情報は比べない
+//! - アイテムの URL は `https://` を省ける（`example.com/login`）。省いた URL は `https` として扱う（#419）。
+//!   読む形は [`is_item_url`] にある。ページの URL では省略を認めない
 //! - アイテムが `https` なら `https` のページにだけ、`http` なら `http` と `https` のページに出す。
 //!   ページは `http` と `https` だけを扱う
 //! - 公開サフィックス一覧（ICANN と PRIVATE の両方）の登録可能ドメイン（eTLD+1）が同じなら候補にする。
@@ -19,6 +21,7 @@
 //! 取り込んだ版は [`public_suffix_list_version`] で読める。更新は `scripts/update-public-suffix-list.sh`。
 
 use std::collections::HashSet;
+use std::net::Ipv6Addr;
 use std::sync::OnceLock;
 
 use url::{Host, Url};
@@ -93,6 +96,10 @@ struct Parsed {
 impl Parsed {
     fn parse(raw: &str) -> Result<Self, UnsupportedUrl> {
         let url = Url::parse(raw).map_err(|_| UnsupportedUrl)?;
+        Self::from_url(&url, port_written_in(raw))
+    }
+
+    fn from_url(url: &Url, port_written: bool) -> Result<Self, UnsupportedUrl> {
         let https = match url.scheme() {
             "https" => true,
             "http" => false,
@@ -108,13 +115,121 @@ impl Parsed {
             https,
             host,
             port,
-            port_written: port_written_in(raw),
+            port_written,
         })
+    }
+
+    /// アイテムの URL を解釈する。`http`・`https` の URL でなければ、`https://` を省いた URL として読む。
+    ///
+    /// ページの URL には使わない（ブラウザが渡す URL には必ずスキームがある）。
+    fn parse_item(raw: &str) -> Result<Self, UnsupportedUrl> {
+        let parsed = Self::parse(raw).or_else(|_| Self::parse_without_scheme(raw))?;
+        // ポート 0 のページは無いので、どのページにも一致しない。
+        (parsed.port != 0).then_some(parsed).ok_or(UnsupportedUrl)
+    }
+
+    /// `https://` を省いた URL（`ホスト[:ポート][/パス][?クエリ][#フラグメント]`）を `https` として解釈する。
+    ///
+    /// WHATWG URL は、改行を取り除く、`\` を `/` とみなす、`1.5` を IP アドレスとみなすなど、幅広い文字列を
+    /// URL として読む。省略した形でそれを認めると、URL ではない値が意図しないホストになるので、狭い形だけを読む。
+    ///
+    /// ホストとポートを自分で切り出して確かめ、`url` クレートが全体を解釈した結果と突き合わせる。
+    /// 文字の検査に漏れがあっても、切り出したものと違うホストとして通さないため。
+    fn parse_without_scheme(raw: &str) -> Result<Self, UnsupportedUrl> {
+        let value = raw.trim();
+        if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(UnsupportedUrl);
+        }
+        let authority = value.split(['/', '?', '#']).next().unwrap_or("");
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (inner, tail) = rest.split_once(']').ok_or(UnsupportedUrl)?;
+            // IPv6 アドレスだけを通す（ゾーン ID は読めないので断る）。
+            let ip: Ipv6Addr = inner.parse().map_err(|_| UnsupportedUrl)?;
+            let port = match tail.strip_prefix(':') {
+                Some(port) => Some(port),
+                None if tail.is_empty() => None,
+                None => return Err(UnsupportedUrl),
+            };
+            (Host::Ipv6(ip), port)
+        } else {
+            let (host, port) = authority
+                .split_once(':')
+                .map_or((authority, None), |(h, p)| (h, Some(p)));
+            (host_without_scheme(host)?, port)
+        };
+        // `javascript:`・`https:` のように `:` のあとが数字でない値は、ポートではなくスキームとみなして断る。
+        let port = match port {
+            None => None,
+            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(p.parse::<u16>().map_err(|_| UnsupportedUrl)?)
+            }
+            Some(_) => return Err(UnsupportedUrl),
+        };
+        let url = Url::parse(&format!("https://{value}")).map_err(|_| UnsupportedUrl)?;
+        let same = url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host().map(|h| h.to_owned()) == Some(host)
+            && url.port_or_known_default() == Some(port.unwrap_or(443));
+        if !same {
+            return Err(UnsupportedUrl);
+        }
+        Self::from_url(&url, port.is_some())
     }
 
     fn same_origin(&self, other: &Self) -> bool {
         self.https == other.https && self.host == other.host && self.port == other.port
     }
+}
+
+/// `https://` を省いた URL の、角括弧の無いホストを解釈する。
+fn host_without_scheme(raw: &str) -> Result<Host, UnsupportedUrl> {
+    // 空のホスト（`//example.com`・`/example.com`）を断る。WHATWG URL は余分な `/` を読み飛ばし、
+    // パスの部分をホストとして読む。ユーザー情報（`@`）、`\`、`%`、`*`、`,` なども断る。
+    if raw.is_empty() || !raw.chars().all(is_host_char) {
+        return Err(UnsupportedUrl);
+    }
+    let host = Host::parse(raw).map_err(|_| UnsupportedUrl)?;
+    let accepted = match &host {
+        // `1.5` や `0x7f.1` を IP アドレスに直さない。
+        Host::Ipv4(ip) => ip.to_string() == raw,
+        Host::Ipv6(_) => false,
+        // ドットの無い名前は、URL ではない語（`none` など）や `tel:110` と区別できないので、`localhost` だけを読む。
+        Host::Domain(d) => {
+            let name = d.strip_suffix('.').unwrap_or(d);
+            d == "localhost"
+                || (name.contains('.')
+                    && name.split('.').all(|label| !label.is_empty())
+                    && name.chars().all(is_host_char))
+        }
+    };
+    accepted.then_some(host).ok_or(UnsupportedUrl)
+}
+
+/// `https://` を省いた URL のホストに使える文字。ASCII 以外は、国際化ドメイン名として `url` クレートが確かめる。
+///
+/// `url` クレートは和文の句読点と括弧もホストの文字として通すので、ここで断る（`「example.com」`、
+/// `example.com、example.org`）。ドットとして読む `。`・`．`・`｡` は通す。
+fn is_host_char(c: char) -> bool {
+    match c {
+        '-' | '_' | '.' => true,
+        // 一般句読点（ダッシュ、引用符、`…` など）
+        '\u{2010}'..='\u{2027}' | '\u{2030}'..='\u{205e}' => false,
+        // 和文の句読点と括弧（`。` は U+3002）、縦書き形・小字形、半角の `｢`・`｣`・`､`
+        '\u{3001}' | '\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}' => false,
+        '\u{fe10}'..='\u{fe19}' | '\u{fe30}'..='\u{fe6f}' | '\u{ff62}'..='\u{ff64}' => false,
+        _ => !c.is_ascii() || c.is_ascii_alphanumeric(),
+    }
+}
+
+/// アイテムの URL として照合に使える値か。WebUI が、候補に出ない URL を保存の前に知らせるために使う。
+///
+/// - `http`・`https` の URL
+/// - `https://` を省いた URL。ドットを含むホスト名、`localhost`、IPv4 アドレス（`192.0.2.10` の形）、
+///   `[ ]` で囲んだ IPv6 アドレスに、ポート・パス・クエリ・フラグメントを付けられる。
+///   ほかのスキーム、ユーザー情報（`a@b`）、空白・制御文字、パスだけの値、ドットの無い名前は読まない
+pub fn is_item_url(value: &str) -> bool {
+    Parsed::parse_item(value).is_ok()
 }
 
 /// 解釈済みの URL の元の文字列に、ポートが書かれていたか。
@@ -147,7 +262,7 @@ fn port_written_in(raw: &str) -> bool {
 /// `host_only` は、アイテムごとの「ホストが一致したときだけ」の設定。
 /// 解釈できない URL、`http`・`https` 以外のページは、候補にしない（`None`）。
 pub fn match_url(item_url: &str, host_only: bool, page_url: &str) -> Option<UrlMatch> {
-    let item = Parsed::parse(item_url).ok()?;
+    let item = Parsed::parse_item(item_url).ok()?;
     let page = Parsed::parse(page_url).ok()?;
     match_parsed(&item, host_only, &page)
 }
@@ -182,7 +297,7 @@ fn match_parsed(item: &Parsed, host_only: bool, page: &Parsed) -> Option<UrlMatc
 pub fn match_item(item_urls: &[&str], host_only: bool, chain: &[&str]) -> Option<UrlMatch> {
     let items: Vec<Parsed> = item_urls
         .iter()
-        .filter_map(|u| Parsed::parse(u).ok())
+        .filter_map(|u| Parsed::parse_item(u).ok())
         .collect();
     let frames: Vec<Parsed> = chain
         .iter()
@@ -281,7 +396,16 @@ fn rules() -> &'static Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_vectors::{FRAME_MATCH_VECTORS, REGISTRABLE_DOMAIN_VECTORS, URL_MATCH_VECTORS};
+    use crate::test_vectors::{
+        FRAME_MATCH_VECTORS, ITEM_URL_VECTORS, REGISTRABLE_DOMAIN_VECTORS, URL_MATCH_VECTORS,
+    };
+
+    #[test]
+    fn item_url_vectors() {
+        for (value, expected) in ITEM_URL_VECTORS {
+            assert_eq!(is_item_url(value), *expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn url_match_vectors() {

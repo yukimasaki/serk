@@ -189,7 +189,7 @@ describe("ログインで止まったとき", () => {
       expect(opened.getSnapshot().rolledBack).toBeNull();
     });
 
-    it("ほかの端末が続きから確定しても、その確認値を取り込める", async () => {
+    it("ほかのデバイスが続きから確定しても、その確認値を取り込める", async () => {
       const { secretKey, vaultId, title, id } = await restoredToPending();
       await (await confirmLogin(secretKey)).logout();
       const mine = stored();
@@ -492,6 +492,16 @@ describe("Vault とアイテムだけが止まったとき", () => {
       expect(session.getSnapshot().restored).toMatchObject({ confirmed: true, signers: 1 });
       server.creatorRegistries.set(EMAIL, restored);
       await session.sync();
+      expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
+    });
+
+    it("アカウントの鍵を作り直したら、署名鍵の知らせを出さない", async () => {
+      const { secretKey, session, lost } = await revokedOnce();
+      server.creatorRegistries.set(EMAIL, lost);
+      await session.sync();
+      await session.confirmServerRestore(PASSWORD, secretKey, { accountKey: false, vaults: 1, creators: true, items: 0 });
+      expect(session.getSnapshot().restored).toMatchObject({ signers: 1 });
+      await rotateAccountKey(session, secretKey);
       expect(session.getSnapshot().restored).toEqual({ confirmed: true, accountKey: false, vaults: [] });
     });
 

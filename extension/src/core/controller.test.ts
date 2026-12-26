@@ -51,6 +51,7 @@ import {
   recoveryNotice,
   revokedNotice,
 } from "./controller";
+import { CLIPBOARD_ACTIVE_RETRIES, CLIPBOARD_ACTIVE_RETRY_MS, CLIPBOARD_CLEAR_MS, CLIPBOARD_GIVE_UP_MS, SESSION_CLIPBOARD } from "./clipboard";
 import type { Request, Response } from "./messages";
 import { LOCAL_ACCOUNT, LOCAL_REVOCATIONS, SESSION_ACCESS_TOKEN, SESSION_AGENT_APPROVAL, SESSION_LAST_ACTIVE, SESSION_UNLOCK, MAX_HELD_DEPTH, heldAccounts, parseAccount, parseUnlock } from "./storage";
 
@@ -952,6 +953,314 @@ describe("候補と入力（ADR 0014 の 4）", () => {
   });
 });
 
+describe("ログイン情報のコピー（#414）", () => {
+  it("求めた 1 つの値だけを応答に入れ、表示の状態にはパスワードを入れない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const target = { vaultId: loginVault().id, itemId: loginVault().items[0]!.id };
+    const password = await call(c, { type: "getLoginField", ...target, field: "password" });
+    expect(password).toMatchObject({ ok: true, value: "site-password-1" });
+    expect(JSON.stringify(password.view)).not.toContain("site-password-1");
+    expect(password.view.items.find((i) => i.id === target.itemId)).toMatchObject({ username: "alice", hasPassword: true });
+    const username = await call(c, { type: "getLoginField", ...target, field: "username" });
+    expect(username).toMatchObject({ ok: true, value: "alice" });
+    expect(JSON.stringify(username)).not.toContain("site-password-1");
+  });
+
+  it("無いアイテムと、ロック中は断る", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const target = { vaultId: loginVault().id, itemId: loginVault().items[0]!.id };
+    expect(await call(c, { type: "getLoginField", ...target, itemId: "missing", field: "password" })).toMatchObject({ ok: false });
+    await call(c, { type: "lock" });
+    const locked = await call(c, { type: "getLoginField", ...target, field: "password" });
+    expect(locked).toMatchObject({ ok: false, error: "ロックされています。" });
+    expect(JSON.stringify(locked)).not.toContain("alice");
+  });
+});
+
+describe("コピーした値を消す（#430）", () => {
+  const digest = { salt: "ab".repeat(16), hash: "cd".repeat(32) };
+  const other = { salt: "ef".repeat(16), hash: "01".repeat(32) };
+  const begin = { type: "clipboard", step: "begin", digest } as const;
+  const done = { type: "clipboard", step: "done" } as const;
+  const failed = { type: "clipboard", step: "failed" } as const;
+
+  it("30 秒たつまで消さず、service worker が起き直していても消す。保存するのは時刻と照合の値だけ", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    expect(platform.clipboard.at).toBe(platform.clock.now + CLIPBOARD_CLEAR_MS);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toEqual({ digest, at: platform.clipboard.at, writing: false, previous: null });
+    platform.clock.now += CLIPBOARD_CLEAR_MS - 1;
+    await c.onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.clock.now += 1;
+    await new Controller(platform).onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.clipboard.at).toBeNull();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+    await c.onClipboardAlarm();
+  });
+
+  it("続けてコピーしたら、新しいほうの期限で消す。書き込めなかったら、前の期限に戻す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    const first = platform.clipboard.at!;
+    platform.clock.now += 10_000;
+    await call(c, begin);
+    expect(platform.clipboard.at).toBe(first + 10_000);
+    await call(c, failed);
+    expect(platform.clipboard.at).toBe(first);
+    await call(c, begin);
+    await call(c, done);
+    platform.clock.now = first;
+    await c.onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([]);
+  });
+
+  it("書き込めたか分からないままポップアップが閉じたら、前のコピーとも比べる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    await call(c, { ...begin, digest: other });
+    platform.clock.now += CLIPBOARD_CLEAR_MS;
+    await new Controller(platform).onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([[other, digest]]);
+    expect(platform.clipboard.at).toBeNull();
+  });
+
+  it("何もコピーしていないところで書き込みに失敗したら、消す予定を残さない", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, failed);
+    expect(platform.clipboard.at).toBeNull();
+    await call(c, { type: "lock" });
+    await c.onClipboardAlarm();
+    expect(platform.clipboard.cleared).toEqual([]);
+  });
+
+  it.each([
+    ["ロック", (c: Controller) => call(c, { type: "lock" })],
+    ["ログアウト", (c: Controller) => call(c, { type: "logout" })],
+    ["端末のロック", (c: Controller) => c.onDeviceLocked()],
+    ["service worker が起き直したあとの端末のロック", () => new Controller(platform).onDeviceLocked()],
+  ])("%sですぐに消す", async (_, act) => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    await act(c);
+    await vi.waitFor(() => expect(platform.clipboard.cleared).toEqual([[digest]]));
+    await vi.waitFor(() => expect(platform.clipboard.at).toBeNull());
+  });
+
+  it("書き込んでいるあいだにロックされたら、書き込みが終わったところで消す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, { type: "lock" });
+    // ポップアップが閉じて `done` が届かなくても、期限は残す。
+    await vi.waitFor(() => expect(platform.clipboard.at).not.toBeNull());
+    const before = platform.clipboard.cleared.length;
+    await call(c, done);
+    expect(platform.clipboard.cleared).toHaveLength(before + 1);
+    expect(platform.clipboard.at).toBeNull();
+    // ロック中は、新しいコピーを始めない。
+    expect(await call(c, begin)).toMatchObject({ ok: false });
+  });
+
+  it("消せなければやり直し、5 分であきらめる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.clipboard.clearIfMatches = async () => {
+      throw new Error("offscreen");
+    };
+    platform.clock.now += CLIPBOARD_CLEAR_MS;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
+    platform.clock.now += CLIPBOARD_GIVE_UP_MS;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+});
+
+describe("端末のロック中に消せなかった値を、解除のあとに消す（#441）", () => {
+  const digest = { salt: "ab".repeat(16), hash: "cd".repeat(32) };
+  const begin = { type: "clipboard", step: "begin", digest } as const;
+  const done = { type: "clipboard", step: "done" } as const;
+
+  /** `onDeviceLocked` が待たずに始めた消去のキューを、片付けられるまで待つ。 */
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  /** 端末のロック中と同じく、クリップボードを読めない状態をまねる。 */
+  const failClear = () => {
+    platform.clipboard.clearIfMatches = async () => {
+      throw new Error("offscreen");
+    };
+  };
+  /** クリップボードが読めるようになった状態に戻す。 */
+  const restoreClear = () => {
+    platform.clipboard.clearIfMatches = async (digests) => {
+      platform.clipboard.cleared.push(digests);
+    };
+  };
+
+  it("ロック中に失敗しても消す予定が session に残り、解除で消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    // `chrome.storage.session.clear()` のあとに、消す予定が書き戻される。
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: false, previous: null });
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("10 分ロックしてもあきらめず、解除のあとに消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.clock.now += 10 * 60 * 1000;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("service worker が止まって起き直しても、消す予定が残って解除で消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    // 端末のロックを、起き直したあとの service worker で受ける。
+    await new Controller(platform).onDeviceLocked();
+    await settle();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: false });
+    expect(platform.clipboard.cleared).toEqual([]);
+    // 解除も、さらに起き直したあとの service worker で受ける。
+    platform.locked = false;
+    restoreClear();
+    await new Controller(platform).onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("解除のあと最初に失敗したら、数秒おきに数回やり直す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let attempts = 0;
+    platform.clipboard.clearIfMatches = async (digests) => {
+      attempts += 1;
+      if (attempts < 3) throw new Error("offscreen");
+      platform.clipboard.cleared.push(digests);
+    };
+    await c.onDeviceActive();
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS);
+    expect(attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS);
+    expect(attempts).toBe(3);
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS * (CLIPBOARD_ACTIVE_RETRIES + 2));
+    expect(attempts).toBe(3);
+  });
+
+  it("解除のあとのやり直しは数回で止まり、それ以降は定期の確認に任せる", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let attempts = 0;
+    platform.clipboard.clearIfMatches = async () => {
+      attempts += 1;
+      throw new Error("offscreen");
+    };
+    await c.onDeviceActive();
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_ACTIVE_RETRY_MS * (CLIPBOARD_ACTIVE_RETRIES + 3));
+    expect(attempts).toBe(CLIPBOARD_ACTIVE_RETRIES + 1);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeDefined();
+  });
+
+  it("ロック中に別のものがコピーされていたら、解除しても残す", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    await call(c, done);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    platform.locked = false;
+    // 中身が違うので消さない（"kept"）。
+    platform.clipboard.clearIfMatches = async () => undefined;
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+
+  it("書き込みの途中でロックし、ポップアップが閉じたままでも、解除のあとに消える", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    await call(c, begin);
+    platform.locked = true;
+    failClear();
+    await c.onDeviceLocked();
+    await settle();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: true });
+    platform.clock.now += CLIPBOARD_CLEAR_MS;
+    await c.onClipboardAlarm();
+    expect(platform.session.read(SESSION_CLIPBOARD)).toMatchObject({ digest, writing: true });
+    expect(platform.clipboard.cleared).toEqual([]);
+    platform.locked = false;
+    restoreClear();
+    await c.onDeviceActive();
+    expect(platform.clipboard.cleared).toEqual([[digest]]);
+    expect(platform.session.read(SESSION_CLIPBOARD)).toBeUndefined();
+  });
+});
+
 describe("ワンタイムパスワード（#273）", () => {
   // RFC 6238 の例のセットアップキー（"12345678901234567890" の Base32）。59 秒の時点で 6 桁は 287082。
   const SETUP_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -1116,6 +1425,220 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(v.notices).toEqual([LOCKED_AGENT]);
       expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     }
+  });
+
+  describe("解錠中のポリシーの変更（#420）", () => {
+    const settle = async () => {
+      for (let i = 0; i < 5; i += 1) await flush();
+    };
+    const both = () => [loginVault().id, secretVault().id];
+
+    async function unlocked(vaultIds = both()) {
+      const agent = agentFor(vaultIds);
+      agent.state.unlockSession = "boot-1";
+      const c = new Controller(platform);
+      await agentLogin(c);
+      expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      return { agent, c };
+    }
+    const unlocks = (agent: FakeAgent) => agent.received.filter((m) => m.type === "unlock").length;
+
+    it("外れた Vault の鍵と平文だけを捨て、残りの Vault は解錠したまま使える", async () => {
+      const { agent, c } = await unlocked();
+      expect(c.view().items).toHaveLength(2);
+      agent.setPolicy([loginVault().id]);
+      // 通信も待ちも挟まずに捨てる
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+      expect(c.view().items.map((i) => i.vaultId)).toEqual([loginVault().id]);
+      expect(c.view().vaults.map((v) => v.id)).toEqual([loginVault().id]);
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", notices: [AGENT_POLICY_CHANGED] });
+      expect(c.view().scopeChange).toBeUndefined();
+      expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+      expect((await call(c, { type: "sync" })).view.items.map((i) => i.vaultId)).toEqual([loginVault().id]);
+
+      // 許可が戻っても、鍵は戻らない
+      agent.setPolicy(both());
+      await settle();
+      expect(c.status()).toBe("unlocked");
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+      expect(unlocks(agent)).toBe(1);
+    });
+
+    it("最初の同期のどのページの前で Vault が外れても、その Vault の平文を残さない", async () => {
+      server.pageSize = 1;
+      // 先のページで届くほうの Vault を外す
+      let pages = 1;
+      for (let at = 1; at <= pages; at += 1) {
+        const agent = agentFor(both());
+        agent.state.unlockSession = "boot-1";
+        const c = new Controller(platform);
+        await agentLogin(c);
+        const real = globalThis.fetch;
+        let seen = 0;
+        vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+          if (input.includes("/sync") && ++seen === at) agent.setPolicy([secretVault().id]);
+          return real(input, init);
+        });
+        await call(c, { type: "unlockAgent" });
+        await settle();
+        expect((await call(c, { type: "sync" })).view.status).toBe("unlocked");
+        vi.stubGlobal("fetch", real);
+        pages = Math.max(pages, seen > at ? Math.min(seen, server.items.size + server.vaults.size) : pages);
+        expect(c.view().items.map((i) => i.vaultId), `${at} ページ目`).toEqual([secretVault().id]);
+        await call(c, { type: "logout" });
+      }
+      expect(pages).toBeGreaterThan(2);
+    });
+
+    it("解錠直後の同期の途中で Vault が外れたら、残りの Vault の同期をやり直した結果を返す", async () => {
+      for (const type of ["unlockAgent", "sync"] as const) {
+        const agent = agentFor(both());
+        agent.state.unlockSession = "boot-1";
+        const c = new Controller(platform);
+        await agentLogin(c);
+        if (type === "sync") await call(c, { type: "unlockAgent" });
+        const real = globalThis.fetch;
+        let changed = false;
+        vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+          if (input.includes("/sync") && !changed) {
+            changed = true;
+            agent.setPolicy([loginVault().id]);
+          }
+          return real(input, init);
+        });
+        const res = await call(c, { type });
+        vi.stubGlobal("fetch", real);
+        expect(res, type).toMatchObject({ ok: true, view: { status: "unlocked" } });
+        expect(res.view.items.map((i) => i.vaultId), type).toEqual([loginVault().id]);
+        await call(c, { type: "logout" });
+      }
+    });
+
+    it("状態の通知を読めなければ、つなぎを切ってロックする", async () => {
+      const bad: Record<string, unknown>[] = [
+        { locked: true, unlock_generation: null, unlock_timeout_secs: 0 },
+        { unlock_timeout_secs: "900" },
+        { policy_version: "2" },
+        { transfer_formats: "3" },
+      ];
+      for (const fields of bad) {
+        const { agent, c } = await unlocked();
+        agent.emitRaw(fields);
+        await settle();
+        expect(c.view(), JSON.stringify(fields)).toMatchObject({ status: "locked", agent: "disconnected", notices: [AGENT_DISCONNECTED] });
+        expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+        // 読める状態に戻れば、解錠し直せる
+        expect((await call(c, { type: "unlockAgent" })).view.status).toBe("unlocked");
+      }
+    });
+
+    it("一覧が変わらない変更では、何も捨てず、自動ロックの時刻も延ばさない", async () => {
+      const { agent, c } = await unlocked();
+      const lockAt = platform.lockAt;
+      platform.clock.now += 60_000;
+      agent.setPolicy(both());
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", notices: [] });
+      expect(c.view().items).toHaveLength(2);
+      expect(platform.lockAt).toBe(lockAt);
+      // 続けたあとも、次のロックの通知でロックする
+      agent.set({ locked: true, unlockGeneration: null });
+      await settle();
+      expect(c.view()).toMatchObject({ status: "locked", notices: [LOCKED_AGENT] });
+    });
+
+    it("Vault が増えたら、解錠したまま案内を出し、取りやめると消す", async () => {
+      const { agent, c } = await unlocked([loginVault().id]);
+      agent.setPolicy(both());
+      await settle();
+      expect(c.view()).toMatchObject({ status: "unlocked", scopeChange: { state: "needed", signsOut: false } });
+      expect(c.holdsVaultKey(loginVault().id)).toBe(true);
+      const res = await call(c, { type: "scopeChangeCancel" });
+      expect(res.view.status).toBe("unlocked");
+      expect(res.view.scopeChange).toBeUndefined();
+    });
+
+    it("1 つも残らないか、別の相手への許可しか無ければロックする", async () => {
+      for (const other of [false, true]) {
+        const { agent, c } = await unlocked();
+        if (other) agent.others = both().map((vaultId) => ({ vaultId, ...agentPeer(), accountId: "other" }));
+        agent.setPolicy([]);
+        await settle();
+        expect(c.status()).toBe("locked");
+        expect(c.holdsVaultKey(loginVault().id)).toBe(false);
+      }
+    });
+
+    it("解錠が続いていると確かめられなければロックする", async () => {
+      const cases: Record<string, Partial<FakeAgentState>> = {
+        "番号が無い": { policyVersion: 2, unlockGeneration: 2, unlockSession: undefined },
+        "解錠し直した": { policyVersion: 2, unlockGeneration: 2, unlockSession: "boot-2" },
+        "ペアリングのやり直し": { unlockGeneration: 2, unlockSession: "boot-2" },
+        "再起動して、ほかの値が同じに戻った": { unlockSession: "other-1" },
+        "解錠の世代だけが違う": { unlockGeneration: 2 },
+        "版が戻った": { policyVersion: 0, unlockGeneration: 2 },
+        "途中の版が届かなかった": { policyVersion: 3, unlockGeneration: 3 },
+        "ロックの世代が違う": { policyVersion: 2, unlockGeneration: 2, lockEpoch: 2 },
+      };
+      for (const [name, change] of Object.entries(cases)) {
+        const { agent, c } = await unlocked();
+        agent.set(change);
+        await settle();
+        expect(c.status(), name).toBe("locked");
+        expect(c.holdsVaultKey(loginVault().id), name).toBe(false);
+      }
+    });
+
+    it("承認を待っているあいだにポリシーが変わったら、受け取った鍵を使わない", async () => {
+      const agent = agentFor(both());
+      agent.state.unlockSession = "boot-1";
+      const c = new Controller(platform);
+      await agentLogin(c);
+      // 応答は変更の前の版、届いた状態は変更のあとの版にする
+      agent.hold();
+      const pending = call(c, { type: "unlockAgent" });
+      await settle();
+      agent.setPolicy([loginVault().id]);
+      agent.state = { ...agent.state, policyVersion: 1, unlockGeneration: 1, extensionVaults: both() };
+      agent.release();
+      expect((await pending).view.status).toBe("locked");
+      expect(c.holdsVaultKey(secretVault().id)).toBe(false);
+    });
+  });
+
+  it("自動ロックは、常駐エージェントがロックするまでの時間より長いものを選べない。保存した値は残す", async () => {
+    await platform.local.set({ settings: { autoLockMinutes: 240 } });
+    const agent = agentFor([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    // 時間を伝えない古いサービスでは 15 分とみなす
+    let v = (await call(c, { type: "unlockAgent" })).view;
+    expect(v).toMatchObject({ autoLockMinutes: 15, autoLockChoices: [1, 5, 15] });
+    expect(platform.lockAt).toBe(platform.clock.now + 15 * 60 * 1000);
+    expect((await call(c, { type: "setAutoLock", minutes: 30 })).ok).toBe(false);
+    for (const [secs, minutes, choices] of [[3600, 60, [1, 5, 15, 30, 60]], [600, 10, [1, 5, 10]], [30, 0.5, [0.5]]] as const) {
+      agent.unlockTimeoutSecs = secs;
+      agent.set({});
+      await flush();
+      v = c.view();
+      expect(v).toMatchObject({ autoLockMinutes: minutes, autoLockChoices: choices });
+    }
+    expect(platform.local.read("settings")).toEqual({ autoLockMinutes: 240 });
+    // 選択肢に無い時間を選んだら、それ以上で最も短い選択肢として保存する。実際に使うのはポリシーの時間
+    agent.unlockTimeoutSecs = 600;
+    agent.set({});
+    await flush();
+    v = (await call(c, { type: "setAutoLock", minutes: 10 })).view;
+    expect(v.autoLockMinutes).toBe(10);
+    expect(platform.local.read("settings")).toEqual({ autoLockMinutes: 15 });
+    expect(platform.lockAt).toBe(platform.clock.now + 10 * 60 * 1000);
+    await call(c, { type: "setAutoLock", minutes: 5 });
+    expect(platform.lockAt).toBe(platform.clock.now + 5 * 60 * 1000);
+    // 拡張だけで解錠する形では、保存した値をそのまま使う
+    await call(c, { type: "logout" });
+    platform.connectNative = undefined;
+    expect(c.view()).toMatchObject({ autoLockMinutes: 5, autoLockChoices: [1, 5, 15, 30, 60, 240] });
   });
 
   it("つなぎが切れたらロックし、つなぎ直しただけでは解錠しない", async () => {
@@ -1694,9 +2217,10 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     pending_login_id: "pending-1",
     poll_secret: "poll-secret-1",
     user_code: "ABCD-EFGH",
-    device_name: "Chrome 拡張",
-    verification_uri: `${BASE}/login/approve`,
-    verification_uri_complete: `${BASE}/login/approve`,
+    device_name: "Chrome 拡張機能",
+    // サーバが実際に返す形（crates/serk-server/tests/extension_approval.rs と同じ。#415）
+    verification_uri: `${BASE}/login/approve?flow=extension`,
+    verification_uri_complete: `${BASE}/login/approve?flow=extension#code=ABCD-EFGH`,
     // 控えを読むときに期限切れと見なされないよう、実際の現在時刻から先にする。
     expires_at: Date.now() + 60 * 60 * 1000,
     interval: 5,
@@ -1750,7 +2274,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       path: "/auth/extension-approvals/start",
       body: {
         email: EMAIL,
-        device_name: "Chrome 拡張",
+        device_name: "Chrome 拡張機能",
         extension_id: "test-extension",
         vault_ids: [loginVault().id, secretVault().id],
       },
@@ -1914,7 +2438,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       pendingLoginId: "pending-1",
       pollSecret: "poll-secret-1",
       userCode: "ABCD-EFGH",
-      verificationUri: `${BASE}/login/approve`,
+      verificationUri: `${BASE}/login/approve?flow=extension`,
       expiresAt: STARTED.expires_at,
       interval: 5,
     });
@@ -1984,8 +2508,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       pendingLoginId: "pending-1",
       pollSecret: "poll-secret-1",
       userCode: "ABCD-EFGH",
-      verificationUri: `${BASE}/login/approve`,
-      verificationUriComplete: `${BASE}/login/approve`,
+      verificationUri: `${BASE}/login/approve?flow=extension`,
+      verificationUriComplete: `${BASE}/login/approve?flow=extension#code=ABCD-EFGH`,
       expiresAt: STARTED.expires_at,
       interval: 5,
     });
@@ -4059,9 +4583,9 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
           const cases: [string, (a: FakeAgent) => void, string, string[]][] = [
             ["none", (a) => (a.keys = new Map()), AGENT_KEY_STALE, [AGENT_KEY_STALE]],
             ["old", (a) => (a.keys = new Map([[loginVault().id, new Map([[0, seeded.vaultKeys[loginVault().id]!]])]])), AGENT_KEY_STALE, [AGENT_KEY_STALE]],
-            ["wrong", (a) => (a.wrongKey = new Uint8Array(32).fill(7)), NO_VAULT, ["開けない Vault があります。"]],
+            ["wrong", (a) => (a.wrongKey = new Uint8Array(32).fill(7)), NO_VAULT, ["ロックされている Vault があります。"]],
             ["canceled", (a) => (a.deny = { code: "denied", reason: "hello_canceled" }), "承認されませんでした。", []],
-            ["timeout", (a) => (a.deny = { code: "denied", reason: "timeout" }), "承認の画面が時間切れになりました。", []],
+            ["timeout", (a) => (a.deny = { code: "denied", reason: "timeout" }), "承認がタイムアウトしました。", []],
             ["drop", (a) => a.hold(), AGENT_UNAVAILABLE, []],
           ];
           for (const [name, prepare, error, notices] of cases) {
@@ -4204,7 +4728,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
               const locked = event === "lock" || event === "device";
               expect(c.view().status, event).toBe(locked ? "locked" : "unlocked");
               if (event === "policy") expect(res).toMatchObject({ error: AGENT_POLICY_CHANGED });
-              if (event === "agentLock") expect(res).toMatchObject({ error: "承認のあいだに常駐エージェントがロックされました。" });
+              if (event === "agentLock") expect(res).toMatchObject({ error: "承認中に Windows サービスがロックされました。" });
               if (locked) expect(snapshot(), event).toEqual({ ...kept, unlock: undefined });
               await expectUntouched(change, locked ? snapshot() : kept);
             }

@@ -23,11 +23,13 @@ use rsa::traits::PublicKeyParts;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::engine::{AccessRequest, ConfirmText, ForgetRequest};
-use crate::protocol::{DeclaredCaller, KeySelector, Operation, RecordKind};
+use crate::engine::{AccessRequest, BatchBind, ConfirmText, ForgetRequest};
+use crate::protocol::{
+    BatchManifestEntry, BatchMode, DeclaredCaller, KeySelector, Operation, RecordKind,
+};
 
 /// 正規化した承認の要求の形の名前。形を変えたら上げる（承認ヘルパーはこれを見て断れる）。
-pub const REQUEST_FORMAT: &str = "serk-approval-request/v1";
+pub const REQUEST_FORMAT: &str = "serk-approval-request/v2";
 /// 承認の鍵の名前（`KeyCredentialManager`）。`enroll` が作り、承認ヘルパーが署名に使う。
 pub const APPROVAL_KEY_NAME: &str = "serk-approval-v1";
 /// 署名の対象の先頭に置く区切り。ほかの用途の署名と取り違えないため。
@@ -36,7 +38,7 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"serk-approval/v1\n";
 ///
 /// 拡張の解錠の署名は、ほかの承認（[`REQUEST_FORMAT`]）と形の名前も署名の区切りも分ける。鍵を外へ
 /// 渡す承認なので、ほかの承認の署名を流用されないようにし、承認ヘルパーも形の名前で見分ける。
-pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v2";
+pub const EXTENSION_REQUEST_FORMAT: &str = "serk-extension-unlock-request/v3";
 /// ブラウザ拡張の解錠の署名の区切り。
 pub const EXTENSION_SIGNATURE_DOMAIN: &[u8] = b"serk-extension-unlock/v1\n";
 /// 承認の要求の期限。
@@ -90,6 +92,36 @@ fn list_digest(label: &str, items: &[String]) -> String {
     for i in items {
         h.update((i.len() as u64).to_be_bytes());
         h.update(i.as_bytes());
+    }
+    hex(&h.finalize())
+}
+
+/// バッチで承認する暗号文の一覧の SHA-256（16 進）。
+///
+/// `(item_id, revision)` の昇順にそろえ、長さ前置で結合する（走査順の違いを区別し、境界を一意にする）。
+/// [`payload_digest`] や [`list_digest`] とドメインを分ける。
+pub fn batch_list_digest(
+    mode: BatchMode,
+    vault_id: &str,
+    target_title: Option<&str>,
+    entries: &[BatchManifestEntry],
+) -> String {
+    let mut sorted: Vec<&BatchManifestEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| (&a.item_id, a.revision).cmp(&(&b.item_id, b.revision)));
+    let mut h = Sha256::new();
+    h.update(b"serk-approval/batch-list/v1\0");
+    h.update(mode.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(vault_id.as_bytes());
+    h.update(b"\0");
+    h.update(target_title.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update((sorted.len() as u64).to_be_bytes());
+    for e in sorted {
+        h.update((e.item_id.len() as u64).to_be_bytes());
+        h.update(e.item_id.as_bytes());
+        h.update(e.revision.to_be_bytes());
+        h.update(e.sha256.as_bytes());
     }
     hex(&h.finalize())
 }
@@ -203,6 +235,18 @@ pub struct Subject {
     pub unlock_agent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub creator_account_id: Option<String>,
+    /// `batch_approve` の処理の種別（`find_by_title` / `list_metadata`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_mode: Option<BatchMode>,
+    /// `find_by_title` の検索対象の生のタイトル。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_title: Option<String>,
+    /// 封印した一覧の件数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<usize>,
+    /// 封印した一覧のダイジェスト（[`batch_list_digest`]）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_digest: Option<String>,
 }
 
 impl Subject {
@@ -233,6 +277,10 @@ impl Subject {
             extension_account_id: None,
             unlock_agent: None,
             creator_account_id: None,
+            batch_mode: None,
+            target_title: None,
+            item_count: None,
+            list_digest: None,
         }
     }
 
@@ -308,6 +356,23 @@ impl Subject {
         }
     }
 
+    /// バッチ検索・一覧。`Subject::access` の末尾に、封印済み一覧の要約を 4 フィールド足す。
+    pub fn batch(
+        req: &AccessRequest,
+        bind: &BatchBind,
+        revision: Option<u64>,
+        persist: Option<bool>,
+        payload_sha256: Option<String>,
+    ) -> Self {
+        Self {
+            batch_mode: Some(bind.mode),
+            target_title: bind.target_title.clone(),
+            item_count: Some(bind.item_count),
+            list_digest: Some(bind.list_digest.clone()),
+            ..Self::access(req, revision, persist, payload_sha256)
+        }
+    }
+
     /// ポリシーの変更。本文の SHA-256 と、適用する版番号に署名させる（ADR 0011 の 4）。
     pub fn policy(body: &[u8], version: u64) -> Self {
         Self {
@@ -327,18 +392,21 @@ impl Subject {
     }
 
     /// 拡張に出す Vault の変更を、変更後の本文・元の版・次の版・増える Vault の鍵に結び付ける
-    /// （ADR 0014 の 9-3）。`body_sha256` は変更後の本文の SHA-256。
+    /// （ADR 0014 の 9-3）。`body_sha256` は変更後の本文の SHA-256。`added_metadata` は、増える Vault の
+    /// ID と、画面に出す名前を読んだメタデータを順に並べる。
     pub fn set_extension_vaults(
         from_version: u64,
         next_version: u64,
         body_sha256: [u8; 32],
         added_key_ids: &[String],
+        added_metadata: &[String],
     ) -> Self {
         Self {
             policy_base_version: Some(from_version),
             policy_version: Some(next_version),
             policy_sha256: Some(hex(&body_sha256)),
             targets_sha256: Some(list_digest("set-extension-vaults", added_key_ids)),
+            payload_sha256: Some(list_digest("set-extension-vaults-metadata", added_metadata)),
             ..Self::empty(ApprovalKind::Policy)
         }
     }
@@ -458,15 +526,6 @@ pub struct ApprovalChallenge {
     pub expires_in_secs: u64,
 }
 
-/// 確認のウィンドウに出す文面（正規化した要求の一部）。
-#[derive(Serialize)]
-struct PromptSer<'a> {
-    heading: &'a str,
-    body: &'a str,
-    approve_label: &'a str,
-    timed_label: Option<&'a str>,
-}
-
 /// 正規化した要求。フィールドの順と型を固定し、空白なしの JSON にする（浮動小数を使わない）。
 #[derive(Serialize)]
 struct Canonical<'a> {
@@ -480,7 +539,8 @@ struct Canonical<'a> {
     generation: Option<u64>,
     subject: &'a Subject,
     choices: &'a [String],
-    prompt: PromptSer<'a>,
+    /// 承認ウィンドウの中身。画面に出すものは、すべてここに入れて署名の対象にする。
+    prompt: &'a ConfirmText,
 }
 
 /// 保留中の承認の要求。
@@ -543,14 +603,14 @@ impl ApprovalError {
             }
             ApprovalError::Expired => "承認の要求の期限が切れました。やり直してください",
             ApprovalError::Locked => {
-                "承認のあいだにロックされたので、取りやめました。解錠してからやり直してください"
+                "承認のあいだにロックされたので、中止しました。ロックを解除してからやり直してください"
             }
             ApprovalError::SessionChanged => {
-                "承認のあいだにロック・再解錠されたか、ポリシーが変わったので、取りやめました。やり直してください"
+                "承認中にロックまたは再度ロック解除されたか、ポリシーが変更されたため、中止しました。やり直してください"
             }
             ApprovalError::Mismatch => "承認した要求と、送り直された要求の中身が違います",
             ApprovalError::BadChoice => "選ばれた許可の範囲が、提示した選択肢にありません",
-            ApprovalError::BadSignature => "承認の署名を確かめられません",
+            ApprovalError::BadSignature => "承認の署名を確認できません",
         }
     }
 }
@@ -619,12 +679,7 @@ impl PendingTable {
             generation: issue.generation,
             subject: &issue.subject,
             choices: &issue.choices,
-            prompt: PromptSer {
-                heading: &issue.prompt.heading,
-                body: &issue.prompt.body,
-                approve_label: &issue.prompt.approve_label,
-                timed_label: issue.prompt.timed_label.as_deref(),
-            },
+            prompt: issue.prompt,
         })
         .map_err(|e| format!("承認の要求を作れません: {e}"))?;
         let request = String::from_utf8(canonical.clone())
@@ -842,6 +897,136 @@ mod tests {
             .unwrap()
     }
 
+    fn access_req() -> AccessRequest {
+        AccessRequest {
+            action: crate::engine::Action::Decrypt,
+            vault_id: "prod".into(),
+            item_id: None,
+            key_id: Some("acc:v:1".into()),
+            record_kind: Some(RecordKind::Item),
+            operation: Operation::Read,
+            declared_caller: Some(DeclaredCaller {
+                pid: Some(42),
+                command: Some("serk item get db".into()),
+            }),
+            intent: Some("確認".into()),
+            grant_secs: Some(300),
+            pipe_client_pid: 555,
+            generation: Some(7),
+            metadata_name: None,
+            batch: None,
+        }
+    }
+
+    #[test]
+    fn batch_list_digest_binds_mode_vault_title_and_sorted_entries() {
+        let a = BatchManifestEntry {
+            item_id: "a".into(),
+            revision: 1,
+            sha256: "a".repeat(64),
+        };
+        let b = BatchManifestEntry {
+            item_id: "b".into(),
+            revision: 2,
+            sha256: "b".repeat(64),
+        };
+        let one = batch_list_digest(
+            BatchMode::FindByTitle,
+            "prod",
+            Some("db"),
+            &[a.clone(), b.clone()],
+        );
+        // 並べ替え順に依存しない
+        assert_eq!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("db"),
+                &[b.clone(), a.clone()]
+            )
+        );
+        assert_eq!(one.len(), 64);
+        // モード・Vault・タイトル・一覧のどれが変わっても別の値になる
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::ListMetadata,
+                "prod",
+                None,
+                &[a.clone(), b.clone()]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "dev",
+                Some("db"),
+                &[a.clone(), b.clone()]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("other"),
+                &[a.clone(), b]
+            )
+        );
+        assert_ne!(
+            one,
+            batch_list_digest(BatchMode::FindByTitle, "prod", Some("db"), &[a])
+        );
+        // 既存の list_digest とドメインが違う
+        assert_ne!(
+            one,
+            list_digest("batch", &["a\x001\0{}".into(), "b\x002\0{}".into()])
+        );
+    }
+
+    #[test]
+    fn batch_subject_keeps_v2_format_and_existing_canonical_is_unchanged() {
+        let mut t = PendingTable::default();
+        let now = Instant::now();
+        let req = access_req();
+        let plain = Subject::access(&req, None, None, None);
+        let c = issue(&mut t, now, plain);
+        let v: serde_json::Value = serde_json::from_str(&c.request).unwrap();
+        assert_eq!(v["format"], REQUEST_FORMAT);
+        assert_eq!(v["subject"]["kind"], "access");
+        assert!(v["subject"].get("batch_mode").is_none());
+        assert!(v["subject"].get("target_title").is_none());
+        assert!(v["subject"].get("item_count").is_none());
+        assert!(v["subject"].get("list_digest").is_none());
+        assert!(c.request.starts_with(
+            r#"{"format":"serk-approval-request/v2","user_sid":"S-1-5-21-1-2-3-1001""#
+        ));
+
+        let batch = Subject {
+            batch_mode: Some(BatchMode::FindByTitle),
+            target_title: Some("db".into()),
+            item_count: Some(200),
+            list_digest: Some(batch_list_digest(
+                BatchMode::FindByTitle,
+                "prod",
+                Some("db"),
+                &[],
+            )),
+            ..Subject::access(&req, None, None, None)
+        };
+        let c = issue(&mut t, now, batch);
+        let v: serde_json::Value = serde_json::from_str(&c.request).unwrap();
+        assert_eq!(v["format"], REQUEST_FORMAT);
+        assert_eq!(v["subject"]["batch_mode"], "find_by_title");
+        assert_eq!(v["subject"]["target_title"], "db");
+        assert_eq!(v["subject"]["item_count"], 200);
+        assert_eq!(v["subject"]["list_digest"].as_str().unwrap().len(), 64);
+        assert_eq!(v["subject"]["key_id"], "acc:v:1");
+        assert_eq!(request_format(c.request.as_bytes()), Some(REQUEST_FORMAT));
+    }
+
     #[test]
     fn canonical_request_is_fixed_json_with_every_field() {
         let mut t = PendingTable::default();
@@ -854,12 +1039,12 @@ mod tests {
         assert_eq!(v["generation"], 7);
         assert_eq!(v["subject"]["kind"], "unlock");
         assert_eq!(v["choices"], serde_json::json!(["once", "grant:300"]));
-        assert_eq!(v["prompt"]["approve_label"], "解錠");
+        assert_eq!(v["prompt"]["approve_label"], "ロックを解除");
         assert_eq!(c.nonce.len(), NONCE_LEN * 2);
         // 空白を入れない。キーの順は固定（format が先頭）
         assert!(
             c.request
-                .starts_with(r#"{"format":"serk-approval-request/v1","user_sid":"#)
+                .starts_with(r#"{"format":"serk-approval-request/v2","user_sid":"#)
         );
         assert!(!c.request.contains(": "));
     }

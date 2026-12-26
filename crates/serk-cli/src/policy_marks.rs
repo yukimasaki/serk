@@ -264,6 +264,7 @@ pub(crate) fn named(label: &str, id: &str) -> String {
     if label == id {
         id.to_owned()
     } else {
+        let label = crate::state::printable(label);
         format!("{label}（{id}）")
     }
 }
@@ -315,7 +316,7 @@ fn doubt(
         Some(false) => None,
         Some(true) => Some(Doubt::NotPrompted),
         None => Some(Doubt::UnknownMark(anyhow::anyhow!(
-            "名前と印をまだ確かめていません"
+            "名前と高機密の設定をまだ確認していません"
         ))),
     })
 }
@@ -340,9 +341,9 @@ pub(crate) fn ensure_protected_for_import(
         problems.push(match doubt {
             Doubt::NotPrompted => {
                 unprotected.insert(vault.id.clone());
-                format!("{name}: 高機密の Vault ですが、毎回の承認を確かめられません")
+                format!("{name}: 高機密の Vault ですが、毎回の承認を確認できません")
             }
-            Doubt::UnknownMark(e) => format!("{name}: 高機密の印を確かめられません（{e:#}）"),
+            Doubt::UnknownMark(e) => format!("{name}: 高機密の設定を確認できません（{e:#}）"),
         });
     }
     if problems.is_empty() {
@@ -352,7 +353,7 @@ pub(crate) fn ensure_protected_for_import(
         String::new()
     } else {
         format!(
-            "\n`{}` で毎回の承認を設定してから、もう一度実行してください（設定済みなら、承認の画面は出ません）",
+            "\n`{}` で毎回の承認を設定してから、もう一度実行してください（設定済みなら、承認ウィンドウは出ません）",
             apply_command(&unprotected.into_iter().collect::<Vec<_>>())
         )
     };
@@ -374,12 +375,12 @@ pub(crate) fn warn_unprotected(ctx: &Ctx, store: &Store, vault: &CachedVault) {
     let command = apply_command(std::slice::from_ref(&vault.id));
     crate::session::notify(&if marked {
         format!(
-            "警告: 高機密の Vault {name} の毎回の承認を確かめられません。承認なしで読める可能性があります。\
+            "警告: 高機密の Vault {name} の毎回の承認を確認できません。承認なしで読める可能性があります。\
              `{command}` を実行してください"
         )
     } else {
         format!(
-            "警告: Vault {name} の高機密の印と毎回の承認を確かめられません。高機密の Vault なら、\
+            "警告: Vault {name} の高機密の設定と毎回の承認を確認できません。高機密の Vault なら、\
              `{command}` を実行してください"
         )
     });

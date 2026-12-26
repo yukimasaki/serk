@@ -23,8 +23,11 @@ use crate::testing::service::{SERVICE_ID, ServiceAgent};
 use crate::testing::{EMAIL, Fixture, PASSWORD, Scripted, V2Keys};
 
 mod key_ids;
+mod missing_from_cache;
+mod names;
 mod policy_marks;
 mod registry_restore;
+mod undeposited;
 
 const TARGET: Argon2Cost = Argon2Cost {
     memory_kib: 128,
@@ -544,6 +547,14 @@ impl Device<'_> {
     fn deposit_new_vault(&self, name: &str) -> String {
         let id = self.world.create_vault(name);
         self.deposit(&id).unwrap();
+        id
+    }
+
+    /// [`Self::deposit_new_vault`] の、名前をまだ確認していない形（端末鍵も、名前の一覧も無い）。
+    fn deposit_unconfirmed_vault(&self, name: &str) -> String {
+        self.world.agent.refuse_once("svc decrypt".to_owned());
+        let id = self.deposit_new_vault(name);
+        assert!(self.agent_config().sealed_vault_names.is_none());
         id
     }
 }
@@ -1067,7 +1078,7 @@ fn a_device_key_left_by_a_logout_or_a_purge_is_told() {
         let told = leave(&device, purge);
         let case = format!("purge={purge} service={service}: {told}");
         assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
-        assert!(told.contains("端末鍵などが残っています"), "{case}");
+        assert!(told.contains("デバイスの鍵などが残っています"), "{case}");
         let log = world.agent.log().split_off(before);
         assert!(!log.iter().any(|line| line.contains("unlock")), "{log:?}");
         assert!(world.agent.take_approvals().is_empty());
@@ -1168,7 +1179,7 @@ fn keys_left_in_a_locked_service_are_told_and_can_be_removed() {
         assert!(left.contains(&format!("{tag}:local")), "{left:?}");
         assert!(left.len() > 1, "{left:?}");
         assert!(
-            told.contains("サービスに、端末鍵などが残っています"),
+            told.contains("サービスに、デバイスの鍵などが残っています"),
             "{told}"
         );
         assert!(!notes.contains("Vault の鍵と控えも"), "{notes}");
@@ -1297,7 +1308,7 @@ fn a_refused_removal_followed_by_a_lock_tells_the_left_device_key() {
         world.agent.take_approvals();
         world.agent.refuse_once("user forget_keys".into());
         let told = leave(&device, purge);
-        assert!(told.contains("端末鍵などが残っています"), "{told}");
+        assert!(told.contains("デバイスの鍵などが残っています"), "{told}");
         assert!(told.contains("--user-mode"), "{told}");
         assert_eq!(world.agent.user.key_ids(), [format!("{tag}:local")]);
         assert!(world.agent.take_approvals().is_empty());
@@ -1476,11 +1487,16 @@ fn unlocking_does_not_ask_for_names_of_prompted_vaults() {
     assert_eq!(world.agent.take_approvals(), ["unlock"]);
     assert_eq!(device.names(&id).unwrap(), (None, None));
 
-    let reads = |approvals: Vec<String>| approvals.iter().filter(|cmd| *cmd == "decrypt").count();
+    let reads = |approvals: Vec<String>| {
+        approvals
+            .iter()
+            .filter(|cmd| *cmd == "batch_approve")
+            .count()
+    };
     device.write(&id, "first").unwrap();
     let first = reads(world.agent.take_approvals());
     device.write(&id, "second").unwrap();
-    // 既にあるアイテムのタイトルを読む承認は、アイテムが 1 つ増えたぶんだけ増える。
+    // 既にあるアイテムのタイトルの確認は、件数によらず 1 回の承認で済む。
     assert_eq!(reads(world.agent.take_approvals()), first);
 }
 
@@ -1551,7 +1567,7 @@ impl Device<'_> {
 fn the_secret_key_is_never_sealed_with_an_existing_device_key() {
     let world = World::new();
     let device = world.approval_device("new");
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     let known = device.plant_device_key();
     device.edit(&web, Some("renamed"), None).unwrap();
     assert!(device.agent_config().sealed_secret_key.is_none());
@@ -1700,7 +1716,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
     let device = world.approval_device("new");
     let first = device.create_vault("first").unwrap();
     device.change_config(|config| config.sealed_by_service = false);
-    let web = device.deposit_new_vault("web");
+    let web = device.deposit_unconfirmed_vault("web");
     device.change_config(|config| {
         config.sealed_by_service = false;
         config.stored.remove(&web).unwrap();
@@ -1715,7 +1731,7 @@ fn device_stopped_after_the_first_creation_can_create_and_deposit() {
 fn a_device_key_created_by_another_process_is_used() {
     let world = World::new();
     let device = world.approval_device("new");
-    let id = device.deposit_new_vault("web");
+    let id = device.deposit_unconfirmed_vault("web");
     let tag = device.home.account().unwrap().tag;
     let key_id = device.device_key_id();
     let script = world.agent.script.clone();
@@ -2730,10 +2746,10 @@ fn notices(run: impl FnOnce()) -> Vec<String> {
 fn assert_removal_notice(notices: &[String], made: &[&str], others: &[&str]) {
     let about: Vec<_> = notices
         .iter()
-        .filter(|text| text.contains("WebUI からの預け直しが要ります"))
+        .filter(|text| text.contains("WebUI から保存し直してください"))
         .collect();
     assert_eq!(about.len(), 1, "{notices:?}");
-    assert!(about[0].contains("パスワードでは預けられません"));
+    assert!(about[0].contains("パスワードでは保存できません"));
     assert!(made.iter().all(|id| about[0].contains(id)), "{about:?}");
     assert!(!others.iter().any(|id| about[0].contains(id)), "{about:?}");
 }
@@ -2807,7 +2823,7 @@ fn removal_without_created_vaults_says_nothing() {
     let device = world.password_device("password");
     let told = notices(|| device.without_password(session::logout).unwrap());
     assert!(
-        !told.iter().any(|text| text.contains("預け直し")),
+        !told.iter().any(|text| text.contains("保存し直し")),
         "{told:?}"
     );
     device.login_with_password().unwrap();
@@ -2817,7 +2833,7 @@ fn removal_without_created_vaults_says_nothing() {
             .unwrap();
     });
     assert!(
-        !told.iter().any(|text| text.contains("預け直し")),
+        !told.iter().any(|text| text.contains("保存し直し")),
         "{told:?}"
     );
 }
@@ -2884,7 +2900,8 @@ fn a_vault_edited_before_the_creation_finished_can_be_deposited_as_guided() {
     world.edit_in_webui(&id, Some("renamed"), None);
     let error = device.create("made").unwrap_err().to_string();
     assert!(
-        error.contains(&format!("`serk agent deposit-vault {id}`")) && !error.contains("解錠"),
+        error.contains(&format!("`serk agent deposit-vault {id}`"))
+            && !error.contains("ロックを解除"),
         "{error}"
     );
     device.deposit(&id).unwrap();
@@ -3468,7 +3485,7 @@ fn checking_the_key_does_not_add_approvals() {
     let created = count(&|ctx| items::item_create(ctx, Some(&id), "api", &options("a")));
     assert_eq!(created, ["encrypt"]);
     let edited = count(&|ctx| items::item_edit(ctx, Some(&id), "api", &options("b")));
-    assert_eq!(edited, ["decrypt", "encrypt", "encrypt"]);
+    assert_eq!(edited, ["batch_approve", "encrypt", "encrypt"]);
     let copied = count(&|ctx| {
         let options = crate::transfer::TransferOptions {
             dry_run: false,
@@ -3710,7 +3727,7 @@ impl World {
 fn keys_are_not_deposited_until_the_account_is_confirmed() {
     type Run = fn(&Device<'_>) -> anyhow::Result<()>;
     let cases: [(&str, Run); 4] = [
-        ("解錠", |device| device.unlock_with_password()),
+        ("ロック解除", |device| device.unlock_with_password()),
         ("同期しない解錠", |device| {
             device.rekey_without_sync()
         }),
@@ -3741,7 +3758,7 @@ fn keys_are_not_deposited_until_the_account_is_confirmed() {
         let error = format!("{:#}", result.unwrap_err());
         assert_eq!(stored, [""; 0], "{name}");
         assert!(
-            error.contains("アカウントを確かめられないので、鍵を預けませんでした"),
+            error.contains("アカウントを確認できないので、鍵を保存しませんでした"),
             "{name}: {error}"
         );
 
@@ -3841,13 +3858,14 @@ fn keys_are_not_deposited_when_the_device_changes_during_the_check() {
 fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let world = World::new();
     let old = world.create_vault("old");
+    let fresh = world.create_vault("fresh");
     let device = world.password_device("device");
     let (url, hang) = world.with_account_request_while(Relayed::Hang);
     device.set_server(&url);
     device.unlock_with_password().unwrap();
     device.write(&old, "api").unwrap();
-    let fresh = world.create_vault("fresh");
-    session::sync_now(&device.home, &device.home.account().unwrap()).unwrap();
+    // `fresh` の鍵だけが、登録したときから変わった状態にする。
+    device.change_config(|config| config.stored.get_mut(&fresh).unwrap().key_epoch += 1);
     device.link().lock().unwrap();
     hang.store(true, std::sync::atomic::Ordering::Relaxed);
     let unlock = || {
@@ -3861,7 +3879,7 @@ fn an_unlock_that_cannot_deposit_says_what_still_works() {
     let error = format!("{:#}", result.unwrap_err());
     assert_eq!(stored, [""; 0]);
     assert!(
-        error.contains("解錠はしました") && error.contains("前に預けた鍵は使えます"),
+        error.contains("ロックは解除しました") && error.contains("前に保存した鍵は使えます"),
         "{error}"
     );
     hang.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3981,8 +3999,8 @@ fn a_revocation_stopped_after_a_restore_shows_the_guide() {
 
         let error = device.revocation_error(&id);
         assert!(
-            error.contains("版 2")
-                && error.contains("版 3")
+            error.contains("バージョン 2")
+                && error.contains("バージョン 3")
                 && error.contains("サーバを復元した場合は"),
             "{error}"
         );

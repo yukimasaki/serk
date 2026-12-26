@@ -35,10 +35,10 @@ mod mock;
 pub mod test_support;
 mod vault_creation;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -48,33 +48,36 @@ use serk_core::creator::CreatorSigningKey;
 use serk_core::local_transfer::{Scope, ServerAccount, Subject as TransferSubject};
 use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
 use serk_core::{Envelope, SymmetricKey};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::approval::{
-    ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable, Subject,
-    choices_for, new_instance_id, payload_digest,
+    APPROVAL_TTL, ApprovalError, ApprovalKey, ApprovalKind, ApprovalProof, Issue, PendingTable,
+    Subject, batch_list_digest, choices_for, new_instance_id, payload_digest,
 };
 use crate::approver::MAX_REQUEST_LEN;
+use crate::confirm_text::ConfirmVault;
 use crate::engine::{
-    AccessRequest, Action, AgentCore, Allowed, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
+    AccessRequest, Action, AgentCore, Allowed, BatchBind, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
     DEVICE_SEALED_REVISION, Decision, EngineError, ExtensionMetadataKey, ForgetRequest, Forgotten,
-    KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial,
-    account_lines, extension_lines, is_deposited_key_id, is_device_key_id, is_device_vault,
-    vault_label,
+    KeyTarget, MarkKeys, MarkRefusal, PromptText, StoreKeyCheck, StoredKey, UnlockMaterial, Via,
+    extension_changes, extension_groups, is_deposited_key_id, is_device_key_id, is_device_vault,
+    policy_version_item,
 };
 use crate::key_records::{CreatorSetupSource, KeyRecord, KeyRecords, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
 use crate::policy::PolicyConfig;
 use crate::protocol::{
-    CallerContext, Command, DecryptedPayload, DenyReason, ErrorCode, ExtensionVaultAdd,
-    ExtensionVaultRef, KeySelector, MAX_LINE_BYTES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN,
-    MAX_POLICY_VERSION, Operation, PROTOCOL_VERSION, RecordKind, Request, Response,
-    SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN, base64_len, is_valid_id,
-    parse_request_version,
+    BatchChunkEntry, BatchManifestEntry, BatchMode, CallerContext, Command, DecryptedPayload,
+    DenyReason, ErrorCode, ExtensionVaultAdd, ExtensionVaultRef, KeySelector, MAX_LINE_BYTES,
+    MAX_PAGE_BYTES, MAX_PAGE_ENTRIES, MAX_PLAINTEXT_LEN, MAX_POLICY_LEN, MAX_POLICY_VERSION,
+    MAX_TAG_LEN, MAX_TAGS, MAX_TITLE_LEN, Operation, PROTOCOL_VERSION, Payload, RecordKind,
+    Request, Response, SERVICE_PROTOCOL_VERSION, SealedNames, SecretString, VAULT_KEY_LEN,
+    base64_len, is_valid_id, parse_request_version, serialized_json_len,
 };
 use crate::sealed::{
     SealedFile, UnlockKey, decode_policy_mac, encode_policy_mac, unseal, verify_policy_mac,
 };
+use crate::vault_names::VaultNames;
 
 /// OS ごとの処理の失敗。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +192,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<Option<CreatorRegistryPin>, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
     fn save_creator_checkpoint(
@@ -199,7 +202,7 @@ pub trait Platform: Send + Sync {
     ) -> Result<(), PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
-            "確認値の登録はサービスモードで行います",
+            "チェックポイントの登録はサービスモードで行います",
         ))
     }
 
@@ -251,6 +254,19 @@ pub trait Platform: Send + Sync {
 
     /// ペアリングのやり直しの番号を書く（置き換える）。
     fn save_pairing_numbers(&self, _numbers: &PairingNumbers) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
+        ))
+    }
+
+    /// 保存した Vault の名前を読む。無ければ空。
+    fn load_vault_names(&self) -> Result<VaultNames, PlatformError> {
+        Ok(VaultNames::default())
+    }
+
+    /// Vault の名前を書く（置き換える）。
+    fn save_vault_names(&self, _names: &VaultNames) -> Result<(), PlatformError> {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
             "サービスモードが必要です",
@@ -328,12 +344,146 @@ struct Opened {
     skipped: usize,
 }
 
-/// 承認の対象に、コマンドから足す値（[`Subject::access`]）。
+/// 承認の対象に、コマンドから足す値（[`Subject::access`] / [`Subject::batch`]）。
 #[derive(Default)]
 struct Bind {
     revision: Option<u64>,
     persist: Option<bool>,
     payload_sha256: Option<String>,
+    batch: Option<BatchBind>,
+}
+
+/// 利用者 SID ごとに保留できるバッチの数。
+const MAX_PENDING_BATCHES: usize = 4;
+/// バッチの有効時間（承認の要求と同じ。承認から結果取得まで通して使う）。
+const BATCH_TTL: Duration = APPROVAL_TTL;
+/// バッチが結果として保持するメタ情報・ID の合計バイト上限。
+const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+
+/// バッチの現在の段階。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchPhase {
+    /// 事前ハッシュの一覧を受け取っている。
+    Manifest,
+    /// 一覧を封印し、承認を待っている。
+    Sealed,
+    /// 承認済み。暗号文のチャンクを受け取っている。
+    Approved,
+    /// 結果が揃い、`batch_result` を返せる。
+    Result,
+    /// 期限切れ。中身はゼロ化済みで、次に触られたとき `batch_expired` を返して消える。
+    Expired,
+}
+
+/// バッチを束縛する接続と解錠の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchOwner {
+    user_sid: String,
+    pipe_client_pid: u32,
+    lock_epoch: u64,
+    generation: Option<u64>,
+}
+
+impl BatchOwner {
+    fn matches(&self, sid: &str, pid: u32, epoch: u64, generation: Option<u64>) -> bool {
+        self.user_sid == sid
+            && self.pipe_client_pid == pid
+            && self.lock_epoch == epoch
+            && self.generation == generation
+    }
+}
+
+/// `list_metadata` の 1 件。破棄時に値をゼロ化する。
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+struct BatchItemMeta {
+    item_id: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+}
+
+/// バッチの結果。破棄時に平文・メタ情報をゼロ化する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchResult {
+    Found(DecryptedPayload),
+    NotFound,
+    Ambiguous(Vec<String>),
+    Metadata(Vec<BatchItemMeta>),
+}
+
+impl Drop for BatchResult {
+    fn drop(&mut self) {
+        match self {
+            BatchResult::Found(p) => p.plaintext_b64.zeroize(),
+            BatchResult::Ambiguous(ids) => {
+                for id in ids {
+                    id.zeroize();
+                }
+            }
+            BatchResult::Metadata(items) => {
+                for item in items {
+                    item.zeroize();
+                }
+            }
+            BatchResult::NotFound => {}
+        }
+    }
+}
+
+/// 保留中のバッチ。`Drop` で結果と一覧をゼロ化する。
+struct Batch {
+    owner: BatchOwner,
+    key_id: String,
+    vault_id: String,
+    mode: BatchMode,
+    target_title: Option<String>,
+    item_count: usize,
+    expires: Instant,
+    phase: BatchPhase,
+    /// 次に受け付ける `chunk_index`（manifest と chunks で別に数える）。
+    manifest_next: usize,
+    chunk_next: usize,
+    /// `(item_id, revision)` の昇順に封印した一覧。
+    entries: Vec<BatchManifestEntry>,
+    /// 暗号文を受信済みか（`entries` と同じ順）。
+    received: Vec<bool>,
+    list_digest: String,
+    result: Option<BatchResult>,
+    result_offset: usize,
+    result_bytes: usize,
+    approved_via: &'static str,
+}
+
+impl Batch {
+    /// 一覧の ID・暗号文ハッシュをゼロ化してから空にする。
+    fn clear_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.item_id.zeroize();
+            entry.sha256.zeroize();
+        }
+        self.entries.clear();
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.list_digest.zeroize();
+        if let Some(title) = &mut self.target_title {
+            title.zeroize();
+        }
+        self.clear_entries();
+        self.result.take();
+    }
+}
+
+/// バッチの要求を検証するときに取り出す、平文を含まない要約。
+#[derive(Debug, Clone)]
+struct BatchMeta {
+    generation: u64,
+    key_id: String,
+    vault_id: String,
+    mode: BatchMode,
+    bind: BatchBind,
 }
 
 fn approval_err(id: Option<u64>, e: ApprovalError) -> Response {
@@ -356,6 +506,8 @@ pub struct Service<P> {
     sealed_lock: Mutex<()>,
     creator_lock: Mutex<()>,
     vault_drafts: Mutex<vault_creation::Drafts>,
+    /// 保留中のバッチ（`batch_id` → 状態）。全接続から共有し、要求ごとに束縛を確かめる。
+    batches: Mutex<HashMap<String, Batch>>,
     /// 起動時に読んだ `policy.json` の中身（無ければ `None`）。MAC の対象。
     policy_bytes: Option<Vec<u8>>,
     platform: P,
@@ -414,8 +566,8 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     let mut text = String::from("ポリシーは変えていません");
     for (vault, reason) in refused.iter().take(MAX_REFUSALS_SHOWN) {
         let reason = match reason {
-            MarkRefusal::Missing => "今の世代の鍵を預かっていません",
-            MarkRefusal::DifferentKeys => "預かっている鍵の値が食い違っています",
+            MarkRefusal::Missing => "今の世代の鍵が保存されていません",
+            MarkRefusal::DifferentKeys => "保存されている鍵の値が一致しません",
             MarkRefusal::OtherAccount => {
                 "同じ ID の Vault の鍵が、別のアカウントか、別の SERK_HOME にもあります"
             }
@@ -432,10 +584,10 @@ fn mark_refusal_message(refused: &[(String, MarkRefusal)]) -> String {
     // 次の操作は、Vault ごとに繰り返さない。
     let any = |reasons: &[MarkRefusal]| refused.iter().any(|(_, r)| reasons.contains(r));
     if any(&[MarkRefusal::Missing]) {
-        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で預けられます");
+        text.push_str("。鍵は `serk agent deposit-vault <Vault ID>` で保存できます");
     }
     if any(&[MarkRefusal::DifferentKeys, MarkRefusal::NotRestored]) {
-        text.push_str("。食い違う鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で消して預け直してください");
+        text.push_str("。一致しない鍵と復元できない鍵は、`serk agent forget --vault <Vault ID>` で削除して保存し直してください");
     }
     text
 }
@@ -472,6 +624,7 @@ impl<P: Platform> Service<P> {
             sealed_lock: Mutex::new(()),
             creator_lock: Mutex::new(()),
             vault_drafts: Mutex::default(),
+            batches: Mutex::default(),
             policy_bytes,
             platform,
             clock,
@@ -492,6 +645,14 @@ impl<P: Platform> Service<P> {
         policy_present: bool,
     ) -> Result<Self, String> {
         self.policy_bytes = None;
+        // 読めなければ空から始める。名前は、次にメタデータを開いたときに控え直す
+        match self.platform.load_vault_names() {
+            Ok(names) => self.core().set_names(names),
+            Err(e) => eprintln!(
+                "serk-win-agent: 保存した Vault の名前を読めません: {}",
+                e.message
+            ),
+        }
         self.mode = ApprovalMode::Signed(Box::new(Signed {
             key,
             user_sid,
@@ -527,6 +688,7 @@ impl<P: Platform> Service<P> {
     /// `lock` では捨てない。ロックの世代番号が変わるので、保留中の要求に付けた署名は `locked` で
     /// 断られる（捨てると、理由の分からない `denied` になる）。
     fn drop_pending(&self) {
+        lock_ignoring_poison(&self.batches).clear();
         lock_ignoring_poison(&self.vault_drafts).clear();
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).clear();
@@ -675,6 +837,15 @@ impl<P: Platform> Service<P> {
             (core.tick(now), core.generation(now).ok())
         };
         self.expire_vault_drafts(now, generation);
+        // 期限切れのバッチを消し、ロックしたなら進行中のバッチもすべてゼロ化する
+        {
+            let mut batches = lock_ignoring_poison(&self.batches);
+            if locked {
+                batches.clear();
+            } else {
+                batches.retain(|_, b| now < b.expires);
+            }
+        }
         if let Some(s) = self.signed() {
             lock_ignoring_poison(&s.pending).purge(now);
             let mut transfers = lock_ignoring_poison(&s.local_transfers);
@@ -715,6 +886,7 @@ impl<P: Platform> Service<P> {
         let now = self.now();
         let generation = self.core().generation(now).ok();
         self.expire_vault_drafts(now, generation);
+        self.sweep_batches(now);
         if proof.is_some() && self.signed().is_none() {
             // user モードは署名での承認を受け付けない（v1 の解釈でも断っている）
             return (
@@ -741,6 +913,8 @@ impl<P: Platform> Service<P> {
                     "encrypt_checks_current_metadata": true,
                     // Vault の鍵の ID に、サーバとアカウントを入れた形を使うか（#368）
                     "scoped_key_ids": true,
+                    // batch_begin からの 6 コマンドに対応するか（古いエージェントには無い）
+                    "batch_query": true,
                     "agent_pid": self.agent_pid,
                     // パイプの相手（WSL から使うときは Windows 側のブリッジ）の PID。
                     // WSL 側で要求を出したプロセスの PID ではない
@@ -774,7 +948,7 @@ impl<P: Platform> Service<P> {
             Command::LocalCheckpointOffer { origin, request_id } => {
                 self.local_checkpoint_offer(id, &origin, &request_id)
             }
-            Command::Status => self.status(id),
+            Command::Status { account_tag } => self.status(id, account_tag.as_deref()),
             Command::CheckKeys { key_ids } => match self.core().check_keys(self.now(), &key_ids) {
                 Ok(available) => Response::ok(id, json!({"available": available})),
                 Err(e) => engine_err(id, &e),
@@ -844,6 +1018,7 @@ impl<P: Platform> Service<P> {
             Command::Lock => {
                 // 保留中の承認の要求は、ロックの世代番号が変わるので通らなくなる（ADR 0011 の 3）
                 let was = self.core().lock();
+                lock_ignoring_poison(&self.batches).clear();
                 lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
@@ -863,7 +1038,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::ExtensionUnlock {
@@ -886,7 +1061,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "user モードではブラウザ拡張につなげません（サービスモードだけ）",
+                    "user モードではブラウザ拡張機能に接続できません（サービスモードだけ）",
                 ),
             },
             Command::SetPolicyFromMarks {
@@ -900,7 +1075,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "高機密の印の反映にはサービスモードが必要です",
+                    "高機密の設定の反映にはサービスモードが必要です",
                 ),
             },
             Command::SetExtensionVaults {
@@ -912,7 +1087,7 @@ impl<P: Platform> Service<P> {
                 None => Response::err(
                     id,
                     ErrorCode::Unsupported,
-                    "拡張に出す Vault の変更にはサービスモードが必要です",
+                    "拡張機能で使う Vault の変更にはサービスモードが必要です",
                 ),
             },
             Command::SetPolicy { policy, version } => match self.signed() {
@@ -1003,6 +1178,7 @@ impl<P: Platform> Service<P> {
                 // サービスはほかの利用者のものでもあるので止めない。この利用者の状態だけをロックする
                 let was = self.core().lock();
                 // lock と同じく、作りかけの Vault の平文の鍵と、承認済みの預託の平文の鍵も消す
+                lock_ignoring_poison(&self.batches).clear();
                 lock_ignoring_poison(&self.vault_drafts).clear();
                 if let Some(signed) = self.signed() {
                     lock_ignoring_poison(&signed.local_transfers).clear();
@@ -1023,11 +1199,46 @@ impl<P: Platform> Service<P> {
                     Control::Shutdown,
                 );
             }
+            Command::BatchBegin {
+                key_id,
+                vault_id,
+                batch_mode,
+                target_title,
+                item_count,
+            } => self.batch_begin(
+                id,
+                conn,
+                proof.is_some(),
+                key_id,
+                vault_id,
+                batch_mode,
+                target_title,
+                item_count,
+            ),
+            Command::BatchManifest {
+                batch_id,
+                chunk_index,
+                entries,
+            } => self.batch_manifest(id, conn, proof.is_some(), batch_id, chunk_index, entries),
+            Command::BatchApprove { batch_id, ctx } => {
+                self.batch_approve(id, conn, batch_id, ctx, proof)
+            }
+            Command::BatchChunks {
+                batch_id,
+                chunk_index,
+                entries,
+            } => self.batch_chunks(id, conn, proof.is_some(), batch_id, chunk_index, entries),
+            Command::BatchResult { batch_id, offset } => {
+                self.batch_result(id, conn, proof.is_some(), batch_id, offset)
+            }
+            Command::BatchAbort { batch_id } => {
+                self.batch_abort(id, conn, proof.is_some(), batch_id)
+            }
         };
         (resp, Control::Continue)
     }
 
-    fn status(&self, id: Option<u64>) -> Response {
+    fn status(&self, id: Option<u64>, account_tag: Option<&str>) -> Response {
         // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
         let policy_version = self
             .signed()
@@ -1043,9 +1254,15 @@ impl<P: Platform> Service<P> {
             core.config().unlock_method.as_str()
         };
         let s = core.status(now);
+        // 名前を控えていない Vault（#414）。CLI は、1 つ目のメタデータの復号を頼み、2 つ目は案内する
+        let unnamed = account_tag
+            .filter(|_| self.signed().is_some())
+            .map(|tag| core.unnamed_vaults(now, tag));
         Response::ok(
             id,
             json!({
+                "unnamed_vaults": unnamed.as_ref().map(|(free, _)| free),
+                "unnamed_vaults_needing_approval": unnamed.as_ref().map(|(_, asks)| asks),
                 "locked": s.locked,
                 "expires_in_secs": s.expires_in.map(|d| d.as_secs()),
                 "unlock_timeout_secs": s.unlock_timeout.as_secs(),
@@ -1099,7 +1316,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let _prompt = lock_ignoring_poison(&self.prompt_lock);
@@ -1153,13 +1370,13 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Locked,
-                "解錠のあいだにロックが要求されたので、解錠を取りやめました",
+                "ロック解除のあいだにロックが要求されたので、ロック解除を中止しました",
             )
         };
         let unlock_key = self
             .platform
             .obtain_unlock_key()
-            .map_err(|e| platform_err_as(id, "解錠", e))?;
+            .map_err(|e| platform_err_as(id, "ロック解除", e))?;
         // keys.json を読んでからメモリに載せ終えるまで、ロック中の forget_keys を待たせる
         let _sealed = lock_ignoring_poison(&self.sealed_lock);
         let sealed = self
@@ -1211,6 +1428,7 @@ impl<P: Platform> Service<P> {
         let unlocked = self.core().unlock(self.now(), epoch, material);
         if unlocked.is_ok() {
             self.prune_web_key_records();
+            self.prune_names();
             if let Some(s) = self.signed() {
                 // 残りの解錠の要求を捨てる。期限でのロックはロックの世代番号を変えないので、
                 // 残すと、この解錠が期限で切れたあとに古い署名で解錠し直せてしまう。ロック中に作った
@@ -1238,7 +1456,7 @@ impl<P: Platform> Service<P> {
             Response::err(
                 id,
                 ErrorCode::Internal,
-                "預けた鍵の記録を読めません。CLI と WebUI で預け直してください",
+                "保存した鍵の記録を読めません。CLI と WebUI で保存し直してください",
             )
         };
         match self.platform.load_key_records() {
@@ -1306,8 +1524,8 @@ impl<P: Platform> Service<P> {
 
     /// ブラウザ拡張のための状態（ADR 0014 の 6）。ホストが定期的に照会し、変わったら拡張に知らせる。
     fn extension_status(&self, s: &Signed, id: Option<u64>) -> Response {
-        // core を取る前に読む（set_policy は版番号を持ったまま core を取る）
-        let policy_version = *lock_ignoring_poison(&s.policy_version);
+        // 版と許可の一覧を同じ時点でそろえるため、版のロックを持ったまま core を取る（set_policy と同じ順）
+        let policy_version = lock_ignoring_poison(&s.policy_version);
         let now = self.now();
         let mut core = self.core();
         let generation = core.generation(now).ok();
@@ -1317,7 +1535,8 @@ impl<P: Platform> Service<P> {
                 "locked": generation.is_none(),
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
-                "policy_version": policy_version,
+                "unlock_session": core.unlock_session(now),
+                "policy_version": *policy_version,
                 "extension_permissions": core
                     .config()
                     .extension_permissions()
@@ -1327,6 +1546,8 @@ impl<P: Platform> Service<P> {
                     .collect::<Vec<_>>(),
                 // 対応している受け渡しの形（ADR 0014 の 9-2）。形 3 が無ければ、拡張は鍵を求めない
                 "transfer_formats": [2, 3],
+                // 拡張が、これより長い自動ロックの時間を出さないために使う（ADR 0014 の 5）
+                "unlock_timeout_secs": core.unlock_timeout().as_secs(),
             }),
         )
     }
@@ -1371,7 +1592,7 @@ impl<P: Platform> Service<P> {
                     Response::err(
                         id,
                         ErrorCode::Denied,
-                        "このサーバとアカウントのブラウザ拡張に出さない Vault が含まれているので、鍵を渡しません",
+                        "このサーバとアカウントの拡張機能での使用を許可していない Vault が含まれているため、鍵を渡しません",
                     )
                 })
         };
@@ -1379,17 +1600,14 @@ impl<P: Platform> Service<P> {
         if !serk_core::transfer::is_usable_recipient(recipient) {
             return bad(id, "recipient is not a usable X25519 public key");
         }
-        let names: Vec<String> = {
+        let shown: Vec<ConfirmVault> = {
             let core = self.core();
             if let Some(r) = refuse(&core) {
                 return r;
             }
             vaults
                 .iter()
-                .map(|v| {
-                    let policy = core.config().vault(&v.vault_id);
-                    vault_label(&v.vault_id, policy.display_name.as_deref(), 32)
-                })
+                .map(|v| core.shown_vault(&v.vault_id, 32))
                 .collect()
         };
         // 解錠の要求と同じく、承認と解錠のあいだはほかの解錠と並ばせない
@@ -1400,7 +1618,7 @@ impl<P: Platform> Service<P> {
         };
         let unlock_agent = generation.is_none();
         let text = ConfirmText::extension_unlock(
-            &names,
+            shown,
             peer,
             unlock_agent,
             &serk_core::transfer::recipient_fingerprint(recipient),
@@ -1526,6 +1744,7 @@ impl<P: Platform> Service<P> {
                 "agent_unlocked": agent_unlocked,
                 "lock_epoch": core.lock_epoch(),
                 "unlock_generation": generation,
+                "unlock_session": core.unlock_session(self.now()),
                 "policy_version": policy_version,
                 "origin": peer.origin(),
                 "account_id": peer.account_id(),
@@ -1682,13 +1901,13 @@ impl<P: Platform> Service<P> {
         // 版番号を確かめてから適用し終えるまで、ほかの set_policy を待たせる
         let mut current = lock_ignoring_poison(&s.policy_version);
         let Some(new_version) = version.or_else(|| current.checked_add(1)) else {
-            return Response::err(id, ErrorCode::Internal, "版番号を上げられません");
+            return Response::err(id, ErrorCode::Internal, "バージョン番号を上げられません");
         };
         if new_version > MAX_POLICY_VERSION {
             return Response::err(
                 id,
                 ErrorCode::BadRequest,
-                format!("版番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
+                format!("バージョン番号が上限（{MAX_POLICY_VERSION}）を超えるので、適用しません"),
             );
         }
         if new_version <= *current {
@@ -1696,7 +1915,7 @@ impl<P: Platform> Service<P> {
                 id,
                 ErrorCode::BadRequest,
                 format!(
-                    "版番号 {new_version} は今のポリシーの版（{}）以下なので、適用しません",
+                    "バージョン番号 {new_version} は今のポリシーのバージョン（{}）以下なので、適用しません",
                     *current
                 ),
             );
@@ -1716,7 +1935,7 @@ impl<P: Platform> Service<P> {
             s,
             id,
             Subject::policy(bytes, new_version),
-            &PromptText::policy(summary).confirm_text(),
+            &summary,
             None,
             epoch,
             None,
@@ -1761,7 +1980,7 @@ impl<P: Platform> Service<P> {
             };
         let base = *current;
         let mut config = core.config().clone();
-        let mut summary = String::from("serk: 高機密の印を承認ポリシーに反映しますか");
+        let mut shown: Vec<ConfirmVault> = Vec::new();
         let mut changed = false;
         for vault in vaults {
             let before = config.vault(&vault.vault_id);
@@ -1769,23 +1988,17 @@ impl<P: Platform> Service<P> {
                 continue;
             }
             changed = true;
-            let label = vault_label(&vault.vault_id, before.display_name.as_deref(), 64);
-            let timed = if before.allow_timed_grant {
-                "、時間付きの許可を無効にする"
-            } else {
-                ""
-            };
-            let extension =
-                if !before.extension_accounts.is_empty() && !before.require_prompt_every_time {
-                    "、ブラウザ拡張への公開を無効にする"
-                } else {
-                    ""
-                };
-            use std::fmt::Write as _;
-            let _ = write!(
-                summary,
-                "\nVault: {label} — 毎回の承認を必須にする{timed}{extension}"
-            );
+            let mut row = core.shown_vault(&vault.vault_id, 64).sensitive(true);
+            if !before.require_prompt_every_time {
+                row.effects.push("毎回の承認を必須にする".into());
+            }
+            if before.allow_timed_grant {
+                row.effects.push("時間付きの許可を無効にする".into());
+            }
+            if !before.extension_accounts.is_empty() && !before.require_prompt_every_time {
+                row.effects.push("拡張機能での使用を解除する".into());
+            }
+            shown.push(row);
             let mut after = before.clone();
             after.require_prompt_every_time = true;
             after.allow_timed_grant = false;
@@ -1816,14 +2029,12 @@ impl<P: Platform> Service<P> {
             }
             return result(false, base);
         }
-        let extension = match extension_lines(&config) {
-            Ok(line) => line,
+        let extension = match extension_groups(core.names(), &config, false) {
+            Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
-        summary.push('\n');
-        summary.push_str(&extension);
         let Some(next) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = config.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -1831,12 +2042,18 @@ impl<P: Platform> Service<P> {
         if bytes.len() > MAX_POLICY_LEN {
             return bad(id, "変更後のポリシーがサイズの上限を超えます");
         }
+        let text = ConfirmText::policy_marks(
+            shown,
+            extension,
+            policy_version_item(base, next),
+            account.into(),
+        );
         // 署名つきの送り直しでも、元の版と預託済みの鍵を照合して同じ変更だけを保存する。
         if let Err(resp) = self.signed_gate(
             s,
             id,
             Subject::policy_from_marks(&bytes, base, next, &targets),
-            &PromptText::policy(summary).confirm_text(),
+            &text,
             None,
             core.lock_epoch(),
             Some(generation),
@@ -1885,10 +2102,12 @@ impl<P: Platform> Service<P> {
 
         let config = core.config().clone();
         let mut next = config.clone();
-        // 画面に出す行と、署名の対象に入れる鍵の ID。
-        let mut added: Vec<String> = Vec::new();
+        // 画面に出す名前と、署名の対象に入れる鍵の ID。
+        let mut names: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        // 名前を開いた鍵と、その Vault
+        let mut opened_names: Vec<(String, String)> = Vec::new();
         let mut added_key_ids: Vec<String> = Vec::new();
-        let mut removed: Vec<String> = Vec::new();
+        let mut changed = false;
 
         if !add.is_empty() {
             let Some(account) = account else {
@@ -1898,7 +2117,7 @@ impl<P: Platform> Service<P> {
                 return Response::err(
                     id,
                     ErrorCode::Locked,
-                    "ロックされています。解錠してからやり直してください",
+                    "ロックされています。ロックを解除してからやり直してください",
                 );
             };
             // 渡す鍵の種別は、預けた鍵の記録で決める（ADR 0014 の 9-1）。読めなければ断る
@@ -1911,7 +2130,7 @@ impl<P: Platform> Service<P> {
                 if before.require_prompt_every_time {
                     return bad(
                         id,
-                        "高機密の Vault はブラウザ拡張に出せません（高機密の印を外してから実行してください）",
+                        "高機密の Vault はブラウザ拡張機能では使えません（高機密の設定を解除してから実行してください）",
                     );
                 }
                 if before.extension_accounts.contains(account) {
@@ -1938,21 +2157,23 @@ impl<P: Platform> Service<P> {
                     Ok(choice) => choice,
                     Err(e) => return engine_err(id, &e),
                 };
+                let opened_by;
                 let key = match choice {
                     ExtensionMetadataKey::Key { key_id, key } => {
-                        added_key_ids.push(key_id);
+                        added_key_ids.push(key_id.clone());
+                        opened_by = key_id;
                         key
                     }
                     ExtensionMetadataKey::Missing => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。CLI で鍵を預けてから実行してください",
+                            "拡張機能に渡せる鍵がありません。CLI で鍵を保存してから実行してください",
                         );
                     }
                     ExtensionMetadataKey::Redeposit => {
                         return bad(
                             id,
-                            "拡張に渡せる鍵がありません。WebUI から預け直してから実行してください",
+                            "拡張機能に渡せる鍵がありません。WebUI から保存し直してから実行してください",
                         );
                     }
                 };
@@ -1971,11 +2192,16 @@ impl<P: Platform> Service<P> {
                     Err(_) => {
                         return bad(
                             id,
-                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確かめてください",
+                            "Vault のメタデータを復号できません。Vault の鍵とメタデータを確認してください",
                         );
                     }
                 };
-                added.push(vault_label(&v.vault_id, Some(&metadata.name), 32));
+                changed = true;
+                opened_names.push((opened_by, v.vault_id.clone()));
+                names.insert(
+                    v.vault_id.clone(),
+                    Zeroizing::new(metadata.name.to_string()),
+                );
                 let mut after = before.clone();
                 after.extension_accounts.push(account.clone());
                 after.expose_to_extension = false;
@@ -1991,11 +2217,10 @@ impl<P: Platform> Service<P> {
             }
             entry.extension_accounts.clear();
             entry.expose_to_extension = false;
-            let policy = config.vault(vault_id);
-            removed.push(vault_label(vault_id, policy.display_name.as_deref(), 32));
+            changed = true;
         }
 
-        if added.is_empty() && removed.is_empty() {
+        if !changed {
             if proof.is_some() {
                 return bad(id, "承認の対象が変わりました。もう一度実行してください");
             }
@@ -2004,12 +2229,12 @@ impl<P: Platform> Service<P> {
                 json!({"applied": false, "previous_policy_version": base, "policy_version": base}),
             );
         }
-        let extension = match extension_lines(&next) {
-            Ok(line) => line,
+        let groups = match extension_changes(&config, &next, core.names(), &names, account) {
+            Ok(groups) => groups,
             Err(message) => return bad(id, &message),
         };
         let Some(next_version) = base.checked_add(1).filter(|v| *v <= MAX_POLICY_VERSION) else {
-            return bad(id, "ポリシーの版番号を上げられません");
+            return bad(id, "ポリシーのバージョン番号を上げられません");
         };
         let Ok(bytes) = next.to_json() else {
             return Response::err(id, ErrorCode::Internal, "ポリシーを書き出せません");
@@ -2021,43 +2246,31 @@ impl<P: Platform> Service<P> {
             return bad(id, "変更後のポリシーがサイズの上限を超えます");
         }
 
-        let mut summary = String::from("serk: 拡張に出す Vault を変更しますか");
-        {
-            use std::fmt::Write as _;
-            if !added.is_empty() {
-                // 名前は「サーバ: …」のように見せかけられるので、足す相手を先に出す
-                if let Some(account) = account {
-                    let _ = write!(summary, "\n{}", account_lines(account));
-                }
-                let _ = write!(summary, "\n増える Vault（{} 件）:", added.len());
-                for label in &added {
-                    let _ = write!(summary, "\n- {label}");
-                }
-            }
-            if !removed.is_empty() {
-                let _ = write!(summary, "\n外れる Vault（{} 件）:", removed.len());
-                for label in &removed {
-                    let _ = write!(summary, "\n- {label}");
-                }
-            }
-            let _ = write!(
-                summary,
-                "\n\n{extension}\n\nポリシーの版: {base} → {next_version}"
-            );
-        }
+        let text = ConfirmText::extension_vaults(groups, policy_version_item(base, next_version));
 
         let body_sha256: [u8; 32] = {
             use sha2::Digest as _;
             sha2::Sha256::digest(&bytes).into()
         };
+        // 画面の名前はメタデータから読むので、送り直しで替えられないようにする
+        let added_metadata: Vec<String> = add
+            .iter()
+            .flat_map(|v| [v.vault_id.clone(), v.metadata_ciphertext.clone()])
+            .collect();
         // 増える Vault があるときは、解錠の世代に承認を結び付ける（鍵を選んだ状態が変われば断る）。
         // 減らすだけなら、`set_policy` と同じく世代に結び付けず、ロックの世代番号で無効にする。
         let approval_generation = if add.is_empty() { None } else { generation };
         if let Err(resp) = self.signed_gate(
             s,
             id,
-            Subject::set_extension_vaults(base, next_version, body_sha256, &added_key_ids),
-            &PromptText::policy(summary).confirm_text(),
+            Subject::set_extension_vaults(
+                base,
+                next_version,
+                body_sha256,
+                &added_key_ids,
+                &added_metadata,
+            ),
+            &text,
             None,
             core.lock_epoch(),
             approval_generation,
@@ -2069,19 +2282,88 @@ impl<P: Platform> Service<P> {
         if *current != base {
             return bad(
                 id,
-                "ポリシーの版が変わったので適用しません。もう一度実行してください",
+                "ポリシーのバージョンが変わったので適用しません。もう一度実行してください",
             );
         }
         match self.commit_policy(s, &mut current, &mut core, next_version, &bytes, next) {
-            Ok(()) => Response::ok(
-                id,
-                json!({
-                    "applied": true,
-                    "previous_policy_version": base,
-                    "policy_version": next_version,
-                }),
-            ),
+            Ok(()) => {
+                // 承認ウィンドウに出した名前を控える
+                for (key_id, vault_id) in &opened_names {
+                    if let Some(name) = names.get(vault_id) {
+                        self.save_name(&mut core, key_id, vault_id, name);
+                    }
+                }
+                Response::ok(
+                    id,
+                    json!({
+                        "applied": true,
+                        "previous_policy_version": base,
+                        "policy_version": next_version,
+                    }),
+                )
+            }
             Err(e) => platform_err(id, e),
+        }
+    }
+
+    /// Vault の名前を控える。控えられなくても、呼び出し側の操作は続ける。
+    fn save_name(&self, core: &mut AgentCore, key_id: &str, vault_id: &str, name: &str) {
+        if self.signed().is_none() || !core.holds_key(key_id) {
+            return;
+        }
+        let Some(next) = core.names().with(key_id, vault_id, name) else {
+            return;
+        };
+        match self.platform.save_vault_names(&next) {
+            Ok(()) => core.set_names(next),
+            // 名前はログに出さない
+            Err(e) => eprintln!(
+                "serk-win-agent: Vault の名前を保存できません: {}",
+                e.message
+            ),
+        }
+    }
+
+    /// 開いたか暗号化したメタデータの名前を控える。
+    ///
+    /// 毎回の承認が要る Vault では、名前を出した承認が今回通ったときだけ控える。時間付きの許可の期限内は、
+    /// 承認ウィンドウに名前を出していないので控えない。
+    fn remember_name(&self, req: &AccessRequest, allowed: &Allowed) {
+        let (Some(name), Some(key_id)) = (&req.metadata_name, &req.key_id) else {
+            return;
+        };
+        let mut core = self.core();
+        if allowed.via != Via::Prompt && core.prompts_every_time(&req.vault_id) {
+            return;
+        }
+        self.save_name(&mut core, key_id, &req.vault_id, name);
+    }
+
+    /// 持っていない鍵の名前を消す。鍵を消したあとと、ロックを解除したあとに呼ぶ。
+    fn prune_names(&self) {
+        if self.signed().is_none() {
+            return;
+        }
+        let mut core = self.core();
+        let next = if core.is_unlocked(self.now()) {
+            core.names().retained(|id| core.holds_key(id))
+        } else {
+            match self.platform.load_sealed() {
+                Ok(file) => core
+                    .names()
+                    .retained(|id| file.as_ref().is_some_and(|f| f.keys.contains_key(id))),
+                Err(_) => None,
+            }
+        };
+        if let Some(next) = next {
+            if let Err(e) = self.platform.save_vault_names(&next) {
+                eprintln!(
+                    "serk-win-agent: 削除した鍵の Vault の名前を消せません: {}",
+                    e.message
+                );
+            }
+            // ファイルに残っても、もう画面には出さない。次に消すときに、ファイルからも消える
+            core.set_names(next);
         }
     }
 
@@ -2133,13 +2415,20 @@ impl<P: Platform> Service<P> {
             Decision::Locked => Some(engine_err(id, &EngineError::Locked)),
             _ => None,
         };
-        let subject = || {
-            Subject::access(
+        let subject = || match &bind.batch {
+            Some(b) => Subject::batch(
+                req,
+                b,
+                bind.revision,
+                bind.persist,
+                bind.payload_sha256.clone(),
+            ),
+            None => Subject::access(
                 req,
                 bind.revision,
                 bind.persist,
                 bind.payload_sha256.clone(),
-            )
+            ),
         };
         // 承認なしで通る判定でも、署名つきの送り直し（サービスモード）は、署名と対象を確かめてから
         // 実行する。承認の要求と違う Vault・鍵に差し替えた送り直しを、そのまま通さないため
@@ -2221,6 +2510,9 @@ impl<P: Platform> Service<P> {
                     result
                 }
             };
+            if outcome.is_ok() {
+                self.prune_names();
+            }
             return match outcome {
                 Ok((f, was_locked, via)) => Response::ok(
                     id,
@@ -2378,7 +2670,7 @@ impl<P: Platform> Service<P> {
             return Some(Err(Response::err(
                 id,
                 ErrorCode::Locked,
-                "ロック中は高機密 Vault・端末鍵・預託鍵を削除できません。解錠してから削除してください",
+                "ロック中は高機密の Vault の鍵、デバイスの鍵、WebUI から保存した鍵、Windows Hello で作った Vault の鍵を削除できません。ロックを解除してから削除してください",
             )));
         }
         let before = file.keys.len();
@@ -2413,7 +2705,7 @@ impl<P: Platform> Service<P> {
             return Response::err(
                 id,
                 ErrorCode::Unsupported,
-                "サービスモードで確認値を取得してください",
+                "サービスモードでチェックポイントを取得してください",
             );
         }
         if request_id.is_some_and(|request_id| !self.checkpoint_completed(scope, request_id)) {
@@ -2434,7 +2726,12 @@ impl<P: Platform> Service<P> {
         session_generation: u64,
         payload: &[u8],
     ) -> Result<(), PlatformError> {
-        let invalid = || PlatformError::new(ErrorCode::BadRequest, "署名鍵一覧の確認値が不正です");
+        let invalid = || {
+            PlatformError::new(
+                ErrorCode::BadRequest,
+                "署名鍵一覧のチェックポイントが不正です",
+            )
+        };
         if self.signed().is_none()
             || scope.subject != TransferSubject::CreatorCheckpoint
             || scope.validate().is_err()
@@ -2472,7 +2769,7 @@ impl<P: Platform> Service<P> {
             if old.version >= pin.version {
                 return Err(PlatformError::new(
                     ErrorCode::BadRequest,
-                    "署名鍵一覧の確認値が巻き戻されています",
+                    "署名鍵一覧のチェックポイントが巻き戻されています",
                 ));
             }
         }
@@ -2503,12 +2800,7 @@ impl<P: Platform> Service<P> {
         };
         let result = match self.platform.creator_enrollment(account_id, nonce, false) {
             Err(err) if err.code == ErrorCode::NotFound => {
-                let prompt = ConfirmText {
-                    heading: "署名鍵の登録".into(),
-                    body: format!("アカウント ID {account_id}"),
-                    approve_label: "登録".into(),
-                    timed_label: None,
-                };
+                let prompt = ConfirmText::creator_enrollment(account_id);
                 if let Err(response) = self.signed_gate(
                     signed,
                     id,
@@ -2669,6 +2961,7 @@ impl<P: Platform> Service<P> {
         operation: Operation,
         ctx: CallerContext,
         bind: Bind,
+        metadata_name: impl FnOnce(&mut AgentCore, u64, &str, &str) -> Option<Zeroizing<String>>,
         proof: Option<&ApprovalProof>,
     ) -> Result<(AccessRequest, u64, Allowed), Response> {
         let (vault_id, generation) = match self.lookup(id, &key_id)? {
@@ -2682,7 +2975,11 @@ impl<P: Platform> Service<P> {
             Operation::Read => Action::Decrypt,
             Operation::Write => Action::Encrypt,
         };
-        let req = access(
+        // メタデータの名前は、承認ウィンドウに出し、通ったら控える。種別は AAD に入るので、アイテムの値は開けない
+        let name = (kind == RecordKind::VaultMetadata)
+            .then(|| metadata_name(&mut self.core(), generation, &key_id, &vault_id))
+            .flatten();
+        let mut req = access(
             action,
             vault_id,
             (kind != RecordKind::VaultMetadata).then_some(item_id),
@@ -2693,6 +2990,7 @@ impl<P: Platform> Service<P> {
             conn,
             Some(generation),
         );
+        req.metadata_name = name;
         let allowed = self.authorize(id, &req, bind, proof)?;
         Ok((req, generation, allowed))
     }
@@ -2720,7 +3018,7 @@ impl<P: Platform> Service<P> {
                 .map(|_| payload_digest("envelope", envelope.as_bytes())),
             ..Bind::default()
         };
-        let (req, generation, _) = match self.authorize_key_use(
+        let (req, generation, allowed) = match self.authorize_key_use(
             id,
             conn,
             key_id,
@@ -2729,6 +3027,9 @@ impl<P: Platform> Service<P> {
             Operation::Read,
             ctx,
             bind,
+            |core, generation, key_id, vault_id| {
+                core.metadata_name(self.now(), generation, key_id, vault_id, &env)
+            },
             proof,
         ) {
             Ok(r) => r,
@@ -2749,6 +3050,7 @@ impl<P: Platform> Service<P> {
             Ok(p) => p,
             Err(e) => return engine_err(id, &e),
         };
+        self.remember_name(&req, &allowed);
         let max = kind.max_plaintext_len();
         if plaintext.as_bytes().len() > max {
             return Response::err(
@@ -2832,6 +3134,11 @@ impl<P: Platform> Service<P> {
             Operation::Write,
             ctx,
             bind,
+            |_, _, _, _| {
+                serde_json::from_slice::<serk_core::VaultMetadata>(&pt)
+                    .ok()
+                    .map(|m| Zeroizing::new(m.name.clone()))
+            },
             proof,
         ) {
             Ok(r) => r,
@@ -2853,6 +3160,7 @@ impl<P: Platform> Service<P> {
             Ok(e) => e,
             Err(e) => return engine_err(id, &e),
         };
+        self.remember_name(&req, &allowed);
         let (via, grant) = allowed_fields(&allowed);
         Response::ok(
             id,
@@ -2893,8 +3201,8 @@ fn declared_vault_names(
     let read = |core: &mut AgentCore| -> Result<BTreeMap<String, String>, &'static str> {
         let vault_id = match core.key_lookup(now, &names.key_id) {
             Ok((Some(v), _)) if is_device_vault(&v) => v,
-            Ok(_) => return Err("端末鍵ではない鍵か、預かっていない鍵が指定されました"),
-            Err(_) => return Err("鍵を確かめられません"),
+            Ok(_) => return Err("デバイスの鍵ではない鍵か、保存されていない鍵が指定されました"),
+            Err(_) => return Err("鍵を確認できません"),
         };
         let env = Envelope::from_str(&names.envelope).map_err(|_| "暗号文の形式が不正です")?;
         let pt = core
@@ -2941,11 +3249,836 @@ fn access(
         grant_secs: ctx.grant_secs,
         pipe_client_pid: conn.pipe_client_pid,
         generation,
+        metadata_name: None,
+        batch: None,
     }
 }
 
+impl<P: Platform> Service<P> {
+    /// バッチを束縛する利用者 SID（user モードは空）。
+    fn batch_sid(&self) -> String {
+        self.signed()
+            .map(|s| s.user_sid.clone())
+            .unwrap_or_default()
+    }
+
+    /// 期限切れのバッチの中身をその場でゼロ化し、次に触られたとき `batch_expired` を返す状態にする。
+    fn sweep_batches(&self, now: Instant) {
+        let mut batches = lock_ignoring_poison(&self.batches);
+        for b in batches.values_mut() {
+            if now >= b.expires && b.phase != BatchPhase::Expired {
+                b.phase = BatchPhase::Expired;
+                b.result = None;
+                b.clear_entries();
+                b.received.clear();
+            }
+        }
+    }
+
+    /// バッチを操作する前に、接続・解錠の世代・段階を確かめる。成功したら今の解錠の世代を返す。
+    fn batch_check_in(
+        &self,
+        batches: &mut HashMap<String, Batch>,
+        id: Option<u64>,
+        batch_id: &str,
+        conn: &ConnectionInfo,
+        want: Option<BatchPhase>,
+        now: Instant,
+    ) -> Result<u64, Response> {
+        let (epoch, generation) = {
+            let mut core = self.core();
+            match core.generation(now) {
+                Ok(g) => (core.lock_epoch(), g),
+                Err(e) => {
+                    batches.clear();
+                    return Err(engine_err(id, &e));
+                }
+            }
+        };
+        let sid = self.batch_sid();
+        if batches
+            .get(batch_id)
+            .is_some_and(|b| b.phase == BatchPhase::Expired)
+        {
+            batches.remove(batch_id);
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchExpired,
+                "バッチの期限が切れました",
+            ));
+        }
+        let Some(b) = batches.get(batch_id) else {
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            ));
+        };
+        if !b
+            .owner
+            .matches(&sid, conn.pipe_client_pid, epoch, Some(generation))
+        {
+            return Err(Response::err(
+                id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            ));
+        }
+        if let Some(want) = want {
+            if b.phase != want {
+                return Err(Response::err(
+                    id,
+                    ErrorCode::BatchState,
+                    "バッチの段階が違います",
+                ));
+            }
+        }
+        Ok(generation)
+    }
+
+    fn batch_meta(b: &Batch, generation: u64) -> BatchMeta {
+        BatchMeta {
+            generation,
+            key_id: b.key_id.clone(),
+            vault_id: b.vault_id.clone(),
+            mode: b.mode,
+            bind: BatchBind {
+                mode: b.mode,
+                target_title: b.target_title.clone(),
+                item_count: b.item_count,
+                list_digest: b.list_digest.clone(),
+            },
+        }
+    }
+
+    /// 不整合が起きたらバッチごと破棄してゼロ化する。
+    fn batch_fail(
+        batches: &mut HashMap<String, Batch>,
+        id: Option<u64>,
+        batch_id: &str,
+        code: ErrorCode,
+        message: &'static str,
+    ) -> Response {
+        batches.remove(batch_id);
+        Response::err(id, code, message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_begin(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        key_id: String,
+        vault_id: String,
+        mode: BatchMode,
+        target_title: Option<String>,
+        item_count: usize,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let (owner_vault, generation, epoch) = {
+            let mut core = self.core();
+            match core.key_lookup(now, &key_id) {
+                Ok((Some(v), g)) => (v, g, core.lock_epoch()),
+                Ok((None, _)) => return engine_err(id, &EngineError::NotFound),
+                Err(e) => return engine_err(id, &e),
+            }
+        };
+        if owner_vault != vault_id {
+            return Response::err(id, ErrorCode::NotFound, "鍵と Vault の組み合わせが違います");
+        }
+        if is_device_vault(&vault_id) {
+            return bad(id, "batch_query requires a Vault key");
+        }
+        let batch_id = match new_batch_id() {
+            Ok(v) => v,
+            Err(m) => return Response::err(id, ErrorCode::Internal, m),
+        };
+        let owner = BatchOwner {
+            user_sid: self.batch_sid(),
+            pipe_client_pid: conn.pipe_client_pid,
+            lock_epoch: epoch,
+            generation: Some(generation),
+        };
+        let mut batches = lock_ignoring_poison(&self.batches);
+        let live = batches
+            .values()
+            .filter(|b| b.phase != BatchPhase::Expired && b.owner.user_sid == owner.user_sid)
+            .count();
+        if live >= MAX_PENDING_BATCHES {
+            return Response::err(
+                id,
+                ErrorCode::BatchTooLarge,
+                "保留中のバッチが上限に達しました",
+            );
+        }
+        batches.insert(
+            batch_id.clone(),
+            Batch {
+                owner,
+                key_id,
+                vault_id,
+                mode,
+                target_title,
+                item_count,
+                expires: now + BATCH_TTL,
+                phase: BatchPhase::Manifest,
+                manifest_next: 0,
+                chunk_next: 0,
+                entries: Vec::new(),
+                received: Vec::new(),
+                list_digest: String::new(),
+                result: None,
+                result_offset: 0,
+                result_bytes: 0,
+                approved_via: "session",
+            },
+        );
+        Response::ok(
+            id,
+            json!({
+                "batch_id": batch_id,
+                "item_count": item_count,
+                "expires_in_secs": BATCH_TTL.as_secs(),
+            }),
+        )
+    }
+
+    fn batch_manifest(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchManifestEntry>,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Manifest),
+            now,
+        ) {
+            return resp;
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if chunk_index != batch.manifest_next {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "チャンクの番号が連番ではありません",
+            );
+        }
+        if batch.entries.len() + entries.len() > batch.item_count {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchMismatch,
+                "バッチの件数が一致しません",
+            );
+        }
+        let mut seen: HashSet<&str> = batch.entries.iter().map(|e| e.item_id.as_str()).collect();
+        for e in &entries {
+            if !seen.insert(e.item_id.as_str()) {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "同じアイテムが重複しています",
+                );
+            }
+        }
+        batch.entries.extend(entries);
+        batch.manifest_next += 1;
+        let received = batch.entries.len();
+        let expected = batch.item_count;
+        let ready = received == expected;
+        if ready {
+            batch
+                .entries
+                .sort_by(|a, b| (&a.item_id, a.revision).cmp(&(&b.item_id, b.revision)));
+            batch.list_digest = batch_list_digest(
+                batch.mode,
+                &batch.vault_id,
+                batch.target_title.as_deref(),
+                &batch.entries,
+            );
+            batch.received = vec![false; batch.entries.len()];
+            batch.phase = BatchPhase::Sealed;
+        }
+        Response::ok(
+            id,
+            json!({"received": received, "expected": expected, "ready": ready}),
+        )
+    }
+
+    fn batch_approve(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        batch_id: String,
+        ctx: CallerContext,
+        proof: Option<&ApprovalProof>,
+    ) -> Response {
+        let now = self.now();
+        let meta = {
+            let mut batches = lock_ignoring_poison(&self.batches);
+            let generation = match self.batch_check_in(
+                &mut batches,
+                id,
+                &batch_id,
+                conn,
+                Some(BatchPhase::Sealed),
+                now,
+            ) {
+                Ok(g) => g,
+                Err(resp) => return resp,
+            };
+            let Some(b) = batches.get(&batch_id) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchNotFound,
+                    "バッチが見つかりません",
+                );
+            };
+            Self::batch_meta(b, generation)
+        };
+        let mut req = access(
+            Action::BatchQuery(meta.mode),
+            meta.vault_id.clone(),
+            None,
+            Some(meta.key_id.clone()),
+            Some(RecordKind::Item),
+            Operation::Read,
+            ctx,
+            conn,
+            Some(meta.generation),
+        );
+        req.batch = Some(meta.bind.clone());
+        let bind = Bind {
+            batch: Some(meta.bind),
+            ..Bind::default()
+        };
+        let allowed = match self.authorize(id, &req, bind, proof) {
+            Ok(a) => a,
+            Err(resp) => return resp,
+        };
+        // 承認のあいだにロックや期限切れが起きていないか確かめる
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Sealed),
+            now,
+        ) {
+            return resp;
+        }
+        if let Some(b) = batches.get_mut(&batch_id) {
+            b.phase = BatchPhase::Approved;
+            b.approved_via = allowed.via.as_str();
+        }
+        Response::ok(
+            id,
+            json!({"status": "approved", "via": allowed.via.as_str()}),
+        )
+    }
+
+    fn batch_chunks(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchChunkEntry>,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        let generation = match self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Approved),
+            now,
+        ) {
+            Ok(g) => g,
+            Err(resp) => return resp,
+        };
+        let Some(next) = batches.get(&batch_id).map(|b| b.chunk_next) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if chunk_index != next {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "チャンクの番号が連番ではありません",
+            );
+        }
+        for entry in entries {
+            let Some(batch) = batches.get(&batch_id) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchNotFound,
+                    "バッチが見つかりません",
+                );
+            };
+            let idx = match batch.entries.binary_search_by(|e| {
+                (&e.item_id, e.revision).cmp(&(&entry.item_id, entry.revision))
+            }) {
+                Ok(i) => i,
+                Err(_) => {
+                    return Self::batch_fail(
+                        &mut batches,
+                        id,
+                        &batch_id,
+                        ErrorCode::BatchMismatch,
+                        "封印した一覧に無いアイテムです",
+                    );
+                }
+            };
+            if batch.received[idx] {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "同じアイテムを二重に受け取りました",
+                );
+            }
+            let expected = batch.entries[idx].sha256.clone();
+            let key_id = batch.key_id.clone();
+            let vault_id = batch.vault_id.clone();
+            let mode = batch.mode;
+            let target_title = batch.target_title.clone();
+            let digest = payload_digest("envelope", entry.envelope.expose().as_bytes());
+            if digest != expected {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "暗号文が承認した一覧と一致しません",
+                );
+            }
+            let Ok(env) = Envelope::from_str(entry.envelope.expose()) else {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchMismatch,
+                    "エンベロープの形が違います",
+                );
+            };
+            let plaintext = match self.core().decrypt(
+                now,
+                generation,
+                &key_id,
+                &vault_id,
+                &entry.item_id,
+                RecordKind::Item,
+                entry.revision,
+                &env,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    let resp = engine_err(id, &e);
+                    batches.remove(&batch_id);
+                    return resp;
+                }
+            };
+            if plaintext.as_bytes().len() > RecordKind::Item.max_plaintext_len() {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchTooLarge,
+                    "平文が上限を超えています",
+                );
+            }
+            // 借用ベースで読み、必要な面上だけを結果へ写す（notes・sections は即ドロップしてゼロ化する）
+            let mut payload: serk_core::ItemPayload =
+                match serde_json::from_slice(plaintext.as_bytes()) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Self::batch_fail(
+                            &mut batches,
+                            id,
+                            &batch_id,
+                            ErrorCode::BatchMismatch,
+                            "復号した中身の形が違います",
+                        );
+                    }
+                };
+            let mut bytes = batches.get(&batch_id).map_or(0, |b| b.result_bytes);
+            match mode {
+                BatchMode::FindByTitle => {
+                    if target_title.as_deref() == Some(payload.title.as_str()) {
+                        let mut b64 = Zeroizing::new(String::with_capacity(base64_len(
+                            plaintext.as_bytes().len(),
+                        )));
+                        B64.encode_string(plaintext.as_bytes(), &mut b64);
+                        let found = DecryptedPayload {
+                            key_id: key_id.clone(),
+                            vault_id: vault_id.clone(),
+                            item_id: entry.item_id.clone(),
+                            plaintext_b64: b64,
+                        };
+                        if let Some(batch) = batches.get_mut(&batch_id) {
+                            let prev = batch.result.take();
+                            batch.result = Some(match prev {
+                                None | Some(BatchResult::NotFound) => BatchResult::Found(found),
+                                Some(mut prev) => match &mut prev {
+                                    BatchResult::Found(first) => {
+                                        let first_id = std::mem::take(&mut first.item_id);
+                                        bytes = bytes
+                                            .saturating_add(batch_entry_json_len(&first_id, false))
+                                            .saturating_add(batch_entry_json_len(
+                                                &entry.item_id,
+                                                true,
+                                            ));
+                                        BatchResult::Ambiguous(vec![
+                                            first_id,
+                                            entry.item_id.clone(),
+                                        ])
+                                    }
+                                    BatchResult::Ambiguous(ids) => {
+                                        bytes = bytes.saturating_add(batch_entry_json_len(
+                                            &entry.item_id,
+                                            !ids.is_empty(),
+                                        ));
+                                        ids.push(entry.item_id.clone());
+                                        prev
+                                    }
+                                    _ => prev,
+                                },
+                            });
+                        }
+                    }
+                }
+                BatchMode::ListMetadata => {
+                    let meta = BatchItemMeta {
+                        item_id: entry.item_id.clone(),
+                        title: clip_bytes(std::mem::take(&mut payload.title), MAX_TITLE_LEN),
+                        kind: clip_bytes(std::mem::take(&mut payload.kind), MAX_TITLE_LEN),
+                        tags: std::mem::take(&mut payload.tags)
+                            .into_iter()
+                            .take(MAX_TAGS)
+                            .map(|t| clip_bytes(t, MAX_TAG_LEN))
+                            .collect(),
+                    };
+                    let meta_json = batch_meta_json(&meta);
+                    if let Some(batch) = batches.get_mut(&batch_id) {
+                        match &mut batch.result {
+                            Some(BatchResult::Metadata(list)) => {
+                                bytes = bytes.saturating_add(batch_entry_json_len(
+                                    &meta_json,
+                                    !list.is_empty(),
+                                ));
+                                list.push(meta);
+                            }
+                            _ => {
+                                bytes =
+                                    bytes.saturating_add(batch_entry_json_len(&meta_json, false));
+                                batch.result = Some(BatchResult::Metadata(vec![meta]));
+                            }
+                        }
+                    }
+                }
+            }
+            drop(payload);
+            drop(plaintext);
+            if bytes > MAX_RESULT_BYTES {
+                return Self::batch_fail(
+                    &mut batches,
+                    id,
+                    &batch_id,
+                    ErrorCode::BatchTooLarge,
+                    "結果が上限を超えました",
+                );
+            }
+            if let Some(batch) = batches.get_mut(&batch_id) {
+                batch.result_bytes = bytes;
+                batch.received[idx] = true;
+            }
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        batch.chunk_next += 1;
+        if batch.received.iter().all(|&r| r) {
+            batch.result.get_or_insert(BatchResult::NotFound);
+            batch.phase = BatchPhase::Result;
+        }
+        let total = match &batch.result {
+            Some(BatchResult::Found(_)) => 1,
+            Some(BatchResult::NotFound) | None => 0,
+            Some(BatchResult::Ambiguous(ids)) => ids.len(),
+            Some(BatchResult::Metadata(items)) => items.len(),
+        };
+        Response::ok(id, json!({"status": "ready", "total": total}))
+    }
+
+    fn batch_result(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+        offset: usize,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        if let Err(resp) = self.batch_check_in(
+            &mut batches,
+            id,
+            &batch_id,
+            conn,
+            Some(BatchPhase::Result),
+            now,
+        ) {
+            return resp;
+        }
+        let Some(batch) = batches.get_mut(&batch_id) else {
+            return Self::batch_fail(
+                &mut batches,
+                id,
+                &batch_id,
+                ErrorCode::BatchNotFound,
+                "バッチが見つかりません",
+            );
+        };
+        if offset != batch.result_offset {
+            return Response::err(
+                id,
+                ErrorCode::BatchState,
+                "ページの番号が連番ではありません",
+            );
+        }
+        let page_len;
+        let resp = match batch.result.as_ref() {
+            Some(BatchResult::Found(p)) => {
+                if offset != 0 {
+                    return Response::err(id, ErrorCode::BatchState, "ページの番号が違います");
+                }
+                page_len = 1;
+                Response::batch_found(id, true, offset, p.clone())
+            }
+            Some(BatchResult::NotFound) => {
+                if offset != 0 {
+                    return Response::err(id, ErrorCode::BatchState, "ページの番号が違います");
+                }
+                page_len = 1;
+                Response::ok(
+                    id,
+                    json!({"done": true, "offset": offset, "status": "not_found"}),
+                )
+            }
+            Some(BatchResult::Ambiguous(ids)) => {
+                let mut page = Vec::new();
+                let mut bytes = batch_page_overhead(id, offset, "ambiguous_ids");
+                for item in ids.iter().skip(offset) {
+                    let size = batch_entry_json_len(item, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のIDがページの上限を超えました",
+                            );
+                        }
+                        break;
+                    }
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    page.push(item.clone());
+                }
+                page_len = page.len();
+                let done = offset + page_len >= ids.len();
+                Response::ok(
+                    id,
+                    json!({"done": done, "offset": offset, "ambiguous_ids": page}),
+                )
+            }
+            Some(BatchResult::Metadata(items)) => {
+                let mut page = Vec::new();
+                let mut bytes = batch_page_overhead(id, offset, "items");
+                for item in items.iter().skip(offset) {
+                    let item_json = batch_meta_json(item);
+                    let size = batch_entry_json_len(&item_json, !page.is_empty());
+                    if bytes.saturating_add(size) > MAX_PAGE_BYTES {
+                        if page.is_empty() {
+                            return Self::batch_fail(
+                                &mut batches,
+                                id,
+                                &batch_id,
+                                ErrorCode::BatchTooLarge,
+                                "1 件のメタ情報がページの上限を超えました",
+                            );
+                        }
+                        break;
+                    }
+                    if page.len() >= MAX_PAGE_ENTRIES {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    page.push(item_json);
+                }
+                page_len = page.len();
+                let done = offset + page_len >= items.len();
+                Response::ok(id, json!({"done": done, "offset": offset, "items": page}))
+            }
+            None => {
+                return Response::err(id, ErrorCode::BatchState, "バッチの結果がありません");
+            }
+        };
+        let done = match &resp.body {
+            Ok(Payload::Json(v)) => v["done"].as_bool().unwrap_or(false),
+            Ok(Payload::BatchFound { done, .. }) => *done,
+            _ => false,
+        };
+        if done {
+            batches.remove(&batch_id);
+        } else if let Some(b) = batches.get_mut(&batch_id) {
+            b.result_offset += page_len;
+        }
+        resp
+    }
+
+    fn batch_abort(
+        &self,
+        id: Option<u64>,
+        conn: &ConnectionInfo,
+        has_proof: bool,
+        batch_id: String,
+    ) -> Response {
+        if has_proof {
+            return bad(id, "approval is only accepted by batch_approve");
+        }
+        let now = self.now();
+        let mut batches = lock_ignoring_poison(&self.batches);
+        match self.batch_check_in(&mut batches, id, &batch_id, conn, None, now) {
+            Ok(_) => {
+                batches.remove(&batch_id);
+            }
+            Err(Response {
+                body: Err(ref e), ..
+            }) if e.code == ErrorCode::BatchExpired => {
+                batches.remove(&batch_id);
+            }
+            Err(_) => {}
+        }
+        Response::ok(id, json!({"aborted": true}))
+    }
+}
+
+/// `list_metadata` の 1 件を JSON にしたもの。
+fn batch_meta_json(meta: &BatchItemMeta) -> Value {
+    json!({
+        "item_id": meta.item_id,
+        "title": meta.title,
+        "kind": meta.kind,
+        "tags": meta.tags,
+    })
+}
+
+/// 空ページの応答の実バイト数（外側の JSON と配列の括弧を含む）。
+/// `done: false` とサービスモードの版で数えるので、実際のページより大きく見積もる。
+fn batch_page_overhead(id: Option<u64>, offset: usize, key: &str) -> usize {
+    let mut body = json!({"done": false, "offset": offset});
+    body[key] = json!([]);
+    Response::ok(id, body)
+        .serialized_len(SERVICE_PROTOCOL_VERSION)
+        .unwrap_or(usize::MAX)
+}
+
+/// 配列の 1 件を JSON に直列化した実バイト数（直前の要素とのカンマ 1 バイトを含む）。
+/// 直列化に失敗したら上限超過として扱う。
+fn batch_entry_json_len<T: serde::Serialize>(value: &T, separator: bool) -> usize {
+    match serialized_json_len(value) {
+        Some(n) => n.saturating_add(usize::from(separator)),
+        None => usize::MAX,
+    }
+}
+
+/// 上限を超えないよう、UTF-8 の境界で文字列を切り詰める。
+fn clip_bytes(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        // 切り落とす末尾を未使用容量に残さないよう、長さを縮める前にゼロ化する
+        s[end..].zeroize();
+        s.truncate(end);
+    }
+    s
+}
+
+fn new_batch_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|_| "乱数を取れません".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
 #[cfg(test)]
 mod tests {
+    /// 承認の要求の中身を、標準のダイアログに出す文にしたもの。
+    fn prompt_body(request: &Value) -> String {
+        serde_json::from_value::<ConfirmText>(request["prompt"].clone())
+            .unwrap()
+            .body()
+            .to_string()
+    }
+
     use super::mock::Mock;
     use super::*;
     use crate::framing::{LineRead, ZeroizingReader, read_bounded_line};
@@ -3134,8 +4267,8 @@ mod tests {
             assert_eq!(v["result"]["policy_trusted"], true);
             assert!(
                 f.prompts()[1]
-                    .base
-                    .contains("都度承認の Vault（全 1 件）: prod（本番）")
+                    .message_body()
+                    .contains("毎回の承認（全 1 件）: prod（未確認: 本番）")
             );
             let v = f.call(r#"{"v":1,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
             assert_eq!(v["result"]["via"], "session");
@@ -3158,12 +4291,15 @@ mod tests {
         let v = f
             .call(r#"{"v":1,"cmd":"approve_policy","upcoming_vaults":[{"id":"v1","name":"dev"}]}"#);
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
-        let p = f.prompts().last().unwrap().base.clone();
+        let p = f.prompts().last().unwrap().message_body();
         assert!(
-            p.contains("解錠中は承認なしの Vault（全 1 件）: v1（申告: dev）"),
+            p.contains("ロック解除中は承認なし（全 1 件）: v1（未確認: dev）"),
             "{p}"
         );
-        assert!(p.contains("うちこのあと預ける Vault（申告）: 1 件"), "{p}");
+        assert!(
+            p.contains("うちこのあと保存する Vault（未確認）: 1 件"),
+            "{p}"
+        );
     }
 
     #[test]
@@ -3340,23 +4476,17 @@ mod tests {
         // 取り消されたら denied
         assert_eq!(code(&f.call(&line)), "denied");
         let p = f.prompts();
-        assert!(
-            p[0].message(false)
-                .starts_with("serk: 高機密 Vault の鍵の保存を承認しますか")
-        );
-        assert!(
-            p[0].message(false)
-                .contains("操作: エージェントに Vault の鍵を保存")
-        );
-        assert!(p[0].message(false).contains("不明（申告なし）"));
+        assert!(p[0].message(false).starts_with("serk: Vault の鍵の保存"));
+        assert!(p[0].message(false).contains("鍵の ID: prod-key"));
+        assert!(p[0].message(false).contains("コマンド（未確認）: 不明"));
         let m = p[1].message(false).to_string();
-        assert!(m.starts_with("serk: 高機密 Vault のアイテムの読み取りを承認しますか"));
+        assert!(m.starts_with("serk: アイテムの読み取り"));
         assert!(m.contains("Vault: prod（本番）"));
-        assert!(m.contains("アイテム: db"));
-        assert!(m.contains("鍵: prod-key"));
-        assert!(m.contains("pid 31 / serk read"));
-        assert!(m.contains("理由（申告）: deploy"));
-        assert!(m.contains("接続元（Windows 側で確認）: pid 555"));
+        assert!(m.contains("アイテム ID: db"));
+        assert!(m.contains("鍵の ID: prod-key"));
+        assert!(m.contains("serk read"));
+        assert!(m.contains("理由（未確認）: deploy"));
+        assert!(m.contains("接続元プロセス（確認済み）: 555"));
         // 承認されたら復号できるが、今回のみなので次はまた聞く
         f.approve(APPROVE_ONCE);
         assert_eq!(f.call(&line)["ok"], true);
@@ -3376,7 +4506,10 @@ mod tests {
         assert_eq!(v["result"]["grant_expires_in_secs"], Value::Null);
         let offer = f.prompts()[0].timed.clone().unwrap();
         assert_eq!(offer.duration, Duration::from_secs(120));
-        assert_eq!(f.prompts()[0].confirm_text().approve_label, "今回のみ承認");
+        assert_eq!(
+            f.prompts()[0].confirm_text().approve_button(),
+            "今回のみ許可"
+        );
         assert_eq!(
             code(&f.call(r#"{"v":1,"cmd":"authorize","vault_id":"prod","operation":"read"}"#)),
             "denied"
@@ -3750,11 +4883,14 @@ mod tests {
         assert_eq!(sealed_ids(&f).len(), 2);
         let p = f.prompts().last().unwrap().clone();
         let m = p.message(false).to_string();
-        assert!(m.contains("預けた鍵の削除"), "{m}");
-        assert!(m.contains("承認が要る Vault: prod（本番）"), "{m}");
-        assert!(m.contains("消す鍵の数: 2"), "{m}");
-        assert!(m.contains("pid 9 / serk logout"), "{m}");
-        assert!(m.contains("接続元（Windows 側で確認）: pid 555"), "{m}");
+        assert!(m.contains("保存した鍵の削除"), "{m}");
+        assert!(
+            m.contains("承認が必要な Vault（1 件）: prod（本番）"),
+            "{m}"
+        );
+        assert!(m.contains("削除する鍵の数: 2"), "{m}");
+        assert!(m.contains("serk logout"), "{m}");
+        assert!(m.contains("接続元プロセス（確認済み）: 555"), "{m}");
         assert!(p.timed.is_none());
         // 承認されたら消す
         f.approve(APPROVE_ONCE);
@@ -3783,8 +4919,8 @@ mod tests {
             f.prompts()
                 .last()
                 .unwrap()
-                .base
-                .contains("ポリシー: 未承認")
+                .message_body()
+                .contains("承認ポリシー: 未承認")
         );
         assert_eq!(sealed_ids(&f).len(), 1);
     }
@@ -3860,7 +4996,13 @@ mod tests {
         f.approve(APPROVE_ONCE);
         let v = f.call(r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#);
         assert_eq!(v["result"]["forgotten"], 1, "{v}");
-        assert!(f.prompts().last().unwrap().base.contains("消す鍵の数: 1"));
+        assert!(
+            f.prompts()
+                .last()
+                .unwrap()
+                .message_body()
+                .contains("削除する鍵の数: 1")
+        );
         // 画面に出ていなかった鍵は、メモリにもファイルにも残る
         assert_eq!(sealed_ids(&f), vec!["acc:v:9".to_string()]);
         assert_eq!(f.call(&decrypt_line(&f, "acc:v:9", "dev"))["ok"], true);
@@ -4023,17 +5165,17 @@ mod tests {
             (
                 DenyReason::Rejected,
                 "rejected",
-                "承認の画面で［拒否］が選ばれたか、画面が閉じられました",
+                "承認ウィンドウで［拒否］が選ばれたか、画面が閉じられました",
             ),
             (
                 DenyReason::Timeout,
                 "timeout",
-                "承認の画面が 2 分で時間切れになりました",
+                "承認ウィンドウが 2 分で時間切れになりました",
             ),
             (
                 DenyReason::NoWindow,
                 "no_window",
-                "承認の画面を表示できませんでした",
+                "承認ウィンドウを表示できませんでした",
             ),
             (
                 DenyReason::HelloCanceled,
@@ -4085,13 +5227,13 @@ mod tests {
         // 端末鍵の操作は、Vault の操作として出さない
         let p = f.prompts();
         let m = p[0].message(false).to_string();
-        assert!(m.starts_with("serk: 端末鍵の保存を承認しますか"), "{m}");
+        assert!(m.starts_with("serk: デバイスの鍵の保存"), "{m}");
         assert!(!m.contains("Vault: serk:"), "{m}");
         assert!(!m.contains("高機密"), "{m}");
         let env = sealed_names(&f, r#"{"dev":"開発","prod":"偽の名前"}"#);
         let m = f.prompts().last().unwrap().message(false).to_string();
-        assert!(m.starts_with("serk: 端末鍵での暗号化を承認しますか"), "{m}");
-        assert!(m.contains("対象: Vault の名前の一覧（vault-names）"), "{m}");
+        assert!(m.starts_with("serk: Vault 名の一覧の暗号化"), "{m}");
+        assert!(m.contains("対象: vault-names"), "{m}");
 
         f.approve(APPROVE_ONCE);
         let v = f.call(&format!(
@@ -4100,25 +5242,26 @@ mod tests {
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
         // 復号した名前は応答に出さない
         assert!(!v.to_string().contains("開発"));
-        let m = f.prompts().last().unwrap().base.clone();
+        let m = f.prompts().last().unwrap().message_body();
         assert!(
-            m.contains("解錠中は承認なしの Vault（全 1 件）: dev（申告: 開発）"),
+            m.contains("ロック解除中は承認なし（全 1 件）: dev（未確認: 開発）"),
             "{m}"
         );
         // ポリシーの一覧にある Vault は、ポリシーの名前を使う（申告で上書きしない）
         assert!(
-            m.contains("都度承認の Vault（全 1 件）: prod（本番）"),
+            m.contains("毎回の承認（全 1 件）: prod（未確認: 本番）"),
             "{m}"
         );
         assert!(m.contains("うち一覧に無い Vault: 1 件"), "{m}");
         assert!(
             m.contains(
-                "解錠中は承認なしの端末鍵（Secret Key と Vault の名前の一覧の暗号化。全 1 件）: serk:acc\n"
+                "ロック解除中は承認なしのデバイスの鍵（Secret Key と Vault 名の一覧の暗号化。全 1 件）: serk:acc\n"
             ),
             "{m}"
         );
-        assert!(m.contains("一覧に無い端末鍵（あとから預ける端末鍵を含む）: 解錠中は承認なし"));
-        assert!(m.contains("「申告」の名前は未確認"), "{m}");
+        assert!(m.contains(
+            "一覧に無いデバイスの鍵（あとから保存する鍵を含む）: ロック解除中は承認なし"
+        ));
     }
 
     #[test]
@@ -4137,9 +5280,9 @@ mod tests {
             r#"{{"v":1,"cmd":"approve_policy","key_id":"acc:v:1","envelope":"{env}"}}"#
         ));
         assert_eq!(v["result"]["policy_trusted"], true, "{v}");
-        let m = f.prompts().last().unwrap().base.clone();
+        let m = f.prompts().last().unwrap().message_body();
         assert!(
-            m.contains("解錠中は承認なしの Vault（全 1 件）: dev\n"),
+            m.contains("ロック解除中は承認なし（全 1 件）: dev\n"),
             "{m}"
         );
         assert!(!m.contains("申告"), "{m}");
@@ -5338,11 +6481,27 @@ mod tests {
             .svc
             .core()
             .replace_config(signed.svc.now(), restricted);
-        assert_eq!(signed.challenge(&query.to_string()).choices, [CHOICE_ONCE]);
+        let saved = || {
+            signed
+                .mock
+                .st()
+                .vault_names
+                .get(&draft.id)
+                .map(str::to_owned)
+        };
+        assert_eq!(saved().as_deref(), Some("Development"));
+        // 毎回の承認が要るなら、承認が通るまで控えない
+        signed.mock.st().vault_names = Default::default();
+        signed.svc.core().set_names(Default::default());
+        let challenge = signed.challenge(&query.to_string());
+        assert_eq!(challenge.choices, [CHOICE_ONCE]);
+        assert!(prompt_body(&request_of(&challenge)).contains("（Development）"));
+        assert_eq!(saved(), None);
         assert_eq!(
             signed.approved(&query.to_string(), key(), CHOICE_ONCE)["result"]["name"],
             "Development"
         );
+        assert_eq!(saved().as_deref(), Some("Development"));
         assert!(
             signed
                 .mock
@@ -6185,8 +7344,8 @@ mod tests {
     fn web_deposit_shows_whether_the_extension_can_use_the_key() {
         let c = Creator::new();
         for (draft, text) in [
-            (c.old_vault("old"), "ブラウザ拡張\n使用できます"),
-            (c.foreign_vault("elsewhere"), "ブラウザ拡張\n使用できません"),
+            (c.old_vault("old"), "拡張機能での使用: 可\n"),
+            (c.foreign_vault("elsewhere"), "拡張機能での使用: 不可\n"),
         ] {
             let d = c.deposit_of(&draft);
             let begun = c.begin_deposit(&d.scope);
@@ -6197,8 +7356,8 @@ mod tests {
                 .unwrap();
             let line = json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply});
             let request = request_of(&c.signed.challenge(&line.to_string()));
-            let body = request["prompt"]["body"].as_str().unwrap();
-            assert!(body.ends_with(text), "{body}");
+            let body = prompt_body(&request);
+            assert!(body.contains(text), "{body}");
         }
     }
 
@@ -6895,8 +8054,8 @@ mod tests {
             .begin_line("hidden")
             .replace("Development", "a\u{202E}b\u{200B}c\u{2028}d\u{061C}");
         let request = request_of(&c.signed.challenge(&line));
-        let body = request["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("\n\nVault\na b c d\n\n"), "{body:?}");
+        let body = prompt_body(&request);
+        assert!(body.contains("\nVault の名前: a b c d\n"), "{body:?}");
     }
 
     /// Vault の ID はサービスが作る。呼び出し側が ID を渡す前の形は、CLI の更新を案内して断る。
@@ -7125,7 +8284,7 @@ mod tests {
         let r = request_of(&c);
         assert_eq!(r["user_sid"], SID);
         assert_eq!(r["subject"]["kind"], "unlock");
-        assert_eq!(r["prompt"]["approve_label"], "解錠");
+        assert_eq!(r["prompt"]["approve_label"], "ロックを解除");
         assert!(r["generation"].is_null());
         let v = f.send(&with_proof(
             r#"{"v":2,"cmd":"unlock"}"#,
@@ -7171,8 +8330,8 @@ mod tests {
             v["result"]["grant_expires_in_secs"].as_u64().is_some(),
             "{v}"
         );
-        let scope = f.prompts().last().unwrap().timed.clone().unwrap().scope;
-        assert!(scope.contains("ほかの接続からの要求にも適用"), "{scope}");
+        let caution = f.prompts().last().unwrap().timed.clone().unwrap().caution;
+        assert_eq!(caution, "ほかのプログラムも書き込み可");
         // 許可の期限内でも、鍵の削除は毎回承認を求める（承認しなければ消さない）
         let n = f.prompts().len();
         let line = r#"{"v":1,"cmd":"forget_keys","key_prefix":"acc:"}"#;
@@ -7243,7 +8402,7 @@ mod tests {
         assert_eq!(r["subject"]["persist"], true);
         assert_eq!(r["subject"]["grant_secs"], 300);
         assert_eq!(r["subject"]["payload_sha256"].as_str().unwrap().len(), 64);
-        assert!(r["prompt"]["timed_label"].is_null());
+        assert!(r["prompt"]["timed"].is_null());
         assert_eq!(r["lock_epoch"], 0);
         assert!(r["generation"].is_u64());
         // 提示していない時間付きの選択は断る
@@ -7587,21 +8746,24 @@ mod tests {
         );
         let pending_write = f.challenge(write);
 
+        // 控えた名前は、ポリシーの名前より先に使う。制御文字は画面に出さない
+        let names = VaultNames::default()
+            .with("k", "fresh", "偽の\n名前\u{1b}")
+            .unwrap();
+        f.svc.core().set_names(names);
         let line = mark_policy_line(&[("prod", 1, 1), ("fresh", 2, 1), ("browser", 4, 1)]);
         let c = f.challenge(&line);
         let req = request_of(&c);
-        let summary = req["prompt"]["body"].as_str().unwrap();
+        let summary = prompt_body(&req);
+        assert!(summary.contains("prod（本番） — 時間付きの許可を無効にする"));
         assert!(
-            summary.contains("prod（本番） — 毎回の承認を必須にする、時間付きの許可を無効にする")
-        );
-        assert!(
-            summary.contains("fresh（既定） — 毎回の承認を必須にする、時間付きの許可を無効にする")
+            summary.contains("fresh（偽の 名前） — 時間付きの許可を無効にする"),
+            "{summary}"
         );
         assert!(summary.contains(
-            "browser（ブラウザ用） — 毎回の承認を必須にする、ブラウザ拡張への公開を無効にする"
+            "browser（ブラウザ用） — 毎回の承認を必須にする — 拡張機能での使用を解除する"
         ));
-        assert!(summary.contains("ブラウザ拡張に出す Vault（全 1 件）:"));
-        assert!(summary.contains("Vault（1 件）: other（別アカウント）"));
+        assert!(summary.contains("拡張機能で使う Vault（全 1 件中 1 件）: other（別アカウント）"));
         assert_eq!(req["subject"]["policy_base_version"], 0);
         assert_eq!(c.choices, [CHOICE_ONCE]);
         // 別の署名鍵や、ガードを緩和する既存の全体置換へ承認を流用できない。
@@ -7808,14 +8970,14 @@ mod tests {
             crate::approval::sha256_hex(OPEN_PROD.as_bytes())
         );
         assert!(r["generation"].is_null());
-        let body = r["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("ポリシーの版: 0 → 1"), "{body}");
+        let body = prompt_body(&r);
+        assert!(body.contains("ポリシー: バージョン 0 から 1"), "{body}");
         assert!(
-            body.contains("解錠中は承認なしの Vault（全 1 件）: prod"),
+            body.contains("ロック解除中は承認なし（全 1 件）: prod"),
             "{body}"
         );
         assert!(
-            body.contains("時間付きの許可を許した高機密の Vault（全 0 件）: なし"),
+            body.contains("高機密の Vault の時間付きの許可（全 0 件）: なし"),
             "{body}"
         );
         // 署名するまでは何も変わらない
@@ -7977,12 +9139,9 @@ mod tests {
             vec![CHOICE_ONCE.to_string()]
         );
         let c = f.challenge(&set_policy_line(TIMED_PROD, None));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
-            body.contains("時間付きの許可を許した高機密の Vault（全 1 件）: prod（本番）"),
+            body.contains("高機密の Vault の時間付きの許可（全 1 件）: prod（未確認: 本番）"),
             "{body}"
         );
         f.set_policy(TIMED_PROD);
@@ -7993,7 +9152,7 @@ mod tests {
             c.choices,
             vec![CHOICE_ONCE.to_string(), "grant:300".to_string()]
         );
-        assert_eq!(request_of(&c)["prompt"]["timed_label"], "5 分間承認");
+        assert_eq!(request_of(&c)["prompt"]["timed"]["label"], "5 分間");
         let v = f.send(&with_proof(STORE_PROD, &c, key(), "grant:300"));
         assert_eq!(v["result"]["stored"], true, "{v}");
         assert_eq!(v["result"]["grant_expires_in_secs"], 300);
@@ -8110,14 +9269,311 @@ mod tests {
             r#"{"default_vault":{"require_prompt_every_time":true,"allow_timed_grant":true}}"#,
             None,
         ));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
-            body.contains("一覧に無い高機密の Vault の時間付きの許可: 許す"),
+            body.contains("一覧に無い高機密の Vault の時間付きの許可: あり"),
             "{body}"
         );
+    }
+
+    const NAME_TAG: &str = "aabbccddeeff";
+    const PROMPT_DEV: &str = r#"{"max_grant_secs":300,"vaults":{"dev":{"require_prompt_every_time":true,"allow_timed_grant":true}}}"#;
+
+    /// `serk vault refresh` などが送る、Vault のメタデータの復号。
+    fn metadata_line(key_id: &str, vault: &str, name: &str) -> String {
+        json!({
+            "v": 2, "cmd": "decrypt", "key_id": key_id, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata", "envelope": vault_metadata(vault, name, &[1; 32]),
+            "grant_secs": 300,
+        })
+        .to_string()
+    }
+
+    fn unnamed(f: &Signed, tag: &str) -> (Value, Value) {
+        let line = json!({"v": 2, "cmd": "status", "transfer_account_tag": tag}).to_string();
+        let r = f.send(&line)["result"].clone();
+        (
+            r["unnamed_vaults"].clone(),
+            r["unnamed_vaults_needing_approval"].clone(),
+        )
+    }
+
+    /// メタデータを開いたら名前を控え、次からの承認ウィンドウに出す。ロック中の承認にも出す（#414）。
+    #[test]
+    fn opening_vault_metadata_keeps_the_name_for_later_approvals() {
+        let f = ext_service();
+        let web = format!("acc{}", crate::engine::extension_key_suffix("web", 1, 2));
+        let envelope = serk_core::encrypt_vault_metadata(
+            &SymmetricKey::from_bytes(WEB_KEY),
+            "web",
+            &serk_core::VaultMetadata {
+                name: "ログイン情報".into(),
+                description: String::new(),
+                sensitive: false,
+                extra: Default::default(),
+            },
+        )
+        .unwrap()
+        .to_string();
+        let shown = || {
+            let r = serk_core::transfer::TransferSecret::generate().unwrap();
+            let c = f.challenge(&ext_line(&r.public_key(), WEB_REF));
+            prompt_body(&request_of(&c))
+        };
+        assert!(
+            shown().contains("Vault: web（ウェブ）"),
+            "控えるまではポリシーの名前"
+        );
+        let line = json!({
+            "v": 2, "cmd": "decrypt", "key_id": web, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata", "envelope": envelope,
+        })
+        .to_string();
+        assert_eq!(f.send(&line)["ok"], true);
+        assert!(shown().contains("Vault: web（ログイン情報）"));
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert!(shown().contains("Vault: web（ログイン情報）"));
+    }
+
+    /// 毎回の承認が要る Vault の名前は、その名前を出した承認が通ったときだけ変わる。高機密にする前に作っておいた
+    /// 偽のメタデータを送っても、承認なしでは変わらない（#414）。
+    #[test]
+    fn the_name_of_a_sensitive_vault_changes_only_with_an_approval_that_shows_it() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let saved = || f.mock.st().vault_names.get("dev").map(str::to_owned);
+        // 高機密にする前なら、偽の名前のメタデータを承認なしで作れる
+        let plaintext = b64(json!({"name": "偽の名前"}).to_string().as_bytes());
+        let made = f.send(
+            &json!({
+                "v": 2, "cmd": "encrypt", "key_id": k, "item_id": "", "revision": 0,
+                "record_kind": "vault_metadata", "plaintext": plaintext,
+                "current_metadata": vault_metadata("dev", "本番", &[1; 32]),
+            })
+            .to_string(),
+        );
+        let fake = made["result"]["envelope"].as_str().unwrap().to_owned();
+        assert_eq!(f.send(&metadata_line(&k, "dev", "本番"))["ok"], true);
+        assert_eq!(saved().as_deref(), Some("本番"));
+        f.set_policy(PROMPT_DEV);
+
+        let mut line: Value = serde_json::from_str(&metadata_line(&k, "dev", "")).unwrap();
+        line["envelope"] = fake.into();
+        let line = line.to_string();
+        let c = f.challenge(&line);
+        let body = prompt_body(&request_of(&c));
+        assert!(
+            body.contains("変更前の名前: 本番\nVault: dev（偽の名前）\n"),
+            "{body}"
+        );
+        assert_eq!(
+            saved().as_deref(),
+            Some("本番"),
+            "承認を求めただけでは変えない"
+        );
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(saved().as_deref(), Some("本番"));
+
+        // 送り直しで中身を替えても通らない
+        let real = metadata_line(&k, "dev", "本番 DB");
+        let c = f.challenge(&real);
+        assert_eq!(
+            f.send(&with_proof(&line, &c, key(), CHOICE_ONCE))["ok"],
+            false
+        );
+        assert_eq!(saved().as_deref(), Some("本番"));
+        // 承認すれば、画面に出した名前に変わる
+        let c = f.challenge(&real);
+        assert!(prompt_body(&request_of(&c)).contains("Vault: dev（本番 DB）"));
+        assert_eq!(
+            f.send(&with_proof(&real, &c, key(), CHOICE_ONCE))["ok"],
+            true
+        );
+        assert_eq!(saved().as_deref(), Some("本番 DB"));
+        // 名前が変わらない承認では、時間付きの許可を選べる。期限内は画面を出さないので、名前も変えない
+        assert_eq!(f.approved(&real, key(), "grant:300")["ok"], true);
+        assert_eq!(f.send(&line)["ok"], true);
+        assert_eq!(saved().as_deref(), Some("本番 DB"));
+    }
+
+    /// `serk vault edit` などの暗号化でも、毎回の承認が要る Vault の名前は、承認が通ったときだけ変わる（#414）。
+    #[test]
+    fn encrypting_metadata_of_a_sensitive_vault_saves_the_name_only_after_approval() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(PROMPT_DEV);
+        let saved = || f.mock.st().vault_names.get("dev").map(str::to_owned);
+        let line = json!({
+            "v": 2, "cmd": "encrypt", "key_id": k, "item_id": "", "revision": 0,
+            "record_kind": "vault_metadata",
+            "plaintext": b64(json!({"name": "新しい名前"}).to_string().as_bytes()),
+            "current_metadata": vault_metadata("dev", "本番", &[1; 32]),
+        })
+        .to_string();
+        let c = f.challenge(&line);
+        assert!(prompt_body(&request_of(&c)).contains("Vault: dev（新しい名前）"));
+        assert_eq!(saved(), None);
+        assert_eq!(
+            code(&f.send(&with_proof(&line, &c, other_key(), CHOICE_ONCE))),
+            "denied"
+        );
+        assert_eq!(saved(), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(saved().as_deref(), Some("新しい名前"));
+    }
+
+    /// アイテムの値や、別の Vault のメタデータは、名前として控えない（#414）。
+    #[test]
+    fn only_the_metadata_of_the_vault_is_kept_as_its_name() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let item = serk_core::encrypt(
+            &SymmetricKey::from_bytes([1; 32]),
+            json!({"name": "アイテム"}).to_string().as_bytes(),
+            &Aad::item("dev", "i", 1),
+        )
+        .unwrap()
+        .to_string();
+        let mut line = json!({
+            "v": 2, "cmd": "decrypt", "key_id": k, "item_id": "i", "revision": 1, "envelope": item,
+        });
+        assert_eq!(f.send(&line.to_string())["ok"], true);
+        line["record_kind"] = "vault_metadata".into();
+        line["item_id"] = "".into();
+        line["revision"] = 0.into();
+        assert_ne!(f.send(&line.to_string())["ok"], true);
+        assert_ne!(
+            f.send(&metadata_line(&k, "other", "別の Vault"))["ok"],
+            true
+        );
+        assert!(f.mock.st().vault_names.names.is_empty());
+    }
+
+    /// `status` は、ロック解除中だけ、求めたアカウントの鍵の Vault だけを返す（#414）。
+    #[test]
+    fn status_lists_vaults_without_a_name_for_the_asking_account_only() {
+        let f = Signed::new();
+        f.unlock();
+        let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        store_extension_key(&f, NAME_TAG, "v", "web", 1, 1);
+        store_extension_key(&f, "001122334455", "v", "foreign", 1, 1);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["dev", "web"]), json!([])));
+        f.set_policy(PROMPT_DEV);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["web"]), json!(["dev"])));
+        assert_eq!(unnamed(&f, "001122334455"), (json!(["foreign"]), json!([])));
+        let line = metadata_line(&dev, "dev", "本番");
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["web"]), json!([])));
+        // 求めなければ返さない（古い CLI）
+        assert!(f.send(r#"{"v":2,"cmd":"status"}"#)["result"]["unnamed_vaults"].is_null());
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!([]), json!([])));
+    }
+
+    /// 同じ Vault ID の別の鍵に前に入れた名前は、鍵を消したあとに出てこない（#414 のレビューの指摘 1）。
+    #[test]
+    fn removing_a_key_never_switches_to_a_name_that_was_not_shown() {
+        let f = Signed::new();
+        f.unlock();
+        let other = store_extension_key(&f, "001122334455", "v", "dev", 1, 1);
+        assert_eq!(
+            f.send(&metadata_line(&other, "dev", "テスト用"))["ok"],
+            true
+        );
+        let own = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        assert_eq!(f.send(&metadata_line(&own, "dev", "本番"))["ok"], true);
+        f.set_policy(PROMPT_DEV);
+        let line = json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{NAME_TAG}:")});
+        assert_eq!(
+            f.approved(&line.to_string(), key(), CHOICE_ONCE)["result"]["forgotten"],
+            1
+        );
+        let c = f.challenge(r#"{"v":2,"cmd":"authorize","vault_id":"dev","operation":"read"}"#);
+        let body = prompt_body(&request_of(&c));
+        assert!(body.contains("Vault: dev（本番）"), "{body}");
+    }
+
+    /// ポリシーの名前と違う名前を出す承認では、前の名前も出し、時間付きの許可を選ばせない（#414 のレビューの指摘 2）。
+    #[test]
+    fn a_name_that_replaces_the_shown_one_is_approved_only_once() {
+        let f = Signed::new();
+        f.unlock();
+        let k = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.set_policy(
+            r#"{"max_grant_secs":300,"vaults":{"dev":{"require_prompt_every_time":true,"allow_timed_grant":true,"display_name":"本番"}}}"#,
+        );
+        let line = metadata_line(&k, "dev", "テスト用");
+        let c = f.challenge(&line);
+        let body = prompt_body(&request_of(&c));
+        assert!(
+            body.contains("変更前の名前: 本番\nVault: dev（テスト用）\n"),
+            "{body}"
+        );
+        assert_eq!(c.choices, [CHOICE_ONCE]);
+        assert_ne!(
+            f.send(&with_proof(&line, &c, key(), "grant:300"))["ok"],
+            true
+        );
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(f.approved(&line, key(), CHOICE_ONCE)["ok"], true);
+        // 保存したあとは名前が変わらないので、時間付きの許可を選べる
+        assert_eq!(f.challenge(&line).choices, [CHOICE_ONCE, "grant:300"]);
+    }
+
+    /// 承認の画面に出した名前と違うメタデータに替えて送り直すと、断る（#414 のレビューの指摘 3）。
+    #[test]
+    fn set_extension_vaults_refuses_metadata_replaced_after_the_approval_was_shown() {
+        let f = Signed::new();
+        f.unlock();
+        f.set_policy(EXT_CHANGE_POLICY);
+        let version = f.policy_version();
+        store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        let line = |name: &str| {
+            extension_change_line(&[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))], &[])
+        };
+        let shown = line("開発用");
+        let c = f.challenge(&shown);
+        let replaced = with_proof(&line("別の名前"), &c, key(), CHOICE_ONCE);
+        assert_ne!(f.send(&replaced)["result"]["applied"], true);
+        assert_eq!(f.policy_version(), version);
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
+        assert_eq!(
+            f.approved(&shown, key(), CHOICE_ONCE)["result"]["applied"],
+            true
+        );
+    }
+
+    /// 鍵を消したら名前も消す。ロック中に消しても残さない。保存に失敗しても、元の操作は続ける（#414）。
+    #[test]
+    fn names_are_removed_with_their_keys_and_never_block_an_operation() {
+        for locked in [false, true] {
+            let f = Signed::new();
+            f.unlock();
+            let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+            let web = store_extension_key(&f, "001122334455", "v", "web", 1, 1);
+            f.send(&metadata_line(&dev, "dev", "開発"));
+            f.send(&metadata_line(&web, "web", "ウェブ"));
+            assert_eq!(f.mock.st().vault_names.names.len(), 2);
+            if locked {
+                f.send(r#"{"v":2,"cmd":"lock"}"#);
+            }
+            let line = json!({"v": 2, "cmd": "forget_keys", "key_prefix": format!("{NAME_TAG}:")});
+            assert_eq!(f.send(&line.to_string())["result"]["forgotten"], 1);
+            let names = f.mock.st().vault_names.clone();
+            assert_eq!((names.get("dev"), names.get("web")), (None, Some("ウェブ")));
+        }
+        let f = Signed::new();
+        f.unlock();
+        let dev = store_extension_key(&f, NAME_TAG, "v", "dev", 1, 1);
+        f.mock.st().fail_names_save = true;
+        assert_eq!(f.send(&metadata_line(&dev, "dev", "開発"))["ok"], true);
+        assert_eq!(unnamed(&f, NAME_TAG), (json!(["dev"]), json!([])));
     }
 
     /// 拡張に出す Vault の ID（相手ごとに 1 つ）。
@@ -8263,18 +9719,25 @@ mod tests {
         let c = f.challenge(&line);
         assert_eq!(f.policy_version().as_u64().unwrap(), version);
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
+        assert_eq!(f.mock.st().vault_names.get("dev"), None);
         let req = request_of(&c);
         assert_eq!(req["subject"]["kind"], "policy");
         assert_eq!(req["subject"]["policy_base_version"], version);
         assert_eq!(req["subject"]["policy_version"], version + 1);
         assert_eq!(req["subject"]["policy_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(req["subject"]["targets_sha256"].as_str().unwrap().len(), 64);
-        let body = req["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("増える Vault（1 件）"), "{body}");
+        let body = prompt_body(&req);
+        assert!(body.contains("追加（1 件）: dev（開発用）"), "{body}");
         assert!(body.contains("dev（開発用）"), "{body}");
-        assert!(body.contains("ブラウザ拡張に出す Vault（全"), "{body}");
         assert!(
-            body.contains(&format!("ポリシーの版: {version} → {}", version + 1)),
+            body.contains("変更なし（2 件）: web（ウェブ）、\u{200B}web2"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "ポリシー: バージョン {version} から {}",
+                version + 1
+            )),
             "{body}"
         );
         // 承認で版と、拡張に出す Vault が更新される
@@ -8291,6 +9754,8 @@ mod tests {
                 .check_keys(*f.now.lock().unwrap(), &[key_id])
                 .unwrap()
         );
+        // 画面に出した名前を控える
+        assert_eq!(f.mock.st().vault_names.get("dev"), Some("開発用"));
         // 変更が無ければ承認を出さず、何も変えない
         let v = f.send(&line);
         assert_eq!(v["result"]["applied"], false, "{v}");
@@ -8309,15 +9774,18 @@ mod tests {
             &[("dev", 1, 1, vault_metadata("dev", name, &[1; 32]))],
             &[],
         ));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&c)).to_owned();
         let lines: Vec<&str> = body.lines().collect();
         let at = |line: &str| lines.iter().position(|l| *l == line).expect(line);
-        let first = at(&format!("サーバ: {PAIR_ORIGIN}"));
-        assert_eq!(lines[first + 1], format!("アカウント ID: {PAIR_ACCOUNT}"));
-        assert!(first < at(&format!("- dev（{name}）")), "{body}");
+        let first = at(&format!("サーバ（未確認）: {PAIR_ORIGIN}"));
+        assert_eq!(
+            lines[first + 1],
+            format!("アカウント ID（未確認）: {PAIR_ACCOUNT}")
+        );
+        assert!(
+            first < at(&format!("追加（1 件）: dev（{name}）")),
+            "{body}"
+        );
     }
 
     /// 名前に別の Vault の ID を書かれても、本当の ID を先に出す（#397）。
@@ -8335,18 +9803,22 @@ mod tests {
             json!({"vaults": {"dev": {"display_name": name, "extension_accounts": accounts}}})
                 .to_string()
         };
-        let body = |c: &crate::approval::ApprovalChallenge| {
-            request_of(c)["prompt"]["body"].as_str().unwrap().to_owned()
-        };
+        let body = |c: &crate::approval::ApprovalChallenge| prompt_body(&request_of(c)).to_owned();
         f.set_policy(&policy(false));
         store_extension_key(&f, "aabbccddeeff", "v", "dev", 1, 1);
         let metadata = vault_metadata("dev", name, &[1; 32]);
         let add = body(&f.challenge(&extension_change_line(&[("dev", 1, 1, metadata)], &[])));
-        assert!(add.contains(&format!("\n- dev（{name}）")), "{add}");
+        assert!(
+            add.contains(&format!("\n追加（1 件）: dev（{name}）\n")),
+            "{add}"
+        );
 
         f.set_policy(&policy(true));
         let remove = body(&f.challenge(&extension_change_line(&[], &["dev"])));
-        assert!(remove.contains(&format!("\n- dev（{name}）")), "{remove}");
+        assert!(
+            remove.contains(&format!("\n解除（1 件）: dev（{name}）\n")),
+            "{remove}"
+        );
     }
 
     #[test]
@@ -8400,7 +9872,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("解錠してから"),
+                .contains("ロックを解除してから"),
             "{v}"
         );
         f.unlock();
@@ -8430,7 +9902,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("WebUI から預け直して"),
+                .contains("WebUI から保存し直して"),
             "{v}"
         );
         assert!(!exposed(f.svc.core().config()).contains(&"dev".to_owned()));
@@ -8448,8 +9920,8 @@ mod tests {
         let line = extension_change_line(&[], &["web"]);
         let c = f.challenge(&line);
         let req = request_of(&c);
-        let body = req["prompt"]["body"].as_str().unwrap();
-        assert!(body.contains("外れる Vault（1 件）"), "{body}");
+        let body = prompt_body(&req);
+        assert!(body.contains("解除（1 件）: web（ウェブ）"), "{body}");
         assert!(body.contains("web（ウェブ）"), "{body}");
         assert_eq!(req["subject"]["policy_base_version"], version);
         assert_eq!(req["subject"]["policy_version"], version + 1);
@@ -8495,6 +9967,40 @@ mod tests {
         assert_eq!(code(&v), "unsupported", "{v}");
     }
 
+    /// ポリシーの変更だけでは解錠セッションの番号は変わらず、解錠し直し・ペアリングのやり直し・サービスの
+    /// 再起動では変わる（#420）。
+    #[test]
+    fn extension_status_keeps_the_unlock_session_only_across_policy_changes() {
+        let f = ext_service();
+        let status = |f: &Signed| f.send(r#"{"v":2,"cmd":"extension_status"}"#)["result"].clone();
+        let a = status(&f);
+        assert!(a["unlock_session"].is_string());
+        assert_eq!(a["unlock_timeout_secs"], 900);
+
+        f.set_policy(r#"{"unlock_timeout_secs":60}"#);
+        let b = status(&f);
+        assert_eq!(b["unlock_session"], a["unlock_session"]);
+        assert_ne!(b["unlock_generation"], a["unlock_generation"]);
+        assert_eq!(b["extension_permissions"], json!([]));
+        assert_eq!(b["unlock_timeout_secs"], 60);
+
+        f.svc.core().advance_generation();
+        let c = status(&f);
+        assert_ne!(c["unlock_session"], b["unlock_session"]);
+
+        f.send(r#"{"v":2,"cmd":"lock"}"#);
+        assert!(status(&f)["unlock_session"].is_null());
+        f.unlock();
+        assert_ne!(status(&f)["unlock_session"], c["unlock_session"]);
+
+        // 再起動：ロックの世代と解錠の世代が前と同じ値に戻っても、番号は違う
+        let (x, y) = (ext_service(), ext_service());
+        let (x, y) = (status(&x), status(&y));
+        assert_eq!(x["lock_epoch"], y["lock_epoch"]);
+        assert_eq!(x["unlock_generation"], y["unlock_generation"]);
+        assert_ne!(x["unlock_session"], y["unlock_session"]);
+    }
+
     #[test]
     fn extension_unlock_wraps_only_for_the_signed_recipient() {
         let f = ext_service();
@@ -8507,17 +10013,17 @@ mod tests {
         assert_eq!(req["subject"]["kind"], "extension_unlock");
         assert_eq!(req["subject"]["recipient"], b64(&r.public_key()));
         assert_eq!(req["subject"]["unlock_agent"], false);
-        let body = req["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&req);
         assert!(body.contains("web（ウェブ）"), "{body}");
         // 受取先の指紋を出す（拡張のポップアップと見比べる。#135）
         assert!(
             body.contains(&format!(
-                "受取先の指紋: {}",
+                "確認コード: {}",
                 serk_core::transfer::recipient_fingerprint(&r.public_key())
             )),
             "{body}"
         );
-        assert!(!body.contains("常駐エージェントも解錠"), "{body}");
+        assert_eq!(req["prompt"]["heading"], "拡張機能のロック解除");
 
         // 署名のあとに受取先を差し替えた送り直しは断る
         let other = serk_core::transfer::TransferSecret::generate().unwrap();
@@ -8608,14 +10114,14 @@ mod tests {
             let req = request_of(&f.challenge(&ext_line_for(&line, origin, account_id)));
             assert_eq!(req["subject"]["extension_origin"], origin);
             assert_eq!(req["subject"]["extension_account_id"], account_id);
-            let body = req["prompt"]["body"].as_str().unwrap().to_string();
+            let body = prompt_body(&req).to_string();
             let lines: Vec<&str> = body.split('\n').collect();
             assert!(
-                lines.contains(&format!("要求されたサーバ: {origin}").as_str()),
+                lines.contains(&format!("サーバ（未確認）: {origin}").as_str()),
                 "{body}"
             );
             assert!(
-                lines.contains(&format!("要求されたアカウント ID: {account_id}").as_str()),
+                lines.contains(&format!("アカウント ID（未確認）: {account_id}").as_str()),
                 "{body}"
             );
             body
@@ -8750,12 +10256,7 @@ mod tests {
         let c = f.challenge(&line);
         let req = request_of(&c);
         assert_eq!(req["subject"]["unlock_agent"], true);
-        assert!(
-            req["prompt"]["body"]
-                .as_str()
-                .unwrap()
-                .contains("常駐エージェントも解錠")
-        );
+        assert_eq!(req["prompt"]["heading"], "拡張機能と CLI のロック解除");
         let v = f.send(&with_proof(&line, &c, key(), CHOICE_ONCE));
         assert_eq!(v["result"]["agent_unlocked"], true, "{v}");
         // 封印して預けた鍵が戻り、包まれている
@@ -8902,7 +10403,7 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("預けた鍵の記録を読めません"),
+                .contains("保存した鍵の記録を読めません"),
             "{v}"
         );
     }
@@ -9105,13 +10606,10 @@ mod tests {
     fn policy_summary_lists_every_extension_vault() {
         let f = Signed::new();
         let c = f.challenge(&set_policy_line(EXT_POLICY, None));
-        let body = request_of(&c)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let body = prompt_body(&request_of(&c)).to_string();
         assert!(
             body.contains(&format!(
-                "ブラウザ拡張に出す Vault（全 2 件）:\nサーバ: {PAIR_ORIGIN}\nアカウント ID: {PAIR_ACCOUNT}\nVault（2 件）: web（ウェブ）、\u{200B}web2"
+                "サーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}\n拡張機能で使う Vault（全 2 件中 2 件）: web（未確認: ウェブ）、\u{200B}web2"
             )),
             "{body}"
         );
@@ -9541,16 +11039,13 @@ mod tests {
         let challenge = challenge_of(&v);
         let request = request_of(&challenge);
         assert_eq!(request["subject"]["kind"], "local_transfer");
-        assert_eq!(
-            request["prompt"]["heading"],
-            "WebUI をこの端末に登録しますか"
-        );
+        assert_eq!(request["prompt"]["heading"], "WebUI の登録");
         assert_eq!(request["prompt"]["approve_label"], "登録");
         let shown = p.response.code();
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.starts_with(&format!(
-                "確認コード\n{} {}\n\nブラウザに同じコードがなければ［拒否］\n\nサーバ\n{PAIR_ORIGIN}\n\nアカウント ID\n{PAIR_ACCOUNT}",
+                "確認コード: {} {}\n一致しない場合は拒否\n\n要求元（未確認）: CLI（WSL）\nサーバ（未確認）: {PAIR_ORIGIN}\nアカウント ID（未確認）: {PAIR_ACCOUNT}",
                 &shown[..3],
                 &shown[3..]
             )),
@@ -9594,14 +11089,9 @@ mod tests {
         let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, PAIR_TAG, true);
         let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
         let request = request_of(&challenge);
-        assert_eq!(request["prompt"]["heading"], "WebUI の登録を更新しますか");
+        assert_eq!(request["prompt"]["heading"], "WebUI の登録の更新");
         assert_eq!(request["prompt"]["approve_label"], "更新");
-        assert!(
-            request["prompt"]["body"]
-                .as_str()
-                .unwrap()
-                .ends_with("登録済みのブラウザとの接続を解除します")
-        );
+        assert!(prompt_body(&request).ends_with("登録済みのブラウザとの接続を解除します"));
     }
 
     #[test]
@@ -9902,7 +11392,7 @@ mod tests {
         let line = p.reveal_line(PAIR_ORIGIN);
         let challenge = f.challenge(&line);
         let request = request_of(&challenge);
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
             "{body}"
@@ -10037,7 +11527,7 @@ mod tests {
         let replacement = PairingKey::generate().unwrap();
         let challenge = f.challenge(&local_pair_line(PAIR_TAG, &replacement, true));
         let request = request_of(&challenge);
-        let body = request["prompt"]["body"].as_str().unwrap();
+        let body = prompt_body(&request);
         assert!(
             body.contains("登録済みのブラウザ（ほか 1 件）との接続をすべて解除します"),
             "{body}"
@@ -10143,18 +11633,435 @@ mod tests {
         // コードを打つ形の承認画面
         let second = PairingKey::generate().unwrap();
         let challenge = f.challenge(&local_pair_line(OTHER_TAG, &second, false));
-        let body = request_of(&challenge)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&challenge)).to_owned();
         assert!(body.ends_with(notice), "{body}");
         // ブラウザの要求（pair_reveal）の承認画面
         let p = pair_up_to_reveal(&f, PAIR_ORIGIN, PAIR_ACCOUNT, OTHER_TAG, false);
         let challenge = f.challenge(&p.reveal_line(PAIR_ORIGIN));
-        let body = request_of(&challenge)["prompt"]["body"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let body = prompt_body(&request_of(&challenge)).to_owned();
         assert!(body.ends_with(notice), "{body}");
+    }
+
+    // ---------------------------------------------------------------------
+    // バッチ検索・一覧（#442 PR1）
+    // ---------------------------------------------------------------------
+
+    struct BatchCase {
+        f: Fixture,
+        vault: &'static str,
+        batch_id: String,
+    }
+
+    impl BatchCase {
+        fn new(vault: &'static str, mode: &str, title: Option<&str>, count: usize) -> Self {
+            let f = Fixture::new();
+            assert_eq!(f.call(r#"{"v":1,"cmd":"unlock"}"#)["ok"], true);
+            if vault == "prod" {
+                f.approve(APPROVE_ONCE);
+            }
+            assert_eq!(f.store("k", vault, false)["ok"], true);
+            let mut begin = json!({
+                "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": vault,
+                "batch_mode": mode, "item_count": count,
+            });
+            if let Some(t) = title {
+                begin["target_title"] = json!(t);
+            }
+            let r = f.call(&begin.to_string());
+            assert_eq!(r["ok"], true, "{r}");
+            let batch_id = r["result"]["batch_id"].as_str().unwrap().to_string();
+            assert_eq!(batch_id.len(), 32);
+            Self { f, vault, batch_id }
+        }
+
+        fn pair(&self, item: &str, payload: &[u8]) -> (Value, Value) {
+            let env = self.f.envelope(self.vault, item, payload);
+            let sha = payload_digest("envelope", env.as_bytes());
+            (
+                json!({"item_id": item, "revision": 1, "sha256": sha}),
+                json!({"item_id": item, "revision": 1, "envelope": env}),
+            )
+        }
+
+        fn manifest(&self, chunk: usize, entries: Vec<Value>) -> Value {
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_manifest", "batch_id": self.batch_id,
+                    "chunk_index": chunk, "entries": entries,
+                })
+                .to_string(),
+            )
+        }
+
+        fn approve(&self) -> Value {
+            if self.vault == "prod" {
+                self.f.approve(APPROVE_ONCE);
+            }
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_approve", "batch_id": self.batch_id,
+                    "declared_caller": {"pid": 42, "command": "serk item get x"},
+                })
+                .to_string(),
+            )
+        }
+
+        fn chunks(&self, chunk: usize, entries: Vec<Value>) -> Value {
+            self.f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_chunks", "batch_id": self.batch_id,
+                    "chunk_index": chunk, "entries": entries,
+                })
+                .to_string(),
+            )
+        }
+
+        fn result_response(&self, offset: usize) -> Response {
+            let line = json!({
+                "v": 1, "cmd": "batch_result", "batch_id": self.batch_id, "offset": offset,
+            })
+            .to_string();
+            self.f
+                .svc
+                .handle_line(
+                    line.as_bytes(),
+                    &ConnectionInfo {
+                        pipe_client_pid: 555,
+                    },
+                )
+                .0
+        }
+
+        fn result_line(&self, offset: usize) -> Zeroizing<Vec<u8>> {
+            self.result_response(offset).to_line()
+        }
+
+        fn result(&self, offset: usize) -> Value {
+            serde_json::from_slice(&self.result_line(offset)).unwrap()
+        }
+    }
+
+    fn batch_large_meta_payload() -> Vec<u8> {
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "login",
+            "title": escaped,
+            "tags": vec![escaped; MAX_TAGS],
+            "notes": "notes",
+            "sections": [],
+        }))
+        .unwrap()
+    }
+
+    fn batch_item_payload(title: &str, notes: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "kind": "login",
+            "title": title,
+            "tags": ["tag1"],
+            "notes": notes,
+            "sections": [{"name": "s", "fields": [{"name": "password", "value": "field-secret"}]}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_find_by_title_returns_only_the_match() {
+        let b = BatchCase::new("prod", "find_by_title", Some("db"), 3);
+        let (m1, c1) = b.pair("a", &batch_item_payload("other", "secret-a"));
+        let target = batch_item_payload("db", "top-secret");
+        let (m2, c2) = b.pair("b", &target);
+        let (m3, c3) = b.pair("c", &batch_item_payload("other2", "secret-c"));
+        let r = b.manifest(0, vec![m1, m2, m3]);
+        assert_eq!(r["result"]["ready"], true, "{r}");
+        assert_eq!(r["result"]["received"], 3);
+        assert_eq!(b.approve()["result"]["via"], "prompt");
+        let r = b.chunks(0, vec![c1, c2, c3]);
+        assert_eq!(r["result"]["total"], 1, "{r}");
+        let r = b.result(0);
+        assert_eq!(r["result"]["done"], true);
+        assert_eq!(r["result"]["found"]["item_id"], "b");
+        assert_eq!(r["result"]["found"]["plaintext"], B64.encode(&target));
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_find_by_title_zero_and_duplicate_never_expose_plaintext() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 1);
+        let (m, c) = b.pair("a", &batch_item_payload("other", "secret-a"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c])["result"]["total"], 0);
+        let r = b.result(0);
+        assert_eq!(r["result"]["done"], true);
+        assert_eq!(r["result"]["status"], "not_found");
+
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("db", "secret-a"));
+        let (m2, c2) = b.pair("b", &batch_item_payload("db", "secret-b"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c1, c2])["result"]["total"], 2);
+        let raw = b.result_line(0);
+        let line = String::from_utf8_lossy(&raw);
+        assert!(!line.contains(&B64.encode(b"secret-a")), "{line}");
+        assert!(!line.contains(&B64.encode(b"secret-b")), "{line}");
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["result"]["ambiguous_ids"], json!(["a", "b"]));
+        assert!(r["result"].get("found").is_none());
+    }
+
+    #[test]
+    fn batch_list_metadata_excludes_sections_and_notes() {
+        let b = BatchCase::new("dev", "list_metadata", None, 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("first", "note-secret"));
+        let (m2, c2) = b.pair("b", &batch_item_payload("second", "other-note"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.chunks(0, vec![c1, c2])["result"]["total"], 2);
+        let raw = b.result_line(0);
+        let line = String::from_utf8_lossy(&raw);
+        assert!(!line.contains("note-secret"), "{line}");
+        assert!(!line.contains("field-secret"), "{line}");
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["result"]["done"], true);
+        let items = r["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["item_id"], "a");
+        assert_eq!(items[0]["title"], "first");
+        assert_eq!(items[0]["kind"], "login");
+        assert_eq!(items[0]["tags"], json!(["tag1"]));
+        for item in items {
+            assert!(item.get("notes").is_none());
+            assert!(item.get("sections").is_none());
+            assert!(item.get("fields").is_none());
+        }
+    }
+
+    #[test]
+    fn batch_ciphertext_swap_discards_the_whole_batch() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 2);
+        let (m1, c1) = b.pair("a", &batch_item_payload("other", "s1"));
+        let (m2, _) = b.pair("b", &batch_item_payload("db", "s2"));
+        let (_, swapped) = b.pair("b", &batch_item_payload("db", "evil"));
+        assert_eq!(b.manifest(0, vec![m1, m2])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        let r = b.chunks(0, vec![c1, swapped]);
+        assert_eq!(code(&r), "batch_mismatch", "{r}");
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+        let r = b.f.call(
+            &json!({
+                "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": "dev",
+                "batch_mode": "list_metadata", "item_count": 1,
+            })
+            .to_string(),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    #[test]
+    fn batch_approved_then_lock_returns_locked() {
+        let b = BatchCase::new("dev", "find_by_title", Some("db"), 1);
+        let (m, c) = b.pair("a", &batch_item_payload("db", "s"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        assert_eq!(b.f.call(r#"{"v":1,"cmd":"lock"}"#)["ok"], true);
+        assert_eq!(code(&b.chunks(0, vec![c])), "locked");
+    }
+
+    #[test]
+    fn batch_expires_after_ttl() {
+        let b = BatchCase::new("dev", "list_metadata", None, 1);
+        let (m, _) = b.pair("a", &batch_item_payload("t", "s"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        b.f.advance(BATCH_TTL.as_secs() + 1);
+        assert_eq!(code(&b.approve()), "batch_expired");
+        assert_eq!(code(&b.approve()), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_pending_limit_is_four_per_sid() {
+        let f = Fixture::new();
+        assert_eq!(f.call(r#"{"v":1,"cmd":"unlock"}"#)["ok"], true);
+        assert_eq!(f.store("k", "dev", false)["ok"], true);
+        let begin = |f: &Fixture| {
+            f.call(
+                &json!({
+                    "v": 1, "cmd": "batch_begin", "key_id": "k", "vault_id": "dev",
+                    "batch_mode": "list_metadata", "item_count": 1,
+                })
+                .to_string(),
+            )
+        };
+        let mut ids = Vec::new();
+        for _ in 0..MAX_PENDING_BATCHES {
+            let v = begin(&f);
+            assert_eq!(v["ok"], true, "{v}");
+            ids.push(v["result"]["batch_id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(code(&begin(&f)), "batch_too_large");
+        let v = f.call(&json!({"v":1,"cmd":"batch_abort","batch_id":ids[0]}).to_string());
+        assert_eq!(v["result"]["aborted"], true);
+        assert_eq!(begin(&f)["ok"], true);
+        assert_eq!(code(&begin(&f)), "batch_too_large");
+    }
+
+    #[test]
+    fn batch_result_over_max_result_bytes_discards_batch() {
+        let b = BatchCase::new("dev", "list_metadata", None, 1);
+        let (m, c) = b.pair("a", &batch_item_payload("title", "notes"));
+        assert_eq!(b.manifest(0, vec![m])["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        {
+            let mut batches = lock_ignoring_poison(&b.f.svc.batches);
+            if let Some(batch) = batches.get_mut(&b.batch_id) {
+                batch.result_bytes = MAX_RESULT_BYTES - 16;
+            }
+        }
+        assert_eq!(code(&b.chunks(0, vec![c])), "batch_too_large");
+        assert_eq!(code(&b.result(0)), "batch_not_found");
+    }
+
+    #[test]
+    fn batch_entry_json_len_counts_escapes_and_separator() {
+        let id = "\"\\".repeat(8);
+        assert_eq!(batch_entry_json_len(&id, false), 34);
+        assert_eq!(batch_entry_json_len(&id, true), 35);
+    }
+
+    #[test]
+    fn batch_result_paginates_escaped_metadata_within_max_line_bytes() {
+        let count = 31;
+        let payload = batch_large_meta_payload();
+        let escaped = "\"\\".repeat(MAX_TITLE_LEN / 2);
+        let b = BatchCase::new("dev", "list_metadata", None, count);
+        let mut pairs = Vec::new();
+        for i in 0..count {
+            pairs.push(b.pair(&format!("item-{i:03}"), &payload));
+        }
+        let entries: Vec<Value> = pairs.iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(b.manifest(0, entries)["result"]["ready"], true);
+        assert_eq!(b.approve()["result"]["via"], "session");
+        for (chunk, group) in pairs.chunks(8).enumerate() {
+            let c: Vec<Value> = group.iter().map(|(_, c)| c.clone()).collect();
+            let v = b.chunks(chunk, c);
+            assert_eq!(v["ok"], true, "{v}");
+        }
+
+        let mut offset = 0;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let resp = b.result_response(offset);
+            let line = resp.to_line();
+            assert!(line.len() <= MAX_LINE_BYTES, "line {}", line.len());
+            let v: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(v["ok"], true, "offset {offset}: {}", code(&v));
+            let line2 = resp.to_line_version(SERVICE_PROTOCOL_VERSION);
+            assert!(line2.len() <= MAX_LINE_BYTES, "line2 {}", line2.len());
+            let v2: Value = serde_json::from_slice(&line2).unwrap();
+            assert_eq!(v2["ok"], true, "offset {offset}: {}", code(&v2));
+            assert_eq!(v2["result"], v["result"]);
+            let done = v["result"]["done"].as_bool().unwrap();
+            assert_eq!(v["result"]["offset"], offset);
+            for item in v["result"]["items"].as_array().unwrap() {
+                assert_eq!(item["title"], escaped);
+                assert_eq!(item["tags"].as_array().unwrap().len(), MAX_TAGS);
+                assert!(
+                    item["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|t| t == &escaped)
+                );
+                seen.push(item["item_id"].as_str().unwrap().to_string());
+            }
+            pages += 1;
+            if done {
+                break;
+            }
+            offset += v["result"]["items"].as_array().unwrap().len();
+        }
+        assert!(pages >= 2, "expected multiple pages, got {pages}");
+        assert_eq!(seen.len(), count);
+        for i in 0..count {
+            assert!(seen.contains(&format!("item-{i:03}")));
+        }
+    }
+
+    #[test]
+    fn batch_approve_respects_allow_timed_grant() {
+        let f = Signed::new();
+        f.unlock();
+        let v = f.approved(STORE_PROD, key(), CHOICE_ONCE);
+        assert_eq!(v["result"]["stored"], true, "{v}");
+        let env = prod_envelope("a", &batch_item_payload("t", "n"));
+        let sha = payload_digest("envelope", env.as_bytes());
+
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"list_metadata","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        let manifest = f.send(
+            &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                .to_string(),
+        );
+        assert_eq!(manifest["result"]["ready"], true, "{manifest}");
+        let approve_line =
+            format!(r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}","grant_secs":300}}"#);
+        let c = f.challenge(&approve_line);
+        assert_eq!(c.choices, vec![CHOICE_ONCE.to_string()]);
+        assert_eq!(request_of(&c)["format"], "serk-approval-request/v2");
+        assert_eq!(request_of(&c)["subject"]["batch_mode"], "list_metadata");
+        assert_eq!(request_of(&c)["subject"]["item_count"], 1);
+        assert_eq!(
+            request_of(&c)["subject"]["list_digest"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(
+            f.send(&with_proof(&approve_line, &c, key(), CHOICE_ONCE))["result"]["via"],
+            "prompt"
+        );
+
+        f.set_policy(TIMED_PROD);
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"find_by_title","target_title":"t","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        let manifest = f.send(
+            &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                .to_string(),
+        );
+        assert_eq!(manifest["result"]["ready"], true, "{manifest}");
+        let approve_line =
+            format!(r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}","grant_secs":300}}"#);
+        let c = f.challenge(&approve_line);
+        assert_eq!(
+            c.choices,
+            vec![CHOICE_ONCE.to_string(), "grant:300".to_string()]
+        );
+        assert_eq!(request_of(&c)["subject"]["target_title"], "t");
+        let v = f.send(&with_proof(&approve_line, &c, key(), "grant:300"));
+        assert_eq!(v["result"]["status"], "approved", "{v}");
+
+        let begin = f.send(
+            r#"{"v":2,"cmd":"batch_begin","key_id":"p","vault_id":"prod","batch_mode":"list_metadata","item_count":1}"#,
+        );
+        let id = begin["result"]["batch_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            f.send(
+                &json!({"v":2,"cmd":"batch_manifest","batch_id":id,"chunk_index":0,"entries":[{"item_id":"a","revision":1,"sha256":sha}]})
+                    .to_string()
+            )["result"]["ready"],
+            true
+        );
+        let v = f.send(&format!(
+            r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}"}}"#
+        ));
+        assert_eq!(v["result"]["via"], "grant", "{v}");
     }
 }

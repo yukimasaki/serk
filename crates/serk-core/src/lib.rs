@@ -38,10 +38,10 @@ pub mod vault_creation;
 pub mod webui_pairing;
 
 pub use account_key::{
-    AccountKeyWrapFormat, RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys,
-    generate_account_key, generate_key_id, prf_unlock_input, unwrap_account_key_with_master,
-    unwrap_account_key_with_prf, unwrap_account_key_with_recovery, wrap_account_key_with_master,
-    wrap_account_key_with_prf, wrap_account_key_with_recovery,
+    RecoveryKeys, derive_prf_wrap_key, derive_recovery_keys, generate_account_key, generate_key_id,
+    prf_unlock_input, unwrap_account_key_with_master, unwrap_account_key_with_prf,
+    unwrap_account_key_with_recovery, wrap_account_key_with_master, wrap_account_key_with_prf,
+    wrap_account_key_with_recovery,
 };
 pub use envelope::{Aad, Algorithm, Envelope, RecordKind, decrypt, encrypt};
 pub use error::{Error, Result};
@@ -59,7 +59,7 @@ pub use keys::{
 };
 pub use totp::{Totp, TotpAlgorithm, TotpCode};
 pub use url_match::{
-    UrlMatch, match_item, match_url, public_suffix_list_version, registrable_domain,
+    UrlMatch, is_item_url, match_item, match_url, public_suffix_list_version, registrable_domain,
 };
 pub use vault::{
     VaultMetadata, decrypt_vault_metadata, encrypt_vault_metadata, generate_vault_key,

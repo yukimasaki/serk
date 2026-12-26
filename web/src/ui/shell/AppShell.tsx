@@ -157,11 +157,10 @@ export function AppShell({
         <div
           className={cn(
             "grid min-h-0 grid-cols-[minmax(0,1fr)]",
-            detailOpen && "min-[700px]:grid-cols-[340px_minmax(0,1fr)]",
-            "min-[1100px]:grid-cols-[240px_minmax(0,1fr)]",
-            detailOpen && "min-[1100px]:grid-cols-[240px_minmax(0,1fr)_440px]",
-            "min-[1601px]:grid-cols-[264px_minmax(0,1fr)]",
-            detailOpen && "min-[1601px]:grid-cols-[264px_minmax(0,1fr)_560px]",
+            detailOpen && "min-[700px]:grid-cols-[320px_minmax(0,1fr)]",
+            "min-[1100px]:grid-cols-[236px_minmax(0,1fr)]",
+            detailOpen && "min-[1100px]:grid-cols-[236px_340px_minmax(0,1fr)]",
+            detailOpen && "min-[1300px]:grid-cols-[236px_424px_minmax(0,1fr)]",
           )}
         >
           {navOpen && (
@@ -181,7 +180,7 @@ export function AppShell({
             aria-label={navOpen ? "Vault" : undefined}
             onClick={closeOnPick}
             className={cn(
-              "min-h-0 overflow-y-auto bg-surface-container-low",
+              "min-h-0 overflow-y-auto bg-surface",
               // 1099px 以下：左から引き出す
               "fixed inset-y-0 left-0 z-40 w-[min(320px,85vw)] -translate-x-full rounded-r-2xl shadow-elevation-1 duration-200 ease-emphasized",
               // 開くときは visibility をすぐに visible にして（フォーカスを移せるように）、閉じるときだけ動きのあとに隠す
@@ -204,18 +203,20 @@ export function AppShell({
             data-slot="app-shell-detail"
             inert={inert}
             className={cn(
-              "flex min-h-0 min-w-0 flex-col bg-surface min-[700px]:border-l min-[700px]:border-outline-variant",
+              "min-h-0 min-w-0",
               !detailOpen && "hidden",
             )}
           >
-            {detailOpen && !detailHasBack && (
-              <div className="px-2 pt-2 min-[700px]:hidden">
-                <Button variant="ghost" size="icon" aria-label="戻る" data-detail-back onClick={onBack}>
-                  <BackIcon />
-                </Button>
-              </div>
-            )}
-            <div className="min-h-0 flex-1">{detail}</div>
+            <div className="brand-lift detail-card detail-plain max-[700px]:m-0 max-[700px]:h-full max-[700px]:rounded-none">
+              {detailOpen && !detailHasBack && (
+                <div className="px-2 pt-2 min-[700px]:hidden">
+                  <Button variant="ghost" size="icon" aria-label="戻る" data-detail-back onClick={onBack}>
+                    <BackIcon />
+                  </Button>
+                </div>
+              )}
+              <div className="min-h-0 flex-1">{detail}</div>
+            </div>
           </div>
         </div>
       </div>

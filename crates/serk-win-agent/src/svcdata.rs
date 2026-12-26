@@ -31,6 +31,8 @@ pub const UNLOCK_KEY_FILE: &str = "unlock-key.dpapi";
 pub const SEALED_FILE: &str = "keys.json";
 /// 預かった鍵の記録（ADR 0020 の「記録の守り方」）。アンロック鍵で封印し、`keys.json` とは分ける。
 pub const KEY_RECORDS_FILE: &str = "key-records.json";
+/// 保存した Vault の名前（DPAPI。[`crate::vault_names`]）。
+pub const VAULT_NAMES_FILE: &str = "vault-names.dpapi";
 pub const POLICY_FILE: &str = "policy.json";
 /// `policy.json` の版番号（ADR 0011 の 4）。`set_policy` は今の版より大きい版番号だけを受け付ける。
 ///
@@ -133,6 +135,7 @@ pub fn is_secret_file(name: &str) -> bool {
     name == UNLOCK_KEY_FILE
         || name == SEALED_FILE
         || name == KEY_RECORDS_FILE
+        || name == VAULT_NAMES_FILE
         || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
             && name.ends_with(".dpapi"))
 }
@@ -290,7 +293,7 @@ pub fn parse_enrollment_spki(bytes: &[u8], expected_sid: &str) -> Result<Vec<u8>
         serde_json::from_slice(bytes).map_err(|_| format!("{ENROLLMENT_FILE} を解釈できません"))?;
     if e.version != ENROLLMENT_VERSION {
         return Err(format!(
-            "{ENROLLMENT_FILE} の版（{}）に対応していません",
+            "{ENROLLMENT_FILE} のバージョン（{}）に対応していません",
             e.version
         ));
     }
@@ -338,6 +341,19 @@ pub fn encode_service_unlock_key(dpapi_blob: &[u8]) -> Vec<u8> {
 pub fn decode_service_unlock_key(file: &[u8]) -> Option<&[u8]> {
     file.strip_prefix(SERVICE_UNLOCK_KEY_MAGIC.as_slice())
         .filter(|b| !b.is_empty())
+}
+
+/// サービスモードでアンロック鍵を読めないときの説明（CLI は 300 文字で切り詰める）。
+///
+/// バックアップから戻せば保存し直しは要らず、退避して作り直したときだけ、保存した鍵を
+/// 保存し直すコマンドを案内する（このモジュールのファイルの規則）。
+pub fn unlock_key_unavailable_guide(reason: &str) -> String {
+    format!(
+        "{reason}。フォルダ: %ProgramData%\\{ROOT_DIR}\\{AGENT_DIR}\\<SID>（利用者の SID）。\
+         管理者が {UNLOCK_KEY_FILE} をバックアップから戻せば、鍵を保存し直す必要はありません。\
+         戻せないときは、{UNLOCK_KEY_FILE}・{SEALED_FILE}・{KEY_RECORDS_FILE} を退避してロックを解除すると作り直します。\
+         `serk agent deposit-vault <Vault ID>` か `serk unlock --rekey` で鍵を保存し直してください"
+    )
 }
 
 #[cfg(test)]
@@ -598,5 +614,27 @@ mod tests {
         assert_eq!(decode_service_unlock_key(&f), Some(&b"blob"[..]));
         assert_eq!(decode_service_unlock_key(b"SERKLUK1\x01blob"), None);
         assert_eq!(decode_service_unlock_key(b"SERKLUK2"), None);
+    }
+
+    #[test]
+    fn unlock_key_unavailable_guide_fits_cli_limit() {
+        // obtain_unlock_key が渡す理由のうち、いちばん長いもの
+        let reasons = [
+            "アンロック鍵のファイルの形式が違います",
+            "アンロック鍵を復号できません",
+            "アンロック鍵の長さが違います",
+            &format!("{SEALED_FILE} があるのに {UNLOCK_KEY_FILE} がありません"),
+        ];
+        for reason in reasons {
+            let guide = unlock_key_unavailable_guide(reason);
+            assert!(guide.chars().count() <= 300, "{guide}");
+            assert!(guide.starts_with(reason));
+            assert!(guide.contains("%ProgramData%\\serk\\agent\\<SID>"));
+            assert!(guide.contains("利用者の SID"));
+            assert!(guide.contains("`serk agent deposit-vault <Vault ID>`"));
+            assert!(guide.contains("`serk unlock --rekey`"));
+            assert!(guide.contains("バックアップから戻せば、鍵を保存し直す必要はありません"));
+            assert!(guide.contains("ロックを解除すると作り直します"));
+        }
     }
 }

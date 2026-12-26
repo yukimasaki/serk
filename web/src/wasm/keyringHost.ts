@@ -287,7 +287,7 @@ export class KeyringHost {
         return keyring.initialize_next_creator_registry(args[0] as string, args[1] as string);
       case "create_account_encryption_key": {
         const [accountId, accountKeyId, generation, next] = args as [string, string, number, boolean];
-        if (!next && keyring.account_key_id() !== accountKeyId) throw new Error("Account Key ID が一致しません");
+        if (!next && keyring.account_key_id() !== accountKeyId) throw new Error("アカウントの鍵の ID が一致しません");
         const keyId = generate_key_id();
         const binding = new AccountEncryptionBinding(accountId, keyId, BigInt(generation));
         try {
@@ -454,7 +454,8 @@ export class KeyringHost {
         const [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped] =
           args as [Uint8Array, Uint8Array, string, string, string];
         try {
-          return keyring.unlock_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped);
+          keyring.unlock_account_key_with_recovery(recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped);
+          return undefined;
         } finally {
           wipe(recoveryKey, secretKey);
         }
@@ -478,7 +479,8 @@ export class KeyringHost {
           string,
         ];
         try {
-          return keyring.unlock_account_key_with_prf(prf, secretKey, credentialId, accountKeyId, wrapped);
+          keyring.unlock_account_key_with_prf(prf, secretKey, credentialId, accountKeyId, wrapped);
+          return undefined;
         } finally {
           wipe(prf, secretKey);
         }
@@ -498,9 +500,6 @@ export class KeyringHost {
         const candidate = this.keyring(args[0] as number);
         return keyring.wrap_account_key_for(candidate);
       }
-      case "wrap_recovered_account_key_for":
-        // 復旧キーで開いた Account Key を、新しい Master Key で包む（復旧の完了だけ）。
-        return keyring.wrap_recovered_account_key_for(this.keyring(args[0] as number));
       case "encrypt_vault_metadata": {
         const [vaultId, json] = args as [string, Uint8Array];
         try {

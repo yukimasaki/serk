@@ -6,7 +6,6 @@ import { CreatorCheckpointSetup } from "./ui/CreatorCheckpointSetup";
 import { WebuiPairingSetup } from "./ui/WebuiPairingSetup";
 import { FORGOT_PASSWORD_PATH } from "./lib/forgotPassword";
 import { LOGIN_APPROVAL_PATH, takeCodeFromFragment } from "./lib/loginApproval";
-import { ExtensionApproval } from "./ui/ExtensionApproval";
 import { LoginApproval } from "./ui/LoginApproval";
 import "./styles/app.css";
 
@@ -15,8 +14,9 @@ if (!root) {
   throw new Error("#root が見つかりません");
 }
 
-// CLI と拡張のログインの承認の画面（ADR 0015 の 3-2）は、ログインの状態と関係なく開く。
-// コードはレンダリングの前に一度だけフラグメントから読み、URL から消す。
+// ログインの承認ページ（ADR 0015 の 3-2）は、ログインの状態と関係なく開く。
+// コードはレンダリングの前に一度だけフラグメントから読み、URL から消す。CLI と拡張機能の承認では、
+// URL のコードを使わず、利用者に入力させる（ADR 0014 の 9-4、ADR 0021 の 1）。
 const approval = window.location.pathname === LOGIN_APPROVAL_PATH;
 const initialCode = approval ? takeCodeFromFragment() : "";
 const flow = new URLSearchParams(window.location.search).get("flow");
@@ -32,8 +32,8 @@ if (checkpoint) clearFragment();
 createRoot(root).render(
   <StrictMode>
     {approval ? (flow === "extension"
-      ? <ExtensionApproval initialCode={initialCode} />
-      : <LoginApproval initialCode={initialCode} cli={cli} />) :
+      ? <App extensionApproval />
+      : <LoginApproval initialCode={cli ? "" : initialCode} cli={cli} />) :
       checkpoint ? (fragment?.pair
         ? <WebuiPairingSetup {...fragment.pair} />
         : <CreatorCheckpointSetup requestId={fragment?.requestId ?? null} registration={fragment?.registration ?? false} />) : <App forgot={forgot} />}

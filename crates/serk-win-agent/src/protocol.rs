@@ -91,6 +91,64 @@ pub const MAX_PLAINTEXT_LEN: usize = max_plaintext_for_envelope(MAX_ENVELOPE_LEN
 /// 1 回の要求に指定する鍵 ID の数の上限。
 pub const MAX_KEY_IDS: usize = 1024;
 
+/// 1 回のバッチで扱うアイテムの数の上限（ADR 0008 のアカウント上限）。
+pub const MAX_BATCH_ITEMS: usize = 100_000;
+/// `batch_manifest` の 1 チャンクの合計バイト上限。
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// `batch_manifest` / `batch_chunks` の 1 チャンクの件数上限。
+pub const MAX_CHUNK_ITEMS: usize = 512;
+/// `batch_chunks` の 1 チャンクの暗号文の合計バイト上限。
+pub const MAX_CHUNK_BYTES: usize = MAX_ENVELOPE_LEN;
+/// バッチの要求 1 行の実バイト上限（申告と JSON の余裕を 2 KiB 確保する）。
+pub const MAX_BATCH_LINE_BYTES: usize = MAX_ITEM_LINE_BYTES - 2048;
+/// `batch_result` の 1 ページの件数上限。
+pub const MAX_PAGE_ENTRIES: usize = 512;
+/// `batch_result` の 1 ページのバイト上限（1 応答を必ず `MAX_LINE_BYTES` 以下に収める）。
+pub const MAX_PAGE_BYTES: usize = MAX_LINE_BYTES - LINE_OVERHEAD - 4096;
+/// 検索対象のタイトルの長さ上限（バイト）。
+pub const MAX_TITLE_LEN: usize = 1024;
+/// メタ情報のタグ 1 つの長さ上限（バイト）。
+pub const MAX_TAG_LEN: usize = 1024;
+/// メタ情報のタグの数の上限。
+pub const MAX_TAGS: usize = 64;
+
+/// バッチで行う処理の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMode {
+    /// タイトルで 1 件を探す（重複時は ID 一覧のみ）。
+    FindByTitle,
+    /// ID・タイトル・種別・タグだけを一覧する。
+    ListMetadata,
+}
+
+impl BatchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchMode::FindByTitle => "find_by_title",
+            BatchMode::ListMetadata => "list_metadata",
+        }
+    }
+}
+
+/// `batch_manifest` の 1 件（事前ハッシュ）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchManifestEntry {
+    pub item_id: String,
+    pub revision: u64,
+    /// [`crate::approval::payload_digest`] の `"envelope"` の値（64 桁の小文字 16 進）。
+    pub sha256: String,
+}
+
+/// `batch_chunks` の 1 件（エスケープの無いエンベロープを [`SecretString`] で保持する）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchChunkEntry {
+    pub item_id: String,
+    pub revision: u64,
+    /// エンベロープの本文（引用符を除いた表記）。
+    pub envelope: SecretString,
+}
+
 /// base64（パディングあり）にしたときの長さ。
 pub const fn base64_len(n: usize) -> usize {
     n.div_ceil(3) * 4
@@ -191,14 +249,18 @@ impl fmt::Debug for SecretString {
     }
 }
 
-/// 秘密のフィールドの展開前の表記（`"..."`）から、エスケープを含まない中身だけを取り出す。
-fn secret_from_raw(raw: &RawValue, field: &'static str) -> Result<SecretString, String> {
+/// 秘密のフィールドの展開前の表記（`"..."`）から、エスケープを含まない中身を借用する。
+fn raw_string_inner<'a>(raw: &'a RawValue, field: &'static str) -> Result<&'a str, String> {
     raw.get()
         .strip_prefix('"')
         .and_then(|t| t.strip_suffix('"'))
         .filter(|inner| !inner.contains('\\'))
-        .map(|inner| SecretString::new(inner.to_owned()))
         .ok_or_else(|| format!("{field} must be a JSON string without escapes"))
+}
+
+/// 秘密のフィールドの展開前の表記から、エスケープを含まない中身だけを取り出す。
+fn secret_from_raw(raw: &RawValue, field: &'static str) -> Result<SecretString, String> {
+    Ok(SecretString::new(raw_string_inner(raw, field)?.to_owned()))
 }
 
 /// `forget_keys` で消す鍵の指定。
@@ -238,7 +300,10 @@ pub enum Command {
     /// 生存確認。Windows Hello のダイアログは出さない。
     Ping,
     /// ロック状態と、解錠の残り時間を返す。
-    Status,
+    Status {
+        /// 名前を控えていない Vault を返すアカウントの識別子（#414）。
+        account_tag: Option<String>,
+    },
     /// 解錠中に指定した鍵をすべて保持しているか返す。鍵や Vault のメタデータは返さない。
     CheckKeys {
         key_ids: Vec<String>,
@@ -440,10 +505,44 @@ pub enum Command {
         /// 署名の対象に入れ、形 3 の AAD にも入れる。渡す鍵も、この相手のものだけから選ぶ。
         account: ServerAccount,
     },
+    /// バッチ検索・一覧を予約する（承認なし）。
+    BatchBegin {
+        key_id: String,
+        vault_id: String,
+        batch_mode: BatchMode,
+        target_title: Option<String>,
+        item_count: usize,
+    },
+    /// `(item_id, revision, SHA-256(envelope))` の一覧をチャンクで登録し、封印する（承認なし）。
+    BatchManifest {
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchManifestEntry>,
+    },
+    /// 封印済みの一覧に対して承認を得る（承認あり）。
+    BatchApprove {
+        batch_id: String,
+        ctx: CallerContext,
+    },
+    /// 暗号文のチャンクを送り、照合・復号・絞り込みを実行する（承認済みのバッチのみ）。
+    BatchChunks {
+        batch_id: String,
+        chunk_index: usize,
+        entries: Vec<BatchChunkEntry>,
+    },
+    /// 結果を 1 ページずつ取り出す。
+    BatchResult {
+        batch_id: String,
+        offset: usize,
+    },
+    /// バッチを破棄してゼロ化する。
+    BatchAbort {
+        batch_id: String,
+    },
 }
 
 /// `extension_unlock` に相手が無いときの文。相手を送らない古い拡張からの要求で起きる。
-pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張を更新してください";
+pub const EXTENSION_UPDATE_REQUIRED: &str = "拡張機能を更新してください";
 /// CLI の要求に相手が無いときの文。相手を送らない古い CLI からの要求で起きる。
 pub const CLI_UPDATE_REQUIRED: &str = "serk の CLI を更新してください";
 
@@ -584,6 +683,17 @@ impl RawApproval {
     }
 }
 
+/// `batch_manifest` / `batch_chunks` の 1 件。`envelope` は借用して展開前の表記のまま受け取る。
+#[derive(Deserialize)]
+struct RawBatchEntry<'a> {
+    item_id: String,
+    revision: u64,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default, borrow)]
+    envelope: Option<&'a RawValue>,
+}
+
 /// 受け取る JSON の全フィールド。タグ付きの enum や `flatten` を使うと serde が中間表現に
 /// 文字列を写すので、平らな構造体に直接読む。知らないフィールドは読み飛ばす（文字列を作らない）。
 #[derive(Deserialize)]
@@ -687,6 +797,20 @@ struct RawRequest<'a> {
     /// 拡張に出す Vault を減らす（ADR 0014 の 9-3）。
     #[serde(default)]
     remove: Option<Vec<String>>,
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    batch_mode: Option<BatchMode>,
+    #[serde(default)]
+    target_title: Option<String>,
+    #[serde(default)]
+    item_count: Option<usize>,
+    #[serde(default)]
+    chunk_index: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default, borrow)]
+    entries: Option<Vec<RawBatchEntry<'a>>>,
 }
 
 /// `v` と `id` を、型を問わずに受ける（符号なし整数だけを使う）。文字列なら中身を持たない。
@@ -787,6 +911,16 @@ pub enum ErrorCode {
     NotEnrolled,
     /// この動き方（サービスモード・user モード）では使えないコマンド。
     Unsupported,
+    /// 指定されたバッチが無い。
+    BatchNotFound,
+    /// バッチの期限が切れた。
+    BatchExpired,
+    /// 事前ハッシュ・暗号文・件数などが封印済みの一覧と合わない（バッチごと破棄する）。
+    BatchMismatch,
+    /// バッチの結果や保持する値が上限を超えた。
+    BatchTooLarge,
+    /// バッチの現在の段階で受け付けられない要求。
+    BatchState,
 }
 
 impl ErrorCode {
@@ -805,6 +939,11 @@ impl ErrorCode {
             ErrorCode::ApprovalRequired => "approval_required",
             ErrorCode::NotEnrolled => "not_enrolled",
             ErrorCode::Unsupported => "unsupported",
+            ErrorCode::BatchNotFound => "batch_not_found",
+            ErrorCode::BatchExpired => "batch_expired",
+            ErrorCode::BatchMismatch => "batch_mismatch",
+            ErrorCode::BatchTooLarge => "batch_too_large",
+            ErrorCode::BatchState => "batch_state",
         }
     }
 }
@@ -842,13 +981,13 @@ impl DenyReason {
     pub fn message(self) -> String {
         match self {
             DenyReason::Rejected => {
-                "承認の画面で［拒否］が選ばれたか、画面が閉じられました".to_string()
+                "承認ウィンドウで［拒否］が選ばれたか、画面が閉じられました".to_string()
             }
             DenyReason::Timeout => format!(
-                "承認の画面が {} 分で時間切れになりました",
+                "承認ウィンドウが {} 分で時間切れになりました",
                 CONFIRM_TIMEOUT_SECS / 60
             ),
-            DenyReason::NoWindow => "承認の画面を表示できませんでした".to_string(),
+            DenyReason::NoWindow => "承認ウィンドウを表示できませんでした".to_string(),
             DenyReason::HelloCanceled => {
                 "Windows Hello の本人確認がキャンセルされました".to_string()
             }
@@ -895,6 +1034,13 @@ impl fmt::Debug for DecryptedPayload {
 pub enum Payload {
     Json(Value),
     Decrypted(DecryptedPayload),
+    /// `batch_result` で一致 1 件の平文を返す（`done` と `offset` を添える）。
+    BatchFound {
+        done: bool,
+        offset: usize,
+        /// `Response` の大きさを既存のままに保つため箱に入れる。
+        found: Box<DecryptedPayload>,
+    },
 }
 
 /// エージェントから CLI への応答。
@@ -916,6 +1062,23 @@ impl Response {
         Self {
             id,
             body: Ok(Payload::Decrypted(p)),
+        }
+    }
+
+    /// `batch_result` の一致 1 件。平文を [`serde_json::Value`] に写さずに返す。
+    pub fn batch_found(
+        id: Option<u64>,
+        done: bool,
+        offset: usize,
+        found: DecryptedPayload,
+    ) -> Self {
+        Self {
+            id,
+            body: Ok(Payload::BatchFound {
+                done,
+                offset,
+                found: Box::new(found),
+            }),
         }
     }
 
@@ -950,7 +1113,7 @@ impl Response {
             id,
             body: Err(ErrorBody {
                 code: ErrorCode::ApprovalRequired,
-                message: "承認が要ります。承認の要求に署名して、同じ要求を送り直してください"
+                message: "承認が必要です。承認の要求に署名して、同じ要求を送り直してください"
                     .into(),
                 reason: None,
                 approval: Some(Box::new(challenge)),
@@ -961,6 +1124,11 @@ impl Response {
     /// エラーなら、その種別。
     pub fn error_code(&self) -> Option<ErrorCode> {
         self.body.as_ref().err().map(|e| e.code)
+    }
+
+    /// 1 行に直列化したときのバイト数（改行を含まない）。中身を確保せずに数える。
+    pub(crate) fn serialized_len(&self, version: u32) -> Option<usize> {
+        serialized_json_len(&Versioned(self, version))
     }
 
     /// 改行で終わる 1 行の JSON にする。平文を含み得るので、ゼロ化するバッファで返す。
@@ -1005,6 +1173,13 @@ fn internal_error_line(version: u32) -> Zeroizing<Vec<u8>> {
     buf
 }
 
+/// JSON に直列化した実バイト数を、バッファを確保せずに数える。
+pub(crate) fn serialized_json_len<T: Serialize>(value: &T) -> Option<usize> {
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value).ok()?;
+    Some(count.0)
+}
+
 /// 書かれたバイト数だけを数える（中身は捨てる）。
 struct ByteCount(usize);
 
@@ -1044,6 +1219,21 @@ impl Serialize for Versioned<'_> {
                 map.serialize_entry("ok", &true)?;
                 map.serialize_entry("result", &DecryptedSer(p))?;
             }
+            Ok(Payload::BatchFound {
+                done,
+                offset,
+                found,
+            }) => {
+                map.serialize_entry("ok", &true)?;
+                map.serialize_entry(
+                    "result",
+                    &BatchFoundSer {
+                        done: *done,
+                        offset: *offset,
+                        found,
+                    },
+                )?;
+            }
             Err(e) => {
                 map.serialize_entry("ok", &false)?;
                 map.serialize_entry("error", &ErrorSer(e))?;
@@ -1062,6 +1252,22 @@ impl Serialize for DecryptedSer<'_> {
         map.serialize_entry("vault_id", &self.0.vault_id)?;
         map.serialize_entry("item_id", &self.0.item_id)?;
         map.serialize_entry("plaintext", self.0.plaintext_b64.as_str())?;
+        map.end()
+    }
+}
+
+struct BatchFoundSer<'a> {
+    done: bool,
+    offset: usize,
+    found: &'a DecryptedPayload,
+}
+
+impl Serialize for BatchFoundSer<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(3))?;
+        map.serialize_entry("done", &self.done)?;
+        map.serialize_entry("offset", &self.offset)?;
+        map.serialize_entry("found", &DecryptedSer(self.found))?;
         map.end()
     }
 }
@@ -1157,7 +1363,11 @@ pub fn parse_request_version(line: &[u8], version: u32) -> Result<Request, Respo
         ),
     };
     let command = Command::from_raw(raw).map_err(|m| bad(id, &format!("invalid request: {m}")))?;
-    if text.len() > MAX_ITEM_LINE_BYTES
+    if text.len()
+        > match command {
+            Command::BatchManifest { .. } | Command::BatchChunks { .. } => MAX_BATCH_LINE_BYTES,
+            _ => MAX_ITEM_LINE_BYTES,
+        }
         && !matches!(
             command,
             Command::Encrypt { .. }
@@ -1214,7 +1424,9 @@ impl Command {
         };
         Ok(match r.cmd.as_str() {
             "ping" => Command::Ping,
-            "status" => Command::Status,
+            "status" => Command::Status {
+                account_tag: r.transfer_account_tag,
+            },
             "creator_setup" => Command::CreatorSetup {
                 account: required(r.creator_account, "creator_account")?,
             },
@@ -1415,6 +1627,59 @@ impl Command {
                 },
                 ctx,
             },
+            "batch_begin" => Command::BatchBegin {
+                key_id: required(r.key_id, "key_id")?,
+                vault_id: required(r.vault_id, "vault_id")?,
+                batch_mode: required(r.batch_mode, "batch_mode")?,
+                target_title: r.target_title,
+                item_count: required(r.item_count, "item_count")?,
+            },
+            "batch_manifest" => {
+                let entries = required(r.entries, "entries")?
+                    .into_iter()
+                    .map(|e| {
+                        Ok(BatchManifestEntry {
+                            item_id: e.item_id,
+                            revision: e.revision,
+                            sha256: required(e.sha256, "sha256")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Command::BatchManifest {
+                    batch_id: required(r.batch_id, "batch_id")?,
+                    chunk_index: required(r.chunk_index, "chunk_index")?,
+                    entries,
+                }
+            }
+            "batch_approve" => Command::BatchApprove {
+                batch_id: required(r.batch_id, "batch_id")?,
+                ctx,
+            },
+            "batch_chunks" => {
+                let entries = required(r.entries, "entries")?
+                    .into_iter()
+                    .map(|e| {
+                        let raw = required(e.envelope, "envelope")?;
+                        Ok(BatchChunkEntry {
+                            item_id: e.item_id,
+                            revision: e.revision,
+                            envelope: secret_from_raw(raw, "envelope")?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Command::BatchChunks {
+                    batch_id: required(r.batch_id, "batch_id")?,
+                    chunk_index: required(r.chunk_index, "chunk_index")?,
+                    entries,
+                }
+            }
+            "batch_result" => Command::BatchResult {
+                batch_id: required(r.batch_id, "batch_id")?,
+                offset: required(r.offset, "offset")?,
+            },
+            "batch_abort" => Command::BatchAbort {
+                batch_id: required(r.batch_id, "batch_id")?,
+            },
             _ => return Err("unknown command".into()),
         })
     }
@@ -1423,11 +1688,13 @@ impl Command {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Command::Ping
-            | Command::Status
             | Command::Unlock
             | Command::Lock
             | Command::Shutdown
             | Command::ExtensionStatus => Ok(()),
+            Command::Status { account_tag } => {
+                account_tag.as_deref().map_or(Ok(()), check_transfer_tag)
+            }
             Command::CheckKeys { key_ids } => check_key_ids(key_ids),
             Command::VaultKeyIds { vault_id } => check_id("vault_id", vault_id),
             Command::LocalCheckpointOffer { origin, request_id } => {
@@ -1806,6 +2073,89 @@ impl Command {
                 }
                 check_ctx(ctx)
             }
+            Command::BatchBegin {
+                key_id,
+                vault_id,
+                batch_mode,
+                target_title,
+                item_count,
+            } => {
+                check_id("key_id", key_id)?;
+                check_id("vault_id", vault_id)?;
+                if !(1..=MAX_BATCH_ITEMS).contains(item_count) {
+                    return Err(format!("item_count must be 1-{MAX_BATCH_ITEMS}"));
+                }
+                match batch_mode {
+                    BatchMode::FindByTitle => {
+                        let title = required(target_title.as_deref(), "target_title")?;
+                        check_text("target_title", Some(title), MAX_TITLE_LEN)?;
+                    }
+                    BatchMode::ListMetadata => {
+                        if target_title.is_some() {
+                            return Err("target_title is only allowed for find_by_title".into());
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Command::BatchManifest {
+                batch_id,
+                chunk_index,
+                entries,
+            } => {
+                check_batch_id(batch_id)?;
+                check_chunk_index(*chunk_index)?;
+                check_chunk_entries(entries.len())?;
+                let mut bytes = 0usize;
+                for e in entries {
+                    check_item_id(&e.item_id)?;
+                    check_sha256_hex(&e.sha256)?;
+                    // 1 件の JSON 表記に見込む余裕（引用符・カンマ・版番号）を含めて数える
+                    bytes = bytes
+                        .saturating_add(e.item_id.len())
+                        .saturating_add(e.sha256.len())
+                        .saturating_add(48);
+                    if bytes > MAX_MANIFEST_BYTES {
+                        return Err("manifest chunk is too large".into());
+                    }
+                }
+                Ok(())
+            }
+            Command::BatchApprove { batch_id, ctx } => {
+                check_batch_id(batch_id)?;
+                check_ctx(ctx)
+            }
+            Command::BatchChunks {
+                batch_id,
+                chunk_index,
+                entries,
+            } => {
+                check_batch_id(batch_id)?;
+                check_chunk_index(*chunk_index)?;
+                check_chunk_entries(entries.len())?;
+                let mut bytes = 0usize;
+                for e in entries {
+                    check_item_id(&e.item_id)?;
+                    if e.envelope.expose().is_empty()
+                        || e.envelope.expose().len() > MAX_ENVELOPE_LEN
+                    {
+                        return Err(format!("envelope must be 1-{MAX_ENVELOPE_LEN} bytes"));
+                    }
+                    bytes = bytes.saturating_add(e.envelope.expose().len());
+                    if bytes > MAX_CHUNK_BYTES {
+                        return Err("chunk is too large".into());
+                    }
+                }
+                Ok(())
+            }
+            Command::BatchResult { batch_id, offset } => {
+                check_batch_id(batch_id)?;
+                if *offset > MAX_BATCH_ITEMS {
+                    return Err(format!("offset must be at most {MAX_BATCH_ITEMS}"));
+                }
+                Ok(())
+            }
+            Command::BatchAbort { batch_id } => check_batch_id(batch_id),
         }
     }
 }
@@ -1924,6 +2274,45 @@ fn check_text(field: &'static str, s: Option<&str>, max: usize) -> Result<(), St
     }
 }
 
+/// `batch_id` は 16 バイト乱数の小文字 16 進（32 桁）。
+fn check_batch_id(s: &str) -> Result<(), String> {
+    if s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err("batch_id must be 32 lowercase hex digits".into())
+    }
+}
+
+fn check_sha256_hex(s: &str) -> Result<(), String> {
+    if s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err("sha256 must be 64 lowercase hex digits".into())
+    }
+}
+
+fn check_chunk_index(index: usize) -> Result<(), String> {
+    if index > MAX_BATCH_ITEMS {
+        Err(format!("chunk_index must be at most {MAX_BATCH_ITEMS}"))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_chunk_entries(len: usize) -> Result<(), String> {
+    if (1..=MAX_CHUNK_ITEMS).contains(&len) {
+        Ok(())
+    } else {
+        Err(format!("entries must have 1-{MAX_CHUNK_ITEMS} entries"))
+    }
+}
+
 fn check_ctx(ctx: &CallerContext) -> Result<(), String> {
     check_text(
         "declared_caller.command",
@@ -1945,6 +2334,182 @@ mod tests {
         assert_eq!(line.last(), Some(&b'\n'));
         assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
         serde_json::from_slice(&line).unwrap()
+    }
+
+    fn batch_id() -> String {
+        "0123456789abcdef0123456789abcdef".into()
+    }
+
+    #[test]
+    fn parses_all_six_batch_commands() {
+        let id = batch_id();
+        let begin = parse_request_version(
+            br#"{"v":1,"id":1,"cmd":"batch_begin","key_id":"acc:v:1","vault_id":"prod","batch_mode":"find_by_title","target_title":"db","item_count":200}"#,
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            begin.command,
+            Command::BatchBegin {
+                key_id: "acc:v:1".into(),
+                vault_id: "prod".into(),
+                batch_mode: BatchMode::FindByTitle,
+                target_title: Some("db".into()),
+                item_count: 200,
+            }
+        );
+        let manifest = parse_request_version(
+            format!(
+                r#"{{"v":1,"cmd":"batch_manifest","batch_id":"{id}","chunk_index":0,"entries":[{{"item_id":"a","revision":3,"sha256":"{}"}}]}}"#,
+                "f".repeat(64)
+            )
+            .as_bytes(),
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.command,
+            Command::BatchManifest {
+                batch_id: id.clone(),
+                chunk_index: 0,
+                entries: vec![BatchManifestEntry {
+                    item_id: "a".into(),
+                    revision: 3,
+                    sha256: "f".repeat(64),
+                }],
+            }
+        );
+        let approve = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"batch_approve","batch_id":"{id}","declared_caller":{{"pid":42,"command":"serk item get db"}},"intent":"確認","grant_secs":300}}"#
+            )
+            .as_bytes(),
+            SERVICE_PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            approve.command,
+            Command::BatchApprove {
+                batch_id: id.clone(),
+                ctx: CallerContext {
+                    declared_caller: Some(DeclaredCaller {
+                        pid: Some(42),
+                        command: Some("serk item get db".into()),
+                    }),
+                    intent: Some("確認".into()),
+                    grant_secs: Some(300),
+                },
+            }
+        );
+        let chunks = parse_request_version(
+            format!(
+                r#"{{"v":1,"cmd":"batch_chunks","batch_id":"{id}","chunk_index":1,"entries":[{{"item_id":"a","revision":3,"envelope":"v1:AA:BB:CC"}}]}}"#
+            )
+            .as_bytes(),
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            chunks.command,
+            Command::BatchChunks {
+                batch_id: id.clone(),
+                chunk_index: 1,
+                entries: vec![BatchChunkEntry {
+                    item_id: "a".into(),
+                    revision: 3,
+                    envelope: SecretString::new("v1:AA:BB:CC".into()),
+                }],
+            }
+        );
+        let result = parse_request_version(
+            format!(r#"{{"v":1,"cmd":"batch_result","batch_id":"{id}","offset":2}}"#).as_bytes(),
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            result.command,
+            Command::BatchResult {
+                batch_id: id.clone(),
+                offset: 2,
+            }
+        );
+        let abort = parse_request_version(
+            format!(r#"{{"v":1,"cmd":"batch_abort","batch_id":"{id}"}}"#).as_bytes(),
+            PROTOCOL_VERSION,
+        )
+        .unwrap();
+        assert_eq!(abort.command, Command::BatchAbort { batch_id: id });
+    }
+
+    #[test]
+    fn batch_requests_enforce_limits_and_no_escapes_in_envelope() {
+        let id = batch_id();
+        let bad = |line: String| {
+            parse_request_version(line.as_bytes(), SERVICE_PROTOCOL_VERSION)
+                .unwrap_err()
+                .error_code()
+        };
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_begin","key_id":"k","vault_id":"v","batch_mode":"list_metadata","item_count":{}}}"#,
+                MAX_BATCH_ITEMS + 1
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(
+                r#"{"v":2,"cmd":"batch_begin","key_id":"k","vault_id":"v","batch_mode":"find_by_title","item_count":1}"#
+                    .to_string()
+            ),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(
+                r#"{"v":2,"cmd":"batch_begin","key_id":"k","vault_id":"v","batch_mode":"list_metadata","target_title":"x","item_count":1}"#
+                    .to_string()
+            ),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_begin","key_id":"k","vault_id":"v","batch_mode":"find_by_title","target_title":"{}","item_count":1}}"#,
+                "あ".repeat(400)
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_manifest","batch_id":"{id}","chunk_index":0,"entries":[{{"item_id":"a","revision":1,"sha256":"{}"}}]}}"#,
+                "F".repeat(64)
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_chunks","batch_id":"{id}","chunk_index":0,"entries":[{{"item_id":"a","revision":1,"envelope":"v1:\\u0041:BB:CC"}}]}}"#
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_chunks","batch_id":"{id}","chunk_index":0,"entries":[]}}"#
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_abort","batch_id":"{}"}}"#,
+                "short"
+            )),
+            Some(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            bad(format!(
+                r#"{{"v":2,"cmd":"batch_result","batch_id":"{id}","offset":{}}}"#,
+                MAX_BATCH_ITEMS + 1
+            )),
+            Some(ErrorCode::BadRequest)
+        );
     }
 
     #[test]
@@ -2048,7 +2613,7 @@ mod tests {
     #[test]
     fn parses_simple_commands() {
         for (cmd, want) in [
-            ("status", Command::Status),
+            ("status", Command::Status { account_tag: None }),
             ("unlock", Command::Unlock),
             ("lock", Command::Lock),
             (
@@ -2637,7 +3202,7 @@ mod tests {
         ));
         assert_eq!(
             v,
-            json!({"v":1,"id":3,"ok":false,"error":{"code":"denied","message":"承認の画面が 2 分で時間切れになりました","reason":"timeout"}})
+            json!({"v":1,"id":3,"ok":false,"error":{"code":"denied","message":"承認ウィンドウが 2 分で時間切れになりました","reason":"timeout"}})
         );
         // 理由の無いエラーには reason を書かない
         let v = line_json(&Response::err(None, ErrorCode::Locked, "m"));

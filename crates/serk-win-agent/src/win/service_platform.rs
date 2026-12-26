@@ -18,10 +18,13 @@ use crate::pairing_numbers::PairingNumbers;
 use crate::protocol::ErrorCode;
 use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_slice};
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
+use crate::svcdata::VAULT_NAMES_FILE;
 use crate::svcdata::{
     KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
     decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
+    unlock_key_unavailable_guide,
 };
+use crate::vault_names::VaultNames;
 use serk_core::creator::CreatorRegistryPin;
 use serk_core::local_transfer::Scope;
 use serk_core::vault_creation::{CreatorServiceAccount, CreatorSetup};
@@ -135,6 +138,7 @@ fn creator_setup_source_file(account: &CreatorServiceAccount) -> Result<String, 
 /// ペアリングのやり直しの番号のファイル（DPAPI。ペアリングの鍵と同じ守り方。名前は `web-pairing-` で
 /// 始まるので、`is_secret_file` の対象になる）。
 const PAIRING_NUMBERS_FILE: &str = "web-pairing-numbers.dpapi";
+const VAULT_NAMES_ENTROPY: &[u8] = b"serk-win-agent/v1/vault-names";
 const PAIRING_NUMBERS_ENTROPY: &[u8] = b"serk-win-agent/v1/web-pairing-numbers";
 
 impl Platform for ServicePlatform {
@@ -184,7 +188,7 @@ impl Platform for ServicePlatform {
         let Some(bytes) = self.read(&checkpoint_file(scope)?)? else {
             return Ok(None);
         };
-        let corrupt = || internal("署名鍵一覧の確認値を読み込めません");
+        let corrupt = || internal("署名鍵一覧のチェックポイントを読み込めません");
         let pin: CreatorRegistryPin = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
         if pin.validate().is_err()
             || pin.account_id != scope.account_id
@@ -209,9 +213,7 @@ impl Platform for ServicePlatform {
         let unavailable = |m: &str| {
             PlatformError::new(
                 ErrorCode::UnlockKeyUnavailable,
-                format!(
-                    "{m}。管理者が {UNLOCK_KEY_FILE} をバックアップから戻すか、{UNLOCK_KEY_FILE} と {SEALED_FILE} と {KEY_RECORDS_FILE} を退避すると、次の解錠で作り直します（預けた鍵は預け直しが要ります）"
-                ),
+                unlock_key_unavailable_guide(m),
             )
         };
         match self.read(UNLOCK_KEY_FILE)? {
@@ -337,6 +339,26 @@ impl Platform for ServicePlatform {
         let blob =
             dpapi::protect(plain.as_slice(), Some(PAIRING_NUMBERS_ENTROPY)).map_err(internal)?;
         self.write(PAIRING_NUMBERS_FILE, &blob)
+    }
+
+    fn load_vault_names(&self) -> Result<VaultNames, PlatformError> {
+        let Some(blob) = self.read(VAULT_NAMES_FILE)? else {
+            return Ok(VaultNames::default());
+        };
+        let plain = Zeroizing::new(
+            dpapi::unprotect(&blob, Some(VAULT_NAMES_ENTROPY))
+                .map_err(internal)?
+                .to_vec(),
+        );
+        VaultNames::from_json(&plain).map_err(|e| internal(format!("{VAULT_NAMES_FILE}: {e}")))
+    }
+
+    fn save_vault_names(&self, names: &VaultNames) -> Result<(), PlatformError> {
+        let plain = names
+            .to_json()
+            .map_err(|e| internal(format!("{VAULT_NAMES_FILE}: {e}")))?;
+        let blob = dpapi::protect(plain.as_slice(), Some(VAULT_NAMES_ENTROPY)).map_err(internal)?;
+        self.write(VAULT_NAMES_FILE, &blob)
     }
 
     fn list_web_pairing_slots(&self, scope: &str) -> Result<Vec<String>, PlatformError> {

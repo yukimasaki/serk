@@ -101,7 +101,8 @@ fn a_refusal_from_the_service_reaches_the_user() {
     device.link().unlock().unwrap();
     let text = format!("{:#}", device.apply_marks(&id).unwrap_err());
     assert!(
-        text.contains(&format!("Vault {id}: ")) && text.contains("今の世代の鍵を預かっていません"),
+        text.contains(&format!("Vault {id}: "))
+            && text.contains("今の世代の鍵が保存されていません"),
         "{text}"
     );
     assert!(!text.contains("--rekey"), "{text}");
@@ -174,7 +175,7 @@ fn writing_warns_until_the_vault_is_protected() {
         let shown = notices(|| device.write(&id, title).unwrap());
         shown
             .iter()
-            .any(|text| text.contains("毎回の承認を確かめられません") && text.contains(&id))
+            .any(|text| text.contains("毎回の承認を確認できません") && text.contains(&id))
     };
     assert!(!warned("plain"));
     world.edit_in_webui(&id, None, Some(true));
@@ -195,7 +196,7 @@ fn writing_warns_until_the_vault_is_protected() {
     assert!(
         edited
             .iter()
-            .any(|text| text.contains("毎回の承認を確かめられません")),
+            .any(|text| text.contains("毎回の承認を確認できません")),
         "{edited:?}"
     );
     device.apply_marks(&id).unwrap();
@@ -274,7 +275,7 @@ fn imports_stop_when_the_mark_cannot_be_checked() {
     world.put_metadata(&world.vault(&id), &envelope);
     let text = format!("{:#}", device.import_env(&id, "env").unwrap_err());
     assert!(
-        text.contains("高機密の印を確かめられません") && text.contains(&id),
+        text.contains("高機密の設定を確認できません") && text.contains(&id),
         "{text}"
     );
     assert_eq!(world.items(&id), 0);

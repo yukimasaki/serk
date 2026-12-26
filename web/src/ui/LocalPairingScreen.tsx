@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Button } from "@/components/m3e/button";
+import { TextField } from "@/components/m3e/text-field";
 import type { VaultSession } from "../vault/session";
 import { AuthLayout, ErrorMessage, FormTitle } from "./AuthScreen";
 
@@ -45,14 +46,13 @@ export function LocalPairingScreen({ session, onClose, replace }: {
   return (
     <AuthLayout>
       <section className="flex flex-col gap-4" aria-labelledby="local-pairing-title">
-        <FormTitle id="local-pairing-title">{replace ? "Windows サービスの登録を更新" : "Windows サービスの登録"}</FormTitle>
+        <FormTitle id="local-pairing-title" source="CLI">{replace ? "Windows サービスの登録を更新" : "Windows サービスの登録"}</FormTitle>
         {done ? <div role="status">登録しました。</div> : draft ? (
           <>
             <label htmlFor="pairing-code">ペアリングコード</label>
-            <output id="pairing-code" className="break-all font-mono" aria-label="ペアリングコード">{draft.code}</output>
+            <output id="pairing-code" className="rounded-sm bg-surface-container-high px-4 py-3 font-mono break-all" aria-label="ペアリングコード">{draft.code}</output>
             <p><code>{replace ? "serk agent pair-web --replace" : "serk agent pair-web"}</code> にペアリングコードを入力し、Windows Hello で承認してください。</p>
-            <label htmlFor="pairing-receipt">登録確認コード</label>
-            <input id="pairing-receipt" className="rounded-md border px-3 py-2 font-mono" value={receipt} maxLength={43}
+            <TextField label="登録確認コード" className="font-mono" value={receipt} maxLength={43}
               autoComplete="off" spellCheck={false} onChange={(event) => setReceipt(event.target.value)} />
             <Button type="button" disabled={busy || receipt.length !== 43} onClick={() => void finish()}>登録を保存</Button>
           </>

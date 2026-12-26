@@ -37,7 +37,7 @@ export function importCommands(vaultId: string | null): string {
   // 1Password は保管庫ごとに入れる先を指す。一覧で保管庫の名前を確かめてから流す。
   const map = shellQuote(`<1Password の保管庫>=${vaultId ?? "<Vault>"}`);
   return [
-    "# サーバとアカウントが合っていることを確かめてから、' ' の中を置き換えて流す",
+    "# サーバとアカウントが合っていることを確認してから、' ' の中を置き換えて実行する",
     "serk status",
     "serk import 1password --list",
     `serk import 1password --map ${map} --ref-map '<対応表のファイル>'`,

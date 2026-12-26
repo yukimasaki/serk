@@ -72,8 +72,7 @@ thread_local! {
 
 const NOTIFY_TITLE: &str = "serk の承認";
 /// 通知の本文。承認の中身（Vault やアイテムの名前）は、通知の履歴に残るので載せない。
-const NOTIFY_TEXT: &str =
-    "serk が承認を求めています。この通知か、タスクバーの「serk の承認」をクリックしてください";
+const NOTIFY_TEXT: &str = "承認リクエストがあります。クリックして確認してください";
 
 /// 確認のウィンドウ 1 つぶんの状態。ウィンドウが閉じるまで生かしておく。
 pub struct Attention {

@@ -154,7 +154,7 @@ impl<P: Platform> Service<P> {
                 return Err(bad(
                     id,
                     &format!(
-                        "この Vault の鍵は、別の CLI の設定（識別子 {tag}）で預け済みで、拡張機能に渡せる状態です。この設定で預けるには、先に `serk agent forget {tag}` を実行してください（その設定で預けた鍵はすべて消えます）"
+                        "この Vault の鍵は、別の CLI の設定（識別子 {tag}）で保存済みで、拡張機能に渡せる状態です。この設定で保存するには、先に `serk agent forget {tag}` を実行してください（その設定で保存した鍵はすべて消えます）"
                     ),
                 ));
             }
@@ -272,7 +272,7 @@ impl<P: Platform> Service<P> {
                 "WebUI の応答を確認できません",
             ));
         }
-        let invalid = || bad(id, "Vault の鍵の預託の中身が要求と一致しません");
+        let invalid = || bad(id, "Vault の鍵の保存の中身が要求と一致しません");
         let payload = CreatedVaultDeposit::from_slice(&deposit.plaintext).map_err(|_| invalid())?;
         let key = payload.key().map_err(|_| invalid())?;
 
@@ -288,7 +288,7 @@ impl<P: Platform> Service<P> {
         if pin.as_ref() != Some(&payload.registry) {
             return Err(bad(
                 id,
-                "署名鍵の確認値が、この端末の控えと一致しません。確認値を登録し直してください",
+                "署名鍵のチェックポイントが、このデバイスの控えと一致しません。チェックポイントを登録し直してください",
             ));
         }
 

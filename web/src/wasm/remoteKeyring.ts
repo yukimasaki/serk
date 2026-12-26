@@ -338,8 +338,8 @@ export class RemoteKeyring {
 
   /**
    * PRF の値と Secret Key で、PRF のラップを開いて Account Key を入れる（ADR 0017 の 4・5）。`prf` と
-   * `secretKey` のバッファは Worker へ移す（Worker が使い終わったら 0 で埋める）。開けなければ例外。
-   * 開けたラップの形式の番号を返す（`WRAP_FORMAT` より古ければ、設定し直しが要る）。
+   * `secretKey` のバッファは Worker へ移す（Worker が使い終わったら 0 で埋める）。開けなければ例外
+   * （Account Key の ID の無い古い形式のラップも開かない。ADR 0017 の 1）。
    */
   unlockAccountKeyWithPrf(
     prf: Uint8Array,
@@ -347,7 +347,7 @@ export class RemoteKeyring {
     credentialId: Uint8Array,
     accountKeyId: string,
     wrapped: string,
-  ): Promise<number> {
+  ): Promise<void> {
     return this.call(
       "unlock_account_key_with_prf",
       [prf, secretKey, credentialId, accountKeyId, wrapped],
@@ -357,15 +357,14 @@ export class RemoteKeyring {
 
   /**
    * 開いてある Account Key を、PRF の値と Secret Key から作った PRF Wrap Key で包む（開き直して確かめて
-   * ある。ADR 0017 の 2-1）。`prf` と `secretKey` のバッファは Worker へ移す。ID を確かめていない Account
-   * Key（v1 のラップで開いた鍵）では例外。
+   * ある。ADR 0017 の 2-1）。`prf` と `secretKey` のバッファは Worker へ移す。
    */
   wrapAccountKeyWithPrf(prf: Uint8Array, secretKey: Uint8Array, credentialId: Uint8Array): Promise<string> {
     return this.call("wrap_account_key_with_prf", [prf, secretKey, credentialId], [prf.buffer, secretKey.buffer]);
   }
 
   unlockAccountKeyWithRecovery(recoveryKey: Uint8Array, secretKey: Uint8Array,
-    recoveryKeyId: string, accountKeyId: string, wrapped: string): Promise<number> {
+    recoveryKeyId: string, accountKeyId: string, wrapped: string): Promise<void> {
     return this.call("unlock_account_key_with_recovery",
       [recoveryKey, secretKey, recoveryKeyId, accountKeyId, wrapped], [recoveryKey.buffer, secretKey.buffer]);
   }
@@ -382,19 +381,10 @@ export class RemoteKeyring {
 
   /**
    * 開いてある Account Key を、`target`（第 2 段の切り替えの候補）の Master Key で包む。候補の
-   * Master Key で開き直し、元の鍵と一致することを確かめたものだけを返す。ID を確かめていない Account Key
-   * （v1 のラップで開いた鍵）では例外。
+   * Master Key で開き直し、元の鍵と一致することを確かめたものだけを返す。
    */
   wrapAccountKeyFor(target: RemoteKeyring): Promise<string> {
     return this.call("wrap_account_key_for", [target.handleForWorker()]);
-  }
-
-  /**
-   * 復旧キーで開いた Account Key を、`target` の新しい Master Key で包む。復旧の完了だけで使う。ID を確かめて
-   * いない鍵も包む例外で、v1 を読む処理と一緒に消す（ADR 0018 の 2）。
-   */
-  wrapRecoveredAccountKeyFor(target: RemoteKeyring): Promise<string> {
-    return this.call("wrap_recovered_account_key_for", [target.handleForWorker()]);
   }
 
   /** `source` の Master Key をこの鍵束に移す（`source` は Worker で捨てる）。Vault Key はそのまま。 */

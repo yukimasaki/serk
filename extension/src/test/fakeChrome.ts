@@ -3,6 +3,8 @@
  *
  * 値は JSON にしてから置く（`chrome.storage` と同じく、置いた値と読んだ値は別のオブジェクト）。
  */
+import type { ClipboardPlatform } from "../core/clipboard";
+import type { ClipboardDigest } from "../core/clipboardDigest";
 import type { Platform } from "../core/controller";
 import type { RestrictableArea } from "../core/storage";
 
@@ -70,6 +72,10 @@ export type FakePlatform = Platform & {
   session: FakeArea;
   clock: { now: number };
   lockAt: number | null;
+  /** 端末がロックされているか（`chrome.idle.queryState` の代わり）。 */
+  locked: boolean;
+  /** クリップボードを確かめて消した記録（渡した照合の値）と、次に消す時刻。 */
+  clipboard: ClipboardPlatform & { cleared: ClipboardDigest[][]; at: number | null };
 };
 
 export function fakePlatform(local = new FakeArea(), session = new FakeArea(), clock = { now: 1_000_000 }): FakePlatform {
@@ -78,6 +84,7 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
     session,
     clock,
     lockAt: null,
+    locked: false,
     now: () => clock.now,
     loadWasm: async () => undefined,
     scheduleLock: (at) => {
@@ -87,8 +94,22 @@ export function fakePlatform(local = new FakeArea(), session = new FakeArea(), c
       platform.lockAt = null;
     },
     hasHostPermission: async () => true,
-    deviceName: "Chrome 拡張",
+    deviceName: "Chrome 拡張機能",
     extensionId: "test-extension",
+    clipboard: {
+      cleared: [],
+      at: null,
+      clearIfMatches: async (digests) => {
+        platform.clipboard.cleared.push(digests);
+      },
+      schedule: (at) => {
+        platform.clipboard.at = at;
+      },
+      cancel: () => {
+        platform.clipboard.at = null;
+      },
+      isDeviceLocked: async () => platform.locked,
+    },
   };
   return platform;
 }

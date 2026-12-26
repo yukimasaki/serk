@@ -27,6 +27,9 @@ export function hostPermission(origin: string): string {
   return `${url.protocol}//${url.hostname}/*`;
 }
 
+/** 承認の画面の URL に付くクエリ。無し（2 段階認証）か、拡張のログインと、拡張に出す Vault の変更（#415）。 */
+const APPROVAL_SEARCH = new Set(["", "?flow=extension"]);
+
 /**
  * `url` が、ログイン先のサーバ（`serverOrigin`）の承認の画面（`/login/approve`、ADR 0015 の 3-2）か。
  * サーバが返した URL のうち、これを満たすものだけをタブで開く（偽のサーバに任意のページを開かせない）。
@@ -43,7 +46,7 @@ export function isApprovalPage(serverOrigin: string, url: string): boolean {
     return false;
   }
   if (page.username !== "" || page.password !== "") return false;
-  if (page.pathname !== "/login/approve" || page.search !== "") return false;
+  if (page.pathname !== "/login/approve" || !APPROVAL_SEARCH.has(page.search)) return false;
   if (page.origin === server.origin) return true;
   return (
     page.protocol === server.protocol &&

@@ -105,7 +105,7 @@ export function SettingsPanel({
   return (
     <section className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
       <PaneTopBar onBack={close} onClose={close} />
-      <h2 id={titleId} className="px-4 pt-1 pb-3 text-title-large @min-[480px]:px-6">
+      <h2 id={titleId} className="px-4 pt-1 pb-4 text-[28px] leading-tight font-bold @min-[480px]:px-6">
         設定
       </h2>
       <div className="flex flex-col pb-6">
@@ -209,7 +209,7 @@ function DeviceAccountRow() {
 
   return (
     <SettingsRow
-      label="この端末に保存"
+      label="このデバイスに保存"
       labelId={labelId}
       note={
         <>

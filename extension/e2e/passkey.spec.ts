@@ -74,7 +74,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       await page.getByLabel("マスターパスワード", { exact: true }).fill(PASSWORD);
       await page.getByLabel("Secret Key", { exact: true }).fill(seeded.secretKey);
       await page.getByRole("button", { name: "登録", exact: true }).click();
-      await page.getByRole("alertdialog", { name: "ほかの端末をログアウトしますか？" }).getByRole("button", { name: "登録してログアウト" }).click();
+      await page.getByRole("alertdialog", { name: "ほかのデバイスをログアウトしますか？" }).getByRole("button", { name: "登録してログアウト" }).click();
       const codes = page.getByRole("region", { name: "復旧コード" });
       await codes.getByRole("checkbox", { name: "復旧コードを保管しました" }).check();
       await codes.getByRole("button", { name: "完了" }).click();
@@ -98,7 +98,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       await popup.getByRole("button", { name: "ログイン", exact: true }).click();
       const tab = await opened;
       await expect(popup.getByTestId("approval-code")).toHaveText(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
-      await expect(popup.getByRole("status")).toHaveText("承認を待っています…");
+      await expect(popup.getByRole("status")).toHaveText("承認待ち");
       await shot(popup, "01-popup-approving");
       await tab.waitForLoadState();
       expect(tab.url().startsWith(`${web}/login/approve`)).toBe(true);
@@ -111,11 +111,11 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
       await approval.getByRole("button", { name: "次へ" }).click();
       const code = (await popup.getByTestId("approval-code").textContent())!;
       await expect(approval.getByText(code)).toBeVisible();
-      await expect(approval.getByText("Chrome 拡張")).toBeVisible();
+      await expect(approval.getByText("Chrome 拡張機能")).toBeVisible();
       await shot(approval, "02-approval-page");
       await approval.getByRole("button", { name: "パスキーで承認" }).click();
       await expect(approval.getByRole("heading", { name: "承認しました" })).toBeVisible();
-      await expect(popup.getByText("拡張で使う Vault")).toBeVisible();
+      await expect(popup.getByText("拡張機能で使う Vault")).toBeVisible();
       await shot(popup, "03-popup-select");
       await popup.getByLabel("ログイン情報").check();
       await popup.getByRole("button", { name: "保存" }).click();
@@ -124,6 +124,7 @@ test("パスキーを登録したアカウントは、承認の画面で承認�
     });
 
     await test.step("承認を待つのをやめると、ログインの画面に戻る", async () => {
+      await popup.getByRole("button", { name: "設定" }).click();
       await popup.getByRole("button", { name: "ログアウト" }).click();
       await popup.getByLabel("サーバの URL").fill(server.url);
       await popup.getByLabel("メールアドレス").fill(EMAIL);

@@ -11,7 +11,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("確認値の登録画面", () => {
+describe("チェックポイントの登録画面", () => {
   it("Windows サービスの要求があれば、画面を表示した時点でパスキー認証に進む", async () => {
     const offer = { request: {
       request_id: requestId,

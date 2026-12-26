@@ -600,6 +600,14 @@ fn url_match_golden_vectors() {
 }
 
 #[wasm_bindgen_test]
+fn item_url_golden_vectors() {
+    use serk_core::test_vectors::ITEM_URL_VECTORS;
+    for (value, expected) in ITEM_URL_VECTORS {
+        assert_eq!(serk_wasm::is_item_url(value), *expected, "{value:?}");
+    }
+}
+
+#[wasm_bindgen_test]
 fn frame_match_golden_vectors() {
     use serk_core::test_vectors::FRAME_MATCH_VECTORS;
     for v in FRAME_MATCH_VECTORS {
@@ -1095,7 +1103,7 @@ fn transferred_vault_key_opens_only_in_a_vault_only_keyring() {
 fn account_key_golden_vectors() {
     use serk_core::envelope::{Aad, RecordKind, encrypt_with_nonce};
     use serk_core::test_vectors::account_key_vectors as v;
-    use serk_core::{AccountKey, AccountKeyWrapFormat, PrfOutput, RecoveryKey};
+    use serk_core::{AccountKey, PrfOutput, RecoveryKey};
 
     let sk_bytes = decode_hex(KDF_VECTOR.secret_key_hex);
     let sk = SecretKey::from_slice(&sk_bytes).unwrap();
@@ -1118,20 +1126,6 @@ fn account_key_golden_vectors() {
             v::VAULT_KEY.to_vec(),
             Aad::vault_key(v::VAULT_ID, v::KEY_EPOCH),
             v::VAULT_WRAP,
-        ),
-        (
-            serk_core::SymmetricKey::from_slice(&decode_hex(v::PRF_WRAP_KEY_HEX)).unwrap(),
-            v::PRF_WRAP_NONCE_START,
-            ak.as_bytes().to_vec(),
-            Aad::new("", v::CREDENTIAL_ID_B64, RecordKind::AccountKeyPrfWrap),
-            v::PRF_WRAP,
-        ),
-        (
-            serk_core::SymmetricKey::from_slice(&decode_hex(v::RECOVERY_WRAP_KEY_HEX)).unwrap(),
-            v::RECOVERY_WRAP_NONCE_START,
-            ak.as_bytes().to_vec(),
-            Aad::new("", v::RECOVERY_KEY_ID, RecordKind::AccountKeyRecoveryWrap),
-            v::RECOVERY_WRAP,
         ),
         (
             serk_core::SymmetricKey::from_slice(&decode_hex(v::PRF_WRAP_KEY_HEX)).unwrap(),
@@ -1247,7 +1241,7 @@ fn account_key_golden_vectors() {
     assert_eq!(
         serk_core::unwrap_account_key_with_prf(&wk, &cred, v::ACCOUNT_KEY_ID, &prf_wrapped)
             .unwrap(),
-        (ak.clone(), AccountKeyWrapFormat::V2)
+        ak
     );
     let rec_wrapped: Envelope = kr
         .wrap_account_key_with_recovery(&rk_js, &sk_js, v::RECOVERY_KEY_ID)
@@ -1262,7 +1256,7 @@ fn account_key_golden_vectors() {
             &rec_wrapped
         )
         .unwrap(),
-        (ak.clone(), AccountKeyWrapFormat::V2)
+        ak
     );
     let master_wrapped: Envelope = kr.wrap_account_key_for(&kr).unwrap().parse().unwrap();
     assert_eq!(
@@ -1291,7 +1285,7 @@ fn account_key_golden_vectors() {
     let mut by_prf = serk_wasm::Keyring::empty();
     assert!(!by_prf.is_unlocked());
     by_prf
-        .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
+        .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP_V2)
         .unwrap();
     assert!(by_prf.is_unlocked());
     by_prf
@@ -1306,7 +1300,7 @@ fn account_key_golden_vectors() {
                 &sk_js,
                 &Uint8Array::from(&b"other"[..]),
                 v::ACCOUNT_KEY_ID,
-                v::PRF_WRAP
+                v::PRF_WRAP_V2
             )
             .is_err()
     );
@@ -1317,7 +1311,7 @@ fn account_key_golden_vectors() {
             &sk_js,
             v::RECOVERY_KEY_ID,
             v::ACCOUNT_KEY_ID,
-            v::RECOVERY_WRAP,
+            v::RECOVERY_WRAP_V2,
         )
         .unwrap();
     by_rec
@@ -1337,14 +1331,14 @@ fn account_key_golden_vectors() {
                 &sk_js,
                 v::ACCOUNT_KEY_ID,
                 v::ACCOUNT_KEY_ID,
-                v::RECOVERY_WRAP,
+                v::RECOVERY_WRAP_V2,
             )
             .is_err()
     );
     // 別の ID の Account Key には置き換えない
     assert!(
         by_prf
-            .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, "other-id", v::PRF_WRAP)
+            .unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, "other-id", v::PRF_WRAP_V2)
             .is_err()
     );
 
@@ -1377,8 +1371,14 @@ fn account_key_golden_vectors() {
     kr.drop_master().unwrap();
     assert!(kr.account_key_id().is_none());
     assert!(
-        kr.unlock_account_key_with_prf(&prf_js, &sk_js, &cred_js, v::ACCOUNT_KEY_ID, v::PRF_WRAP)
-            .is_err()
+        kr.unlock_account_key_with_prf(
+            &prf_js,
+            &sk_js,
+            &cred_js,
+            v::ACCOUNT_KEY_ID,
+            v::PRF_WRAP_V2
+        )
+        .is_err()
     );
 
     // 汎用の encrypt は Account Key のラップの種類を受け付けない
@@ -1784,7 +1784,7 @@ fn adopt_master_verified_into_prf_keyring() {
             &Uint8Array::from(decode_hex(KDF_VECTOR.secret_key_hex).as_slice()),
             &Uint8Array::from(decode_hex(v::CREDENTIAL_ID_HEX).as_slice()),
             v::ACCOUNT_KEY_ID,
-            v::PRF_WRAP,
+            v::PRF_WRAP_V2,
         )
         .unwrap();
         kr
@@ -1823,9 +1823,11 @@ fn adopt_master_verified_into_prf_keyring() {
     );
 }
 
-/// PRF・復旧キーのラップの形式と、v2 のラップを作れる鍵束（ADR 0017 の 1、ADR 0018 の 2）。
+/// 攻撃の再現：サーバが、鍵も暗号文も正しい v1 のラップを返す（ADR 0017 の 1、ADR 0018 の 2）。v1 の AAD には
+/// Account Key の ID が無いので、開ければ、捨てた Account Key をどの ID の鍵としても入れさせられる。
+/// どの ID を付けても開かず、鍵束は空のままで、別のラップも作れない。
 #[wasm_bindgen_test]
-fn only_verified_account_keys_make_v2_wraps() {
+fn v1_account_key_wraps_do_not_open() {
     use serk_core::test_vectors::account_key_vectors as v;
     use serk_wasm::Keyring;
 
@@ -1834,126 +1836,52 @@ fn only_verified_account_keys_make_v2_wraps() {
     let prf = js(v::PRF_OUTPUT_HEX);
     let cred = js(v::CREDENTIAL_ID_HEX);
     let rk = js(v::RECOVERY_KEY_HEX);
-    let m = KDF_V2_VECTOR.master_params();
-    let stage = first_stage();
-    let derive = || {
-        stage
-            .keyring_v2(
-                m.memory_kib,
-                m.iterations,
-                m.parallelism,
-                &Uint8Array::from(m.salt.as_slice()),
-            )
-            .unwrap()
-    };
     let by_prf = |kr: &mut Keyring, id: &str, wrapped: &str| {
         kr.unlock_account_key_with_prf(&prf, &sk, &cred, id, wrapped)
     };
     let by_recovery = |kr: &mut Keyring, id: &str, wrapped: &str| {
         kr.unlock_account_key_with_recovery(&rk, &sk, v::RECOVERY_KEY_ID, id, wrapped)
     };
-    // 包めたら、どちらのラップも v2 として開ける。Master Key で包めるかも、同じ印で決まる。
-    let makes_v2 = |kr: &Keyring| {
-        let by_master = kr.wrap_account_key_for(&derive()).is_ok();
-        let wraps = (
-            kr.wrap_account_key_with_prf(&prf, &sk, &cred),
-            kr.wrap_account_key_with_recovery(&rk, &sk, v::RECOVERY_KEY_ID),
-        );
-        let (Ok(p), Ok(r)) = &wraps else {
-            assert!(wraps.0.is_err() && wraps.1.is_err() && !by_master);
-            return false;
-        };
-        assert!(by_master);
-        let id = kr.account_key_id().unwrap();
-        assert_eq!(by_prf(&mut Keyring::empty(), &id, p).unwrap(), 2);
-        assert_eq!(by_recovery(&mut Keyring::empty(), &id, r).unwrap(), 2);
-        true
-    };
 
-    // v2 で開いた鍵からは作れる。「今の ID ＋ 古いラップ」は開かない。
-    let mut kr = Keyring::empty();
-    assert_eq!(
-        by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP_V2).unwrap(),
-        2
-    );
-    assert!(makes_v2(&kr));
-    let mut kr = Keyring::empty();
-    assert_eq!(
-        by_recovery(&mut kr, v::ACCOUNT_KEY_ID, v::RECOVERY_WRAP_V2).unwrap(),
-        2
-    );
-    assert!(makes_v2(&kr));
+    for id in [v::ACCOUNT_KEY_ID, "current-id", ""] {
+        let mut kr = Keyring::empty();
+        assert!(by_prf(&mut kr, id, v::PRF_WRAP_V1).is_err());
+        assert!(by_recovery(&mut kr, id, v::RECOVERY_WRAP_V1).is_err());
+        assert!(!kr.is_unlocked());
+        assert!(kr.account_key_id().is_none());
+        assert!(kr.wrap_account_key_with_prf(&prf, &sk, &cred).is_err());
+        assert!(
+            kr.wrap_account_key_with_recovery(&rk, &sk, v::RECOVERY_KEY_ID)
+                .is_err()
+        );
+    }
+    // 汎用の復号でも、v1 の種別は受け付けない（鍵と AAD がそろっていても開かない）。
+    for (key, item_id, kind, wrapped) in [
+        (
+            v::PRF_WRAP_KEY_HEX,
+            v::CREDENTIAL_ID_B64,
+            "account_key_prf",
+            v::PRF_WRAP_V1,
+        ),
+        (
+            v::RECOVERY_WRAP_KEY_HEX,
+            v::RECOVERY_KEY_ID,
+            "account_key_recovery",
+            v::RECOVERY_WRAP_V1,
+        ),
+    ] {
+        assert!(serk_wasm::decrypt(&js(key), wrapped, "", item_id, kind).is_err());
+    }
+
+    // 同じ鍵の v2 は、正しい ID のときだけ開く。
     let mut kr = Keyring::empty();
     assert!(by_prf(&mut kr, "current-id", v::PRF_WRAP_V2).is_err());
     assert!(by_recovery(&mut kr, "current-id", v::RECOVERY_WRAP_V2).is_err());
     assert!(!kr.is_unlocked());
-
-    // v1 は開けるが、v2 は作れない。v1 で開き直しても変わらない。
-    let mut kr = Keyring::empty();
-    assert_eq!(
-        by_recovery(&mut kr, v::ACCOUNT_KEY_ID, v::RECOVERY_WRAP).unwrap(),
-        1
-    );
-    assert!(!makes_v2(&kr));
-    assert_eq!(by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP).unwrap(), 1);
-    assert!(!makes_v2(&kr));
-    // 同じ鍵を v2 で開き直したら作れる。そのあと v1 で開いても変わらない。
-    assert_eq!(
-        by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP_V2).unwrap(),
-        2
-    );
-    assert!(makes_v2(&kr));
-    assert_eq!(by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP).unwrap(), 1);
-    assert!(makes_v2(&kr));
-
-    // Master Key を持っていても、Master Key のラップで確かめるまでは作れない。
-    let mut kr = derive();
-    assert_eq!(by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP).unwrap(), 1);
-    kr.adopt_master(&mut derive()).unwrap();
-    assert!(!makes_v2(&kr));
-    kr.unlock_account_key_with_master(v::ACCOUNT_KEY_ID, v::MASTER_WRAP)
-        .unwrap();
-    assert!(makes_v2(&kr));
-
-    // パスキーで開いた鍵束は、パスワードの Master Key を確かめて移したら作れる。確かめに失敗したら作れない。
-    let mut kr = Keyring::empty();
-    assert_eq!(by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP).unwrap(), 1);
-    assert!(
-        kr.adopt_master_verified(&mut stage.keyring_v1().unwrap(), v::MASTER_WRAP)
-            .is_err()
-    );
-    assert!(!makes_v2(&kr));
-    kr.adopt_master_verified(&mut derive(), v::MASTER_WRAP)
-        .unwrap();
-    assert!(makes_v2(&kr));
-
-    // 作り直しで確定した鍵からは作れる（この端末が鍵と ID を作った）。
-    let mut kr = derive();
-    by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP).unwrap();
-    let id = kr.create_next_account_key().unwrap();
-    let wrapped = kr.wrap_next_account_key_for(&kr).unwrap();
-    assert!(!makes_v2(&kr));
-    kr.commit_next_account_key(&id, &wrapped).unwrap();
-    assert!(makes_v2(&kr));
-
-    // 版 2 への切り替えで確定した鍵からも作れる。
-    let mut kr = derive();
-    let id = kr.create_account_key().unwrap();
-    assert!(!makes_v2(&kr));
-    kr.commit_account_key(&id).unwrap();
-    assert!(makes_v2(&kr));
-
-    // v1 の復旧キーで開いた鍵は、復旧専用のメソッドでだけ Master Key で包める。包んだラップから開くと
-    // v2 を作れてしまう（v1 を読むあいだの制約。ADR 0018 の 2）。
-    let mut kr = Keyring::empty();
-    by_recovery(&mut kr, v::ACCOUNT_KEY_ID, v::RECOVERY_WRAP).unwrap();
-    let mut recovered = derive();
-    assert!(kr.wrap_account_key_for(&recovered).is_err());
-    let wrapped = kr.wrap_recovered_account_key_for(&recovered).unwrap();
-    recovered
-        .unlock_account_key_with_master(v::ACCOUNT_KEY_ID, &wrapped)
-        .unwrap();
-    assert!(makes_v2(&recovered));
+    by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP_V2).unwrap();
+    by_recovery(&mut kr, v::ACCOUNT_KEY_ID, v::RECOVERY_WRAP_V2).unwrap();
+    // 開いてある鍵束に v1 を渡しても、断る。
+    assert!(by_prf(&mut kr, v::ACCOUNT_KEY_ID, v::PRF_WRAP_V1).is_err());
 }
 
 /// 公開鍵ラップの Vault の鍵を、常駐サービスの預託の要求に封じる（ADR 0020）。

@@ -18,7 +18,7 @@ fn service(ctx: &Ctx, account: &Account) -> anyhow::Result<Link> {
     account.ensure_logged_in()?;
     anyhow::ensure!(
         account.mode == Mode::Agent,
-        "Windows 常駐エージェント方式が必要です"
+        "Windows サービス方式が必要です"
     );
     let link = session::link_for(ctx, account)?;
     anyhow::ensure!(link.is_service(), "Windows サービスに接続してください");
@@ -31,7 +31,7 @@ fn server_account(account: &Account) -> anyhow::Result<ServerAccount> {
     let id = account
         .account_id
         .as_deref()
-        .context("この端末で `serk login` を実行してください")?;
+        .context("このデバイスで `serk login` を実行してください")?;
     ServerAccount::from_server(&account.server, id)
         .context("WebUI と同じサーバのオリジンでログインしてください")
 }
@@ -132,28 +132,28 @@ fn pair_web_manual(ctx: &Ctx, replace: bool) -> anyhow::Result<()> {
 fn replaced_guide(leftovers: &Leftovers) -> String {
     let mut lines = vec![
         "登録をやり直しました。続けて、次を行ってください。".to_owned(),
-        "- Windows Hello で Vault を作るか、作った Vault を預け直すなら、先に `serk account register-vault-creator` で公開鍵を登録し直す"
+        "- Windows Hello で Vault を作るか、作った Vault を保存し直すなら、先に `serk account register-vault-creator` で公開鍵を登録し直す"
             .to_owned(),
     ];
     match leftovers.redeposit.as_deref() {
         Some([]) => {}
         Some(vaults) => lines.push(format!(
-            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で預け直す。預け直すまで使えない Vault: {}",
+            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で保存し直す。保存し直すまで使えない Vault: {}",
             vaults.join(", ")
         )),
         None => lines.push(
-            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で預け直す"
+            "- 拡張機能で使う Vault の鍵を、`serk agent deposit-vault <Vault ID>` で保存し直す"
                 .to_owned(),
         ),
     }
     lines.push(
-        "心当たりのない登録を解除したときは、預け直す前に、`serk agent forget --vault <Vault ID>` でその Vault の鍵を削除してください。\
-         偽の鍵が残っていると、預け直しが断られるか、拡張機能で使えないままになります。"
+        "心当たりのない登録を解除したときは、保存し直す前に、`serk agent forget --vault <Vault ID>` でその Vault の鍵を削除してください。\
+         偽の鍵が残っていると、保存し直しが拒否されるか、拡張機能で使えないままになります。"
             .to_owned(),
     );
     if let Some(vaults) = leftovers.unrecorded.as_deref().filter(|v| !v.is_empty()) {
         lines.push(format!(
-            "預けた記録の無い鍵が残っている Vault（別の端末で作った Vault か、偽の鍵）: {}",
+            "保存した記録の無い鍵が残っている Vault（別のデバイスで作った Vault か、偽の鍵）: {}",
             vaults.join(", ")
         ));
     }
@@ -220,11 +220,11 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
     let state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
     anyhow::ensure!(
         state.key_hierarchy == Some(2) && state.pending_account_key_id.is_none(),
-        "Account Key の現在の状態を確認してください"
+        "アカウントの鍵の現在の状態を確認してください"
     );
     let account_key_id = state
         .account_key_id
-        .context("Account Key を用意してください")?;
+        .context("アカウントの鍵を用意してください")?;
     // WebUI は一覧の写しを持たず、失効が消えたことに気づけない。サービスの控えが進む前に止める。
     if ctx
         .home
@@ -283,7 +283,7 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
         "{}/setup/creator-checkpoint#request={id}{flow}",
         scope.origin
     );
-    eprintln!("WebUI で署名鍵の確認値を登録してください。");
+    eprintln!("WebUI で署名鍵のチェックポイントを登録してください。");
     eprintln!("{page}");
     open_page(&page);
     let deadline = Instant::now() + Duration::from_millis(offer.request.expires_at_ms - now);
@@ -292,16 +292,16 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
             pin.validate()?;
             anyhow::ensure!(
                 pin.account_id == scope.account_id && pin.account_key_id == scope.account_key_id,
-                "署名鍵一覧の確認値のアカウントが一致しません"
+                "署名鍵一覧のチェックポイントのアカウントが一致しません"
             );
             session::ensure_pin_keeps_revocations(&ctx.home, &account, &pin)?;
             ctx.home.save_creator_pin(&pin, true)?;
-            println!("署名鍵一覧の確認値を登録しました。");
+            println!("署名鍵一覧のチェックポイントを登録しました。");
             return Ok(());
         }
         session::pause(Duration::from_secs(1));
     }
-    anyhow::bail!("署名鍵一覧の確認値の登録がタイムアウトしました")
+    anyhow::bail!("署名鍵一覧のチェックポイントの登録がタイムアウトしました")
 }
 
 /// 預託の用途。公開鍵ラップの Vault では、サーバの行とラップから組み立てる。
@@ -311,7 +311,7 @@ fn deposit_subject(
     account_key_id: &str,
     vault: &CachedVault,
 ) -> anyhow::Result<Subject> {
-    const REFUSED: &str = "この Vault の鍵は WebUI から預けられません";
+    const REFUSED: &str = "この Vault の鍵は WebUI から保存できません";
     anyhow::ensure!(
         vault.account_key_id.as_deref() == Some(account_key_id),
         REFUSED
@@ -357,7 +357,7 @@ fn deposit_error(error: AgentError, vault_id: &str) -> anyhow::Error {
                 Some("Windows の serk を更新してください".to_owned())
             } else if message.contains("別の鍵素材") {
                 Some(format!(
-                    "この Vault の別の鍵が、この端末に残っています。`serk agent forget --vault {vault_id}` でその Vault の鍵を削除してから、もう一度預けてください"
+                    "この Vault の別の鍵が、このデバイスに残っています。`serk agent forget --vault {vault_id}` でその Vault の鍵を削除してから、もう一度保存してください"
                 ))
             } else {
                 None
@@ -387,7 +387,7 @@ fn relay_error(error: anyhow::Error) -> anyhow::Error {
 
 /// 預けたあとに出す文。
 fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> String {
-    let mut lines = vec!["Vault の鍵を預けました。".to_owned()];
+    let mut lines = vec!["Vault の鍵を保存しました。".to_owned()];
     let reason = deposited.reason.as_deref();
     let elsewhere = reason == Some("created_by_another_service");
     if reason == Some("prompt_every_time") {
@@ -396,14 +396,14 @@ fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> 
                 .to_owned(),
         );
     } else if !symmetric && (elsewhere || deposited.recorded == Some(false)) {
-        lines.push("CLI で使えます。別の端末で作った Vault なので、拡張機能では使えません。拡張機能で使うには、WebUI で鍵をローテーションしてから預け直してください。".to_owned());
+        lines.push("CLI で使えます。別のデバイスで作った Vault なので、拡張機能では使えません。拡張機能で使うには、WebUI で鍵をローテーションしてから保存し直してください。".to_owned());
     } else if !deposited.other_account_tags.is_empty() {
-        lines.push("CLI で使えます。別の CLI の設定で預けた鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行してください（その設定で預けた鍵はすべて消えます）。それでも拡張機能で使えなければ、もう一度預けてください。".to_owned());
+        lines.push("CLI で使えます。別の CLI の設定で保存した鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行してください（その設定で保存した鍵はすべて削除されます）。それでも拡張機能で使えなければ、もう一度保存してください。".to_owned());
         for tag in &deposited.other_account_tags {
             lines.push(format!("serk agent forget {tag}"));
         }
     } else if reason == Some("unrestored_key") {
-        lines.push(format!("CLI で使えます。この Vault の復元できない鍵が残っているので、拡張機能では使えません。拡張機能で使うには、`serk agent forget --vault {vault_id}` で鍵を削除してから、もう一度預けてください。"));
+        lines.push(format!("CLI で使えます。この Vault の復元できない鍵が残っているので、拡張機能では使えません。拡張機能で使うには、`serk agent forget --vault {vault_id}` で鍵を削除してから、もう一度保存してください。"));
     }
     lines.join("\n")
 }
@@ -415,10 +415,10 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     let config = account
         .agent
         .as_ref()
-        .context("エージェントの設定を確認できません")?;
+        .context("Windows サービスの設定を確認できません")?;
     anyhow::ensure!(
         config.sealed_by_service || config.has_no_keys() || config.only_created_vaults(),
-        "先に `serk agent migrate` でエージェントの鍵をサービスへ移行してください"
+        "先に `serk agent migrate` で user モードのエージェントの鍵を Windows サービスへ移行してください"
     );
     let mut link = service(ctx, &account)?;
     if !config.sealed_by_service && !config.has_no_keys() {
@@ -428,11 +428,11 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     let state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
     anyhow::ensure!(
         state.pending_account_key_id.is_none(),
-        "Account Key のローテーションを完了してください"
+        "アカウントの鍵の再生成を完了してください"
     );
     let account_key_id = state
         .account_key_id
-        .context("鍵階層を版 2 に切り替えてください")?;
+        .context("鍵階層をバージョン 2 に切り替えてください")?;
     let (cache, _) = session::sync_now(&ctx.home, &account)?;
     let vault = cache
         .vaults
@@ -464,21 +464,21 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         offer.request.scope == scope,
-        "サービスの預託要求が一致しません"
+        "サービスの保存要求が一致しません"
     );
     let request = &offer.request;
     request.validate(crate::api::now_ms().max(0) as u64)?;
     session::with_api(&ctx.home, &account, |api| api.relay_transfer(&offer))
         .map_err(relay_error)?;
     let request_id = &request.request_id;
-    eprintln!("WebUI で Vault の鍵の預託を承認してください");
+    eprintln!("WebUI で Vault の鍵の保存を承認してください");
     eprintln!("{origin}/?local-transfer={request_id}");
 
     let result = (|| {
         let reply = loop {
             anyhow::ensure!(
                 (crate::api::now_ms().max(0) as u64) < request.expires_at_ms,
-                "預託の有効期限が切れました"
+                "保存の承認の有効期限が切れました。もう一度実行してください"
             );
             if let Some(reply) = session::with_api(&ctx.home, &account, |api| {
                 api.poll_local_transfer(request_id)
@@ -493,7 +493,7 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
         let latest_vault = latest
             .vaults
             .get(vault_id)
-            .context("預託中に Vault が削除されました")?;
+            .context("保存中に Vault が削除されました")?;
         // 公開鍵ラップでは、預けた鍵がこのラップのものだと分かるように、ラップの全文も比べる
         anyhow::ensure!(
             latest_vault.generation == vault.generation
@@ -501,13 +501,13 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                 && latest_vault.wrapping.is_symmetric() == vault.wrapping.is_symmetric()
                 && (vault.wrapping.is_symmetric() || latest_vault.wrapped_key == vault.wrapped_key)
                 && latest_vault.account_key_id == vault.account_key_id,
-            "預託中に Vault の鍵が変わりました。もう一度実行してください"
+            "保存中に Vault の鍵が変わりました。もう一度実行してください"
         );
         let latest_state = session::with_api(&ctx.home, &account, |api| api.master_kdf())?;
         anyhow::ensure!(
             latest_state.pending_account_key_id.is_none()
                 && latest_state.account_key_id.as_deref() == Some(scope.account_key_id.as_str()),
-            "預託中に Account Key が変わりました。もう一度実行してください"
+            "保存中にアカウントの鍵が変わりました。もう一度実行してください"
         );
         let deposited = link
             .local_transfer_commit(request_id)
@@ -516,14 +516,14 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
             .update_account(|current| {
                 anyhow::ensure!(
                     current.tag == account.tag && current.account_id == account.account_id,
-                    "預託中にこの端末のアカウントが変わりました"
+                    "保存中にこのデバイスのアカウントが変わりました"
                 );
                 current.ensure_logged_in()?;
                 let owner = server_account(current)?;
                 let config = current
                     .agent
                     .as_mut()
-                    .context("エージェントの設定を確認できません")?;
+                    .context("Windows サービスの設定を確認できません")?;
                 config.sealed_by_service = true;
                 let mut stored = config
                     .stored
@@ -538,18 +538,19 @@ pub(crate) fn deposit_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
                 config.stored.insert(vault_id.to_owned(), stored);
                 Ok(())
             })?
-            .context("預託中にこの端末の設定が消えました")?;
-        Ok(deposited)
+            .context("保存中にこのデバイスの設定が消えました")?;
+        Ok((deposited, latest_vault.clone()))
     })()
     .inspect_err(|_| session::forget_after_logout(&ctx.home, &mut link, &account.tag));
     let _ = session::with_api(&ctx.home, &account, |api| {
         api.remove_local_transfer(request_id)
     });
-    let deposited: Deposited = result?;
+    let (deposited, deposited_vault): (Deposited, CachedVault) = result?;
     println!(
         "{}",
         deposited_message(vault_id, vault.wrapping.is_symmetric(), &deposited)
     );
+    session::confirm_deposited(ctx, link, &deposited_vault);
     Ok(())
 }
 
@@ -562,7 +563,7 @@ pub(crate) fn forget_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     link.unlock()?;
     let key_ids = link.vault_key_ids(vault_id)?;
     if key_ids.is_empty() {
-        println!("この Vault の鍵は預かっていません。");
+        println!("この Vault の鍵は保存していません。");
     } else {
         let forgotten = link.forget_key_ids(&key_ids)?;
         println!("{}", session::forgotten_message(&forgotten));
@@ -570,7 +571,7 @@ pub(crate) fn forget_vault(ctx: &Ctx, vault_id: &str) -> anyhow::Result<()> {
     ctx.home.update_account(|current| {
         if current.tag == account.tag {
             if let Some(config) = current.agent.as_mut() {
-                config.stored.remove(vault_id);
+                config.unregister(vault_id);
             }
         }
         Ok(())
@@ -613,7 +614,7 @@ mod tests {
             };
             deposited_message("v1", false, &deposited)
         };
-        assert_eq!(message(None, true, &[]), "Vault の鍵を預けました。");
+        assert_eq!(message(None, true, &[]), "Vault の鍵を保存しました。");
         // ほかの理由が重なっていても、直しても使えるようにならない操作は案内しない。
         for (recorded, tags) in [(true, &[][..]), (true, &["001122334455"]), (false, &[])] {
             let prompted = message(Some("prompt_every_time"), recorded, tags);
@@ -631,8 +632,8 @@ mod tests {
         let others = message(Some("other_account_tags"), true, &["t"]);
         assert!(others.contains("serk agent forget t"), "{others}");
         assert!(!others.contains("使えるようになります"), "{others}");
-        assert!(others.contains("もう一度預けて"), "{others}");
-        assert!(message(Some("created_by_another_service"), false, &[]).contains("別の端末"));
+        assert!(others.contains("もう一度保存して"), "{others}");
+        assert!(message(Some("created_by_another_service"), false, &[]).contains("別のデバイス"));
     }
 
     #[test]

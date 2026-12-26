@@ -46,7 +46,7 @@ pub fn decode_length(prefix: [u8; 4]) -> Result<usize, String> {
     let n = u32::from_le_bytes(prefix);
     if n == 0 || n > MAX_INCOMING {
         return Err(format!(
-            "拡張からのメッセージの長さが 1〜{MAX_INCOMING} バイトではありません"
+            "拡張機能からのメッセージの長さが 1〜{MAX_INCOMING} バイトではありません"
         ));
     }
     Ok(n as usize)
@@ -56,7 +56,7 @@ pub fn decode_length(prefix: [u8; 4]) -> Result<usize, String> {
 pub fn encode_message(v: &Value) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(v).map_err(|e| format!("メッセージを作れません: {e}"))?;
     if body.len() > MAX_OUTGOING {
-        return Err("拡張へのメッセージが上限を超えました".into());
+        return Err("拡張機能へのメッセージが上限を超えました".into());
     }
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -144,7 +144,7 @@ struct RawRequest {
 /// 拡張からのメッセージを解釈する。`id` と要求を返す。知らない種類・余計なフィールドは断る。
 pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
     let r: RawRequest =
-        serde_json::from_slice(body).map_err(|_| "拡張からのメッセージを解釈できません")?;
+        serde_json::from_slice(body).map_err(|_| "拡張機能からのメッセージを解釈できません")?;
     let unlock_fields = r.recipient.is_some()
         || r.request_nonce.is_some()
         || r.vaults.is_some()
@@ -166,18 +166,24 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
         "lock" if !unlock_fields && !checkpoint_fields && !pair_fields => ExtensionRequest::Lock,
         "checkpoint_offer" if !unlock_fields && !pair_fields && r.checkpoint_reply.is_none() => {
             ExtensionRequest::CheckpointOffer {
-                origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
+                origin: r
+                    .checkpoint_origin
+                    .ok_or("チェックポイントの送信元がありません")?,
                 request_id: r
                     .checkpoint_request_id
-                    .ok_or("確認値の要求 ID がありません")?,
+                    .ok_or("チェックポイントの要求 ID がありません")?,
             }
         }
         "checkpoint_finish"
             if !unlock_fields && !pair_fields && r.checkpoint_request_id.is_none() =>
         {
             ExtensionRequest::CheckpointFinish {
-                origin: r.checkpoint_origin.ok_or("確認値の送信元がありません")?,
-                reply: r.checkpoint_reply.ok_or("確認値の応答がありません")?,
+                origin: r
+                    .checkpoint_origin
+                    .ok_or("チェックポイントの送信元がありません")?,
+                reply: r
+                    .checkpoint_reply
+                    .ok_or("チェックポイントの応答がありません")?,
             }
         }
         "pair_commit"
@@ -351,7 +357,7 @@ pub fn resend_with_proof(request: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
 /// サービスの応答を、拡張への応答にする。`result` か `error`（`code`・`message`・`reason`）だけを写す。
 pub fn to_extension(id: u64, reply: &[u8]) -> Value {
     let Ok(r) = serde_json::from_slice::<Value>(reply) else {
-        return error_message(id, "internal", "常駐エージェントの応答を解釈できません");
+        return error_message(id, "internal", "Windows サービスの応答を解釈できません");
     };
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
         return json!({"type": "result", "id": id, "ok": true, "result": r.get("result").cloned().unwrap_or(Value::Null)});
@@ -389,6 +395,9 @@ pub struct AgentStatus {
     pub locked: bool,
     pub lock_epoch: u64,
     pub unlock_generation: Option<u64>,
+    /// 解錠セッションの番号。古いサービスは省く。
+    #[serde(default)]
+    pub unlock_session: Option<String>,
     pub policy_version: u64,
     /// 拡張に出す Vault と相手の組。省かれたら省いたまま伝え、拡張が止める（ADR 0014 の 9-3、#368）。
     #[serde(default)]
@@ -396,6 +405,9 @@ pub struct AgentStatus {
     /// 常駐サービスが対応している受け渡しの形（`2` / `3`）。古いサービスが省いたときは空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfer_formats: Vec<u32>,
+    /// 解錠してからロックするまでの時間（秒）。古いサービスは省く。
+    #[serde(default)]
+    pub unlock_timeout_secs: Option<u64>,
 }
 
 impl AgentStatus {
@@ -423,6 +435,12 @@ impl AgentStatus {
         // 対応している受け渡しの形は、あるときだけ伝える（古いサービスとの組み合わせで拡張が判断する）
         if !self.transfer_formats.is_empty() {
             event["transfer_formats"] = json!(self.transfer_formats);
+        }
+        if let Some(session) = &self.unlock_session {
+            event["unlock_session"] = json!(session);
+        }
+        if let Some(secs) = self.unlock_timeout_secs {
+            event["unlock_timeout_secs"] = json!(secs);
         }
         event
     }
@@ -819,11 +837,14 @@ mod tests {
         let with_formats = status(json!({
             "locked": false, "lock_epoch": 1, "unlock_generation": 2,
             "policy_version": 3, "transfer_formats": [2, 3],
+            "unlock_session": "boot-1", "unlock_timeout_secs": 900,
             "extension_permissions": [{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}],
         }));
         assert_eq!(with_formats.transfer_formats, vec![2, 3]);
         // 拡張への知らせにも載せる
         assert_eq!(with_formats.event()["transfer_formats"], json!([2, 3]));
+        assert_eq!(with_formats.event()["unlock_session"], "boot-1");
+        assert_eq!(with_formats.event()["unlock_timeout_secs"], 900);
         assert_eq!(
             with_formats.event()["extension_permissions"],
             json!([{"vault_id": "w", "origin": "https://example.com", "account_id": "a"}])
@@ -836,6 +857,8 @@ mod tests {
         assert!(without_formats.transfer_formats.is_empty());
         // 空なら知らせに載せない
         assert!(without_formats.event().get("transfer_formats").is_none());
+        assert!(without_formats.event().get("unlock_session").is_none());
+        assert!(without_formats.event().get("unlock_timeout_secs").is_none());
         assert!(
             without_formats
                 .event()

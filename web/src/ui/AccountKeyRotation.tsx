@@ -310,7 +310,7 @@ function BeginForm({
         アカウントの鍵を再生成しますか？
       </span>
       <ul className="list-disc space-y-1 pl-5 text-body-medium text-on-surface-variant">
-        <li>ほかの端末はログアウトします</li>
+        <li>ほかのデバイスはログアウトします</li>
         <li>パスキーでのロック解除と復旧キーは使えなくなります</li>
       </ul>
       <fieldset disabled={busy} className="contents">

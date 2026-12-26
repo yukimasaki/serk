@@ -1,0 +1,230 @@
+/*
+ * ログイン・ロック解除・承認ページの枠（#414）。左が蓋、右がフォーム。
+ *
+ * 見出し（`.auth-title`）は、フォームの中の要素のまま、ページを基準に蓋の上へ置く。フォームの名前
+ * （`aria-labelledby`）と読み上げの順を変えないため。基準がずれるので、`.auth-page` と見出しのあいだの要素に
+ * `position`・`transform`・`filter` を付けない。
+ */
+@layer components {
+  .auth-page {
+    --auth-side: 584px;
+    --auth-pad: 72px;
+    --auth-grip: 108px;
+
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--auth-side);
+    min-height: 100dvh;
+    overflow-x: clip;
+    background: var(--brand-bg);
+  }
+
+  .auth-door {
+    position: relative;
+    box-shadow:
+      inset -1px 0 0 var(--brand-cover-low),
+      inset -2px 0 0 var(--brand-cover-high),
+      8px 6px 40px var(--brand-shade),
+      2px 0 4px var(--brand-shade-2);
+  }
+
+  .auth-logo {
+    position: absolute;
+    top: 52px;
+    left: var(--auth-pad);
+    font: 800 32px/1 var(--brand-sans);
+    letter-spacing: -0.045em;
+  }
+
+  .auth-door > .brand-grip {
+    position: absolute;
+    top: 52px;
+    right: 40px;
+    bottom: 52px;
+    width: var(--auth-grip);
+  }
+
+  .auth-door > .brand-grip > i {
+    width: 12px;
+  }
+
+  .auth-title {
+    position: absolute;
+    top: 32%;
+    left: var(--auth-pad);
+    width: calc(100% - var(--auth-side) - var(--auth-pad) - var(--auth-grip) - 72px);
+    color: var(--brand-on-cover);
+  }
+
+  .auth-title p {
+    margin-bottom: 20px;
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.6;
+  }
+
+  .auth-title h1 {
+    margin-left: -0.06em;
+    font-size: clamp(34px, 5vw, 76px);
+    font-weight: 700;
+    line-height: 1.2;
+    text-wrap: balance;
+    word-break: auto-phrase;
+    overflow-wrap: anywhere;
+  }
+
+  .auth-title[data-long-words] h1 {
+    font-size: clamp(28px, 6vw - 31px, 56px);
+  }
+
+  .auth-title h1:focus-visible {
+    outline-color: var(--brand-on-cover);
+  }
+
+  .auth-main {
+    display: grid;
+    place-items: center;
+    padding: 52px 32px;
+  }
+
+  .auth-form {
+    width: 100%;
+    max-width: 416px;
+  }
+
+  .auth-card {
+    --brand-h: 26;
+
+    padding: 32px;
+    border-radius: 18px;
+    background: var(--brand-plate);
+    color: var(--brand-ink);
+    overflow: hidden;
+  }
+
+  @media (max-width: 1430px) {
+    .auth-page {
+      --auth-side: 540px;
+      --auth-grip: 52px;
+    }
+
+    .auth-door > .brand-grip {
+      right: 28px;
+    }
+
+    .auth-door > .brand-grip > i {
+      width: 7px;
+    }
+  }
+
+  @media (max-width: 940px) {
+    .auth-page {
+      --auth-side: 0px;
+      --auth-pad: 32px;
+      --auth-grip: 36px;
+
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 300px 1fr;
+    }
+
+    .auth-door {
+      box-shadow:
+        inset 0 -1px 0 var(--brand-cover-low),
+        6px 8px 32px var(--brand-shade),
+        0 2px 4px var(--brand-shade-2);
+    }
+
+    .auth-logo {
+      top: 32px;
+      font-size: 25px;
+    }
+
+    .auth-door > .brand-grip > i {
+      width: 4px;
+    }
+
+    .auth-door > .brand-grip {
+      top: 32px;
+      right: 20px;
+      bottom: 32px;
+    }
+
+    .auth-title {
+      top: 88px;
+      width: calc(100% - var(--auth-pad) - var(--auth-grip) - 40px);
+    }
+
+    .auth-title p {
+      margin-bottom: 8px;
+      font-size: 16px;
+    }
+
+    .auth-title h1 {
+      font-size: clamp(30px, 8vw, 56px);
+    }
+
+    .auth-title[data-long-words] h1 {
+      font-size: clamp(24px, 7vw, 56px);
+    }
+
+    .auth-main {
+      place-items: start center;
+      padding: 40px 24px;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .auth-page {
+      grid-template-rows: 232px 1fr;
+    }
+
+    .auth-title {
+      top: 76px;
+    }
+
+    .auth-main {
+      padding: 24px 16px;
+    }
+
+    .auth-card {
+      padding: 24px 20px;
+    }
+  }
+
+  /* 鍵の保存の画面。蓋の奥にある、台の上の Vault */
+  .deposit-page {
+    display: grid;
+    grid-template-columns: auto minmax(0, max-content);
+    gap: 84px;
+    align-items: center;
+    justify-content: center;
+    min-height: 100dvh;
+    padding: 84px 52px;
+  }
+
+  .deposit-dock {
+    width: 300px;
+    height: 300px;
+  }
+
+  .deposit-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 32px;
+  }
+
+  @media (max-width: 940px) {
+    .deposit-page {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0;
+      align-content: start;
+      padding: 72px 32px 52px;
+    }
+
+    .deposit-dock {
+      zoom: 0.6;
+      margin-bottom: 52px;
+    }
+  }
+}

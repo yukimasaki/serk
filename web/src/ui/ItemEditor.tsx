@@ -13,6 +13,7 @@ import { Alert } from "@/components/m3e/alert";
 import { Button } from "@/components/m3e/button";
 import { NativeSelect, NativeSelectOption } from "@/components/m3e/native-select";
 import { TextField } from "@/components/m3e/text-field";
+import { isUnusableItemUrl } from "../lib/itemUrl";
 import { FIELD_TYPES, ITEM_KINDS, isUntouched, sectionsForKind, type Field, type ItemPayload } from "../vault/types";
 import { CloseIcon, PlusIcon, TrashIcon } from "./icons";
 
@@ -153,8 +154,8 @@ export function ItemEditor({
       noValidate
       aria-labelledby={headingId}
     >
-      <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 bg-surface px-3">
-        <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-title-large">
+      <div className="sticky top-0 z-10 flex h-16 shrink-0 items-center gap-2 bg-surface px-3">
+        <h2 id={headingId} className="min-w-0 flex-1 truncate px-1 text-[20px] font-bold">
           {title}
         </h2>
         <Button type="button" variant="text" data-detail-back onClick={onCancel} disabled={isSubmitting}>
@@ -250,7 +251,13 @@ export function ItemEditor({
                 </Button>
               )}
             </div>
-            <FieldsEditor control={control} register={register} setFocus={setFocus} sectionIndex={si} />
+            <FieldsEditor
+              control={control}
+              register={register}
+              setFocus={setFocus}
+              sectionIndex={si}
+              login={kind === "login"}
+            />
           </fieldset>
         ))}
         <Button
@@ -373,11 +380,14 @@ function FieldsEditor({
   register,
   setFocus,
   sectionIndex: si,
+  login,
 }: {
   control: Control<FormValues>;
   register: UseFormRegister<FormValues>;
   setFocus: UseFormSetFocus<FormValues>;
   sectionIndex: number;
+  /** ログインの種類か（URL を自動入力の照合に使うのは、この種類だけ） */
+  login: boolean;
 }) {
   const fields = useFieldArray({ control, name: `sections.${si}.fields` });
   // フィールドを削除したら、描画のあとで隣の行の名前の欄（無ければ［フィールドを追加］）へフォーカスを移す
@@ -397,10 +407,12 @@ function FieldsEditor({
         const type = values[fi]?.type ?? field.type;
         const secret = type === "hidden" || type === "totp";
         const multiline = type === "multiline" || type === "ssh_key";
+        // 保存は止めない。取り込んだアプリの URL などを持つアイテムも、ほかのフィールドを編集して保存できるようにする
+        const unusableUrl = login && type === "url" && isUnusableItemUrl(values[fi]?.value ?? field.value);
         return (
           <div
             key={field.id}
-            className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 rounded-md bg-surface p-2 @min-[480px]:grid-cols-[minmax(0,1fr)_10rem_auto]"
+            className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2 rounded-md bg-surface p-3 @min-[480px]:grid-cols-[minmax(0,1fr)_10rem_auto]"
           >
             <TextField
               label="フィールド名"
@@ -428,7 +440,7 @@ function FieldsEditor({
               type="button"
               variant="ghost"
               size="icon"
-              className="self-center"
+              className="mb-1"
               aria-label={`フィールド ${fi + 1} を削除`}
               onClick={() => {
                 fields.remove(fi);
@@ -448,6 +460,8 @@ function FieldsEditor({
               rows={4}
               className="font-mono"
               containerClassName="order-4 col-span-full"
+              error={unusableUrl}
+              errorText="自動入力に使えない URL です（例：https://example.com）"
               {...register(`sections.${si}.fields.${fi}.value`)}
             />
           </div>

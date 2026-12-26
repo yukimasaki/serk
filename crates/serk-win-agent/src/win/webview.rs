@@ -338,7 +338,7 @@ fn create_window() -> Result<HWND, String> {
     };
     // SAFETY: class は呼び出しのあいだ生きている。同じ名前で 2 回登録すると失敗するが、作る窓には影響しない
     unsafe { RegisterClassExW(&class) };
-    let title = HSTRING::from("serk の承認（WebView2 の確かめ）");
+    let title = HSTRING::from("serk の承認（WebView2 の確認）");
     // SAFETY: クラスは上で登録した。title は呼び出しのあいだ生きている
     let hwnd = unsafe {
         CreateWindowExW(

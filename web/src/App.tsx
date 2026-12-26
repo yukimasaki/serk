@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { ApiClient } from "./api/client";
 import { clipboardGuard } from "./lib/clipboard";
 import { watchIdle } from "./lib/idle";
+import { LOGIN_APPROVAL_PATH } from "./lib/loginApproval";
 import { useSettings } from "./lib/settings";
-import { AuthScreen, UnlockScreen } from "./ui/AuthScreen";
+import { AuthPurposeProvider, AuthScreen, UnlockScreen, type AuthPurpose } from "./ui/AuthScreen";
 import { ClipboardNotice } from "./ui/ClipboardNotice";
 import { discardEmergencyKits } from "./ui/EmergencyKit";
+import { ExtensionApproval } from "./ui/ExtensionApproval";
 import { ForgotPassword } from "./ui/ForgotPassword";
 import { LocalPairingScreen } from "./ui/LocalPairingScreen";
 import { LocalTransferScreen } from "./ui/LocalTransferScreen";
+import { DEPOSIT_TITLE } from "./ui/depositTitle";
 import { RecoveryFlow } from "./ui/RecoveryFlow";
 import { ServerRestoreForm } from "./ui/ServerRestore";
 import { VaultScreen } from "./ui/VaultScreen";
@@ -24,7 +27,31 @@ import { ACCOUNT_KEY_SCOPE, RestoreScopeError, type RestoreScope } from "./vault
  */
 type Resume = "delete" | "relogin" | null;
 
-export function App({ forgot = false }: { forgot?: boolean } = {}) {
+/** 拡張機能のログインと、拡張機能で使う Vault の変更の承認ページ（ADR 0014 の 9-4）を開いている。 */
+function isExtensionApprovalPage(): boolean {
+  return (
+    window.location.pathname === LOGIN_APPROVAL_PATH &&
+    new URLSearchParams(window.location.search).get("flow") === "extension"
+  );
+}
+
+/** CLI や拡張機能から開いた画面の、ログインの目的。URL の文字は出さず、パラメータの有無だけで決まった文を選ぶ。 */
+function loginPurpose(): AuthPurpose | null {
+  const params = new URLSearchParams(window.location.search);
+  if (params.has("pair-local")) return { source: "CLI", title: "Windows サービスの登録" };
+  if (params.has("local-transfer")) return { source: "CLI", title: DEPOSIT_TITLE };
+  if (isExtensionApprovalPage()) return { title: "拡張機能の承認" };
+  return null;
+}
+
+export function App({
+  forgot = false,
+  extensionApproval = false,
+}: {
+  forgot?: boolean;
+  /** ログインしたら、Vault の画面の代わりに拡張機能の承認ページを開く。 */
+  extensionApproval?: boolean;
+} = {}) {
   const api = useMemo(() => new ApiClient(), []);
   const [route, setRoute] = useState<"app" | "help" | "recovery">(forgot ? "help" : "app");
   const [openRecovery, setOpenRecovery] = useState(false);
@@ -88,10 +115,11 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
   }} />;
 
   return (
-    <>
+    <AuthPurposeProvider value={loginPurpose()}>
       {session ? (
         <SignedIn
           session={session}
+          extensionApproval={extensionApproval}
           loginNotice={loginNotice}
           openPasskeys={openPasskeys}
           openDelete={openDelete}
@@ -127,12 +155,13 @@ export function App({ forgot = false }: { forgot?: boolean } = {}) {
         />
       )}
       <ClipboardNotice />
-    </>
+    </AuthPurposeProvider>
   );
 }
 
 function SignedIn({
   session,
+  extensionApproval,
   loginNotice,
   openPasskeys,
   openDelete,
@@ -144,6 +173,7 @@ function SignedIn({
   onSignedOut,
 }: {
   session: VaultSession;
+  extensionApproval: boolean;
   loginNotice: string | null;
   openPasskeys: boolean;
   openDelete: boolean;
@@ -167,6 +197,12 @@ function SignedIn({
     url.searchParams.delete("local-transfer");
     window.history.replaceState(window.history.state, "", url);
     setVaultDeposit(null);
+  };
+  // ログアウトしてもページの指定は残るので、URL から読む（閉じたら URL を戻す）
+  const [approving, setApproving] = useState(() => extensionApproval && isExtensionApprovalPage());
+  const closeApproval = () => {
+    window.history.replaceState(null, "", "/");
+    setApproving(false);
   };
   const closePairing = () => {
     const url = new URL(window.location.href);
@@ -228,8 +264,11 @@ function SignedIn({
     );
   }
   if (snapshot.locked) {
+    // 画面を閉じて URL から指定を消したあとは、目的を出さない
     return (
-      <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
+      <AuthPurposeProvider value={loginPurpose()}>
+        <UnlockScreen session={session} onLogout={logout} onConfirmRestore={() => setRestoring(ACCOUNT_KEY_SCOPE)} />
+      </AuthPurposeProvider>
     );
   }
   if (pairing) {
@@ -237,6 +276,9 @@ function SignedIn({
   }
   if (vaultDeposit !== null) {
     return <LocalTransferScreen session={session} requestId={vaultDeposit} onClose={closeVaultDeposit} />;
+  }
+  if (approving) {
+    return <ExtensionApproval session={session} onClose={closeApproval} />;
   }
   return (
     <VaultScreen

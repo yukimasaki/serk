@@ -14,7 +14,7 @@ function view(patch: Partial<View>): View {
     serverUrl: null,
     email: null,
     secretKeyStored: false,
-    autoLockMinutes: 15,
+    autoLockMinutes: 15, autoLockChoices: [1, 5, 15, 30, 60, 240],
     candidates: [],
     vaults: [],
     items: [],
@@ -49,7 +49,7 @@ function bridge(responses: (req: Request) => Response | Promise<Response>): Brid
 }
 
 describe("App", () => {
-  it("前と違うアカウントで止めたら、文と［この端末から削除］を出し、押すと消してログインの画面に戻る", async () => {
+  it("前と違うアカウントで止めたら、文と［このデバイスから削除］を出し、押すと消してログインの画面に戻る", async () => {
     let changed = true;
     const b = bridge((req) => {
       if (req.type === "forgetChangedAccount") changed = false;
@@ -58,7 +58,7 @@ describe("App", () => {
     render(<App bridge={b} />);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(ACCOUNT_CHANGED);
-    fireEvent.click(screen.getByRole("button", { name: "この端末から削除" }));
+    fireEvent.click(screen.getByRole("button", { name: "このデバイスから削除" }));
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(b.sent).toContainEqual({ type: "forgetChangedAccount", previousId: "acct-1" });
     expect(screen.getByLabelText("メールアドレス")).toBeInTheDocument();
@@ -103,11 +103,9 @@ describe("App", () => {
     fireEvent.change(screen.getByLabelText("マスターパスワード"), { target: { value: "pw" } });
     fireEvent.change(screen.getByLabelText("Secret Key"), { target: { value: "AAAAA" } });
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
-    await screen.findByText("拡張で使う Vault");
+    await screen.findByText("拡張機能で使う Vault");
     expect(b.hosts).toEqual(["https://serk.example.com"]);
     expect(b.sent.find((r) => r.type === "login")).toMatchObject({ serverUrl: "https://serk.example.com", reselect: true });
-    // 高機密の Vault を選ばないよう示す。
-    expect(screen.getByText(/ログイン情報の Vault だけを選択/)).toBeInTheDocument();
   });
 
   it("サーバを許可する操作は、通信の許可だけを求め、ログインのメッセージを送らない", async () => {
@@ -179,8 +177,8 @@ describe("App", () => {
     );
     render(<App bridge={b} />);
     expect(await screen.findByTestId("approval-code")).toHaveTextContent("ABCD-EFGH");
-    expect(screen.getByRole("status")).toHaveTextContent("承認を待っています…");
-    fireEvent.click(screen.getByRole("button", { name: "承認の画面を開く" }));
+    expect(screen.getByRole("status")).toHaveTextContent("承認待ち");
+    fireEvent.click(screen.getByRole("button", { name: "承認ページを開く" }));
     await waitFor(() => expect(b.sent.some((r) => r.type === "openApproval")).toBe(true));
     fireEvent.change(screen.getByLabelText("復旧コード"), { target: { value: "AAAA-BBBB-CCCC-DDDD" } });
     fireEvent.click(screen.getByRole("button", { name: "ログイン" }));
@@ -195,7 +193,7 @@ describe("App", () => {
     render(<App bridge={b} />);
     expect(await screen.findByText(pageUrl)).toBeInTheDocument();
     expect(screen.getByTestId("approval-code")).toHaveTextContent("ABCD-EFGH");
-    expect(screen.queryByRole("button", { name: "承認の画面を開く" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "承認ページを開く" })).not.toBeInTheDocument();
   });
 
   it("サーバにパスキーの設定が無ければ、復旧コードだけを聞く", async () => {
@@ -234,7 +232,7 @@ describe("App", () => {
         email: "user@example.com",
         extensionId: "serk-extension",
       });
-      expect(screen.getByRole("link", { name: "承認の画面を開く" })).toHaveAttribute("href", started.verificationUri);
+      expect(screen.getByRole("link", { name: "承認ページを開く" })).toHaveAttribute("href", started.verificationUri);
     });
 
     it("キャンセルで承認の待ちを取り消し、ログインの画面に戻る", async () => {
@@ -332,7 +330,7 @@ describe("App", () => {
       }));
       render(<App bridge={b} />);
       expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
-      expect(screen.queryByRole("link", { name: "承認の画面を開く" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "承認ページを開く" })).toBeNull();
     });
   });
 
@@ -354,15 +352,42 @@ describe("App", () => {
       const open = vi.spyOn(window, "open").mockReturnValue(null);
       const b = bridge((req) => ({ ok: true, view: req.type === "scopeChangeStart" ? waiting : needed }));
       render(<App bridge={b} />);
-      expect(await screen.findByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { name: "拡張機能で使う Vault の変更" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Windows Hello でロックを解除" })).toBeNull();
       expect(b.sent).toEqual([{ type: "getState" }]);
-      fireEvent.click(screen.getByRole("button", { name: "承認を開始" }));
+      fireEvent.click(screen.getByRole("button", { name: "WebUI で承認" }));
       expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
-      expect(screen.getByRole("link", { name: "承認の画面を開く" })).toHaveAttribute("href", pending.verificationUri);
+      expect(screen.getByRole("link", { name: "承認ページを開く" })).toHaveAttribute("href", pending.verificationUri);
       expect(open).not.toHaveBeenCalled();
       expect(b.sent.some((r) => r.type === "openApproval")).toBe(false);
       open.mockRestore();
+    });
+
+    it("解錠中は、今の画面に並べて案内を出す", async () => {
+      const b = bridge(() => ({ ok: true, view: { ...needed, status: "unlocked" } }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("heading", { name: "拡張機能で使う Vault の変更" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "ロック" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "WebUI で承認" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "scopeChangeStart" }));
+    });
+
+    it("自動ロックには、選択肢に無い時間も含めて、実際に使う時間を出す", async () => {
+      const cases = [
+        { minutes: 15, choices: [1, 5, 15], shown: ["1 分", "5 分", "15 分"] },
+        { minutes: 10, choices: [1, 5, 10], shown: ["1 分", "5 分", "10 分"] },
+        { minutes: 0.5, choices: [0.5], shown: ["30 秒"] },
+        { minutes: 90, choices: [60, 90], shown: ["1 時間", "1 時間 30 分"] },
+      ];
+      for (const { minutes, choices, shown } of cases) {
+        const unlocked = locked({ status: "unlocked", autoLockMinutes: minutes, autoLockChoices: choices });
+        const { unmount } = render(<App bridge={bridge(() => ({ ok: true, view: unlocked }))} />);
+        fireEvent.click(await screen.findByRole("button", { name: "設定" }));
+        const select = await screen.findByLabelText<HTMLSelectElement>("自動ロック");
+        expect([...select.options].map((o) => o.textContent)).toEqual(shown);
+        expect(select.selectedOptions[0]?.textContent).toBe(shown.at(-1));
+        unmount();
+      }
     });
 
     it("承認されたら、ロックを解除する画面に替わる。通信の失敗では待ち続ける", async () => {
@@ -387,7 +412,7 @@ describe("App", () => {
       render(<App bridge={b} />);
       fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
       expect(await screen.findByRole("button", { name: "Windows Hello でロックを解除" })).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "拡張に出す Vault を変更" }));
+      fireEvent.click(screen.getByRole("button", { name: "拡張機能で使う Vault を変更" }));
       expect(await screen.findByTestId("passkey-code")).toBeInTheDocument();
     });
 
@@ -406,7 +431,7 @@ describe("App", () => {
       fireEvent.click(await screen.findByRole("button", { name: "キャンセル" }));
       const retry = await screen.findByRole("button", { name: "再試行" });
       expect(screen.getByRole("status")).toHaveTextContent("サーバに接続できません");
-      for (const name of ["承認を開始", "キャンセル", "Windows Hello でロックを解除"]) {
+      for (const name of ["WebUI で承認", "キャンセル", "Windows Hello でロックを解除"]) {
         expect(screen.queryByRole("button", { name })).toBeNull();
       }
       expect(screen.getByRole("button", { name: "ログアウト" })).toBeInTheDocument();
@@ -418,11 +443,11 @@ describe("App", () => {
       expect(screen.queryByText("サーバに接続できません")).toBeNull();
     });
 
-    it("一覧が空なら、追加するコマンドを案内し、［承認を開始］を出さない", async () => {
+    it("一覧が空なら、追加するコマンドを案内し、［WebUI で承認］を出さない", async () => {
       const b = bridge(() => ({ ok: true, view: locked({ scopeChange: { state: "needed", signsOut: true, empty: true } }) }));
       render(<App bridge={b} />);
       expect(await screen.findByRole("button", { name: "キャンセルしてログアウト" })).toBeInTheDocument();
-      expect(screen.queryByRole("button", { name: "承認を開始" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "WebUI で承認" })).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent("serk agent extension-vaults --add <Vault>");
     });
 
@@ -479,10 +504,11 @@ describe("App", () => {
         expect(b.sent.some((r) => r.type === "agentSwitchStart")).toBe(false);
         fireEvent.click(screen.getByRole("button", { name: "切り替え" }));
         expect(await screen.findByTestId("passkey-code")).toHaveTextContent("ABCD-EFGH");
-        expect(screen.getByRole("heading", { name: "拡張に出す Vault の変更" })).toBeInTheDocument();
+        expect(screen.getByRole("heading", { name: "拡張機能で使う Vault の変更" })).toBeInTheDocument();
         expect(screen.getByRole("button", { name: current })).toBeInTheDocument();
         expect(screen.queryByRole("button", { name: SWITCH })).toBeNull();
         // 選び直しのログインの画面では、切り替えの待ちをログインの待ちとして出さない
+        if (status === "unlocked") fireEvent.click(screen.getByRole("button", { name: "設定" }));
         fireEvent.click(screen.getByRole("button", { name: "Vault を選び直す" }));
         expect(await screen.findByLabelText("メールアドレス")).toBeInTheDocument();
         expect(screen.queryByTestId("passkey-code")).toBeNull();
@@ -492,6 +518,16 @@ describe("App", () => {
         expect(await screen.findByRole("button", { name: SWITCH })).toBeInTheDocument();
         unmount();
       }
+    });
+
+    it("設定を開いているあいだも、承認の問い合わせを続ける", async () => {
+      const waiting = view({ ...base, status: "unlocked", agentSwitch: "pending", agentPasskeyPending: { ...pending, scopeChange: true } });
+      const b = bridge(() => ({ ok: true, view: waiting }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "設定" }));
+      const before = b.sent.filter((r) => r.type === "agentPasskeyPoll").length;
+      await waitFor(() => expect(b.sent.filter((r) => r.type === "agentPasskeyPoll").length).toBeGreaterThan(before), { timeout: 3000 });
+      expect(screen.getByRole("heading", { name: "設定" })).toBeInTheDocument();
     });
 
     it("Secret Key を保存していなければ、削除の文を出さない", async () => {
@@ -620,7 +656,7 @@ describe("App", () => {
     const prod = screen.getByLabelText("本番（高機密）");
     fireEvent.click(prod);
     expect(prod).toBeChecked();
-    expect(prod).toHaveAccessibleDescription("拡張が乗っ取られると、この Vault のアイテムも読まれます");
+    expect(prod).toHaveAccessibleDescription("拡張機能が乗っ取られると、この Vault のアイテムも読まれます");
     // 印の無い Vault には出さない。外すと消える
     expect(screen.getByLabelText("ログイン情報")).not.toHaveAttribute("aria-describedby");
     // 入れ物（aria-live）は、文を出し入れしても残す
@@ -632,6 +668,7 @@ describe("App", () => {
     expect(prod).not.toHaveAttribute("aria-describedby");
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(b.sent).toContainEqual({ type: "select", vaultIds: ["v1"] }));
+    fireEvent.click(await screen.findByRole("button", { name: "設定" }));
     expect(await screen.findByRole("list", { name: "Vault" })).not.toHaveTextContent("高機密");
   });
 
@@ -659,13 +696,13 @@ describe("App", () => {
   });
 
   it("エラーと知らせを出す", async () => {
-    const b = bridge(() => ({ ok: false, error: "サーバに接続できません。", view: view({ status: "locked", notices: ["端末がロックされたため、ロックしました。"] }) }));
+    const b = bridge(() => ({ ok: false, error: "サーバに接続できません。", view: view({ status: "locked", notices: ["デバイスがロックされたため、ロックしました。"] }) }));
     render(<App bridge={b} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("サーバに接続できません。");
-    expect(screen.getByRole("status")).toHaveTextContent("端末がロックされたため");
+    expect(screen.getByRole("status")).toHaveTextContent("デバイスがロックされたため");
   });
   describe("候補", () => {
-    const match = { id: "c1", title: "Example", host: "login.example.com", insecure: false, submit: true };
+    const match = { id: "c1", vaultId: "v1", itemId: "i1", username: "alice", title: "Example", host: "login.example.com", insecure: false, submit: true };
     const item = { vaultId: "v1", id: "i1", title: "Example", kind: "login", fillOnly: false, hostOnly: false };
     const unlocked = (patch: Partial<View> = {}) => view({ status: "unlocked", items: [item], ...patch });
 
@@ -674,7 +711,7 @@ describe("App", () => {
         req.type === "candidates" ? { ok: true, view: unlocked({ matches: [match] }) } : req.type === "fill" ? { ok: true, done: true, view: unlocked() } : { ok: true, view: unlocked() },
       );
       render(<App bridge={b} />);
-      fireEvent.click(await screen.findByRole("button", { name: "Example を入力して送信" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ }));
       await waitFor(() => expect(b.close).toHaveBeenCalled());
       expect(b.sent.filter((r) => r.type === "candidates")).toEqual([{ type: "candidates", tabId: 7 }]);
       expect(b.sent.at(-1)).toEqual({ type: "fill", candidateId: "c1" });
@@ -710,17 +747,191 @@ describe("App", () => {
       );
       render(<App bridge={b} />);
       expect(await screen.findByText("暗号化されていない接続")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Example を入力して送信" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Example .*自動入力して送信$/ }));
       expect(await screen.findByRole("status")).toHaveTextContent("送信していません");
       expect(b.close).not.toHaveBeenCalled();
     });
 
-    it("「入力のみ」を変えると保存し、候補を求め直す", async () => {
+    it("アイテムの詳細で「自動で送信しない」を変えると保存し、候補を求め直す", async () => {
       const b = bridge(() => ({ ok: true, view: unlocked() }));
       render(<App bridge={b} />);
-      fireEvent.click(await screen.findByLabelText("入力のみ（Example）"));
+      // 一覧には設定を出さず、アイテムの詳細に置く。
+      const row = await screen.findByRole("button", { name: /^Example/ });
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      fireEvent.click(row);
+      fireEvent.click(screen.getByLabelText("自動で送信しない"));
       await waitFor(() => expect(b.sent.filter((r) => r.type === "candidates")).toHaveLength(2));
       expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: true, hostOnly: false });
+      await waitFor(() => expect(screen.getByRole("radio", { name: "ホスト" })).toBeEnabled());
+      expect(screen.getByRole("radio", { name: "ドメイン" })).toBeChecked();
+      fireEvent.click(screen.getByRole("radio", { name: "ホスト" }));
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "setItemOptions", vaultId: "v1", itemId: "i1", fillOnly: false, hostOnly: true }));
+      fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+      // 戻ったら、開いていた行にフォーカスを戻す。検索で行が出直しても、検索からフォーカスを奪わない。
+      expect(screen.getByRole("button", { name: /^Example/ })).toHaveFocus();
+      const search = screen.getByLabelText("すべてのアイテムを検索");
+      search.focus();
+      fireEvent.change(search, { target: { value: "zzz" } });
+      expect(screen.getByText("該当なし")).toBeInTheDocument();
+      fireEvent.change(search, { target: { value: "" } });
+      expect(screen.getByRole("button", { name: /^Example/ })).toBeInTheDocument();
+      expect(search).toHaveFocus();
+    });
+
+    const PAGE = { host: "login.example.com", urlMatched: true };
+
+    it("一致が 1 件なら、ページのホストとユーザー名を出し、押したときだけ値を受け取ってコピーする", async () => {
+      const writeText = vi.fn(async () => undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const v = unlocked({ matches: [match], page: PAGE });
+      const b = bridge((req) => ({ ok: true, view: v, ...(req.type === "getLoginField" && { value: `value of ${req.field}` }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("heading", { name: "login.example.com" })).toBeInTheDocument();
+      expect(screen.getByRole("list", { name: "候補" })).toHaveTextContent("alice");
+      expect(b.sent.some((r) => r.type === "getLoginField")).toBe(false);
+      for (const [label, field] of [["ユーザー名", "username"], ["パスワード", "password"]] as const) {
+        fireEvent.click(screen.getByRole("button", { name: `Exampleの${label}をコピー` }));
+        await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(`value of ${field}`));
+        // 値を受け取り、消す期限を決めてもらってから書き込む（#430）。
+        await waitFor(() =>
+          expect(b.sent.slice(-3)).toEqual([
+            { type: "getLoginField", vaultId: "v1", itemId: "i1", field },
+            // 値ではなく、照合の値だけを渡す。
+            { type: "clipboard", step: "begin", digest: { salt: expect.stringMatching(/^[0-9a-f]{32}$/), hash: expect.stringMatching(/^[0-9a-f]{64}$/) } },
+            { type: "clipboard", step: "done" },
+          ]),
+        );
+      }
+      expect(screen.queryByText(/value of/)).toBeNull();
+    });
+
+    it("消す期限を決められなければ書き込まず、書き込めなければ service worker に知らせる（#430）", async () => {
+      const writeText = vi.fn(async () => Promise.reject(new Error("denied")));
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      const v = unlocked({ matches: [match], page: PAGE });
+      let refuse = true;
+      const b = bridge((req) =>
+        req.type === "clipboard" && refuse
+          ? { ok: false, error: "エラーが発生しました。", view: v }
+          : { ok: true, view: v, ...(req.type === "getLoginField" && { value: "x" }) },
+      );
+      render(<App bridge={b} />);
+      const copy = await screen.findByRole("button", { name: "Exampleのパスワードをコピー" });
+      fireEvent.click(copy);
+      expect(await screen.findByText("コピーできませんでした")).toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      refuse = false;
+      fireEvent.click(copy);
+      await waitFor(() => expect(b.sent.at(-1)).toEqual({ type: "clipboard", step: "failed" }));
+      expect(await screen.findByText("コピーできませんでした")).toBeInTheDocument();
+    });
+
+    it("一致が 2 件以上なら、並べて出し、別のホストのフレームに入れるものにはホストを出す", async () => {
+      const matches = [match, { ...match, id: "c2", itemId: "i2", title: "Framed", host: "login.example.com › other.example.com", submit: false }];
+      const b = bridge(() => ({ ok: true, view: unlocked({ matches, page: PAGE }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ })).toHaveFocus();
+      expect(screen.getByRole("button", { name: /^Framed .*自動入力$/ })).toHaveTextContent("login.example.com › other.example.com");
+      expect(screen.getByRole("button", { name: "Framedのパスワードをコピー" })).toBeInTheDocument();
+    });
+
+    it("一致が無ければ、そのことと、WebUI を開くリンクを出す", async () => {
+      const b = bridge(() => ({ ok: true, view: unlocked({ serverUrl: "https://serk.example.com", page: { host: "news.example.com", urlMatched: false } }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByText("一致なし")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "アイテムに URL を追加" })).toHaveAttribute("href", "https://serk.example.com");
+    });
+
+    it("URL は一致しても入力するフィールドが無いときは、一致なしと出さない", async () => {
+      const b = bridge(() => ({ ok: true, view: unlocked({ serverUrl: "https://serk.example.com", page: PAGE }) }));
+      render(<App bridge={b} />);
+      expect(await screen.findByText("入力できるフィールドなし")).toBeInTheDocument();
+      expect(screen.queryByText("一致なし")).toBeNull();
+      expect(screen.queryByRole("link", { name: "アイテムに URL を追加" })).toBeNull();
+    });
+
+    it("入力したあとは、使った候補を押せない形で残し、一致なしと出さない", async () => {
+      const b = bridge((req) =>
+        req.type === "candidates"
+          ? { ok: true, view: unlocked({ matches: [match], page: PAGE }) }
+          : req.type === "fill"
+            ? { ok: true, done: false, message: "入力しました。サイトのボタンで送信してください。", view: unlocked() }
+            : { ok: true, view: unlocked() },
+      );
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: /^Example .*自動入力して送信$/ }));
+      await screen.findByRole("status");
+      expect(screen.getByRole("button", { name: /^Example .*入力しました$/ })).toBeDisabled();
+      expect(screen.queryByText("一致なし")).toBeNull();
+    });
+
+    describe("候補が遅れて届いたとき", () => {
+      /** 候補の応答を、`release` を呼ぶまで返さない。 */
+      function delayed(patch: Partial<View> = {}) {
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        const b = bridge(async (req) => {
+          if (req.type !== "candidates") return { ok: true, view: unlocked(patch) };
+          await gate;
+          return { ok: true, view: unlocked({ ...patch, matches: [match], page: PAGE }) };
+        });
+        return { b, release };
+      }
+      const CARD = { name: /^Example .*自動入力して送信$/ };
+
+      it("何も操作していなければ、最初の候補にフォーカスを置く", async () => {
+        const { b, release } = delayed();
+        render(<App bridge={b} />);
+        await screen.findByText("確認中…");
+        // ショートカットで押したままの修飾キーは、操作に数えない。
+        fireEvent.keyDown(document.body, { key: "Alt" });
+        release();
+        expect(await screen.findByRole("button", CARD)).toHaveFocus();
+      });
+
+      it.each([
+        ["検索", "すべてのアイテムを検索", {}],
+        ["マスターパスワード", "マスターパスワード", { vaults: [{ id: "v1", name: "ログイン情報", sensitive: false, itemCount: 0, state: "needsUnlock" as const }] }],
+      ])("%sの入力中なら、フォーカスを移さない", async (_, label, patch) => {
+        const { b, release } = delayed(patch);
+        render(<App bridge={b} />);
+        const field = await screen.findByLabelText(label);
+        field.focus();
+        fireEvent.change(field, { target: { value: "ma" } });
+        release();
+        await screen.findByRole("button", CARD);
+        expect(field).toHaveFocus();
+        expect(field).toHaveValue("ma");
+        expect(b.sent.some((r) => r.type === "fill")).toBe(false);
+      });
+
+      it("操作したあとにフォーカスが外れていても、移さない", async () => {
+        const { b, release } = delayed();
+        render(<App bridge={b} />);
+        await screen.findByText("確認中…");
+        fireEvent.pointerDown(document.body);
+        release();
+        expect(await screen.findByRole("button", CARD)).not.toHaveFocus();
+      });
+    });
+
+    it("コピーできなかったら、押したボタンの所に文字で出す", async () => {
+      const v = unlocked({ items: [{ ...item, hasPassword: true as const }] });
+      const b = bridge((req) => (req.type === "getLoginField" ? { ok: false, error: "アイテムが見つかりません。", view: v } : { ok: true, view: v }));
+      render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: "Exampleのパスワードをコピー" }));
+      expect(await screen.findByText("コピーできませんでした")).toHaveClass("pop-copy-failed");
+      expect(screen.getByRole("alert")).toHaveTextContent("アイテムが見つかりません。");
+    });
+
+    it("アイテムの名前とユーザー名で検索できる", async () => {
+      const items = [{ ...item, username: "alice" }, { ...item, id: "i2", title: "Forum", username: "bob" }];
+      const b = bridge(() => ({ ok: true, view: unlocked({ items }) }));
+      render(<App bridge={b} />);
+      const list = await screen.findByRole("list", { name: "アイテム" });
+      fireEvent.change(screen.getByLabelText("すべてのアイテムを検索"), { target: { value: "BOB" } });
+      expect(list).toHaveTextContent("Forum");
+      expect(list).not.toHaveTextContent("Example");
     });
 
     it("ワンタイムパスワードのアイテムは、コードと残り秒数を出し、区切りなしの値をコピーする", async () => {
@@ -733,6 +944,7 @@ describe("App", () => {
           : { ok: true, view: unlocked({ items: [withTotp] }) },
       );
       render(<App bridge={b} />);
+      fireEvent.click(await screen.findByRole("button", { name: /^Example/ }));
       fireEvent.click(await screen.findByRole("button", { name: "ワンタイムパスワードを表示" }));
       expect(await screen.findByText("9428 7082")).toBeInTheDocument();
       expect(screen.getByText(/2[23]秒/)).toBeInTheDocument();
@@ -744,7 +956,8 @@ describe("App", () => {
     it("ワンタイムパスワードの無いアイテムの表示は変えない", async () => {
       const b = bridge(() => ({ ok: true, view: unlocked() }));
       render(<App bridge={b} />);
-      expect(await screen.findByText("Example")).toBeInTheDocument();
+      fireEvent.click(await screen.findByRole("button", { name: /^Example/ }));
+      expect(await screen.findByRole("heading", { name: "Example" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "ワンタイムパスワードを表示" })).toBeNull();
       expect(b.sent.every((r) => r.type !== "getTotp")).toBe(true);
     });
@@ -771,7 +984,8 @@ describe("App", () => {
     render(<App bridge={b} />);
     fireEvent.click(await screen.findByRole("button", { name: "Windows Hello でロックを解除" }));
     expect(await screen.findByText("d19b f3f0 8278 2c87", {}, { timeout: 3000 })).toBeInTheDocument();
-    expect(screen.getByText(/承認の画面と同じ指紋のときだけ/)).toBeInTheDocument();
+    expect(screen.getByText("確認コード")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("承認待ち");
     release({ ok: true, view: view({ status: "unlocked", agent: "connected" }) });
     await waitFor(() => expect(screen.queryByText("d19b f3f0 8278 2c87")).toBeNull());
   });
@@ -839,7 +1053,7 @@ describe("App", () => {
     render(<App bridge={b} />);
     const prod = await screen.findByLabelText("本番（高機密）");
     expect(prod).toBeChecked();
-    expect(prod).toHaveAccessibleDescription("拡張が乗っ取られると、この Vault のアイテムも読まれます");
+    expect(prod).toHaveAccessibleDescription("拡張機能が乗っ取られると、この Vault のアイテムも読まれます");
     fireEvent.click(prod);
     expect(screen.queryByText(/乗っ取られると/)).toBeNull();
     expect(prod).not.toHaveAttribute("aria-describedby");

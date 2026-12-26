@@ -48,11 +48,11 @@ export type AccountCheck =
    */
   | { kind: "changed"; accountId: string };
 
-export const SERVER_OUTDATED = "サーバの版が古くなっています。管理者に確かめてください。";
+export const SERVER_OUTDATED = "サーバのバージョンが古くなっています。管理者に確認してください。";
 
 /** `changed` で同期を止めたときに出す文（ADR 0016 の 3-3、#226）。 */
 export const ACCOUNT_CHANGED =
-  "このメールアドレスのアカウントが、前回このブラウザで使ったものと違います。アカウントを作り直した場合は［この端末から削除］のあとにログインし直してください。心当たりがなければ、サーバの管理者に連絡してください。";
+  "このメールアドレスのアカウントが、前回このブラウザで使ったものと違います。アカウントを作り直した場合は［このデバイスから削除］のあとにログインし直してください。心当たりがなければ、サーバの管理者に連絡してください。";
 
 function emptyMarkers(): Markers {
   return { v: 1, ids: [], pairs: Object.create(null) as Record<string, string> };

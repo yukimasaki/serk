@@ -1,31 +1,55 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Button } from "@/components/m3e/button";
 import { cn } from "@/lib/m3e/cn";
 import { isEditable } from "../../lib/dom";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import type { ItemEntry } from "../../vault/session";
-import { kindLabel } from "../../vault/types";
-import { ChevronDownIcon, CopyIcon, ImportIcon, KindIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
+import { ITEM_KINDS, kindLabel } from "../../vault/types";
+import { VaultMark, vaultMaterialStyle } from "../../brand";
+import { ChevronDownIcon, CopyIcon, ImportIcon, MenuIcon, PlusIcon, SearchIcon, SyncIcon } from "../icons";
 import { ONE_PANE_QUERY, useShellNav } from "../shell/AppShell";
 import { VirtualList } from "../VirtualList";
 import { SensitiveMark } from "../SensitiveMark";
 import { formatShortTime, itemSubtitle, primaryCopyField } from "./itemSummary";
 
-/** 一覧の行の間隔（行の高さ＋すき間 2px）。1 ペインの幅では、指で押しやすい高さにする。 */
-const ROW_PITCH = 42;
-const ROW_PITCH_TOUCH = 54;
+/** 一覧の行の高さ。種類の見出しも同じ高さの行にする。1 ペインの幅では、指で押しやすい高さにする。 */
+const ROW_PITCH = 34;
+const ROW_PITCH_TOUCH = 48;
 
 const columns = {
-  row: "flex min-w-0 flex-1 items-center gap-3 pr-2 pl-4",
-  kind: "w-8 shrink-0",
+  row: "flex min-w-0 flex-1 items-center gap-3 px-3",
   vault: "w-36 shrink-0 @max-[899px]:hidden",
   tags: "w-44 shrink-0 @max-[899px]:hidden",
-  date: "w-20 shrink-0 text-right",
+  date: "w-20 shrink-0 text-right @max-[899px]:hidden",
 };
 
+/** 一覧の行：種類の見出しか、アイテム（`index` は見出しを数えない番号） */
+type Row = { kind: "heading"; label: string } | { kind: "item"; item: ItemEntry; index: number };
+
+const isHeading = (row: Row) => row.kind === "heading";
+
+/** 種類ごとにまとめる。種類は決まった順、知らない種類はその後ろ、復号できないアイテムは最後。中の順は変えない。 */
+function groupByKind(items: ItemEntry[]): { label: string; items: ItemEntry[] }[] {
+  const groups = new Map<string, ItemEntry[]>(ITEM_KINDS.map((k) => [k.label, []]));
+  const unreadable: ItemEntry[] = [];
+  for (const item of items) {
+    if (!item.payload) {
+      unreadable.push(item);
+      continue;
+    }
+    const label = kindLabel(item.payload.kind) || "その他";
+    const group = groups.get(label);
+    if (group) group.push(item);
+    else groups.set(label, [item]);
+  }
+  return [...groups, ["復号できないアイテム", unreadable] as const]
+    .filter(([, list]) => list.length > 0)
+    .map(([label, list]) => ({ label, items: list }));
+}
+
 /**
- * アイテムの一覧のペイン。上に Vault の切り替え（1100px 未満）・検索・同期・新規アイテム、1100px 未満ではタグのチップ、
- * その下に 1 行 1 件のリスト（M3E の segmented list の形）を置く。
+ * アイテムの一覧のペイン。上に選んでいる Vault（名前・ID・操作）と、検索・追加・インポート・同期、
+ * その下に種類ごとの見出しと 1 行 1 件のリストを置く。
  *
  * キーボード：`/` で検索へ、検索で ↓ を押すと一覧へ、一覧で ↑↓ で行を移り、Enter で開き、C で主なフィールドをコピーする。
  * 検索の Esc は検索語を消す。詳細を閉じる Esc は VaultScreen が扱う。
@@ -33,7 +57,7 @@ const columns = {
 export function ItemListPane({
   title,
   header,
-  items,
+  items: given,
   vaultNames,
   sensitiveVaults,
   showVault,
@@ -58,7 +82,7 @@ export function ItemListPane({
   header?: ReactNode;
   items: ItemEntry[];
   vaultNames: Map<string, string>;
-  /** 高機密の印が付いた Vault の ID（行の Vault 名に印を出す） */
+  /** 高機密の Vault の ID（行の Vault 名に添える） */
   sensitiveVaults?: ReadonlySet<string>;
   /** 行に Vault 名を出す（すべてのアイテム・タグ・ゴミ箱の表示） */
   showVault: boolean;
@@ -81,6 +105,17 @@ export function ItemListPane({
   /** 増えるたびに、起点の行を見える位置までスクロールしてフォーカスを移す（詳細を閉じたとき） */
   focusSignal?: number;
 }) {
+  const groups = useMemo(() => groupByKind(given), [given]);
+  const items = useMemo(() => groups.flatMap((g) => g.items), [groups]);
+  const rows = useMemo(() => {
+    let index = 0;
+    return groups.flatMap<Row>((g) => [
+      { kind: "heading", label: g.label },
+      ...g.items.map((item): Row => ({ kind: "item", item, index: index++ })),
+    ]);
+  }, [groups]);
+  /** アイテムの番号から、見出しを含めた行の番号へ */
+  const rowOf = (index: number) => rows.findIndex((row) => row.kind === "item" && row.index === index);
   const touch = useMediaQuery(ONE_PANE_QUERY);
   const pitch = touch ? ROW_PITCH_TOUCH : ROW_PITCH;
   const searchRef = useRef<HTMLInputElement>(null);
@@ -123,7 +158,8 @@ export function ItemListPane({
     if (items.length === 0) return;
     const next = Math.max(0, Math.min(items.length - 1, i));
     setCursor(next);
-    setScrollRequest((r) => ({ index: next, seq: (r?.seq ?? 0) + 1 }));
+    // 先頭のアイテムへは、その上の見出しも見えるところまで戻す
+    setScrollRequest((r) => ({ index: next === 0 ? 0 : rowOf(next), seq: (r?.seq ?? 0) + 1 }));
     // 描かれている行なら、その場で移す。まだ描かれていなければ、スクロールして描かれてから移す
     const el = listRef.current?.querySelector<HTMLElement>(`[data-row-index="${next}"] [data-slot="row"]`);
     if (el) el.focus();
@@ -176,28 +212,36 @@ export function ItemListPane({
   };
 
   return (
-    <section className="@container flex h-full min-h-0 flex-col" aria-label="アイテム">
-      <div className="flex flex-wrap items-center gap-1 px-3 pt-3 pb-2 min-[1100px]:gap-2 min-[1100px]:px-5">
-        <Button
-          variant="ghost"
-          className="max-w-[60%] justify-start px-3 text-title-medium text-on-surface min-[1100px]:hidden"
-          aria-label={`Vault を切り替え（${title}）`}
-          aria-haspopup="dialog"
-          aria-expanded={navOpen}
-          aria-controls={navId}
-          onClick={(e) => openNav(e.currentTarget)}
-        >
-          <span className="truncate">{title}</span>
-          <ChevronDownIcon data-icon="inline-end" />
-        </Button>
-        <label className="relative order-last basis-full min-[1100px]:order-first min-[1100px]:max-w-[560px] min-[1100px]:min-w-48 min-[1100px]:flex-1 min-[1100px]:basis-0">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-4 size-5 -translate-y-1/2 text-on-surface-variant" />
+    <section className="@container flex h-full min-h-0 flex-col pt-6 max-[1099px]:pt-3" aria-label="アイテム">
+      <Button
+        variant="ghost"
+        className="mb-2 ml-1 max-w-[calc(100%-1rem)] self-start px-3 text-[14px] text-on-surface min-[1100px]:hidden"
+        aria-label={`Vault を切り替え（${title}）`}
+        aria-haspopup="dialog"
+        aria-expanded={navOpen}
+        aria-controls={navId}
+        onClick={(e) => openNav(e.currentTarget)}
+      >
+        <MenuIcon />
+        <span className="truncate">{header ? "Vault" : title}</span>
+        <ChevronDownIcon data-icon="inline-end" />
+      </Button>
+
+      {header || (
+        <h1 className="truncate px-4 text-[28px] leading-[1.2] font-bold tracking-[0.01em] max-[1099px]:sr-only">
+          {title}
+        </h1>
+      )}
+
+      <div className="mt-[22px] mb-2.5 flex flex-wrap items-center gap-1 pr-5 pl-4 max-[1099px]:mt-3">
+        <label className="find-box mr-0.5 max-w-[560px] flex-1">
+          <SearchIcon className="size-[18px] shrink-0" />
           <input
             ref={searchRef}
             type="search"
             data-slot="search-input"
-            placeholder="検索"
-            aria-label="検索"
+            placeholder="アイテムを検索"
+            aria-label="アイテムを検索"
             aria-keyshortcuts="/"
             autoComplete="off"
             spellCheck={false}
@@ -208,37 +252,38 @@ export function ItemListPane({
               // 検索に戻ったら、行へのフォーカスの予約を消す（入力の途中で行へ移らないように）
               pendingFocus.current = null;
             }}
-            className="h-12 w-full rounded-full bg-surface-container-high pr-4 pl-12 text-body-large text-on-surface outline-none placeholder:text-on-surface-variant focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-secondary"
           />
+          <kbd aria-hidden="true" className="font-mono text-[12px] font-medium max-[700px]:hidden">
+            /
+          </kbd>
         </label>
-        <span className="flex-1" />
-        <Button variant="ghost" size="icon" aria-label="同期" disabled={syncing} onClick={onSync}>
+        {onNew && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="text-on-surface"
+            aria-label="アイテムを追加"
+            title="アイテムを追加"
+            onClick={onNew}
+          >
+            <PlusIcon />
+          </Button>
+        )}
+        {onImport && (
+          <Button variant="ghost" size="icon" aria-label="インポート" title="インポート" onClick={onImport}>
+            <ImportIcon />
+          </Button>
+        )}
+        <Button variant="ghost" size="icon" aria-label="同期" title="同期" disabled={syncing} onClick={onSync}>
           <SyncIcon className={cn(syncing && "animate-spin")} />
         </Button>
-        {onImport && (
-          <Button
-            variant="outlined"
-            aria-label="インポート"
-            className="max-[1099px]:w-10 max-[1099px]:px-0"
-            onClick={onImport}
-          >
-            <ImportIcon data-icon="inline-start" />
-            <span className="max-[1099px]:sr-only">インポート</span>
-          </Button>
-        )}
-        {onNew && (
-          <Button aria-label="新規アイテム" className="max-[1099px]:w-10 max-[1099px]:px-0" onClick={onNew}>
-            <PlusIcon data-icon="inline-start" />
-            <span className="max-[1099px]:sr-only">新規アイテム</span>
-          </Button>
-        )}
       </div>
 
       {!inTrash && tags.length > 0 && (
         <div
           role="group"
           aria-label="タグでフィルター"
-          className="flex gap-2 overflow-x-auto px-3 pb-2 [scrollbar-width:none] min-[1100px]:hidden"
+          className="flex shrink-0 gap-1.5 overflow-x-auto px-4 py-1 [scrollbar-width:none] min-[1100px]:hidden"
         >
           <Chip pressed={tag === null} onClick={() => onTag(null)}>
             すべて
@@ -251,12 +296,10 @@ export function ItemListPane({
         </div>
       )}
 
-      {header}
-
       <div ref={listRef} className="flex min-h-0 flex-1 flex-col">
         {items.length === 0 ? (
           query.trim() === "" && onImport ? (
-            <div className="flex flex-col items-start gap-4 px-6 py-6">
+            <div className="flex flex-col items-start gap-4 px-7 py-6">
               <p className="text-body-medium text-on-surface-variant">アイテムはありません</p>
               <Button onClick={onImport}>
                 <ImportIcon data-icon="inline-start" />
@@ -264,52 +307,60 @@ export function ItemListPane({
               </Button>
             </div>
           ) : (
-            <p className="px-6 py-6 text-body-medium text-on-surface-variant">
+            <p className="px-7 py-6 text-body-medium text-on-surface-variant">
               {query.trim() !== "" ? "一致するアイテムがありません" : "アイテムはありません"}
             </p>
           )
         ) : (
           <>
-            <div role="group" aria-label="列の見出し" className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
-              <div className="flex items-center px-2 py-1.5 text-label-medium text-on-surface-variant">
+            <div
+              role="group"
+              aria-label="列の見出し"
+              className="shrink-0 pr-5 pl-4 @max-[899px]:hidden"
+            >
+              <div className="flex items-center py-1 text-[12px] text-on-surface-variant">
                 <div className={columns.row}>
-                  <span className={columns.kind}>種類</span>
                   <span className="min-w-0 flex-1">タイトル</span>
                   {showVault && <span className={columns.vault}>Vault</span>}
                   <span className={columns.tags}>タグ</span>
                   <span className={columns.date}>更新日</span>
                 </div>
-                <span className="w-11 shrink-0" />
+                <span className="w-10 shrink-0" />
               </div>
             </div>
             <VirtualList
               label={title}
-              className="relative min-h-0 flex-1 overflow-y-auto pb-2 [scrollbar-gutter:stable]"
-              items={items}
+              className="relative min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-width:none]"
+              items={rows}
               rowHeight={pitch}
-              getKey={keyOf}
+              getKey={(row) => (row.kind === "heading" ? `#${row.label}` : keyOf(row.item))}
+              isHeading={isHeading}
               scrollRequest={scrollRequest}
-              pinIndex={current}
-              renderRow={(item, index) => (
-                <ItemRow
-                  item={item}
-                  index={index}
-                  first={index === 0}
-                  last={index === items.length - 1}
-                  active={keyOf(item) === activeKey}
-                  tabbable={index === current}
-                  showVault={showVault}
-                  vaultName={showVault ? vaultNames.get(item.vaultId) : undefined}
-                  vaultSensitive={sensitiveVaults?.has(item.vaultId) ?? false}
-                  copyable={!inTrash}
-                  onOpen={() => {
-                    setCursor(index);
-                    onOpen(item);
-                  }}
-                  onCopy={() => onCopy(item)}
-                  onKeyDown={(e) => onRowKey(e, index, item)}
-                />
-              )}
+              pinIndex={rowOf(current)}
+              renderRow={(row) =>
+                row.kind === "heading" ? (
+                  <h2 className="flex h-full items-end px-7 pb-1 text-[12px] leading-[1.6] font-bold text-on-surface-variant">
+                    {row.label}
+                  </h2>
+                ) : (
+                  <ItemRow
+                    item={row.item}
+                    index={row.index}
+                    active={keyOf(row.item) === activeKey}
+                    tabbable={row.index === current}
+                    showVault={showVault}
+                    vaultName={showVault ? vaultNames.get(row.item.vaultId) : undefined}
+                    vaultSensitive={sensitiveVaults?.has(row.item.vaultId) ?? false}
+                    copyable={!inTrash}
+                    onOpen={() => {
+                      setCursor(row.index);
+                      onOpen(row.item);
+                    }}
+                    onCopy={() => onCopy(row.item)}
+                    onKeyDown={(e) => onRowKey(e, row.index, row.item)}
+                  />
+                )
+              }
             />
           </>
         )}
@@ -326,9 +377,10 @@ function Chip({ pressed, onClick, children }: { pressed: boolean; onClick: () =>
       aria-pressed={pressed}
       onClick={onClick}
       className={cn(
-        // 押せるチップの枠は outline（outline-variant は 3:1 に届かない。#93 のコメント）
-        "state-layer h-8 shrink-0 cursor-pointer rounded-sm border border-outline px-3 text-label-large whitespace-nowrap text-on-surface-variant focus-ring transition-shape",
-        pressed && "border-transparent bg-secondary-container text-on-secondary-container",
+        "h-8 shrink-0 cursor-pointer rounded-[7px] px-3 text-[13px] whitespace-nowrap focus-visible:outline-offset-1!",
+        pressed
+          ? "bg-(--brand-button) font-bold text-(--brand-on-button)"
+          : "text-on-surface shadow-[inset_0_0_0_1px_var(--brand-field-line)]",
       )}
     >
       {children}
@@ -339,8 +391,6 @@ function Chip({ pressed, onClick, children }: { pressed: boolean; onClick: () =>
 function ItemRow({
   item,
   index,
-  first,
-  last,
   active,
   tabbable,
   showVault,
@@ -353,14 +403,12 @@ function ItemRow({
 }: {
   item: ItemEntry;
   index: number;
-  first: boolean;
-  last: boolean;
   active: boolean;
   /** Tab で一覧に入ったときにフォーカスする行（roving tabindex） */
   tabbable: boolean;
   showVault: boolean;
   vaultName?: string;
-  /** 行の Vault が高機密（Vault 名を出すときに印を添える） */
+  /** 行の Vault が高機密（Vault 名を出すときに添える） */
   vaultSensitive: boolean;
   copyable: boolean;
   onOpen: () => void;
@@ -379,17 +427,12 @@ function ItemRow({
     .join("・");
 
   return (
-    <div className="h-full px-2 pb-0.5">
+    <div className="h-full pr-5 pl-4">
       <div
         data-row-index={index}
         data-row-active={active || undefined}
-        className={cn(
-          // M3E の segmented list：行の角は 4、両端の行の外側は 16。選んだ行は secondary-container で角を 16 に
-          "group/row flex h-full items-center rounded-xs bg-surface-container-low text-on-surface transition-shape hover:rounded-md",
-          first && "rounded-t-lg",
-          last && "rounded-b-lg",
-          active && "rounded-lg bg-secondary-container text-on-secondary-container",
-        )}
+        className={cn("item-row group/row", active && "brand-lift")}
+        style={active ? vaultMaterialStyle(item.vaultId) : undefined}
       >
         <button
           type="button"
@@ -399,41 +442,30 @@ function ItemRow({
           aria-describedby={descId}
           onClick={onOpen}
           onKeyDown={onKeyDown}
-          className={cn(columns.row, "state-layer h-full cursor-pointer rounded-[inherit] text-left focus-ring-inset")}
+          className={cn(
+            columns.row,
+            "h-full cursor-pointer rounded-[inherit] text-left focus-visible:-outline-offset-2!",
+          )}
         >
-          <span className={columns.kind} title={p ? kindLabel(p.kind) : undefined}>
-            <KindIcon
-              kind={p?.kind}
-              className="size-5 text-on-surface-variant group-data-row-active/row:text-current"
-            />
-          </span>
+          {showVault && <VaultMark vaultId={item.vaultId} size={20} />}
           <span className="flex min-w-0 flex-1 items-baseline gap-3">
-            <span className="min-w-0 shrink truncate text-body-large-emphasized">{title}</span>
+            <span className="min-w-0 shrink truncate text-[14px] font-bold">{title}</span>
             {sub && (
-              <span
-                aria-hidden="true"
-                className="min-w-0 shrink-[4] truncate font-mono text-body-small text-on-surface-variant @max-[360px]:hidden"
-              >
+              <span aria-hidden="true" className="item-sub ml-auto min-w-0 shrink-[4] truncate @min-[900px]:ml-0">
                 {sub}
               </span>
             )}
           </span>
           {showVault && (
-            <span
-              aria-hidden="true"
-              className={cn(columns.vault, "flex items-center gap-1.5 text-body-medium text-on-surface-variant")}
-            >
-              {vaultSensitive && <SensitiveMark variant="icon" />}
-              <span className="min-w-0 truncate">{vaultName}</span>
+            <span aria-hidden="true" className={cn(columns.vault, "item-sub truncate")}>
+              {vaultName}
+              {vaultSensitive && <SensitiveMark className="ml-1.5 text-current" />}
             </span>
           )}
           <span aria-hidden="true" className={columns.tags}>
             {p && p.tags.length > 0 && <ItemTags tags={p.tags} />}
           </span>
-          <span
-            aria-hidden="true"
-            className={cn(columns.date, "font-mono text-body-small tabular-nums text-on-surface-variant")}
-          >
+          <span aria-hidden="true" className={cn(columns.date, "item-sub tabular-nums")}>
             {time}
           </span>
         </button>
@@ -448,19 +480,19 @@ function ItemRow({
             aria-label={`${field.name || "値"}をコピー（${title}）`}
             aria-keyshortcuts="C"
             onClick={onCopy}
-            className="mr-1 opacity-0 group-focus-within/row:opacity-100 group-hover/row:opacity-100 group-data-row-active/row:opacity-100 max-[700px]:opacity-100"
+            className="hidden h-full text-current group-focus-within/row:inline-flex group-hover/row:inline-flex max-[700px]:inline-flex @min-[900px]:inline-flex"
           >
             <CopyIcon />
           </Button>
         ) : (
-          <span className="w-11 shrink-0" />
+          <span className="w-10 shrink-0 @max-[899px]:hidden" />
         )}
       </div>
     </div>
   );
 }
 
-const tagChip = "rounded-sm bg-surface-container-highest px-1.5 py-0.5 text-label-medium text-on-surface-variant";
+const tagChip = "rounded-xs bg-surface-container-highest px-1.5 py-1 text-[12px] leading-none text-on-surface-variant";
 const tagSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : null;
 
 function tagLabel(tag: string): string {

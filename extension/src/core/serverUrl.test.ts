@@ -11,6 +11,9 @@ describe("isApprovalPage", () => {
     expect(isApprovalPage("https://serk.example.com", "https://serk.example.com.evil.example/login/approve")).toBe(false);
     expect(isApprovalPage("https://serk.example.com", "https://serk.example.com/other")).toBe(false);
     expect(isApprovalPage("https://serk.example.com", "https://serk.example.com/login/approve?x=1")).toBe(false);
+    expect(isApprovalPage("https://serk.example.com", "https://serk.example.com/login/approve?flow=cli")).toBe(false);
+    expect(isApprovalPage("https://serk.example.com", "https://serk.example.com/login/approve?flow=extension&x=1")).toBe(false);
+    expect(isApprovalPage("https://serk.example.com", "https://evil.example.com/login/approve?flow=extension")).toBe(false);
     expect(isApprovalPage("https://serk.example.com", "javascript:alert(1)")).toBe(false);
     expect(isApprovalPage("https://serk.example.com", "https://user@serk.example.com/login/approve")).toBe(false);
   });

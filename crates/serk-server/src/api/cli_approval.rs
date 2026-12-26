@@ -106,7 +106,7 @@ pub async fn start(
         .webauthn
         .as_ref()
         .and_then(|w| w.origin.join("login/approve?flow=cli").ok())
-        .ok_or(ApiError::internal("承認画面の URL を作れませんでした"))?;
+        .ok_or_else(|| ApiError::internal("承認画面の URL を作れませんでした"))?;
     let verification_uri = url.to_string();
     let id = new_token("serk_cl_")?.to_string();
     let poll_secret = new_token("serk_cl_poll_")?;

@@ -48,7 +48,7 @@ pub fn check_install_entries<'a>(names: impl IntoIterator<Item = &'a str>) -> Re
         Ok(())
     } else {
         Err(format!(
-            "インストーラーが置くもの以外があります（{}）。中身を確かめて、要らなければ管理者が消してください",
+            "インストーラーが置くもの以外があります（{}）。中身を確認して、要らなければ管理者が削除してください",
             unknown.join("・")
         ))
     }

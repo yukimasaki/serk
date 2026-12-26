@@ -1447,6 +1447,7 @@ fn recovery_key_body(a: &V2, expected: Option<&Value>) -> (Value, RecoveryKey) {
             wrap_account_key_with_recovery(&keys.wrap_key, &id, &a.account_key_id, &a.account_key)
                 .unwrap()
                 .to_string(),
+        "wrap_format": 2,
         "account_key_id": a.account_key_id,
         "recovery_auth_key": URL_SAFE_NO_PAD.encode(keys.auth_key.as_bytes()),
     });
@@ -2050,7 +2051,7 @@ async fn recovery_keeps_the_vault_and_consumes_the_key_and_old_sessions() {
         .unwrap()
         .parse()
         .unwrap();
-    let (opened, _) = unwrap_account_key_with_recovery(
+    let opened = unwrap_account_key_with_recovery(
         &keys.wrap_key,
         started.body["recovery_key_id"].as_str().unwrap(),
         &a.account_key_id,
@@ -2415,10 +2416,10 @@ async fn the_previous_refresh_token_migration_keeps_existing_sessions() {
     }
 }
 
-/// 復旧キーのラップの形式の番号は、保留と確定のどちらでもラップと一緒に入れ替わる。番号を送らない古い
-/// クライアントが v2 のラップを置き換えたら、前の番号を残さない（ADR 0018 の 3）。
+/// 復旧キーのラップの登録と確定は、形式の番号が 2 のときだけ受け付ける。番号の無い既存の復旧キーは、
+/// 今までどおり状態に出て、復旧も始められる（ADR 0018 の 3）。
 #[tokio::test]
-async fn the_recovery_wrap_format_follows_the_wrap() {
+async fn recovery_wraps_need_the_current_format() {
     let pool = db::connect_in_memory().await.unwrap();
     let app = start(&pool, Some(TARGET)).await;
     let a = v2_account(&app, "recovery-format@example.com", &[]).await;
@@ -2444,50 +2445,79 @@ async fn the_recovery_wrap_format_follows_the_wrap() {
             .body
     };
 
-    let mut current: Option<Value> = None;
-    // 確定した番号ごとに、もう一方の番号の保留を置いてから、目当ての保留で置き換えて確定する。
-    for (format, other) in [(Some(2), None), (None, Some(2)), (Some(2), None)] {
-        let before = formats().await.0;
-        let mut confirmed = Value::Null;
-        for format in [other, format] {
-            let (mut body, _) = recovery_key_body(&a, current.as_ref());
-            if let Some(format) = format {
-                body["wrap_format"] = json!(format);
+    let confirm = async |id: &Value| {
+        app.post(
+            &a.token,
+            "/api/v1/account/recovery-key/confirm",
+            json!({ "recovery_key_id": id }),
+        )
+        .await
+    };
+    let refuse = async |current: Option<&Value>| {
+        for format in [
+            None,
+            Some(Value::Null),
+            Some(json!(0)),
+            Some(json!(1)),
+            Some(json!(3)),
+        ] {
+            let (mut body, _) = recovery_key_body(&a, current);
+            match format {
+                Some(format) => body["wrap_format"] = format,
+                None => {
+                    body.as_object_mut().unwrap().remove("wrap_format");
+                }
             }
             let res = put(&body).await;
-            assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
-            // 保留を置いただけでは、今の復旧キーの番号は変わらない。
-            assert_eq!(formats().await, (before, format));
-            confirmed = body["recovery_key_id"].clone();
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+            assert_eq!(res.body["error"], "invalid_wrap_format");
         }
-        let res = app
-            .post(
-                &a.token,
-                "/api/v1/account/recovery-key/confirm",
-                json!({ "recovery_key_id": confirmed }),
-            )
-            .await;
-        assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
-        assert_eq!(formats().await, (format, None));
-        let status = status().await;
-        assert_eq!(status["recovery_key_id"], confirmed);
-        assert_eq!(status["recovery_wrap_format"], json!(format));
-        current = Some(confirmed);
-    }
+    };
 
-    // 知らない番号は断り、今の番号を残す。
-    for format in [0, 1, 3] {
-        let (mut body, _) = recovery_key_body(&a, current.as_ref());
-        body["wrap_format"] = json!(format);
-        let res = put(&body).await;
-        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
-        assert_eq!(res.body["error"], "invalid_wrap_format");
-    }
+    // まだ無いときに断られても、保留も復旧キーもできない。
+    refuse(None).await;
+    assert_eq!(formats().await, (None, None));
+    assert_eq!(status().await["recovery_key_id"], Value::Null);
+    let (first, _) = setup_recovery_key(&app, &a).await;
+    let current = first["recovery_key_id"].clone();
+    assert_eq!(formats().await, (Some(2), None));
+    refuse(Some(&current)).await;
     assert_eq!(formats().await, (Some(2), None));
 
+    // 前の版が置いた、番号の無い保留は確定できず、今の復旧キーが残る。
+    let (old, _) = recovery_key_body(&a, Some(&current));
+    assert_eq!(put(&old).await.status, StatusCode::NO_CONTENT);
+    sqlx::query("UPDATE users SET recovery_pending_wrap_format = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = confirm(&old["recovery_key_id"]).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.raw);
+    assert_eq!(res.body["error"], "invalid_wrap_format");
+    assert_eq!(status().await["recovery_key_id"], current);
+    assert_eq!(formats().await, (Some(2), None));
+
+    // 前の版が保存した、番号の無い復旧キー。
+    sqlx::query("UPDATE users SET recovery_wrap_format = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = status().await;
+    assert_eq!(state["recovery_key_id"], current);
+    assert_eq!(state["recovery_wrap_format"], Value::Null);
+    let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &first)).await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.raw);
+    // 作り直すと、番号が入る。
+    let (new, _) = recovery_key_body(&a, Some(&current));
+    assert_eq!(put(&new).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(formats().await, (None, Some(2)));
+    let res = confirm(&new["recovery_key_id"]).await;
+    assert_eq!(res.status, StatusCode::NO_CONTENT, "{}", res.raw);
+    assert_eq!(formats().await, (Some(2), None));
+    let current = new["recovery_key_id"].clone();
+
     // 無効にすると、確定と保留の番号も消える。
-    let (mut body, _) = recovery_key_body(&a, current.as_ref());
-    body["wrap_format"] = json!(2);
+    let (body, _) = recovery_key_body(&a, Some(&current));
     assert_eq!(put(&body).await.status, StatusCode::NO_CONTENT);
     assert_eq!(formats().await, (Some(2), Some(2)));
     let res = app
@@ -2509,14 +2539,9 @@ async fn account_key_rotation_clears_recovery_key_pending_key_and_attempt() {
     let app = start(&pool, Some(TARGET)).await;
     let a = v2_account(&app, "rotation-recovery@example.com", &[]).await;
     let (key_body, _) = setup_recovery_key(&app, &a).await;
-    sqlx::query("UPDATE users SET recovery_wrap_format = 2")
-        .execute(&pool)
-        .await
-        .unwrap();
     let started = recovery_request(&app, RECOVERY_START, recovery_start_body(&a, &key_body)).await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.raw);
-    let (mut pending, _) = recovery_key_body(&a, Some(&key_body["recovery_key_id"]));
-    pending["wrap_format"] = json!(2);
+    let (pending, _) = recovery_key_body(&a, Some(&key_body["recovery_key_id"]));
     let put = app
         .call(
             Method::PUT,

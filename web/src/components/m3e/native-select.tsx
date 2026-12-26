@@ -31,7 +31,7 @@ function NativeSelect({
       <select
         data-slot="native-select"
         data-size={size}
-        className="h-14 w-full min-w-0 appearance-none rounded-xs border border-outline bg-transparent py-1 pr-11 pl-4 text-body-large text-on-surface transition-shape outline-none select-none hover:border-on-surface focus-visible:border-primary focus-visible:shadow-[inset_0_0_0_1px_var(--md-sys-color-primary)] disabled:pointer-events-none disabled:cursor-not-allowed aria-invalid:border-error data-[size=sm]:h-10 data-[size=sm]:text-body-medium"
+        className="h-12 w-full min-w-0 appearance-none rounded-sm bg-(--brand-field) py-1 pr-11 pl-4 text-[16px] text-on-surface shadow-[inset_0_0_0_1px_var(--brand-field-line),inset_0_1px_2px_var(--brand-shade-2)] outline-none select-none focus-visible:outline-[2.5px] focus-visible:outline-offset-2 focus-visible:outline-(--brand-ink) disabled:pointer-events-none disabled:cursor-not-allowed aria-invalid:shadow-[inset_0_0_0_2px_var(--brand-warning)] data-[size=sm]:h-10 data-[size=sm]:text-[14px]"
         {...props}
       />
       <ArrowDropDownIcon

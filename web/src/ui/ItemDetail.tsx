@@ -8,14 +8,13 @@ import { linkableUrl } from "../lib/url";
 import { useNowEverySecond } from "../lib/useNow";
 import type { ItemEntry } from "../vault/session";
 import { FIELD_TYPES, isSecretField, kindLabel, type Field, type ItemPayload } from "../vault/types";
+import { CoverGrip, VaultBackdrop, vaultMaterialStyle } from "../brand";
 import { CopyButton } from "./CopyButton";
 import {
   BackIcon,
   CloseIcon,
   EyeIcon,
   EyeOffIcon,
-  HistoryIcon,
-  KindIcon,
   PencilIcon,
   RestoreIcon,
   TrashIcon,
@@ -52,7 +51,7 @@ export function PaneTopBar({
     if (autoFocusBack) backRef.current?.focus();
   }, [autoFocusBack]);
   return (
-    <div className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-1 bg-surface px-2 min-[700px]:px-3">
+    <div className="sticky top-0 z-10 flex h-16 shrink-0 items-center gap-1 bg-surface px-3">
       <Button
         variant="ghost"
         size="icon"
@@ -64,7 +63,7 @@ export function PaneTopBar({
       >
         <BackIcon />
       </Button>
-      {title && <span className="min-w-0 truncate px-1 text-title-medium">{title}</span>}
+      {title && <span className="min-w-0 truncate px-1 text-[20px] font-bold">{title}</span>}
       <span className="flex-1" />
       {children}
       {onClose && (
@@ -105,6 +104,23 @@ export function ItemDetail({
   onClose: () => void;
 }) {
   const titleId = useId();
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const [scrolled, setScrolled] = useState(false);
+  // 詳細がスクロールされたら、操作のバーに見出しと同じ素材の背景を出す
+  useEffect(() => {
+    const scroller = (() => {
+      for (let p = toolsRef.current?.parentElement ?? null; p; p = p.parentElement) {
+        const overflow = getComputedStyle(p).overflowY;
+        if (overflow === "auto" || overflow === "scroll") return p;
+      }
+      return null;
+    })();
+    if (!scroller) return;
+    const update = () => setScrolled(scroller.scrollTop > 0);
+    update();
+    scroller.addEventListener("scroll", update, { passive: true });
+    return () => scroller.removeEventListener("scroll", update);
+  }, []);
   // 削除・復元・完全に削除を送っているあいだは、上のバーの操作を押せなくする（二度押しで同じ版を基に 2 回送らない）
   const [busy, setBusy] = useState(false);
   // disabled にするとフォーカスが落ちるので、aria-disabled にして、送っているあいだの押下は何もしない
@@ -119,117 +135,157 @@ export function ItemDetail({
   };
   const deleted = item.server.deleted_at !== null;
   const payload = item.payload;
+  const host = payload ? itemHost(payload) : null;
+  const disabled = "aria-disabled:cursor-default aria-disabled:opacity-45";
   // 復号できないアイテムも、削除・復元・完全削除は ID と版で行えるので、操作は出す。
   return (
     <article className="@container flex min-h-full flex-col" aria-labelledby={titleId}>
-      <PaneTopBar onBack={onClose} onClose={onClose}>
-        {deleted ? (
-          <>
-            <Button
-              variant="tonal"
-              data-detail-primary
-              aria-disabled={busy || undefined}
-              className="aria-disabled:cursor-default aria-disabled:opacity-38"
-              onClick={act(onRestore)}
-            >
-              <RestoreIcon data-icon="inline-start" />
-              復元
-            </Button>
-            <Button
-              variant="text"
-              aria-disabled={busy || undefined}
-              className="text-error aria-disabled:cursor-default aria-disabled:opacity-38"
-              onClick={act(onPurge)}
-            >
-              完全に削除
-            </Button>
-          </>
-        ) : (
-          <>
-            {payload && (
-              <>
-                <Button
-                  variant="tonal"
-                  data-detail-primary
-                  aria-disabled={busy || undefined}
-                  className="aria-disabled:cursor-default aria-disabled:opacity-38"
-                  onClick={() => !busy && onEdit()}
-                >
-                  <PencilIcon data-icon="inline-start" />
-                  編集
-                </Button>
+      <div
+        ref={toolsRef}
+        className="detail-tools-bar"
+        data-scrolled={scrolled || undefined}
+        style={vaultMaterialStyle(item.vaultId)}
+      >
+        <div className="detail-tools">
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="戻る"
+            data-detail-back
+            className="min-[700px]:hidden"
+            onClick={onClose}
+          >
+            <BackIcon />
+          </Button>
+          <span className="flex-1" />
+          {deleted ? (
+            <>
+              <Button
+                variant="tonal"
+                data-detail-primary
+                aria-disabled={busy || undefined}
+                className={disabled}
+                onClick={act(onRestore)}
+              >
+                <RestoreIcon data-icon="inline-start" />
+                復元
+              </Button>
+              <Button variant="text" aria-disabled={busy || undefined} className={disabled} onClick={act(onPurge)}>
+                完全に削除
+              </Button>
+            </>
+          ) : (
+            <>
+              {payload && (
                 <Button
                   variant="ghost"
                   size="icon"
-                  aria-label="履歴"
-                  data-detail-history
+                  aria-label="編集"
+                  title="編集"
+                  data-detail-primary
                   aria-disabled={busy || undefined}
-                  className="aria-disabled:cursor-default aria-disabled:opacity-38"
-                  onClick={() => !busy && onHistory()}
+                  className={disabled}
+                  onClick={() => !busy && onEdit()}
                 >
-                  <HistoryIcon />
+                  <PencilIcon />
                 </Button>
-              </>
-            )}
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label="削除"
-              aria-disabled={busy || undefined}
-              className="aria-disabled:cursor-default aria-disabled:opacity-38"
-              onClick={act(onTrash)}
-            >
-              <TrashIcon />
-            </Button>
-          </>
-        )}
-      </PaneTopBar>
-
-      <header className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-4 px-4 pt-1 pb-3 @min-[480px]:px-6">
-        <span className="grid size-12 place-items-center rounded-lg bg-secondary-container text-on-secondary-container [&_svg]:size-6">
-          <KindIcon kind={payload?.kind} />
-        </span>
-        <div className="min-w-0">
-          <h2 id={titleId} className="text-title-large [overflow-wrap:anywhere]">
-            {payload ? payload.title || "（タイトルなし）" : "（復号できません）"}
-          </h2>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-body-medium text-on-surface-variant">
-            <span>
-              {payload ? `${kindLabel(payload.kind)} · ` : ""}
-              {vaultName}
-            </span>
-            {payload?.tags.map((tag) => (
-              <span key={tag} aria-hidden="true" className="rounded-sm bg-surface-container-highest px-2 text-label-medium">
-                {tag}
-              </span>
-            ))}
-          </div>
+              )}
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="削除"
+                title="削除"
+                aria-disabled={busy || undefined}
+                className={disabled}
+                onClick={act(onTrash)}
+              >
+                <TrashIcon />
+              </Button>
+            </>
+          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label="閉じる"
+            title="閉じる"
+            data-detail-close
+            aria-keyshortcuts="Escape"
+            className="max-[700px]:hidden"
+            onClick={onClose}
+          >
+            <CloseIcon />
+          </Button>
         </div>
+      </div>
+      <header className="detail-head" style={vaultMaterialStyle(item.vaultId)}>
+        <VaultBackdrop vaultId={item.vaultId} />
+        <h2 id={titleId} className="detail-title">
+          {payload ? payload.title || "（タイトルなし）" : "（復号できません）"}
+        </h2>
+        {payload && <p className="detail-sub">{host ?? kindLabel(payload.kind)}</p>}
       </header>
 
       {deleted && item.server.deleted_at !== null && (
-        <Alert variant="default" role="status" className="mx-4 w-auto py-3 @min-[480px]:mx-6">
+        <Alert variant="default" role="status" className="mx-4 mt-4 w-auto py-3 @min-[560px]:mx-10">
           ゴミ箱 · {formatTime(item.server.deleted_at)}
         </Alert>
       )}
-      {/* アイテムや版が変わったら作り直し、表示中の秘密の値を伏せ字に戻す */}
+      {/* アイテムや版が変わったら作り直し、表示中の秘密の値を伏せた状態に戻す */}
       {payload ? (
-        <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={payload} otp />
+        <PayloadView key={`${item.vaultId}/${item.id}/${item.server.version}`} payload={payload} otp>
+          {!deleted && (
+            <div className="value-row">
+              <dt>履歴</dt>
+              <dd className="flex flex-wrap items-center gap-x-7 gap-y-1 text-[14px] tabular-nums">
+                <span>
+                  <b className="mr-2">{formatDate(item.server.updated_at)}</b>現在
+                </span>
+                <button
+                  type="button"
+                  data-detail-history
+                  aria-label="履歴"
+                  aria-disabled={busy || undefined}
+                  className={cn(
+                    "h-10 cursor-pointer underline decoration-(--brand-well) underline-offset-[5px] hover:decoration-current",
+                    disabled,
+                  )}
+                  onClick={() => !busy && onHistory()}
+                >
+                  以前のバージョン
+                </button>
+              </dd>
+            </div>
+          )}
+        </PayloadView>
       ) : (
-        <Alert variant="destructive" className="mx-4 w-auto py-3 @min-[480px]:mx-6">
+        <Alert variant="destructive" className="mx-4 mt-4 w-auto py-3 @min-[560px]:mx-10">
           このアイテムは復号できません。
         </Alert>
       )}
-      <footer className="flex flex-wrap gap-x-4 gap-y-1 px-4 pt-4 pb-8 text-body-small text-on-surface-variant @min-[480px]:px-6">
-        <span>
-          更新 <span className="font-mono tabular-nums">{formatTime(item.server.updated_at)}</span>
-        </span>
-        <span>
-          作成 <span className="font-mono tabular-nums">{formatTime(item.server.created_at)}</span>
-        </span>
+      <footer className="mt-auto flex flex-wrap gap-x-8 gap-y-1 px-6 pt-6 pb-7 text-[12px] text-on-surface-variant @min-[560px]:px-10">
+        {payload && host !== null && <span>{kindLabel(payload.kind)}</span>}
+        <span>{vaultName}</span>
+        <span className="tabular-nums">更新 {formatTime(item.server.updated_at)}</span>
+        <span className="tabular-nums">作成 {formatTime(item.server.created_at)}</span>
       </footer>
     </article>
   );
+}
+
+function formatDate(ms: number): string {
+  const d = new Date(ms);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+/** 見出しの下に出すホスト名（最初の、リンクにできる URL のもの）。 */
+function itemHost(payload: ItemPayload): string | null {
+  for (const field of payload.sections.flatMap((s) => s.fields)) {
+    if (field.type !== "url" || isSecretField(field)) continue;
+    const href = linkableUrl(field.value);
+    if (href !== null) return new URL(href).host;
+  }
+  return null;
 }
 
 /**
@@ -238,48 +294,54 @@ export function ItemDetail({
  */
 export function PayloadView({
   payload,
-  showTags = false,
   otp = false,
+  children,
 }: {
   payload: ItemPayload;
-  showTags?: boolean;
   otp?: boolean;
+  /** 最後に足す行（詳細の［履歴］） */
+  children?: ReactNode;
 }) {
   return (
-    <div className="flex flex-col px-2 pb-2 @min-[480px]:px-4">
+    <div className="flex flex-col px-6 pt-5 pb-2 @min-[560px]:pr-7 @min-[560px]:pl-10">
       {payload.sections.map((section, si) => (
         // セクションはランドマーク（region）にせず、名前のあるまとまり（group）にする
-        <div key={si} role="group" aria-label={section.name || undefined} className="pt-2">
-          {section.name && <h3 className="px-2 pt-3 pb-1 text-title-small text-on-surface-variant">{section.name}</h3>}
-          <dl className="flex flex-col">
+        <div key={si} role="group" aria-label={section.name || undefined}>
+          {section.name && <h3 className="pt-4 text-[14px] font-bold">{section.name}</h3>}
+          <dl>
             {section.fields.map((field, fi) => (
               <FieldRow key={fi} field={field} otp={otp} />
             ))}
           </dl>
         </div>
       ))}
-      {showTags && payload.tags.length > 0 && (
-        <ul className="flex flex-wrap gap-1 px-2 pt-3" aria-label="タグ">
-          {payload.tags.map((tag) => (
-            <li key={tag} className="rounded-sm bg-surface-container-highest px-2 text-label-medium text-on-surface-variant">
-              {tag}
-            </li>
-          ))}
-        </ul>
-      )}
-      {!showTags && payload.tags.length > 0 && (
-        // 詳細では見出しの下にタグを並べる。ここは支援技術のための一覧（見た目は見出しの下と同じ内容）
-        <ul className="sr-only" aria-label="タグ">
-          {payload.tags.map((tag) => (
-            <li key={tag}>{tag}</li>
-          ))}
-        </ul>
-      )}
-      {payload.notes && (
-        <section className="px-2 pt-4">
-          <h3 className="pb-1 text-title-small text-on-surface-variant">メモ</h3>
-          <p className="text-body-medium whitespace-pre-wrap [overflow-wrap:anywhere]">{payload.notes}</p>
-        </section>
+      {(payload.notes || payload.tags.length > 0 || children) && (
+        <dl>
+          {payload.notes && (
+            <div className="value-row">
+              <dt>メモ</dt>
+              <dd className="py-2 text-[14px] whitespace-pre-wrap [overflow-wrap:anywhere]">{payload.notes}</dd>
+            </div>
+          )}
+          {payload.tags.length > 0 && (
+            <div className="value-row">
+              <dt>タグ</dt>
+              <dd>
+                <ul className="flex flex-wrap gap-1.5" aria-label="タグ">
+                  {payload.tags.map((tag) => (
+                    <li
+                      key={tag}
+                      className="rounded-xs px-2 py-1 text-[13px] leading-tight shadow-[inset_0_0_0_1px_var(--brand-line)] [overflow-wrap:anywhere]"
+                    >
+                      {tag}
+                    </li>
+                  ))}
+                </ul>
+              </dd>
+            </div>
+          )}
+          {children}
+        </dl>
       )}
     </div>
   );
@@ -290,8 +352,8 @@ function typeLabel(field: Field): string {
 }
 
 /**
- * 1 つのフィールド：名前・値・操作（表示と非表示・コピー）。秘密の型は伏せ字で出し、［表示］を押したときだけ
- * 値を画面の文字にする。値は属性（title・aria-label・data-*）には入れない。
+ * 1 つのフィールド：名前・値・［コピー］。秘密の型は値に蓋をし、蓋の［表示］を押したときだけ値を画面の文字にする。
+ * 蓋を開いても取っ手が残り、もう一度押すと閉じる。値は属性（title・aria-label・data-*）には入れない。
  */
 export function FieldRow({ field, otp = false }: { field: Field; otp?: boolean }) {
   if (otp && field.type === "totp") return <TotpFieldRow field={field} />;
@@ -303,47 +365,69 @@ function PlainFieldRow({ field }: { field: Field }) {
   const [revealed, setRevealed] = useState(false);
   const name = field.name || typeLabel(field);
   const block = field.type === "multiline" || field.type === "ssh_key";
-  const masked = secret && !revealed;
   // http・https のときだけリンクにする（ほかのスキームは文字で出す、#221）。
   const href = field.type === "url" && !secret ? linkableUrl(field.value) : null;
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-sm px-2 py-1.5 hover:bg-surface-container-low @min-[480px]:grid-cols-[8rem_minmax(0,1fr)_auto] @min-[480px]:min-h-11">
-      <dt className="col-span-full text-body-small text-on-surface-variant @min-[480px]:col-span-1 @min-[480px]:text-body-medium">
-        {name}
-      </dt>
+    <div className="value-row">
+      <dt>{name}</dt>
       <dd className="min-w-0">
-        {masked ? (
-          <span className="font-mono text-body-medium tracking-[0.12em] text-on-surface-variant">{MASK}</span>
+        {secret ? (
+          <SecretBox name={name} value={field.value} block={block} revealed={revealed} onToggle={() => setRevealed((r) => !r)} />
         ) : href !== null ? (
           <a
             href={href}
             target="_blank"
             rel="noreferrer noopener"
-            className="text-body-medium text-primary underline-offset-4 [overflow-wrap:anywhere] hover:underline"
+            className="text-[16px] underline underline-offset-4 [overflow-wrap:anywhere]"
           >
             {field.value}
           </a>
         ) : block ? (
-          <pre className="max-h-48 overflow-auto font-mono text-body-medium whitespace-pre-wrap [overflow-wrap:anywhere]">
+          <pre className="max-h-48 overflow-auto py-2 font-mono text-[14px] whitespace-pre-wrap [overflow-wrap:anywhere]">
             {field.value}
           </pre>
         ) : (
-          <span className="font-mono text-body-medium [overflow-wrap:anywhere]">{field.value}</span>
+          <span className="value-text">{field.value}</span>
         )}
       </dd>
-      <dd className="flex items-center gap-0.5">
-        {secret && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={revealed ? `${name}を非表示` : `${name}を表示`}
-            onClick={() => setRevealed((r) => !r)}
-          >
-            {revealed ? <EyeOffIcon /> : <EyeIcon />}
-          </Button>
-        )}
+      <dd className="flex items-center">
         <CopyButton icon value={field.value} label={`${name}をコピー`} />
       </dd>
+    </div>
+  );
+}
+
+function SecretBox({
+  name,
+  value,
+  block,
+  revealed,
+  onToggle,
+}: {
+  name: string;
+  value: string;
+  block: boolean;
+  revealed: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <div
+      className="secret-box"
+      data-short={(revealed && value.length <= 20) || undefined}
+      data-long={(revealed && (block || value.length > 32)) || undefined}
+    >
+      {revealed &&
+        (block ? <pre className="max-h-48 overflow-auto font-[inherit] whitespace-pre-wrap">{value}</pre> : <span>{value}</span>)}
+      <button
+        type="button"
+        className="brand-lift brand-cover secret-cover"
+        data-open={revealed || undefined}
+        aria-label={revealed ? `${name}を非表示` : `${name}を表示`}
+        onClick={onToggle}
+      >
+        <CoverGrip />
+        <span className="brand-carved">表示</span>
+      </button>
     </div>
   );
 }
@@ -359,21 +443,25 @@ function TotpFieldRow({ field }: { field: Field }) {
   const totp = totpCode(field.value, now);
   const name = field.name || typeLabel(field);
   return (
-    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-sm px-2 py-1.5 hover:bg-surface-container-low @min-[480px]:grid-cols-[8rem_minmax(0,1fr)_auto] @min-[480px]:min-h-11">
-      <dt className="col-span-full text-body-small text-on-surface-variant @min-[480px]:col-span-1 @min-[480px]:text-body-medium">
-        {name}
-      </dt>
-      <dd className="flex min-w-0 flex-col gap-0.5">
+    <div className="value-row min-h-[140px]!">
+      <dt>{name}</dt>
+      <dd className="flex min-w-0 flex-col gap-2">
         {totp.ok ? (
-          <span className="flex items-center gap-3">
-            <span className="font-mono text-title-medium tracking-[0.08em] tabular-nums">{groupCode(totp.code)}</span>
-            <Countdown remaining={totp.remaining} period={totp.period} />
+          <span className="flex flex-wrap items-end gap-x-4 gap-y-2 pt-3">
+            <span className="block">
+              <span className="otp-code block">{groupCode(totp.code)}</span>
+              <Ticks remaining={totp.remaining} period={totp.period} />
+            </span>
+            <span className="text-[14px] leading-none text-on-surface-variant tabular-nums" aria-hidden="true">
+              <b className="mr-[3px] text-on-surface">{totp.remaining}</b>秒
+            </span>
+            <span className="sr-only">残り {totp.remaining} 秒</span>
           </span>
         ) : (
           <span className="text-body-medium text-error">{totp.reason}</span>
         )}
-        <span className="flex min-w-0 items-center gap-1">
-          <span className="shrink-0 text-body-small text-on-surface-variant">セットアップキー</span>
+        <span className="flex min-w-0 flex-wrap items-center gap-x-1">
+          <span className="mr-2 shrink-0 text-body-small text-on-surface-variant">セットアップキー</span>
           {revealed ? (
             <span className="min-w-0 font-mono text-body-small text-on-surface-variant [overflow-wrap:anywhere]">
               {field.value}
@@ -399,36 +487,15 @@ function TotpFieldRow({ field }: { field: Field }) {
   );
 }
 
-/** 残りの秒数の輪と数字。残り 5 秒以下はエラーの色にする。 */
-function Countdown({ remaining, period }: { remaining: number; period: number }) {
-  const r = 9;
-  const length = 2 * Math.PI * r;
-  const low = remaining <= 5;
+/** 残り時間の目盛り。1 本が 1 秒（間隔が 30 秒より長いときは、30 本に割り当てる）。 */
+function Ticks({ remaining, period }: { remaining: number; period: number }) {
+  const count = Math.max(1, Math.min(30, period));
+  const on = Math.ceil((remaining / period) * count);
   return (
-    <span
-      className={cn(
-        "relative grid size-7 shrink-0 place-items-center",
-        low ? "text-error" : "text-primary",
-      )}
-    >
-      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" className="absolute inset-0 size-full -rotate-90">
-        <circle cx="12" cy="12" r={r} fill="none" stroke="currentColor" strokeWidth="2" className="opacity-20" />
-        <circle
-          cx="12"
-          cy="12"
-          r={r}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeDasharray={length}
-          strokeDashoffset={length * (1 - remaining / period)}
-        />
-      </svg>
-      <span aria-hidden="true" className="text-label-small tabular-nums">
-        {remaining}
-      </span>
-      <span className="sr-only">残り {remaining} 秒</span>
+    <span aria-hidden="true" className="otp-ticks">
+      {Array.from({ length: count }, (_, i) => (
+        <i key={i} data-on={i < on || undefined} />
+      ))}
     </span>
   );
 }

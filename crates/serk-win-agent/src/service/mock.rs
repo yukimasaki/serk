@@ -24,6 +24,8 @@ pub(super) struct MockState {
     pub(super) sealed: Option<SealedFile>,
     pub(super) key_records: Option<SealedRecords>,
     pub(super) pairing_numbers: PairingNumbers,
+    pub(super) vault_names: crate::vault_names::VaultNames,
+    pub(super) fail_names_save: bool,
     pub(super) fail_numbers_load: bool,
     pub(super) fail_numbers_save: bool,
     pub(super) fail_pairing_save: bool,
@@ -304,6 +306,22 @@ impl Platform for Mock {
         }
         st.pairing_numbers = numbers.clone();
         st.pair_log.push("numbers");
+        Ok(())
+    }
+
+    fn load_vault_names(&self) -> Result<crate::vault_names::VaultNames, PlatformError> {
+        Ok(self.st().vault_names.clone())
+    }
+
+    fn save_vault_names(
+        &self,
+        names: &crate::vault_names::VaultNames,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        if st.fail_names_save {
+            return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+        }
+        st.vault_names = names.clone();
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 export const DEVICE_NAME_MAX_CHARS = 100;
 
 /** 端末の名前が空のときに出す名前。サーバの `DEFAULT_DEVICE_NAME` と同じ文字列にする。 */
-export const DEFAULT_DEVICE_NAME = "不明な端末";
+export const DEFAULT_DEVICE_NAME = "不明なデバイス";
 
 /**
  * 端末の名前を、画面に出せる形にそろえる（#221）。サーバの `normalize_device_name` と同じ規則：
