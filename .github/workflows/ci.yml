@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  # 手で流す（self-hosted の runner の確かめなど）
   workflow_dispatch:
 
 permissions:
@@ -14,11 +13,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# ジョブは self-hosted の runner（ラベル self-hosted・linux・x64・ci）で動かす。hosted の runner の分数を
-# 使い切らないため（#207）。リポジトリの変数 CI_RUNS_ON に JSON（例："ubuntu-latest"）を置くと、その runner に
-# 切り替わる。fork からの PR は、self-hosted の runner で他人のコードを動かさないよう、常に hosted で動かす。
-# PR のブランチがこのリポジトリのものだと確かめられたときだけ self-hosted に回す（fork が消されていると確かめられない）。
-# 公開のときの扱いは docs/ci.md にある。
+# ジョブは GitHub の hosted の runner で動かす。fork からの PR でも流れるので、self-hosted の runner を使わない
+# （docs/ci.md）。
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,7 +25,7 @@ env:
 jobs:
   rust:
     name: Rust（fmt・clippy・test・wasm32・MSRV・ライセンス）
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -142,7 +138,7 @@ jobs:
 
   web:
     name: WebUI・Chrome 拡張・統合確認
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -253,7 +249,7 @@ jobs:
         id: release-build
         if: ${{ !cancelled() && steps.web-build.outcome == 'success' }}
         run: cargo build --release -p serk-server
-      # self-hosted runner 上でポートが競合しないよう、空いているポートを選ぶ。
+      # ポートが競合しないよう、空いているポートを選ぶ。
       - name: 埋め込んだ WebUI と health を確かめる
         if: ${{ !cancelled() && steps.release-build.outcome == 'success' }}
         run: |
@@ -298,12 +294,11 @@ jobs:
           fi
           cargo build -p serk-win-agent --features test-support --example agent-harness
           cd extension && bun run test:agent
-      # self-hosted の runner には sudo が無く、Chromium のシステムライブラリは runner の側で入れてある。
       - name: Playwright の Chromium を入れる
         id: chromium
         if: ${{ !cancelled() && steps.extension-deps.outcome == 'success' }}
         working-directory: extension
-        run: bunx playwright install ${{ runner.environment == 'github-hosted' && '--with-deps' || '' }} chromium
+        run: bunx playwright install --with-deps chromium
       - name: Chrome 拡張の E2E
         if: ${{ !cancelled() && steps.e2e-server.outcome == 'success' && steps.chromium.outcome == 'success' }}
         working-directory: extension

@@ -27,8 +27,7 @@ concurrency:
 jobs:
   public-info:
     name: 公開できない情報の検査
-    # runner の選び方は ci.yml と同じ
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

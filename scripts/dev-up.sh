@@ -163,6 +163,12 @@ esac
 export SERK_DATABASE_URL
 export SERK_BIND="$bind"
 
+# パスキーの既定のオリジンは `http://localhost:<ポート>`（ADR 0015 の 2-1）。127.0.0.1 で開くと登録できない。
+web_url="http://$bind"
+case "$bind" in
+  127.0.0.1:*) [ -n "${SERK_PUBLIC_URL:-}" ] || web_url="http://localhost:${bind##*:}" ;;
+esac
+
 check_port
 
 cat <<EOF
@@ -170,7 +176,7 @@ cat <<EOF
 ------------------------------------------------------------
 serk を起動します。止めるには Ctrl+C を押します。
 
-  WebUI : http://$bind
+  WebUI : $web_url
   CLI   : $target_dir/release/serk
   DB    : $db_label
 

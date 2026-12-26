@@ -9,9 +9,6 @@ name: 依存の脆弱性
 #
 # PR と main への push のほかに、毎日回す。依存を変えていなくても、新しく公開された advisory に気づくため。
 # poc/ は配らない試作なので、調べない。
-#
-# runner は ci.yml と同じ（self-hosted、変数 CI_RUNS_ON で切り替え、fork からの PR は hosted）。毎日の定期の実行は、
-# self-hosted の runner のマシンを毎朝起こさないよう hosted で動かす。
 
 on:
   push:
@@ -50,7 +47,7 @@ concurrency:
 jobs:
   audit:
     name: Rust・WebUI・Chrome 拡張の依存を監査
-    runs-on: ${{ github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","x64","ci"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         id: checkout

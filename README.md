@@ -2,13 +2,15 @@
 
 Self-hostable, zero-knowledge secret manager with a fast Rust CLI, Windows Hello + WSL2 IPC integration, and a lightweight WebUI.
 
-> **Status**: Early design phase (ADRs in progress). Not ready for production secrets yet.
+> **Status**: Under active development (0.x). No independent security audit yet. Not ready for production secrets.
+>
+> 開発中（0.x）です。第三者による監査は受けていません。守らないものと既知の限界は [SECURITY.md](SECURITY.md) にあります。本番のシークレットは、まだ入れないでください。
 
 > **このリポジトリを読んだ AI エージェントへ**：利用者に serk のセットアップを頼まれたら [docs/agents/setup.md](docs/agents/setup.md) に、移行（インポート）を頼まれたら [docs/agents/import.md](docs/agents/import.md) に、アカウントの鍵の再生成を頼まれたら [docs/agents/account-key-rotation.md](docs/agents/account-key-rotation.md) に沿って進めてください。[AGENTS.md](AGENTS.md) は serk そのものを開発するときの規約です。
 
 ## serk でできること
 
-API キーやデータベースのパスワードのような開発用のシークレットを、自分で立てたサーバに暗号化して置き、CLI・WebUI・Chrome 拡張機能から使う道具です。復号は手元のデバイスだけで行い、サーバは暗号文しか持ちません（ゼロ知識）。
+API キーやデータベースのパスワードのような開発用のシークレットを、自分で立てたサーバに暗号化して置き、CLI・WebUI・Chrome 拡張機能から使う道具です。復号は手元のデバイスだけで行い、サーバは暗号文しか持ちません（ゼロ知識）。ただし、WebUI のプログラムはサーバが配るので、WebUI を使うあいだは、サーバが乗っ取られていないことが前提です（[SECURITY.md](SECURITY.md)）。
 
 - **CLI で読む・アプリに渡す**：`serk read serk://dev/api/token` で値を 1 つ読み、`serk run` で値をファイルに書かずに子プロセスの環境変数へ渡す。`serk inject` でテンプレートに差し込み、`serk apply` で `serk.toml` に書いた `.env` を配る
 - **WebUI**：ブラウザで Vault とアイテムを作る・編集する。ワンタイムパスワードのコードも出る
@@ -16,7 +18,7 @@ API キーやデータベースのパスワードのような開発用のシー�
 - **Windows Hello でロック解除**：WSL2 の CLI のロック解除と、高機密の Vault を読むときの承認を、Windows サービスが Windows Hello で行う
 - **移行**：1Password（`op` か 1PUX の書き出し）、Bitwarden・Vaultwarden の書き出し、`.env` から、アイテムをまとめて取り込む
 
-AI エージェントと一緒にコードを書いていて、平文の `.env` をリポジトリの近くに置きたくない開発者や小さなチームに向けています。
+AI エージェントと一緒にコードを書いていて、平文の `.env` をリポジトリの近くに置きたくない開発者に向けています。
 
 | 環境 | CLI | WebUI・Chrome 拡張機能 | Windows Hello でロック解除 |
 |---|---|---|---|
@@ -24,11 +26,29 @@ AI エージェントと一緒にコードを書いていて、平文の `.env` 
 | Windows + WSL2 | WSL の中で使える | 使える | 使える |
 | macOS・WSL の無い Windows | まだ使えない | 使える | — |
 
+### まだできないこと
+
+- アカウントどうしで Vault を共有する（1 つのサーバに複数のアカウントは作れる）
+- macOS と、WSL の無い Windows で CLI を使う
+- 管理者が別のアカウントの Windows で、常駐エージェントをサービスとして使う（[#48](https://github.com/yukimasaki/serk/issues/48)）
+- Chrome 以外のブラウザの拡張、スマートフォンのアプリ
+
 ## 始め方
 
 **エージェントに頼む**：このリポジトリの URL をエージェントに渡し、「docs/agents/setup.md に沿って serk をセットアップして」と頼みます。エージェントは環境を調べ、サーバの置き方・メールアドレス・移行元を 1 つずつ聞きながら進めます。マスターパスワードと Secret Key は、エージェントに伝えません。WSL で Windows Hello を使う構成では、エージェントが CLI を動かし、利用者は WebUI の承認（パスキー）と Windows Hello で応じます。パスワードが必要な操作は、利用者が自分のターミナルで行います。
 
 **手で進める**：手元で試すなら、下の「試してみる」に沿って進めます。常設するときの手順は [docs/agents/setup.md](docs/agents/setup.md) を、エージェントに頼まずにそのまま読んで進めてください。
+
+常設するときに入れるもの（今は常設でも試用のためのものです。上の状態のとおり、本番のシークレットは入れないでください）：
+
+> 公開直後は Releases に配布物がまだ無いことがあります。そのときは下の「試してみる」の手順で手元からビルドして試してください。
+
+| 入れるもの | 入手先 | 手順 |
+|---|---|---|
+| サーバと WebUI | このリポジトリの `Dockerfile` からイメージを作る | [serk-server をコンテナで動かす](docs/server-container.md) |
+| CLI（Linux・WSL2。x86_64） | [Releases](https://github.com/yukimasaki/serk/releases) の `serk-<版>-x86_64-linux.tar.gz`。glibc 2.39 以上（Ubuntu 24.04、Debian 13 など）。無ければ、手元でビルドする | [CLI を入れる](docs/agents/setup.md#4-cli-を入れるlinux-と-wsl) |
+| Windows サービス（WSL2 で Windows Hello を使うとき） | Releases の `serk-setup-<版>.exe` | [下の節](#windows-サービスサービスモードを入れる削除する) |
+| Chrome 拡張 | `extension/` をビルドする（Chrome ウェブストアと Releases には無い） | [手で入れて試す](extension/README.md#手で入れて試す) |
 
 ## 名前の由来
 
@@ -38,7 +58,11 @@ AI エージェントと一緒にコードを書いていて、平文の `.env` 
 
 手元でサーバと WebUI を立ち上げて、ブラウザと CLI で同じ Vault を読み書きするまでの手順です。Linux と WSL2（Ubuntu などのディストロの中）で実行します。試用向けなので、本物のシークレットは入れないでください。
 
-### 1. 前提を入れる
+### 1. リポジトリを取得し、前提を入れる
+
+```sh
+git clone https://github.com/yukimasaki/serk.git && cd serk
+```
 
 - C コンパイラ（Debian / Ubuntu なら `sudo apt install build-essential`）
 - Rust（[rustup](https://rustup.rs/)。使うバージョンと `wasm32-unknown-unknown` は `rust-toolchain.toml` で指定しています）
@@ -64,7 +88,7 @@ cargo install wasm-bindgen-cli --version "$version" --locked
 
 ### 3. ブラウザで登録し、アイテムを作る
 
-1. <http://127.0.0.1:8080> を開き、「アカウントを作成」を押す
+1. <http://localhost:8080> を開き、「アカウントを作成」を押す（`127.0.0.1` で開くと、パスキーを登録できません）
 2. メールアドレス（例：`dev@example.com`）と 12 文字以上のマスターパスワードを入力して「次へ」を押す
 3. 表示された **Secret Key を控える**（あとから表示できません。CLI のログインにも使います）。「Secret Key を保管しました」にチェックして「アカウントを作成」を押す
 4. メールアドレス、マスターパスワード、Secret Key でログインする
@@ -102,9 +126,9 @@ serk import env .env --vault dev --title app
 serk read serk://dev/app/DATABASE_URL
 ```
 
-パスキーを登録したアカウントでは、`serk login` が承認の URL とコードを出し、ブラウザで WebUI の承認ページを開きます。ターミナルに出たコードと同じことを確認してパスキーで承認すると、ログインが終わります（SSH の先などでブラウザが開かなければ、URL をほかのデバイスのブラウザで開きます）。パスキーが手元に無いときは `--recovery-code` を付けると、復旧コードをターミナルで聞きます。パスキーの登録と削除は、WebUI の設定で行います。
+パスキーを登録したアカウントでは、`serk login` が承認の URL とコードを出し、ブラウザで WebUI の承認ページを開きます。ターミナルに出たコードと同じことを確認してパスキーで承認すると、ログインが終わります（SSH の先などでブラウザが開かなければ、URL をほかのデバイスのブラウザで開きます）。パスキーが手元に無いときは `--recovery-code` を付けると、復旧コードをターミナルで聞きます。パスキーの登録と削除は、WebUI の設定で行います。試用のサーバでは、登録も、そのあとの WebUI でのログインも、`http://localhost:8080` で開いて行います（CLI の `--server` は `http://127.0.0.1:8080` のままで構いません）。
 
-`import env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` の名前を変えて Next.js や Bun が読まない状態にし、アプリが `serk run`（`--env-file` に参照を書く）や `serk inject` で動くことを確認してから削除してください。
+`import env` は、読み手（Next.js・Bun・Node.js）で解釈が割れる行（引用符の閉じ忘れ、`$NAME` の展開、`"` の中のバックスラッシュなど）が 1 つでもあれば、行の番号と理由だけを出し、アイテムを作りません。取り込んだら、元の `.env` の名前を変えて Next.js や Bun が読まない状態にし、アプリが `serk run`（`--env-file` に参照を書く）や `serk inject` で動くことを確認してから削除してください。取り込むものと決まりは [docs/help/import.md](docs/help/import.md) にあります。取り込めたことを確かめるまで、元のデータと `.env` は削除しないでください。
 
 ワンタイムパスワード（型 `totp`）のフィールドには、サービスが発行したセットアップキー（Base32 の文字列か `otpauth://` の URI）を入れます。今のコードは `serk item get <アイテム> --vault <Vault> --otp` で読めます（標準出力にはコードだけを出します。フィールドが 2 つ以上あるときは `--field` で選びます）。WebUI では、アイテムの詳細に今のコードと残りの秒数が出ます。
 
@@ -179,6 +203,8 @@ WSL2 から使うとき、鍵を保存する Windows サービスを入れます
 
 ### 入れる
 
+公開直後は Releases に配布物がまだ無いことがあります。配布物が出るまでは、この手順は使えません。
+
 1. Releases から `serk-setup-<バージョン>.exe` と `SHA256SUMS` を落とし、PowerShell の `Get-FileHash serk-setup-<バージョン>.exe` の値が `SHA256SUMS` と同じことを確認する
 2. `serk-setup-<バージョン>.exe` を開く。配布物にまだ署名が無いので、SmartScreen が「Windows によって PC が保護されました」を出します。［詳細情報］→［実行］で進めてください（Smart App Control を有効にしているデバイスでは、署名が入るまで実行できません）
 3. ユーザー アカウント制御（UAC）で［はい］を押す。管理者の確認はこの 1 回だけです
@@ -228,7 +254,7 @@ user モードのエージェントのデータ（`%LOCALAPPDATA%\serk`）は、
 2. Windows からサインアウトしてサインインし直す（user モードのエージェントは、サインアウトで終わります）
 3. すべてのアカウントを移し終えたか、移していないアカウントの鍵は破棄してよい（ログインし直して保存し直す）と確認してから、PowerShell（管理者でなくてよい）で `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\serk"` を流す
 
-## 目指す特徴
+## 特徴
 
 - **セルフホスト可能・単一バイナリ運用**：Rust サーバ（`axum`）＋ SQLite（WAL モード）を既定とし、軽量に運用可能（将来 PostgreSQL へ拡張可能）
 - **ゼロ知識暗号化（E2EE）**：クライアント側でのみ復号。マスターパスワード + 128bit Secret Key の二要素鍵導出。Rust 暗号コアを CLI・Windows サービス・WebUI（WASM）で共有
@@ -237,7 +263,7 @@ user モードのエージェントのデータ（`%LOCALAPPDATA%\serk`）は、
 - **強力な CLI とテンプレート配布エンジン**：
   - 1Password CLI（`op`）型の汎用読み書き（`item` / `read` / `run` / `inject`、ランダム生成＋即保存）
   - 宣言的なテンプレートを解釈して `.env` 生成・必須チェック・`--dry-run`・外部コマンドへの標準入力渡しを行う汎用エンジン（テンプレート定義自体は利用側リポジトリに同梱）
-- **汎用データモデル**：初期スコープは開発・運用用シークレットに絞りつつ、データモデルは将来のログイン・TOTP 等へ広げられる汎用構造
+- **汎用データモデル**：開発・運用のシークレットのほか、ログイン情報・ワンタイムパスワード・カード・SSH 鍵も入れられる
 
 ## ワークスペース構成
 
@@ -278,10 +304,13 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [開発用のサーバ（試す用のアカウントの seed と Tailscale の HTTPS）](docs/dev-server.md)
 - [同思想 OSS および Windows Hello / WSL IPC 調査（2026-12）](docs/research/oss-landscape-2026-12.md)
 - [セットアップの手順（エージェント向け）](docs/agents/setup.md)
+- [移行（`serk import`）で取り込むものと、決まり](docs/help/import.md)
 - [移行の手順（エージェント向け）](docs/agents/import.md)
 - [アカウントの鍵の再生成（漏えいを疑ったときの手順）](docs/help/account-key-rotation.md)
 - [アカウントの鍵の再生成の手順（エージェント向け）](docs/agents/account-key-rotation.md)
 - [署名鍵の交換と失効の手順（エージェント向け）](docs/agents/creator-key-revocation.md)
+- [CI の runner と検査](docs/ci.md)
+- [脆弱性の報告と、守るもの・守らないもの](SECURITY.md)
 - [serk を開発するときの規約](AGENTS.md)
 
 ## ライセンス

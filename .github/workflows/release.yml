@@ -5,7 +5,7 @@ name: Release
 # - タグ v* の push：draft の Release を作り、配布物と SHA256SUMS を添付する
 # - workflow_dispatch：配布物を artifact にするだけ（版は 0.0.<run_number>。配らない）
 #
-# PR ごとには回さない（非公開のあいだは、Windows のランナーの分数が多く数えられるため）。
+# PR ごとには回さない。
 # 署名は公開と最初のリリースのあと（#51）。それまでの配布物は無署名。
 
 on:
