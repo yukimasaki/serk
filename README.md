@@ -47,7 +47,7 @@ AI エージェントと一緒にコードを書いていて、平文の `.env` 
 |---|---|---|
 | サーバと WebUI | このリポジトリの `Dockerfile` からイメージを作る | [serk-server をコンテナで動かす](docs/server-container.md) |
 | CLI（Linux・WSL2。x86_64） | [Releases](https://github.com/yukimasaki/serk/releases) の `serk-<版>-x86_64-linux.tar.gz`。glibc 2.39 以上（Ubuntu 24.04、Debian 13 など）。無ければ、手元でビルドする | [CLI を入れる](docs/agents/setup.md#4-cli-を入れるlinux-と-wsl) |
-| Windows の常駐エージェント（WSL2 で Windows Hello を使うとき） | Releases の `serk-setup-<版>.exe` | [下の節](#windows-の常駐エージェントサービスモードを入れる消す) |
+| Windows サービス（WSL2 で Windows Hello を使うとき） | Releases の `serk-setup-<版>.exe` | [下の節](#windows-サービスサービスモードを入れる削除する) |
 | Chrome 拡張 | `extension/` をビルドする（Chrome ウェブストアと Releases には無い） | [手で入れて試す](extension/README.md#手で入れて試す) |
 
 ## 名前の由来
