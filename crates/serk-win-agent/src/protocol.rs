@@ -393,6 +393,8 @@ pub enum Command {
     BeginCreatorKeyStates {
         scope: serk_core::local_transfer::Scope,
         account_tag: String,
+        /// CLI がサーバの一覧から読み、状態を聞く署名鍵 ID（記録に無い別 PC の鍵を含む）。
+        signer_ids: Vec<String>,
     },
     /// 拡張の止めた画面から、確認値の登録の要求を始める（ADR 0020 の `checkpoint_begin`）。
     CheckpointBegin {
@@ -800,6 +802,9 @@ struct RawRequest<'a> {
     transfer_reply: Option<serk_core::local_transfer::Reply>,
     #[serde(default)]
     transfer_account_tag: Option<String>,
+    /// 確認値の登録で状態を聞く署名鍵 ID（CLI がサーバの一覧から読む）。
+    #[serde(default)]
+    transfer_signer_ids: Option<Vec<String>>,
     #[serde(default)]
     vaults: Option<Vec<ExtensionVaultRef>>,
     /// 形 2 で渡す Vault の ID（ADR 0014 の 9-2）。
@@ -1526,6 +1531,7 @@ impl Command {
             "local_creator_key_states_begin" => Command::BeginCreatorKeyStates {
                 scope: required(r.transfer_scope, "transfer_scope")?,
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+                signer_ids: r.transfer_signer_ids.unwrap_or_default(),
             },
             "checkpoint_begin" => Command::CheckpointBegin {
                 origin: required(r.transfer_origin, "transfer_origin")?,

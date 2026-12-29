@@ -1956,6 +1956,33 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(c.holdsVaultKey(loginVault().id)).toBe(true);
   });
 
+  it("形 2 の記録が無いときは、一覧の変化に合わせて再保存かチェックポイントの再登録を案内する", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(server, EMAIL, loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+
+    agent.missingV2 = true;
+    // 一覧が同じなら、記録が無いとして鍵の再保存を案内する
+    const missing = await call(c, { type: "unlockAgent" });
+    expect(missing.ok).toBe(false);
+    expect(missing.view.notices).toContain(VAULT_KEY_REWRAP);
+    expect(missing.view.notices).toContain(AGENT_KEY_STALE);
+
+    // 一覧の版が進んで署名鍵の状態を確認し直す必要があるときは、チェックポイントの再登録を案内する
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    const newer = { ...pin, version: pin.version + 1, digest: toBase64Url(randomBytes(32)) };
+    const controller = c as unknown as { api: ApiClient };
+    vi.spyOn(controller.api, "creatorCheckpoint").mockResolvedValue(newer);
+    const older = await call(c, { type: "unlockAgent" });
+    vi.restoreAllMocks();
+    expect(older.ok).toBe(false);
+    expect(older.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(older.view.notices).not.toContain(VAULT_KEY_REWRAP);
+  });
+
   it("形 2 の AAD には、常駐側の応答値ではなく拡張が独立に得た値を渡す（F1）", async () => {
     server.accountApi = true;
     agentForV2([loginVault().id, secretVault().id]);

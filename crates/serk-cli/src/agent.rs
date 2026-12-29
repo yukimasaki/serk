@@ -495,6 +495,8 @@ struct Req<'a> {
     transfer_account_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_account_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_signer_ids: Option<&'a [String]>,
     /// ペアリングの要求の ID（#277。`local_pair_status`・`pair_commit`・`pair_reveal`・`pair_cancel`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pair_request_id: Option<&'a str>,
@@ -635,6 +637,7 @@ impl<'a> Req<'a> {
             replace_web_pairing: None,
             transfer_account_id: None,
             transfer_account_tag: None,
+            transfer_signer_ids: None,
             pair_request_id: None,
             key_prefix: None,
             key_ids: None,
@@ -1153,13 +1156,24 @@ impl Link {
         self.begin_local_transfer("local_transfer_begin", scope, account_tag)
     }
 
-    /// 記録にある署名鍵 ID ごとの状態も運ぶ確認値・受取先の登録を始める。
+    /// 記録とサーバの一覧にある署名鍵 ID ごとの状態も運ぶ確認値・受取先の登録を始める。
     pub fn begin_creator_key_states(
         &mut self,
         scope: &serk_core::local_transfer::Scope,
         account_tag: &str,
+        signer_ids: &[String],
     ) -> Result<serk_core::local_transfer::Offer, AgentError> {
-        self.begin_local_transfer("local_creator_key_states_begin", scope, account_tag)
+        let mut req = Req::new("local_creator_key_states_begin");
+        req.transfer_scope = Some(scope);
+        req.transfer_account_tag = Some(account_tag);
+        if !signer_ids.is_empty() {
+            req.transfer_signer_ids = Some(signer_ids);
+        }
+        #[derive(Deserialize)]
+        struct ResultBody {
+            offer: serk_core::local_transfer::Offer,
+        }
+        self.typed::<ResultBody>(req).map(|body| body.offer)
     }
 
     pub(crate) fn begin_local_vault_deposit(

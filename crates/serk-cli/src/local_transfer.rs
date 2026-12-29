@@ -153,7 +153,7 @@ fn replaced_guide(leftovers: &Leftovers) -> String {
     );
     if let Some(vaults) = leftovers.unrecorded.as_deref().filter(|v| !v.is_empty()) {
         lines.push(format!(
-            "保存した記録の無い鍵が残っている Vault（別のデバイスで作った Vault か、偽の鍵）: {}",
+            "保存した記録の無い鍵が残っている Vault（別のデバイスで作った Vault か、偽の鍵）: {}。心当たりのある Vault は、`serk trust-creator-checkpoint --local` で署名鍵のチェックポイントを登録し直してから `serk agent deposit-vault <Vault ID>` で保存し直してください",
             vaults.join(", ")
         ));
     }
@@ -272,14 +272,29 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
             .map(|c| c.creator_key_states)
             .unwrap_or(false);
     let offer = if key_states_supported {
-        link.begin_creator_key_states(&scope, &account.tag)?
+        // 別 PC の署名鍵はまだ記録に無いので、サーバの一覧からも ID を渡して状態を聞く（ADR 0020 の 2.2）。
+        let signer_ids = session::with_api(&ctx.home, &account, |api| {
+            Ok(api
+                .creator_registry()?
+                .map(|registry| {
+                    registry
+                        .signers
+                        .into_iter()
+                        .filter(|s| !s.revoked)
+                        .take(serk_core::local_transfer::MAX_KEY_STATE_IDS)
+                        .map(|s| s.signer_id)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default())
+        })?;
+        link.begin_creator_key_states(&scope, &account.tag, &signer_ids)?
     } else {
         link.begin_creator_checkpoint(&scope, &account.tag)?
     };
     let now = u64::try_from(crate::api::now_ms())?;
     offer.request.validate(now)?;
     if key_states_supported {
-        // 署名鍵 ID の一覧はサービスが記録から埋める。それ以外が頼んだものと完全一致することを確かめる。
+        // 署名鍵 ID の一覧はサービスが記録とサーバの一覧から埋める。それ以外が頼んだものと完全一致することを確かめる。
         let signer_ids = offer
             .request
             .scope
@@ -427,14 +442,24 @@ fn relay_error(error: anyhow::Error) -> anyhow::Error {
 fn deposited_message(vault_id: &str, symmetric: bool, deposited: &Deposited) -> String {
     let mut lines = vec!["Vault の鍵を保存しました。".to_owned()];
     let reason = deposited.reason.as_deref();
-    let elsewhere = reason == Some("created_by_another_service");
     if reason == Some("prompt_every_time") {
         lines.push(
             "CLI で使えます。毎回の承認を設定している Vault なので、拡張機能では使えません。"
                 .to_owned(),
         );
-    } else if !symmetric && (elsewhere || deposited.recorded == Some(false)) {
-        lines.push("CLI で使えます。別のデバイスで作った Vault なので、拡張機能では使えません。拡張機能で使うには、WebUI で鍵をローテーションしてから保存し直してください。".to_owned());
+    } else if reason == Some("creator_key_revoked") {
+        lines.push(
+            "CLI で使えます。別のデバイスの署名鍵が失効しているため、拡張機能では使えません。有効な署名鍵で作った Vault に鍵をローテーションしてから保存し直してください。"
+                .to_owned(),
+        );
+    } else if matches!(
+        reason,
+        Some("creator_key_unverified" | "created_by_another_service")
+    ) || (!symmetric && deposited.recorded == Some(false))
+    {
+        lines.push(format!(
+            "CLI で使えます。別のデバイスの署名鍵をこのデバイスで確認できていないため、拡張機能では使えません。`serk trust-creator-checkpoint --local` で署名鍵のチェックポイントを登録し直してから、`serk agent deposit-vault {vault_id}` で保存し直してください。"
+        ));
     } else if !deposited.other_account_tags.is_empty() {
         lines.push("CLI で使えます。別の CLI の設定で保存した鍵が残っているので、拡張機能では使えません。その設定を使っていなければ、次を実行してください（その設定で保存した鍵はすべて削除されます）。それでも拡張機能で使えなければ、もう一度保存してください。".to_owned());
         for tag in &deposited.other_account_tags {
@@ -633,7 +658,10 @@ mod tests {
             unrecorded: Some(vec!["c".into()]),
         });
         assert!(known.contains("使えない Vault: a, b"));
-        assert!(known.lines().last().unwrap().ends_with(": c"));
+        let last = known.lines().last().unwrap();
+        assert!(last.contains(": c"), "{last}");
+        assert!(last.contains("deposit-vault"), "{last}");
+        assert!(known.contains("serk trust-creator-checkpoint --local"));
         let none = replaced_guide(&Leftovers {
             redeposit: Some(vec![]),
             unrecorded: Some(vec![]),
@@ -671,6 +699,19 @@ mod tests {
         assert!(others.contains("serk agent forget t"), "{others}");
         assert!(!others.contains("使えるようになります"), "{others}");
         assert!(others.contains("もう一度保存して"), "{others}");
+        let unverified = message(Some("creator_key_unverified"), false, &[]);
+        assert!(unverified.contains("別のデバイス"), "{unverified}");
+        assert!(
+            unverified.contains("serk trust-creator-checkpoint --local"),
+            "{unverified}"
+        );
+        assert!(
+            unverified.contains("serk agent deposit-vault v1"),
+            "{unverified}"
+        );
+        let revoked = message(Some("creator_key_revoked"), false, &[]);
+        assert!(revoked.contains("失効"), "{revoked}");
+        assert!(revoked.contains("ローテーション"), "{revoked}");
         assert!(message(Some("created_by_another_service"), false, &[]).contains("別のデバイス"));
     }
 

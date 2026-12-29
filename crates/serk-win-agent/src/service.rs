@@ -1006,9 +1006,11 @@ impl<P: Platform> Service<P> {
                 account_tag,
                 vault_deposit,
             } => self.local_transfer_begin(id, scope, account_tag, vault_deposit),
-            Command::BeginCreatorKeyStates { scope, account_tag } => {
-                self.begin_creator_key_states(id, scope, account_tag)
-            }
+            Command::BeginCreatorKeyStates {
+                scope,
+                account_tag,
+                signer_ids,
+            } => self.begin_creator_key_states(id, scope, account_tag, &signer_ids),
             Command::CheckpointBegin {
                 origin,
                 account_id,
@@ -7342,6 +7344,63 @@ mod tests {
             self.pairing = pair_browser(&self.signed, &self.setup.service_account(), true);
         }
 
+        /// `serk trust-creator-checkpoint --local` と同じ経路で、サーバの一覧の署名鍵 ID の状態を取り込む。
+        fn install_server_key_states(
+            &self,
+            pin: &CreatorRegistryPin,
+            states: &[(&str, serk_core::local_transfer::CreatorSignerState)],
+        ) {
+            use serk_core::local_transfer::{CreatorStatesResponse, Offer};
+
+            let checkpoint_scope = self.setup.scope.clone();
+            let begun = self.signed.send(
+                &json!({
+                    "v": 2, "cmd": "local_creator_key_states_begin",
+                    "transfer_scope": checkpoint_scope,
+                    "transfer_account_tag": self.setup.account_tag,
+                    "transfer_signer_ids": states.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                })
+                .to_string(),
+            );
+            let offer: Offer = serde_json::from_value(begun["result"]["offer"].clone()).unwrap();
+            let requested = offer
+                .request
+                .scope
+                .subject
+                .key_state_signer_ids()
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                requested
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                states.iter().map(|(id, _)| *id).collect()
+            );
+            let payload = CreatorStatesResponse {
+                registry: pin.clone(),
+                states: states
+                    .iter()
+                    .map(|(id, state)| ((*id).to_owned(), *state))
+                    .collect(),
+            };
+            let reply = offer
+                .respond(
+                    &self.pairing,
+                    &offer.request.scope,
+                    offer.request.expires_at_ms - 1,
+                    &serde_json::to_vec(&payload).unwrap(),
+                )
+                .unwrap();
+            let finish = self.signed.approved(
+                &json!({"v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply})
+                    .to_string(),
+                key(),
+                CHOICE_ONCE,
+            );
+            assert_eq!(finish["ok"], true, "{finish}");
+        }
+
         /// 別 PC の署名鍵の状態を、このデバイスの控えと今のペアリングに登録する。
         fn install_signer_states(
             &self,
@@ -7952,6 +8011,37 @@ mod tests {
         assert_eq!(creator.signing_key_id, signer_id);
         assert_eq!(creator.state, crate::key_records::CreatorState::Verified);
         assert_eq!(creator.registry_version, c.setup.checkpoint.version);
+        c.expose(&["elsewhere"]);
+        assert!(c.passes_to_extension("elsewhere"));
+    }
+
+    #[test]
+    fn creator_key_states_advance_the_pin_and_confirm_an_unrecorded_other_device_signer() {
+        use serk_core::local_transfer::CreatorSignerState;
+
+        let c = Creator::new();
+        let foreign = c.foreign_vault("elsewhere");
+        let signer_id = serk_core::creator::SignedVaultWrap::parse(&foreign.wrapped_key)
+            .unwrap()
+            .signer_id
+            .to_owned();
+        // 別 PC の署名鍵が足されて、一覧の版が進んだ
+        let mut next = c.setup.checkpoint.clone();
+        next.version += 1;
+        next.digest = URL_SAFE_NO_PAD.encode([9; 32]);
+        c.install_server_key_states(&next, &[(&signer_id, CreatorSignerState::Active)]);
+        assert_eq!(
+            c.signed.mock.load_creator_checkpoint(&c.setup.scope),
+            Ok(Some(next.clone()))
+        );
+        let mut d = c.deposit_of(&foreign);
+        d.registry = next.clone();
+        let result = c.deposit(&d);
+        assert_eq!(
+            result["result"],
+            json!({"stored": true, "recorded": true, "reason": null}),
+            "{result}"
+        );
         c.expose(&["elsewhere"]);
         assert!(c.passes_to_extension("elsewhere"));
     }

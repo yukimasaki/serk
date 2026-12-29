@@ -1044,12 +1044,13 @@ impl<P: Platform> Service<P> {
         Ok(offer)
     }
 
-    /// CLI 用：確認値の登録で、記録から問う署名鍵 ID を埋めてから要求を作る。
+    /// CLI 用：確認値の登録で、記録とサーバの一覧から問う署名鍵 ID を埋めてから要求を作る。
     pub(super) fn begin_creator_key_states(
         &self,
         id: Option<u64>,
         mut scope: Scope,
         account_tag: String,
+        extra_ids: &[String],
     ) -> Response {
         if self.signed().is_none() {
             return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
@@ -1064,6 +1065,7 @@ impl<P: Platform> Service<P> {
             &scope.origin,
             &scope.account_id,
             &scope.account_key_id,
+            extra_ids,
         ) {
             Ok(ids) => ids,
             Err(err) => return platform_err(id, err),
@@ -1086,6 +1088,9 @@ impl<P: Platform> Service<P> {
             },
             _ => return bad(id, "invalid creator key states request"),
         };
+        if scope.validate().is_err() {
+            return bad(id, "invalid creator key states request");
+        }
         self.local_transfer_begin(id, scope, account_tag, false)
     }
 
@@ -1150,7 +1155,7 @@ impl<P: Platform> Service<P> {
             Ok(_) => {}
             Err(err) => return platform_err(id, err),
         }
-        let signer_ids = match self.collect_signer_ids(origin, account_id, account_key_id) {
+        let signer_ids = match self.collect_signer_ids(origin, account_id, account_key_id, &[]) {
             Ok(ids) => ids,
             Err(err) => return platform_err(id, err),
         };
@@ -1167,12 +1172,13 @@ impl<P: Platform> Service<P> {
         }
     }
 
-    /// 記録（`:c:`）にある署名鍵 ID のうち、失効一覧に無いものを最大 32 件返す。
+    /// 記録（`:c:`）と、CLI がサーバの一覧から読んだ署名鍵 ID のうち、失効一覧に無いものを最大 32 件返す。
     pub(super) fn collect_signer_ids(
         &self,
         origin: &str,
         account_id: &str,
         account_key_id: &str,
+        extra_ids: &[String],
     ) -> Result<Vec<String>, PlatformError> {
         let unlock_key = self.platform.obtain_unlock_key()?;
         let records = match self.platform.load_key_records()? {
@@ -1202,6 +1208,14 @@ impl<P: Platform> Service<P> {
             })
             .filter(|(_, _, id)| !states.is_revoked(origin, account_id, account_key_id, id))
             .collect();
+        // 別 PC の署名鍵は記録が無い段階でもサーバの一覧から確認できるよう、CLI が読んだ ID も足す。
+        // 失効一覧にある ID は聞かない（状態は WebUI が Account Key で検証した一覧から返す）。
+        candidates.extend(
+            extra_ids
+                .iter()
+                .filter(|id| !states.is_revoked(origin, account_id, account_key_id, id))
+                .map(|id| (0, 0, id.clone())),
+        );
         // 新しい記録の ID から順に聞き、残りは未確認のままにする（ADR 0020）。
         candidates.sort_by(|a, b| (b.0, b.1, &b.2).cmp(&(a.0, a.1, &a.2)));
         let mut seen = std::collections::BTreeSet::new();
@@ -1441,6 +1455,17 @@ impl<P: Platform> Service<P> {
                 else {
                     return bad(id, "invalid creator key states");
                 };
+                // 別 PC の署名鍵が足されて版が進んだときも、この 1 回の応答で控えを進め、新しい版の状態を保存する。
+                // 巻き戻し・同じ版で別ダイジェスト・前の Account Key は断る（ADR 0020）。
+                if response.registry != current_pin
+                    && (response.registry.account_key_id != current_pin.account_key_id
+                        || response.registry.version <= current_pin.version)
+                {
+                    return bad(
+                        id,
+                        "署名鍵のチェックポイントが、このデバイスの控えと一致しません。チェックポイントを登録し直してください",
+                    );
+                }
                 return self.install_creator_states(
                     id,
                     &checkpoint_scope,
@@ -1449,7 +1474,7 @@ impl<P: Platform> Service<P> {
                     session_generation,
                     &pairing_id,
                     pairing_number,
-                    &current_pin,
+                    &response.registry,
                     &response,
                 );
             }

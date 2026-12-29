@@ -11,7 +11,11 @@ import type { FakeAgent } from "./fakeAgent";
 /** 応答の値の元にするサーバの状態。 */
 type V2Source = { server: FakeServer; baseUrl: string; email: string };
 
-export type FakeAgentV2 = FakeAgent & { tamper: keyof AgentV2Meta | null };
+export type FakeAgentV2 = FakeAgent & {
+  tamper: keyof AgentV2Meta | null;
+  /** 形 2 の応答の項目は正しく返し、包みだけを `null` にする（記録が無い状態のふり）。 */
+  missingV2?: boolean;
+};
 
 // ---- 形 2（ADR 0014 の 9-2）の包みをテストで作る ----
 //
@@ -147,7 +151,7 @@ export const V2_REPLY_FIELDS: [keyof AgentV2Meta, string][] = [
  */
 function v2Reply(
   reply: Record<string, unknown>,
-  vaultKey: Uint8Array,
+  vaultKey: Uint8Array | null,
   recipient: Uint8Array,
   requestNonce: string,
   tamper: keyof AgentV2Meta | null,
@@ -166,21 +170,23 @@ function v2Reply(
     registryVersion: pin.version,
     registryDigest: pin.digest,
   };
-  const wrapped = wrapV2(recipient, vaultKey, {
-    vaultId: reply.vault_id as string,
-    generation: reply.generation as number,
-    keyEpoch: reply.key_epoch as number,
-    requestNonce,
-    origin: meta.origin,
-    accountId: meta.accountId,
-    accountKeyId: meta.accountKeyId,
-    recipientKeyId: meta.recipientKeyId,
-    recipientKeyEpoch: meta.recipientKeyEpoch,
-    signingKeyId: meta.signingKeyId,
-    wrappedKeySha256: fromBase64Url(meta.wrappedKeySha256),
-    registryVersion: meta.registryVersion,
-    registryDigest: fromBase64Url(meta.registryDigest),
-  });
+  const wrapped = vaultKey
+    ? wrapV2(recipient, vaultKey, {
+      vaultId: reply.vault_id as string,
+      generation: reply.generation as number,
+      keyEpoch: reply.key_epoch as number,
+      requestNonce,
+      origin: meta.origin,
+      accountId: meta.accountId,
+      accountKeyId: meta.accountKeyId,
+      recipientKeyId: meta.recipientKeyId,
+      recipientKeyEpoch: meta.recipientKeyEpoch,
+      signingKeyId: meta.signingKeyId,
+      wrappedKeySha256: fromBase64Url(meta.wrappedKeySha256),
+      registryVersion: meta.registryVersion,
+      registryDigest: fromBase64Url(meta.registryDigest),
+    })
+    : null;
   const out: Record<string, unknown> = { ...reply, transfer_format: 2, wrapped };
   for (const [key, field] of V2_REPLY_FIELDS) out[field] = meta[key];
   if (tamper) {
@@ -238,8 +244,12 @@ export function serveV2(agent: FakeAgent, platform: Pick<Platform, "connectNativ
           const v2Ids = (req.v2_vault_ids as string[] | undefined) ?? [];
           const recipient = new Uint8Array(Buffer.from(req.recipient as string, "base64"));
           const nonce = req.request_nonce as string;
+          const v2 = agent as FakeAgentV2;
           const vaults = result.vaults.map((v) => {
             const key = agent.keys.get(v.vault_id as string)?.get(v.key_epoch as number);
+            if (v2Ids.includes(v.vault_id as string) && v2.missingV2) {
+              return v2Reply(v, null, recipient, nonce, tamper, source);
+            }
             return v2Ids.includes(v.vault_id as string) && v.wrapped !== null && key
               ? v2Reply(v, key, recipient, nonce, tamper, source)
               : v;
