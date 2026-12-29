@@ -1,5 +1,7 @@
 # セキュリティポリシー
 
+配布物の完全性の確認とコード署名の方針は、[Code signing policy](README.md#code-signing-policy) に記載しています。
+
 ## 脆弱性の報告
 
 脆弱性を見つけたときは、公開の Issue に書かず、GitHub の Private vulnerability reporting（リポジトリの「Security」タブ →「Report a vulnerability」）で報告してください。

@@ -313,6 +313,40 @@ bun run typecheck && bun run lint && bun run test && bun run build
 - [脆弱性の報告と、守るもの・守らないもの](SECURITY.md)
 - [serk を開発するときの規約](AGENTS.md)
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+**署名対象（Scope）**
+
+serk が無償の OSS として配布する Windows 向けの成果物にのみ署名します。対象は、Windows インストーラ（`serk-<version>-x64.msi`）、MSI を埋め込んだ `serk-setup-<version>.exe`、MSI に含まれる自前ビルドの PE 4 種（`serk-win-agent.exe`、`serk-wsl-bridge.exe`、`serk-approver.exe`、`serk-native-host.exe`）、および Linux 向け tar.gz（`serk-<version>-x86_64-linux.tar.gz`）に同梱する `serk-wsl-bridge.exe` です。Linux 用の `serk` ELF、Docker イメージ、Chrome 拡張機能、`SHA256SUMS`、`serk-native-host.json`、`THIRD-PARTY-NOTICES.txt` には署名しません（tar.gz 自体も Authenticode の対象外で、`SHA256SUMS` で完全性を確認します）。
+
+MSI と `serk-setup.exe` に同梱する `WebView2Loader.dll` は、`webview2-com-sys` が同梱する Microsoft 製 WebView2 SDK のローダー（MIT ライセンス、`third-party/static/webview2.txt`）で、serk がビルドしたバイナリではありません。そのため serk の証明書では署名せず、ビルド時に SHA-256 を検証したうえで元の形で同梱します。
+
+**署名方針（Signing policy）**
+
+- 無償で配布する OSS の成果物のみに署名し、マルウェアや potentially unwanted programs（PUP）を含みません
+- 脆弱性の探索・悪用や、実行環境のセキュリティ機構を回避するための機能を含みません。承認を自動で通すテスト用の部品は、リリース用のビルドから除外し、`.github/check-test-support.py` で検査します
+- 署名対象のすべてのバイナリは、このリポジトリ（`https://github.com/yukimasaki/serk`）のソースコード・ビルドスクリプト・CI 設定から、GitHub Actions の GitHub-hosted runner でビルドします
+- 自前のプロジェクト以外の成果物には署名しません。各リリースの署名は、下記の Approvers（承認者）による手動承認を経てから行います
+- アンインストールの手順は [README の「Windows サービス（サービスモード）を入れる・削除する」](#windows-サービスサービスモードを入れる削除する) の「削除する」に記載しています
+
+**プライバシーポリシー（Privacy policy）**
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+serk は、利用者が設定したセルフホストのサーバへ暗号文を同期するほかは、利用者が指定した通信先へデータを送信しません。Windows 向けの署名対象バイナリ・インストーラは、テレメトリ、ライセンス確認、サードパーティの分析サービスへの送信を行いません。承認画面で使用する Microsoft Edge WebView2 ランタイムについては、Microsoft のプライバシーに関する告知（`THIRD-PARTY-NOTICES.txt` および WebView2 のドキュメント）に従います。
+
+**チーム役割（Team roles）**
+
+すべてのメンバーが、GitHub と SignPath の両方で多要素認証（MFA）を有効にします。
+
+- **Authors（作成者）**：リポジトリの `maintainers` 権限を持つメンバー。ソースコード、ビルドスクリプト、CI 設定を追加レビューなしで変更できます
+- **Reviewers（レビュー者）**：リポジトリの `maintainers` / `owners` 権限を持つメンバー。外部からの変更（pull request など）は、必ずチームメンバーのレビューを経てから取り込みます
+- **Approvers（承認者）**：リポジトリの `owners` 権限を持つメンバー。各署名リクエストが対象のリリースに相当することを確認し、手動で承認または却下します
+
+Members / role references: [Repository owner (`@yukimasaki`)](https://github.com/yukimasaki)（単独保守者のため Authors・Reviewers・Approvers を兼ねます）
+
 ## ライセンス
 
 Apache License 2.0（`Apache-2.0`）
