@@ -2,7 +2,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
-import type { Request, Response, View } from "../core/messages";
+import { CREATOR_PIN_REREGISTER, CREATOR_REGISTRY_OLDER, VAULT_KEY_REWRAP, type Request, type Response, type View } from "../core/messages";
 import { App } from "./App";
 import type { Bridge } from "./bridge";
 
@@ -19,6 +19,7 @@ function view(patch: Partial<View>): View {
     vaults: [],
     items: [],
     notices: [],
+    creatorIssue: null,
     recoveryNotice: null,
     syncing: false,
     matches: [],
@@ -340,6 +341,51 @@ describe("App", () => {
     render(<App bridge={b} />);
     fireEvent.click(await screen.findByRole("button", { name: "署名鍵のチェックポイントを登録し直す" }));
     await waitFor(() => expect(b.sent).toContainEqual({ type: "checkpointBegin" }));
+  });
+
+  describe("署名鍵の状態で止まった画面（creatorIssue）", () => {
+    const reregister = () => view({
+      status: "locked", agent: "connected",
+      notices: [CREATOR_PIN_REREGISTER],
+      creatorIssue: { kind: "checkpointReregister", vaultIds: ["vault-id-1"], remainingUnverified: 1 },
+    });
+    const older = () => view({
+      status: "unlocked", agent: "connected",
+      notices: [CREATOR_REGISTRY_OLDER],
+      creatorIssue: { kind: "registryOlder", vaultIds: ["vault-id-1"], remainingUnverified: 0 },
+    });
+    const rewrap = () => view({
+      status: "unlocked", agent: "connected",
+      notices: [VAULT_KEY_REWRAP],
+      creatorIssue: { kind: "vaultKeyRewrap", vaultIds: ["vault-id-2"], remainingUnverified: 0 },
+    });
+
+    it("checkpointReregister では主操作を 1 つだけ出し、対象 Vault と未消化の件数を出す", async () => {
+      const b = bridge(() => ({ ok: true, view: reregister() }));
+      render(<App bridge={b} />);
+      const buttons = await screen.findAllByRole("button", { name: "チェックポイントを登録し直す" });
+      expect(buttons).toHaveLength(1);
+      expect(screen.queryByRole("button", { name: "署名鍵のチェックポイントを登録し直す" })).toBeNull();
+      expect(screen.getByText("vault-id-1")).toBeInTheDocument();
+      expect(screen.getByText("あと 1 件")).toBeInTheDocument();
+      fireEvent.click(buttons[0]!);
+      await waitFor(() => expect(b.sent).toContainEqual({ type: "checkpointBegin" }));
+    });
+
+    it("registryOlder では再登録ボタンを出さず、管理者への連絡を出す", async () => {
+      const b = bridge(() => ({ ok: true, view: older() }));
+      render(<App bridge={b} />);
+      expect(await screen.findByText("サーバの管理者に連絡してください")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /チェックポイント/ })).toBeNull();
+    });
+
+    it("vaultKeyRewrap では対象 Vault と鍵の保存し直しを出し、再登録ボタンを出さない", async () => {
+      const b = bridge(() => ({ ok: true, view: rewrap() }));
+      render(<App bridge={b} />);
+      expect(await screen.findByText(VAULT_KEY_REWRAP)).toBeInTheDocument();
+      expect(screen.getByText("vault-id-2")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /チェックポイント/ })).toBeNull();
+    });
   });
 
   describe("拡張に出す Vault の変更（ADR 0014 の 9-4）", () => {

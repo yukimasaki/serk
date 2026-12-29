@@ -79,7 +79,10 @@ export function startBackground(): void {
     const request = externalRequest(message, sender);
     if (!request || !sender.origin) return false;
     void forwardToHost(sender.origin, request)
-      .then(sendResponse)
+      .then(async (result) => {
+        await notifyCheckpoint(controller, request, result);
+        sendResponse(result);
+      })
       .catch((err: unknown) => sendResponse({
         ok: false, error: { message: err instanceof Error ? err.message : "Windows サービスに接続できません。" },
       }));
@@ -105,4 +108,18 @@ export function startBackground(): void {
   chrome.runtime.onInstalled.addListener(() => void controller.start().catch(() => undefined));
 
   void controller.start().catch(() => undefined);
+}
+
+/** チェックポイント登録の中継結果を `Controller` に返す。完了応答だけを扱う。 */
+async function notifyCheckpoint(controller: Controller, request: object, result: unknown): Promise<void> {
+  const type = (request as { type?: unknown }).type;
+  if (type !== "checkpoint_offer" && type !== "checkpoint_finish") return;
+  const reply = result as { ok?: boolean; result?: { stored?: boolean; remaining_unverified?: number } } | null;
+  if (reply?.ok !== true) {
+    if (type === "checkpoint_finish") await controller.checkpointCompleted(false);
+    return;
+  }
+  if (reply.result?.stored === true) {
+    await controller.checkpointCompleted(true, reply.result.remaining_unverified);
+  }
 }

@@ -5,9 +5,11 @@
  */
 import type { ServerVault } from "@web/api/client";
 import { CREATOR_PIN_REREGISTER } from "../src/core/controller";
+import type { SeedVault } from "../src/test/seed";
 import { World } from "./world";
 
 const OTHER_ORIGIN = "https://other.example.com";
+const login = (title: string) => ({ title, username: "alice", password: "site-password-1" });
 
 let world: World | undefined;
 let other: World | undefined;
@@ -27,10 +29,14 @@ const resultOf = (m: Record<string, unknown>) => {
 };
 
 /** 別 PC で Vault を作り、1 台目で署名鍵の状態を取り込んで預託・ポリシー追加まで済ませる。 */
-async function twoDevices(): Promise<{ w: World; remote: World; vault: ServerVault; signerId: string }> {
-  const w = (world = await World.start());
+async function twoDevices(
+  vaults: SeedVault[] = [],
+  prepare?: (w: World) => Promise<void>,
+): Promise<{ w: World; remote: World; vault: ServerVault; signerId: string }> {
+  const w = (world = await World.start(vaults));
   await w.pair();
   await w.registerCreator();
+  if (prepare) await prepare(w);
   const remote = (other = await w.otherDevice());
   const vault = await remote.createVault("別 PC の Vault");
   await remote.importLogin(vault, "FromOtherPc");
@@ -76,29 +82,97 @@ it("別 PC で作った Vault が、預託と extension-vaults --add のあと�
   expect(synced.view.items.map((i) => i.title)).toEqual(["FromOtherPc"]);
 });
 
-it("別 PC の署名鍵を失効させて状態を更新すると、形 2 の鍵が落ちて候補から外れる", async () => {
-  const { w, remote, vault, signerId } = await twoDevices();
+it("別 PC の署名鍵を追加しても、拡張のチェックポイント再登録と再解錠で預け直さずに :c: Vault が戻る", async () => {
+  const { w, vault } = await twoDevices();
   expect((await w.extensionLogin()).ok).toBe(true);
   expect((await w.call({ type: "unlockAgent" })).view.vaults).toMatchObject([{ id: vault.id, state: "ok" }]);
 
-  const wrapped: (string | null)[] = [];
+  // 3 台目の署名鍵を追加して一覧の版を進める
+  const third = await w.otherDevice();
+  other?.agent.stop();
+  other = third;
+  const stopped = await w.call({ type: "sync" });
+  expect(stopped.view.notices).toContain(CREATOR_PIN_REREGISTER);
+  expect(stopped.view.creatorIssue).toMatchObject({ kind: "checkpointReregister", vaultIds: [vault.id] });
+  expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
+
+  const approvalsBefore = w.agent.approvals.length;
+  const deposit = vi.spyOn(w, "beginDeposit");
+  const completed = await w.checkpointFromExtension();
+  expect(completed.ok, JSON.stringify(completed.view.notices)).toBe(true);
+  expect(completed.view.status).toBe("locked");
+  expect(completed.view.notices).toEqual([]);
+  expect(completed.view.creatorIssue).toBeNull();
+
+  const unlocked = await w.call({ type: "unlockAgent" });
+  expect(unlocked.ok, JSON.stringify(unlocked.view.notices)).toBe(true);
+  expect(unlocked.view.vaults).toMatchObject([{ id: vault.id, name: "別 PC の Vault", state: "ok" }]);
+  expect((await w.call({ type: "sync" })).view.items.map((i) => i.title)).toEqual(["FromOtherPc"]);
+  expect(deposit).not.toHaveBeenCalled();
+  // チェックポイントの登録 1 回＋再解錠 1 回
+  expect(w.agent.approvals.length - approvalsBefore).toBe(2);
+});
+
+it("別 PC の署名鍵を失効させると、拡張の再登録で失効 :c: 鍵だけが消え、有効な Vault は残る", async () => {
+  let cli: ServerVault | undefined;
+  let web: ServerVault | undefined;
+  let own: ServerVault | undefined;
+  const { w, remote, vault, signerId } = await twoDevices(
+    [
+      { name: "CLI", items: [login("CLI のログイン")] },
+      { name: "WebUI", items: [login("WebUI のログイン")] },
+    ],
+    async (w) => {
+      [cli, web] = await Promise.all(w.seeded.vaults.map((v) => w.api.vault(v.id)));
+      await w.storeVaultKey(cli!);
+      await w.depositSymmetric(web!);
+      own = await w.createVault("この PC の Vault");
+      await w.importLogin(own, "この PC のログイン");
+      for (const v of [cli!, web!, own]) await w.exposeToExtension(v);
+    },
+  );
+
+  expect((await w.extensionLogin()).ok).toBe(true);
+  expect((await w.call({ type: "unlockAgent" })).ok).toBe(true);
+  const revokedWrap: (string | null)[] = [];
   w.agent.relay = (m) => {
     const result = resultOf(m);
-    if (result) wrapped.push(...result.vaults.map((v) => v.wrapped));
+    if (result) {
+      for (const v of result.vaults) if (v.vault_id === vault.id) revokedWrap.push(v.wrapped);
+    }
     return m;
   };
-  await remote.revokeCreator(signerId);
-  await w.registerCheckpoint();
-  const synced = await w.call({ type: "sync" });
-  expect(synced.view.vaults.every((v) => v.state !== "ok")).toBe(true);
-  expect(synced.view.items).toEqual([]);
-  expect(synced.view.notices).toContain(CREATOR_PIN_REREGISTER);
 
-  expect((await w.call({ type: "lock" })).ok).toBe(true);
+  await remote.revokeCreator(signerId);
+  const stopped = await w.call({ type: "sync" });
+  expect(stopped.view.creatorIssue).toMatchObject({ kind: "checkpointReregister" });
+  expect(stopped.view.creatorIssue?.vaultIds).toEqual(expect.arrayContaining([vault.id, own!.id]));
+
+  const completed = await w.checkpointFromExtension();
+  expect(completed.ok, JSON.stringify(completed.view.notices)).toBe(true);
+  expect(completed.view.notices).toEqual([]);
+  expect(completed.view.creatorIssue).toBeNull();
+
   const unlocked = await w.call({ type: "unlockAgent" });
-  expect(unlocked.ok).toBe(false);
-  expect(wrapped.at(-1)).toBeNull();
+  expect(unlocked.ok, JSON.stringify(unlocked.view.notices)).toBe(true);
+  expect(unlocked.view.vaults.map((v) => [v.id, v.state])).toEqual(
+    expect.arrayContaining([
+      [cli!.id, "ok"],
+      [web!.id, "ok"],
+      [own!.id, "ok"],
+      [vault.id, "needsUnlock"],
+    ]),
+  );
+  expect((await w.call({ type: "sync" })).view.items.map((i) => i.title).sort()).toEqual(
+    ["CLI のログイン", "WebUI のログイン", "この PC のログイン"].sort(),
+  );
+  // 失効した署名鍵の :c: 鍵だけが常駐サービスから消え、有効な鍵は残る
+  expect((await w.agent.cli<{ key_ids: string[] }>("vault_key_ids", { vault_id: vault.id })).key_ids).toEqual([]);
+  for (const v of [cli!, web!, own!]) {
+    expect((await w.agent.cli<{ key_ids: string[] }>("vault_key_ids", { vault_id: v.id })).key_ids.length).toBeGreaterThan(0);
+  }
   expect(w.controller.holdsVaultKey(vault.id)).toBe(false);
+  expect(revokedWrap.at(-1)).toBeNull();
 });
 
 it("中継が相手を書き換えたら、別 PC の Vault も開けない", async () => {

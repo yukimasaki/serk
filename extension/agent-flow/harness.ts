@@ -85,7 +85,15 @@ export class AgentHarness {
 
   /** ホストに 1 つのメッセージを送り、応答を返す（WebUI の専用ページからの要求の中継）。 */
   async forward(message: object): Promise<unknown> {
-    return (await this.send("host", message)).replies.find((m) => m.type === "result");
+    const reply = await this.send("host", message);
+    // 本物のホストと同じく、状態の知らせはつないでいる拡張にも届ける
+    for (const m of reply.replies) {
+      if (m.type === "status") {
+        const relayed = this.relay(m);
+        this.listeners.forEach((l) => l(relayed));
+      }
+    }
+    return reply.replies.find((m) => m.type === "result");
   }
 
   /** 拡張の `chrome.runtime.connectNative`。 */

@@ -17,7 +17,7 @@ const ITEMS: RestoreScope = { accountKey: false, vaults: 0, creators: false, ite
 function view(patch: Partial<View> = {}): View {
   return {
     status: "locked", approval: null, accountChanged: null, serverUrl: SERVER, email: EMAIL, secretKeyStored: true, autoLockMinutes: 15, autoLockChoices: [1, 5, 15, 30, 60, 240],
-    candidates: [], vaults: [], items: [], notices: [], recoveryNotice: null, syncing: false, matches: [], agent: null, agentFingerprint: null,
+    candidates: [], vaults: [], items: [], notices: [], creatorIssue: null, recoveryNotice: null, syncing: false, matches: [], agent: null, agentFingerprint: null,
     ...patch,
   };
 }
