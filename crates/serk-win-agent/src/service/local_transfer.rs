@@ -1317,17 +1317,20 @@ impl<P: Platform> Service<P> {
                 self.core().shown_vault(vault_id, 64),
                 *key_epoch,
                 None,
+                None,
                 peer,
             ),
             TransferSubject::CreatedVaultKey {
                 vault_id,
                 key_epoch,
                 extension,
+                signer_id,
                 ..
             } => ConfirmText::vault_key_deposit(
                 self.core().shown_vault(vault_id, 64),
                 *key_epoch,
                 Some(*extension),
+                self.other_device_info(id, &request.scope, &transfer.account_tag, signer_id),
                 peer,
             ),
             TransferSubject::CreatorCheckpoint | TransferSubject::CreatorKeyStates { .. } => {

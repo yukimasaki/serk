@@ -335,7 +335,7 @@ describe("偽の要求を見分けるための情報", () => {
     }
   });
 
-  it.each(["marks", "deposit", "created_deposit", "creation", "creator_checkpoint", "creator_registration", "pairing"] as const)(
+  it.each(["marks", "deposit", "created_deposit", "created_deposit_other_device", "creation", "creator_checkpoint", "creator_registration", "pairing"] as const)(
     "%s も、サーバとアカウント ID を畳まずに出す",
     (name) => {
       show(name);
@@ -344,6 +344,19 @@ describe("偽の要求を見分けるための情報", () => {
       expect(tagNear(screen.getByText(/^CLI（WSL）/))).toBe("未確認");
     },
   );
+
+  it("別のデバイスの署名鍵で作った Vault は、作成元・署名鍵 ID・状態・一覧の版を一覧より上に出す", () => {
+    show("created_deposit_other_device");
+    const p = promptOf("created_deposit_other_device");
+    const lead = screen.getByText("別のデバイスの署名鍵で作成した Vault");
+    const list = document.querySelector(".brand-vault-id")!;
+    expect(lead.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    for (const item of p.items) {
+      expect(screen.getByText(item.value)).toBeInTheDocument();
+    }
+    expect(p.items.find((i) => i.label === "署名鍵 ID")?.mono).toBe(true);
+    expect(p.items.find((i) => i.label === "一覧の版とダイジェスト")?.mono).toBe(true);
+  });
 
   it("別のプログラムが拡張機能に合わせて鍵を求める・攻撃者のブラウザを登録させる：確認コードと、違うときの操作を出す", () => {
     for (const [name, code] of [

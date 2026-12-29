@@ -7342,6 +7342,51 @@ mod tests {
             self.pairing = pair_browser(&self.signed, &self.setup.service_account(), true);
         }
 
+        /// 別 PC の署名鍵の状態を、このデバイスの控えと今のペアリングに登録する。
+        fn install_signer_states(
+            &self,
+            states: &[(&str, serk_core::local_transfer::CreatorSignerState)],
+        ) {
+            use serk_core::local_transfer::CreatorStatesResponse;
+
+            let scope = self.setup.scope.clone();
+            let signer_ids: Vec<String> = states.iter().map(|(id, _)| (*id).to_owned()).collect();
+            let mut state_scope = scope.clone();
+            state_scope.subject = TransferSubject::CreatorKeyStates { signer_ids };
+            let response = CreatorStatesResponse {
+                registry: self.setup.checkpoint.clone(),
+                states: states
+                    .iter()
+                    .map(|(id, state)| ((*id).to_owned(), *state))
+                    .collect(),
+            };
+            let generation = self
+                .signed
+                .svc
+                .core()
+                .generation(self.signed.svc.now())
+                .unwrap();
+            let pairing_id = self
+                .pairing
+                .service_id(&scope.origin, &scope.account_id)
+                .unwrap();
+            let slot =
+                serk_core::local_transfer::pairing_slot(&scope.origin, &scope.account_id).unwrap();
+            let pairing_number = self.signed.mock.st().pairing_numbers.current(&slot);
+            let reply = self.signed.svc.install_creator_states(
+                None,
+                &scope,
+                &state_scope,
+                &self.setup.account_tag,
+                generation,
+                &pairing_id,
+                pairing_number,
+                &self.setup.checkpoint,
+                &response,
+            );
+            assert_eq!(reply.error_code(), None, "{reply:?}");
+        }
+
         fn begin_line(&self, id: &str) -> String {
             json!({"v": 2, "cmd": "begin_vault_creation", "vault_creation": {
                 "setup": self.setup, "request_id": id, "name": "Development", "description": "",
@@ -7842,7 +7887,7 @@ mod tests {
         assert!(c.passes_to_extension("old"));
     }
 
-    /// 別の端末のサービスが署名したラップは、鍵だけを預かる。拡張には渡さず、理由を返す。
+    /// 別の端末のサービスが署名したラップは、状態が確認されるまで鍵だけを預かり、理由を返す。
     #[test]
     fn web_deposit_of_a_vault_created_elsewhere_is_kept_from_the_extension() {
         let c = Creator::new();
@@ -7855,7 +7900,7 @@ mod tests {
         assert_eq!(challenge.0["ok"], true);
         assert_eq!(
             c.commit_deposit(&challenge.1)["result"],
-            json!({"stored": true, "recorded": false, "reason": "created_by_another_service"})
+            json!({"stored": true, "recorded": false, "reason": "creator_key_unverified"})
         );
         assert!(c.has_key("elsewhere"));
         assert!(c.record("elsewhere").is_none());
@@ -7876,6 +7921,102 @@ mod tests {
         });
         assert_eq!(code(&c.deposit(&forged)), "bad_request");
         assert!(!c.has_key("elsewhere-2"));
+    }
+
+    #[test]
+    fn web_deposit_of_a_vault_created_elsewhere_with_an_active_signer_reaches_the_extension() {
+        use serk_core::local_transfer::CreatorSignerState;
+
+        let c = Creator::new();
+        let foreign = c.foreign_vault("elsewhere");
+        let signer_id = serk_core::creator::SignedVaultWrap::parse(&foreign.wrapped_key)
+            .unwrap()
+            .signer_id;
+        c.install_signer_states(&[(signer_id, CreatorSignerState::Active)]);
+        let d = c.deposit_of(&foreign);
+        let begun = c.begin_deposit(&d.scope);
+        assert_eq!(
+            begun["result"]["offer"]["request"]["scope"]["subject"]["extension"],
+            true
+        );
+        assert_eq!(
+            c.deposit(&d)["result"],
+            json!({"stored": true, "recorded": true, "reason": null})
+        );
+        let record = c.record("elsewhere").expect("record");
+        assert_eq!(
+            record.route,
+            crate::key_records::RecordRoute::CreatorDeposited
+        );
+        let creator = record.creator.expect("creator");
+        assert_eq!(creator.signing_key_id, signer_id);
+        assert_eq!(creator.state, crate::key_records::CreatorState::Verified);
+        assert_eq!(creator.registry_version, c.setup.checkpoint.version);
+        c.expose(&["elsewhere"]);
+        assert!(c.passes_to_extension("elsewhere"));
+    }
+
+    #[test]
+    fn web_deposit_of_another_device_refuses_revoked_unverified_old_pairing_and_conflict() {
+        use serk_core::local_transfer::CreatorSignerState;
+
+        let mut c = Creator::new();
+        let foreign = c.foreign_vault("elsewhere");
+        let signer_id = serk_core::creator::SignedVaultWrap::parse(&foreign.wrapped_key)
+            .unwrap()
+            .signer_id;
+        let d = c.deposit_of(&foreign);
+        c.install_signer_states(&[(signer_id, CreatorSignerState::Revoked)]);
+        assert_eq!(
+            c.deposit(&d)["result"],
+            json!({"stored": true, "recorded": false, "reason": "creator_key_revoked"})
+        );
+        assert!(c.has_key("elsewhere"));
+        assert!(c.record("elsewhere").is_none());
+        c.expose(&["elsewhere"]);
+        assert!(!c.passes_to_extension("elsewhere"));
+
+        // 一覧に無い署名鍵 ID（未確認）
+        c.install_signer_states(&[(&"c".repeat(32), CreatorSignerState::Active)]);
+        let absent = c.deposit_of(&c.foreign_vault("absent"));
+        assert_eq!(
+            c.deposit(&absent)["result"],
+            json!({"stored": true, "recorded": false, "reason": "creator_key_unverified"})
+        );
+        assert!(c.record("absent").is_none());
+
+        // 有効でも、控えと違う版の確認値は受けない
+        c.install_signer_states(&[(signer_id, CreatorSignerState::Active)]);
+        let mut mismatch = c.deposit_of(&c.foreign_vault("mismatch"));
+        mismatch.registry.version += 1;
+        assert_eq!(code(&c.deposit(&mismatch)), "bad_request");
+        assert!(c.record("mismatch").is_none());
+
+        // ペアリングをやり直すと、前のペアリングで確認した状態は有効にならない
+        c.replace_pairing();
+        assert_eq!(c.register()["result"]["stored"], true);
+        let replaced = c.deposit_of(&c.foreign_vault("replaced"));
+        assert_eq!(
+            c.deposit(&replaced)["result"],
+            json!({"stored": true, "recorded": false, "reason": "creator_key_unverified"})
+        );
+        assert!(c.record("replaced").is_none());
+
+        // 有効な署名鍵でも、この端末で作った記録と衝突するラップは断る
+        let draft = c.begin("old");
+        assert_eq!(c.commit(&draft)["result"]["recorded"], true);
+        let clash = c.foreign_vault("old");
+        let clash_signer = serk_core::creator::SignedVaultWrap::parse(&clash.wrapped_key)
+            .unwrap()
+            .signer_id;
+        c.install_signer_states(&[(clash_signer, CreatorSignerState::Active)]);
+        let mut conflict = c.deposit_of(&clash);
+        created_subject(&mut conflict.scope, |_, extension, _| *extension = true);
+        assert_eq!(code(&c.deposit(&conflict)), "bad_request");
+        assert_eq!(
+            c.record("old").unwrap().route,
+            crate::key_records::RecordRoute::CreatorVerified
+        );
     }
 
     #[test]

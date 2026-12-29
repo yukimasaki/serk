@@ -12,13 +12,44 @@ use serk_core::vault_creation::CreatorServiceAccount;
 
 use super::local_transfer::ApprovedDeposit;
 use super::*;
+use crate::confirm_text::OtherDeviceInfo;
 use crate::key_records::{CreatorMetadata, CreatorState, RecordRoute};
+
+/// 別のデバイスの署名鍵の状態（ADR 0020 の「記録を作る範囲」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OtherSignerStatus {
+    Active,
+    Revoked,
+    Unverified,
+}
+
+impl OtherSignerStatus {
+    /// 拡張に出せない理由（`store_created_vault_deposit` の `reason`）。
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::Revoked => Some("creator_key_revoked"),
+            Self::Unverified => Some("creator_key_unverified"),
+        }
+    }
+
+    /// 承認の画面に出す状態。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Active => "有効",
+            Self::Revoked => "失効",
+            Self::Unverified => "未確認",
+        }
+    }
+}
 
 /// 確かめた預託。
 pub(super) struct CheckedDeposit {
     key: SymmetricKey,
-    /// 拡張に渡すための記録。このサービスが署名したラップでなければ無い。
+    /// 拡張に渡すための記録。自分の署名または今のペアリングで有効な別 PC の署名でなければ無い。
     record: Option<KeyRecord>,
+    /// 記録を作れなかった理由（CLI の案内に使う）。
+    reason: Option<&'static str>,
 }
 
 fn account(scope: &Scope, account_tag: &str) -> CreatorServiceAccount {
@@ -136,7 +167,7 @@ impl<P: Platform> Service<P> {
         else {
             return Ok(None);
         };
-        self.creator_setup_for_deposit(id, scope, account_tag)?;
+        let source = self.creator_setup_for_deposit(id, scope, account_tag)?;
         let (signer, _) = self
             .platform
             .creator_signing_key(&scope.account_id)
@@ -161,12 +192,135 @@ impl<P: Platform> Service<P> {
         }
         // 別の識別子の鍵が残っていれば、預けても拡張に渡らない（ADR 0014 の 9-1）
         let others = self.other_deposit_tags(id, &target)?;
+        let own_signer = signer.signer_id() == *signer_id;
+        let active = if own_signer {
+            true
+        } else {
+            match self.device_pin(id, scope) {
+                Ok(Some(pin)) => {
+                    self.other_signer_status(id, scope, signer_id, account_tag, &source, &pin)?
+                        == OtherSignerStatus::Active
+                }
+                _ => false,
+            }
+        };
         Ok(Some(
-            signer.signer_id() == *signer_id
+            active
                 && others.is_empty()
                 && !prompts
                 && !self.has_unrestored_key(id, target.key())?,
         ))
+    }
+
+    /// このデバイスに控えた署名鍵一覧の確認値。控えが無ければ `None`。
+    fn device_pin(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+    ) -> Result<Option<CreatorRegistryPin>, Response> {
+        let pin_scope = Scope {
+            subject: TransferSubject::CreatorCheckpoint,
+            ..scope.clone()
+        };
+        self.platform
+            .load_creator_checkpoint(&pin_scope)
+            .map_err(|err| platform_err(id, err))
+    }
+
+    /// 別のデバイスの署名鍵が、このデバイスの控えと今のペアリングで「有効」と確認されているか。
+    ///
+    /// 失効一覧にある ID は失効、状態の記録が無い・MAC が合わない・版やダイジェストが控えと違う・
+    /// 前のペアリングのものは未確認として扱う（ADR 0020 の「記録を作る範囲」）。
+    pub(super) fn other_signer_status(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        signer_id: &str,
+        account_tag: &str,
+        source: &CreatorSetupSource,
+        pin: &CreatorRegistryPin,
+    ) -> Result<OtherSignerStatus, Response> {
+        let Some(sealed) = self
+            .platform
+            .load_creator_key_states()
+            .map_err(|err| platform_err(id, err))?
+        else {
+            return Ok(OtherSignerStatus::Unverified);
+        };
+        let unlock_key = self
+            .platform
+            .obtain_unlock_key()
+            .map_err(|err| platform_err(id, err))?;
+        let states = sealed
+            .open(&unlock_key)
+            .map_err(|_| Response::err(id, ErrorCode::Internal, "署名鍵の状態を読めません"))?;
+        if states.is_revoked(
+            &scope.origin,
+            &scope.account_id,
+            &scope.account_key_id,
+            signer_id,
+        ) {
+            return Ok(OtherSignerStatus::Revoked);
+        }
+        let pairing_is_current = self.pairing_is_current(
+            &scope.origin,
+            &scope.account_id,
+            account_tag,
+            &source.pairing_id,
+            source.pairing_number,
+        );
+        if states.is_active(
+            &unlock_key,
+            signer_id,
+            scope,
+            pin,
+            &source.pairing_id,
+            source.pairing_number,
+            pairing_is_current,
+        ) {
+            Ok(OtherSignerStatus::Active)
+        } else {
+            Ok(OtherSignerStatus::Unverified)
+        }
+    }
+
+    /// 承認の画面に出す、別のデバイスの署名鍵の確認値。自分の署名鍵なら `None`。
+    pub(super) fn other_device_info(
+        &self,
+        id: Option<u64>,
+        scope: &Scope,
+        account_tag: &str,
+        signer_id: &str,
+    ) -> Option<OtherDeviceInfo> {
+        let (own, _) = self.platform.creator_signing_key(&scope.account_id).ok()?;
+        if own.signer_id() == signer_id {
+            return None;
+        }
+        let source = self
+            .creator_setup_for_deposit(id, scope, account_tag)
+            .ok()?;
+        let pin = self.device_pin(id, scope).ok().flatten()?;
+        let status = self
+            .other_signer_status(id, scope, signer_id, account_tag, &source, &pin)
+            .ok()?;
+        let notice = match status {
+            OtherSignerStatus::Active => None,
+            OtherSignerStatus::Revoked => Some(
+                "別のデバイスの署名鍵が失効しています。署名鍵のチェックポイントを登録し直してください"
+                    .to_owned(),
+            ),
+            OtherSignerStatus::Unverified => Some(
+                "別のデバイスの署名鍵の状態を確認できません。署名鍵のチェックポイントを登録し直してください"
+                    .to_owned(),
+            ),
+        };
+        Some(OtherDeviceInfo {
+            signing_key_id: signer_id.to_owned(),
+            state: status.label(),
+            registry_version: pin.version,
+            registry_digest: pin.digest.chars().take(12).collect(),
+            notice,
+        })
     }
 
     /// 毎回の承認の Vault か。拡張には渡さない（ADR 0014 の 6）。
@@ -327,7 +481,34 @@ impl<P: Platform> Service<P> {
                 },
             )
             .map_err(|err| engine_err(id, &err))?;
-        let record = if signer.signer_id() == *signer_id {
+        let registry_digest = URL_SAFE_NO_PAD
+            .decode(&payload.registry.digest)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(invalid)?;
+        let make_record = |route: RecordRoute| KeyRecord {
+            origin: scope.origin.clone(),
+            account_id: scope.account_id.clone(),
+            account_tag: deposit.tag.clone(),
+            vault_id: vault_id.clone(),
+            generation: *generation,
+            key_epoch: *key_epoch,
+            route,
+            pairing_id: deposit.pairing_id.clone(),
+            pairing_number: deposit.pairing_number,
+            mac: String::new(),
+            creator: Some(CreatorMetadata {
+                account_key_id: scope.account_key_id.clone(),
+                recipient_key_id: recipient_key_id.clone(),
+                recipient_key_epoch: *recipient_generation,
+                signing_key_id: signer_id.clone(),
+                wrapped_key_sha256: digest,
+                registry_version: payload.registry.version,
+                registry_digest,
+                state: CreatorState::Verified,
+            }),
+        };
+        let (record, reason) = if signer.signer_id() == *signer_id {
             let binding = PublicVaultKeyBinding {
                 recipient: AccountEncryptionBinding {
                     account_id: &scope.account_id,
@@ -340,42 +521,35 @@ impl<P: Platform> Service<P> {
             signer
                 .verify_own_wrap(&scope.account_key_id, &binding, &payload.wrapped_key)
                 .map_err(|_| invalid())?;
-            let registry_digest = URL_SAFE_NO_PAD
-                .decode(&payload.registry.digest)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(invalid)?;
-            Some(KeyRecord {
-                origin: scope.origin.clone(),
-                account_id: scope.account_id.clone(),
-                account_tag: deposit.tag.clone(),
-                vault_id: vault_id.clone(),
-                generation: *generation,
-                key_epoch: *key_epoch,
-                // 自分で作った記録と同じラップ・同じ鍵なら、自分で作ったという印を残す
-                route: if own_record {
-                    RecordRoute::CreatorVerified
-                } else {
-                    RecordRoute::CreatorDeposited
-                },
-                pairing_id: deposit.pairing_id.clone(),
-                pairing_number: deposit.pairing_number,
-                mac: String::new(),
-                creator: Some(CreatorMetadata {
-                    account_key_id: scope.account_key_id.clone(),
-                    recipient_key_id: recipient_key_id.clone(),
-                    recipient_key_epoch: *recipient_generation,
-                    signing_key_id: signer_id.clone(),
-                    wrapped_key_sha256: digest,
-                    registry_version: payload.registry.version,
-                    registry_digest,
-                    state: CreatorState::Verified,
-                }),
-            })
+            // 自分で作った記録と同じラップ・同じ鍵なら、自分で作ったという印を残す
+            let route = if own_record {
+                RecordRoute::CreatorVerified
+            } else {
+                RecordRoute::CreatorDeposited
+            };
+            (Some(make_record(route)), None)
         } else {
-            None
+            // 別のデバイスの署名鍵は、このデバイスの控えと今のペアリングで有効と確認できたときだけ記録する
+            let status = self.other_signer_status(
+                id,
+                scope,
+                signer_id,
+                &deposit.tag,
+                &source,
+                &payload.registry,
+            )?;
+            match status {
+                OtherSignerStatus::Active => {
+                    (Some(make_record(RecordRoute::CreatorDeposited)), None)
+                }
+                other => (None, other.reason()),
+            }
         };
-        Ok(CheckedDeposit { key, record })
+        Ok(CheckedDeposit {
+            key,
+            record,
+            reason,
+        })
     }
 
     /// もう一度確かめてから、記録、鍵の順に保存する。`recorded` が偽なら、拡張には出せない。
@@ -386,7 +560,11 @@ impl<P: Platform> Service<P> {
     ) -> Response {
         // 保存を終えるまで、控えと受取先の登録を変えさせない
         let _serial = lock_ignoring_poison(&self.creator_lock);
-        let CheckedDeposit { key, record } = match self.check_created_deposit(id, deposit) {
+        let CheckedDeposit {
+            key,
+            record,
+            reason,
+        } = match self.check_created_deposit(id, deposit) {
             Ok(checked) => checked,
             Err(response) => return response,
         };
@@ -447,6 +625,8 @@ impl<P: Platform> Service<P> {
                 // 拡張に出せない理由（CLI が案内に使う）。毎回の承認は、ほかの理由を直しても変わらないので先に見る
                 let reason = if prompts {
                     Some("prompt_every_time")
+                } else if reason.is_some() {
+                    reason
                 } else if !recorded {
                     Some("created_by_another_service")
                 } else if !others.is_empty() {

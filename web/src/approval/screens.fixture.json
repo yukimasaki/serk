@@ -160,6 +160,79 @@
       }
     ]
   },
+  "created_deposit_other_device": {
+    "approve_label": "鍵を保存",
+    "code": null,
+    "command": null,
+    "details": [
+      {
+        "label": "鍵の世代",
+        "mono": false,
+        "value": "1"
+      }
+    ],
+    "heading": "Vault の鍵の保存",
+    "items": [
+      {
+        "label": "署名鍵 ID",
+        "mono": true,
+        "value": "TvSIukCGrF23Edqvdh9ImA"
+      },
+      {
+        "label": "署名鍵の状態",
+        "mono": false,
+        "value": "有効"
+      },
+      {
+        "label": "一覧の版とダイジェスト",
+        "mono": true,
+        "value": "v2 AAAAAAAAAAAA"
+      },
+      {
+        "label": "拡張機能での使用",
+        "mono": false,
+        "value": "可"
+      }
+    ],
+    "lead_items": [
+      {
+        "label": "作成元",
+        "mono": false,
+        "value": "別のデバイスの署名鍵で作成した Vault"
+      }
+    ],
+    "notices": [],
+    "operation": "vault_key_store",
+    "requester": {
+      "kind": "cli",
+      "label": "CLI（WSL）",
+      "peer": {
+        "account_id": "AQEBAQEBAQEBAQEBAQEBAQ",
+        "origin": "https://serk.example.com"
+      },
+      "verified_pid": null
+    },
+    "timed": null,
+    "vaults": [
+      {
+        "folded": false,
+        "label": null,
+        "more": 0,
+        "peer": null,
+        "vaults": [
+          {
+            "change": null,
+            "effects": [],
+            "id": "Zx5g1IYGEbFNJo52OPh7YQ",
+            "name": null,
+            "name_alert": false,
+            "name_unverified": false,
+            "sensitive": false
+          }
+        ]
+      }
+    ]
+  },
   "creation": {
     "approve_label": "作成",
     "code": null,
