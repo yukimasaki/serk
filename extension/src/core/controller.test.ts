@@ -6074,3 +6074,61 @@ describe("トークンの取り替え（ADR 0007 の 2-1）", () => {
     await vi.waitFor(() => expect(platform.local.read(LOCAL_REVOCATIONS)).toBeUndefined());
   });
 });
+
+describe("checkpoint_begin（ADR 0020）", () => {
+  it("ペアリングが無ければ要求を作らず、serk agent pair-web を案内する", async () => {
+    const c = new Controller(platform);
+    await signIn(c);
+    const res = await call(c, { type: "checkpointBegin" });
+    expect(res.ok).toBe(false);
+    if (res.ok) throw new Error("ペアリングが無いのに成功した");
+    expect(res.error).toContain("serk agent pair-web");
+  });
+
+  it("常駐サービスの要求を始め、返った登録画面を開く", async () => {
+    server.accountApi = true;
+    server.keyHierarchyV2 = true;
+    const pin = {
+      account_id: server.user(EMAIL).accountId,
+      account_key_id: "a".repeat(32),
+      version: 1,
+      digest: "A".repeat(43),
+    };
+    server.creatorCheckpoints.set(EMAIL, pin);
+    const listeners: ((m: unknown) => void)[] = [];
+    const sent: unknown[] = [];
+    const page = `${BASE}/setup/creator-checkpoint#request=AAAAAAAAAAAAAAAAAAAAAA`;
+    platform.connectNative = () => {
+      queueMicrotask(() => listeners.forEach((f) => f({
+        type: "status", locked: false, lock_epoch: 1, unlock_generation: 1, policy_version: 1,
+        transfer_formats: [2, 3], unlock_timeout_secs: 900,
+        extension_permissions: [{ vault_id: loginVault().id, origin: BASE, account_id: server.user(EMAIL).accountId }],
+      })));
+      return {
+        postMessage: (m: unknown) => {
+          sent.push(m);
+          const req = m as { id: number; type: string };
+          if (req.type === "checkpoint_begin") {
+            queueMicrotask(() => listeners.forEach((f) => f({ type: "result", id: req.id, ok: true, result: { page } })));
+          }
+        },
+        onMessage: (f: (m: unknown) => void) => void listeners.push(f),
+        onDisconnect: () => undefined,
+        disconnect: () => undefined,
+      };
+    };
+    const openTab = vi.fn(async () => undefined);
+    platform.openTab = openTab;
+    const c = new Controller(platform);
+    const login = await call(c, loginRequest({ reselect: false }));
+    expect(login.view.agent).toBe("connected");
+    const res = await call(c, { type: "checkpointBegin" });
+    expect(res.ok).toBe(true);
+    expect(sent).toContainEqual({
+      id: 1, type: "checkpoint_begin", checkpoint_origin: BASE,
+      checkpoint_account_id: server.user(EMAIL).accountId,
+      account_key_id: pin.account_key_id,
+    });
+    expect(openTab).toHaveBeenCalledExactlyOnceWith(page);
+  });
+});

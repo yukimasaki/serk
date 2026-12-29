@@ -23,6 +23,8 @@ pub(super) struct MockState {
     pub(super) unlock_calls: usize,
     pub(super) sealed: Option<SealedFile>,
     pub(super) key_records: Option<SealedRecords>,
+    pub(super) creator_key_states: Option<crate::creator_key_states::SealedCreatorKeyStates>,
+    pub(super) fail_key_states_save: bool,
     pub(super) pairing_numbers: PairingNumbers,
     pub(super) vault_names: crate::vault_names::VaultNames,
     pub(super) fail_names_save: bool,
@@ -39,6 +41,8 @@ pub(super) struct MockState {
     pub(super) fail_records_load: bool,
     /// 保存に成功した順（`"keys"`・`"records"`）。
     pub(super) save_log: Vec<&'static str>,
+    /// 失効一覧・状態・控えの保存順（`"revocations"`・`"states"`・`"checkpoint"`）。
+    pub(super) state_save_log: Vec<&'static str>,
     pub(super) on_unlock: Option<Hook>,
     pub(super) on_approve: Option<Hook>,
     /// `save_policy` で書いた版番号と本文。
@@ -209,7 +213,9 @@ impl Platform for Mock {
             scope.account_id.clone(),
             scope.account_key_id.clone(),
         );
-        self.st().checkpoints.insert(identity, pin.clone());
+        let mut st = self.st();
+        st.checkpoints.insert(identity, pin.clone());
+        st.state_save_log.push("checkpoint");
         Ok(())
     }
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
@@ -263,6 +269,38 @@ impl Platform for Mock {
         st.save_log.push("records");
         Ok(())
     }
+    fn load_creator_key_states(
+        &self,
+    ) -> Result<Option<crate::creator_key_states::SealedCreatorKeyStates>, PlatformError> {
+        Ok(self.st().creator_key_states.clone())
+    }
+
+    fn save_creator_revocations(
+        &self,
+        states: &crate::creator_key_states::SealedCreatorKeyStates,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        if st.fail_key_states_save {
+            return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+        }
+        st.creator_key_states = Some(states.clone());
+        st.state_save_log.push("revocations");
+        Ok(())
+    }
+
+    fn save_creator_key_states(
+        &self,
+        states: &crate::creator_key_states::SealedCreatorKeyStates,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        if st.fail_key_states_save {
+            return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+        }
+        st.creator_key_states = Some(states.clone());
+        st.state_save_log.push("states");
+        Ok(())
+    }
+
     fn load_web_pairing(
         &self,
         slot: &str,

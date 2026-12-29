@@ -1236,6 +1236,120 @@ impl Keyring {
             .map_err(to_js_error)?;
         serde_json::to_string(&reply).map_err(|_| malformed())
     }
+
+    /// 署名鍵 ID ごとの状態を、確認値と一緒にペアリング鍵で封じて返す（ADR 0020）。
+    ///
+    /// 要求の `scope` は完全一致を求め、一覧の MAC は Account Key で確かめる。状態は要求された ID だけを返す。
+    pub fn seal_local_creator_key_states(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        creator_registry: &str,
+        creator_pin: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        use serk_core::local_transfer::CreatorStatesResponse;
+
+        let malformed = || to_js_error(serk_core::Error::MalformedPayload);
+        let offer: Offer = serde_json::from_str(offer_json).map_err(|_| malformed())?;
+        let scope: Scope = serde_json::from_str(expected_json).map_err(|_| malformed())?;
+        let requested = scope
+            .subject
+            .key_state_signer_ids()
+            .ok_or_else(|| JsError::new("署名鍵の状態の要求が必要です"))?;
+        if offer.request.scope != scope {
+            return Err(malformed());
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        let registry: serk_core::creator::CreatorRegistry = serde_json::from_str(creator_registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let pin: serk_core::creator::CreatorRegistryPin = serde_json::from_str(creator_pin)
+            .map_err(|_| JsError::new("署名鍵一覧の確認済みの版が不正です"))?;
+        let (account_key_id, account) = self.account_key()?;
+        if *account_key_id != scope.account_key_id {
+            return Err(malformed());
+        }
+        let verified = registry
+            .verify(account, &scope.account_id, account_key_id, &pin)
+            .map_err(to_js_error)?;
+        let response =
+            CreatorStatesResponse::for_verified(&verified, requested).map_err(to_js_error)?;
+        let payload = response.to_vec().map_err(to_js_error)?;
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, &payload)
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| malformed())
+    }
+
+    /// 受取先の登録と、署名鍵 ID ごとの状態を一緒に封じて返す（ADR 0020）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_local_creator_registration_key_states(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        setup_json: &str,
+        creator_registry: &str,
+        creator_pin: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        use serk_core::local_transfer::CreatorRegistrationKeyStatesPayload;
+
+        let malformed = || to_js_error(serk_core::Error::MalformedPayload);
+        let offer: Offer = serde_json::from_str(offer_json).map_err(|_| malformed())?;
+        let scope: Scope = serde_json::from_str(expected_json).map_err(|_| malformed())?;
+        let (account_tag, signer_id, initialize, requested) = match &scope.subject {
+            Subject::CreatorRegistrationKeyStates {
+                account_tag,
+                signer_id,
+                initialize,
+                signer_ids,
+                ..
+            } => (account_tag, signer_id, *initialize, signer_ids),
+            _ => return Err(JsError::new("受取先の登録の要求が必要です")),
+        };
+        if offer.request.scope != scope {
+            return Err(malformed());
+        }
+        let setup: serk_core::vault_creation::CreatorSetup =
+            serde_json::from_str(setup_json).map_err(|_| malformed())?;
+        if setup.account_tag != *account_tag
+            || setup.signer_id != *signer_id
+            || setup.scope.subject != Subject::CreatorCheckpoint
+            || setup.scope.origin != scope.origin
+            || setup.scope.account_id != scope.account_id
+            || setup.scope.account_key_id != scope.account_key_id
+            || setup.checkpoint.account_key_id != scope.account_key_id
+        {
+            return Err(malformed());
+        }
+        if initialize && setup.checkpoint.version != 1 {
+            return Err(malformed());
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        let registry: serk_core::creator::CreatorRegistry = serde_json::from_str(creator_registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let pin: serk_core::creator::CreatorRegistryPin = serde_json::from_str(creator_pin)
+            .map_err(|_| JsError::new("署名鍵一覧の確認済みの版が不正です"))?;
+        let (account_key_id, account) = self.account_key()?;
+        if *account_key_id != scope.account_key_id || pin != setup.checkpoint {
+            return Err(malformed());
+        }
+        let verified = registry
+            .verify(account, &scope.account_id, account_key_id, &pin)
+            .map_err(to_js_error)?;
+        let states =
+            serk_core::local_transfer::CreatorStatesResponse::for_verified(&verified, requested)
+                .map_err(to_js_error)?;
+        let payload = CreatorRegistrationKeyStatesPayload { setup, states }
+            .to_vec()
+            .map_err(to_js_error)?;
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, &payload)
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| malformed())
+    }
 }
 
 impl Keyring {
@@ -2140,6 +2254,131 @@ mod tests {
             },
         ] {
             assert!(recipient.unwrap_v2(&wrapped, &changed).is_err());
+        }
+    }
+
+    /// 確認値と署名鍵 ID ごとの状態を、Account Key で検証した一覧から返す。
+    #[test]
+    fn creator_key_states_reply_verifies_the_registry_mac_and_scope() {
+        use serk_core::creator::{CreatorRegistry, CreatorSigner};
+        use serk_core::local_transfer::{
+            CreatorSignerState, CreatorStatesResponse, PairingKey, Pending, Subject,
+        };
+
+        let mut kr = keyring();
+        let account_id = "AAECAwQFBgcICQoLDA0ODw";
+        let account_key_id = "a".repeat(32);
+        let account = serk_core::keys::AccountKey::from_bytes([7; 32]);
+        kr.set_account(&account_key_id, account.clone()).unwrap();
+
+        let active_key = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        let revoked_key = serk_core::creator::CreatorSigningKey::generate().unwrap();
+        let mut registry = CreatorRegistry {
+            account_id: account_id.into(),
+            account_key_id: account_key_id.clone(),
+            version: 1,
+            signers: Vec::new(),
+            mac: String::new(),
+        };
+        registry
+            .register(CreatorSigner {
+                signer_id: active_key.signer_id(),
+                service_id: "ab".repeat(16),
+                public_key: active_key.public_key(),
+                revoked: false,
+            })
+            .unwrap();
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut revoked_signer = CreatorSigner {
+            signer_id: revoked_key.signer_id(),
+            service_id: "cd".repeat(16),
+            public_key: revoked_key.public_key(),
+            revoked: true,
+        };
+        registry.register(revoked_signer.clone()).unwrap();
+        let pin = registry.authenticate(&account).unwrap();
+        let absent = "f".repeat(32);
+        let requested = vec![
+            active_key.signer_id(),
+            revoked_key.signer_id(),
+            absent.clone(),
+        ];
+        let scope = Scope {
+            origin: "https://example.com".into(),
+            account_id: account_id.into(),
+            account_key_id: account_key_id.clone(),
+            subject: Subject::CreatorKeyStates {
+                signer_ids: requested.clone(),
+            },
+        };
+        let pairing = PairingKey::generate().unwrap();
+        let sealed = kr
+            .seal_pairing(&scope.origin, account_id, &pairing)
+            .unwrap();
+        let pending = Pending::begin(scope.clone(), &pairing, 10).unwrap();
+        let scope_json = serde_json::to_string(&scope).unwrap();
+        let offer_json = serde_json::to_string(pending.offer()).unwrap();
+        let reply_json = kr
+            .seal_local_creator_key_states(
+                &offer_json,
+                &scope_json,
+                &sealed,
+                &serde_json::to_string(&registry).unwrap(),
+                &serde_json::to_string(&pin).unwrap(),
+                11,
+            )
+            .unwrap();
+        let reply: serk_core::local_transfer::Reply = serde_json::from_str(&reply_json).unwrap();
+        let plaintext = pending.receive(&pairing, &reply, 11).unwrap();
+        let response = CreatorStatesResponse::from_slice(&plaintext).unwrap();
+        assert_eq!(response.registry, pin);
+        assert_eq!(
+            response.states.get(&active_key.signer_id()),
+            Some(&CreatorSignerState::Active)
+        );
+        assert_eq!(
+            response.states.get(&revoked_key.signer_id()),
+            Some(&CreatorSignerState::Revoked)
+        );
+        assert_eq!(
+            response.states.get(&absent),
+            Some(&CreatorSignerState::Absent)
+        );
+
+        // `JsError::new` は wasm 以外では呼べないので、否定の検査は wasm32 のテストだけで行う
+        #[cfg(target_arch = "wasm32")]
+        {
+            // 要求の scope が 1 文字でも違えば応答を作らない
+            let mut changed = scope.clone();
+            changed.subject = Subject::CreatorKeyStates {
+                signer_ids: requested[..2].to_vec(),
+            };
+            assert!(
+                kr.seal_local_creator_key_states(
+                    &offer_json,
+                    &serde_json::to_string(&changed).unwrap(),
+                    &sealed,
+                    &serde_json::to_string(&registry).unwrap(),
+                    &serde_json::to_string(&pin).unwrap(),
+                    11,
+                )
+                .is_err()
+            );
+            // 一覧の MAC が合わなければ応答を作らない
+            let mut forged = registry.clone();
+            revoked_signer.revoked = false;
+            forged.signers = vec![revoked_signer];
+            assert!(
+                kr.seal_local_creator_key_states(
+                    &offer_json,
+                    &scope_json,
+                    &sealed,
+                    &serde_json::to_string(&forged).unwrap(),
+                    &serde_json::to_string(&pin).unwrap(),
+                    11,
+                )
+                .is_err()
+            );
         }
     }
 

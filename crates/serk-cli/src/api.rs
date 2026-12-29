@@ -194,6 +194,9 @@ impl From<VaultDto> for CachedVault {
 pub(crate) struct VaultCreationCapabilities {
     pub public_key_wrap: bool,
     pub receipt_public_key: String,
+    /// 署名鍵の状態を運ぶ新用途をサーバと WebUI が扱えるか（古いサーバには無い）。
+    #[serde(default)]
+    pub creator_key_states: bool,
 }
 
 /// 保留中の Vault Key のローテーション（ADR 0013）。

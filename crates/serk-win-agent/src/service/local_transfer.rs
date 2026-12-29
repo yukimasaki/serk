@@ -922,12 +922,30 @@ impl<P: Platform> Service<P> {
     pub(super) fn local_transfer_begin(
         &self,
         id: Option<u64>,
-        mut scope: Scope,
+        scope: Scope,
         account_tag: String,
         vault_deposit: bool,
     ) -> Response {
+        match self.start_local_transfer(scope, account_tag, vault_deposit) {
+            Ok(offer) => Response::ok(id, serde_json::json!({"offer": offer})),
+            Err(resp) => resp,
+        }
+    }
+
+    /// ペアリング鍵で認証した要求を作って保留する。CLI と `checkpoint_begin` の共通処理。
+    fn start_local_transfer(
+        &self,
+        mut scope: Scope,
+        account_tag: String,
+        vault_deposit: bool,
+    ) -> Result<serk_core::local_transfer::Offer, Response> {
+        let id = None;
         let Some(signed) = self.signed() else {
-            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+            return Err(Response::err(
+                id,
+                ErrorCode::Unsupported,
+                "サービスモードが必要です",
+            ));
         };
         let supported = if vault_deposit {
             scope.subject.is_vault_deposit()
@@ -935,11 +953,11 @@ impl<P: Platform> Service<P> {
             scope.subject.is_creator_transfer()
         };
         if !supported {
-            return Response::err(
+            return Err(Response::err(
                 id,
                 ErrorCode::Unsupported,
                 "この登録の用途には対応していません",
-            );
+            ));
         }
         if let TransferSubject::CreatorRegistration {
             account_tag: expected,
@@ -947,32 +965,37 @@ impl<P: Platform> Service<P> {
             service_id,
             public_key,
             ..
+        }
+        | TransferSubject::CreatorRegistrationKeyStates {
+            account_tag: expected,
+            signer_id,
+            service_id,
+            public_key,
+            ..
         } = &scope.subject
         {
-            let (signer, service) = match self.platform.creator_signing_key(&scope.account_id) {
-                Ok(pair) => pair,
-                Err(err) => return platform_err(id, err),
-            };
+            let (signer, service) = self
+                .platform
+                .creator_signing_key(&scope.account_id)
+                .map_err(|err| platform_err(id, err))?;
             if *expected != account_tag
                 || signer.signer_id() != *signer_id
                 || service != *service_id
                 || signer.public_key() != *public_key
             {
-                return bad(id, "invalid creator signer");
+                return Err(bad(id, "invalid creator signer"));
             }
         }
         // 承認の画面を出す前に、預かれない要求を断る
-        if let Err(response) = self.prepare_created_deposit(id, &mut scope, &account_tag) {
-            return response;
-        }
+        self.prepare_created_deposit(id, &mut scope, &account_tag)?;
         let Ok(slot) = pairing_slot(&scope.origin, &scope.account_id, &account_tag) else {
-            return bad(id, "invalid pairing scope");
+            return Err(bad(id, "invalid pairing scope"));
         };
         let (generation, lock_epoch) = {
             let mut core = self.core();
             match core.generation(self.now()) {
                 Ok(generation) => (generation, core.lock_epoch()),
-                Err(e) => return engine_err(id, &e),
+                Err(e) => return Err(engine_err(id, &e)),
             }
         };
         let mut transfers = lock_ignoring_poison(&signed.local_transfers);
@@ -991,22 +1014,22 @@ impl<P: Platform> Service<P> {
             + transfers.approved_vaults.len()
             >= MAX_PENDING_TRANSFERS
         {
-            return bad(id, "too many transfer requests");
+            return Err(bad(id, "too many transfer requests"));
         }
         let pairing = match self.load_current_pairing(&scope.origin, &scope.account_id, &slot) {
             Ok(Some((key, _))) => key,
             Ok(None) => {
-                return Response::err(
+                return Err(Response::err(
                     id,
                     ErrorCode::NotFound,
                     "WebUI をこのサービスに登録してください",
-                );
+                ));
             }
-            Err(e) => return platform_err(id, e),
+            Err(e) => return Err(platform_err(id, e)),
         };
         let pending = match Pending::begin(scope, &pairing, now) {
             Ok(pending) => pending,
-            Err(_) => return bad(id, "could not start a local transfer"),
+            Err(_) => return Err(bad(id, "could not start a local transfer")),
         };
         let offer = pending.offer().clone();
         transfers.pending.insert(
@@ -1018,7 +1041,181 @@ impl<P: Platform> Service<P> {
                 lock_epoch,
             },
         );
-        Response::ok(id, serde_json::json!({"offer": offer}))
+        Ok(offer)
+    }
+
+    /// CLI 用：確認値の登録で、記録から問う署名鍵 ID を埋めてから要求を作る。
+    pub(super) fn begin_creator_key_states(
+        &self,
+        id: Option<u64>,
+        mut scope: Scope,
+        account_tag: String,
+    ) -> Response {
+        if self.signed().is_none() {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        }
+        if !matches!(
+            scope.subject,
+            TransferSubject::CreatorCheckpoint | TransferSubject::CreatorRegistration { .. }
+        ) {
+            return bad(id, "invalid creator key states request");
+        }
+        let signer_ids = match self.collect_signer_ids(
+            &scope.origin,
+            &scope.account_id,
+            &scope.account_key_id,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => return platform_err(id, err),
+        };
+        scope.subject = match scope.subject {
+            TransferSubject::CreatorCheckpoint => TransferSubject::CreatorKeyStates { signer_ids },
+            TransferSubject::CreatorRegistration {
+                account_tag,
+                signer_id,
+                service_id,
+                public_key,
+                initialize,
+            } => TransferSubject::CreatorRegistrationKeyStates {
+                account_tag,
+                signer_id,
+                service_id,
+                public_key,
+                initialize,
+                signer_ids,
+            },
+            _ => return bad(id, "invalid creator key states request"),
+        };
+        self.local_transfer_begin(id, scope, account_tag, false)
+    }
+
+    /// 拡張用：origin とアカウント ID から対象アカウントを 1 つに絞り、確認値の登録を始める（ADR 0020）。
+    pub(super) fn checkpoint_begin(
+        &self,
+        id: Option<u64>,
+        origin: &str,
+        account_id: &str,
+        account_key_id: &str,
+    ) -> Response {
+        if self.signed().is_none() {
+            return Response::err(id, ErrorCode::Unsupported, "サービスモードが必要です");
+        }
+        let Ok(slot) = serk_core::local_transfer::pairing_slot(origin, account_id) else {
+            return bad(id, "invalid pairing scope");
+        };
+        let slots = match self.platform.list_web_pairing_slots(&slot) {
+            Ok(slots) => slots,
+            Err(err) => return platform_err(id, err),
+        };
+        let prefix = format!("{slot}-");
+        let mut current_tags = std::collections::BTreeSet::new();
+        for candidate in slots {
+            let Some(tag) = candidate.strip_prefix(&prefix) else {
+                continue;
+            };
+            if crate::protocol::is_valid_id(tag)
+                && self.pairing_is_current_from_slot(origin, account_id, &candidate)
+            {
+                current_tags.insert(tag.to_owned());
+            }
+        }
+        let tag = match current_tags.len() {
+            0 => {
+                return Response::err(
+                    id,
+                    ErrorCode::NotFound,
+                    "WebUI が登録されていません。`serk agent pair-web` を実行してください",
+                );
+            }
+            1 => current_tags.into_iter().next().unwrap_or_default(),
+            _ => {
+                return Response::err(
+                    id,
+                    ErrorCode::BadRequest,
+                    "対象のアカウントが 1 つに決まりません。`serk trust-creator-checkpoint --local` を実行してください",
+                );
+            }
+        };
+        // 前の Account Key の ID なら要求を作らない
+        let mut checkpoint_scope = Scope {
+            origin: origin.into(),
+            account_id: account_id.into(),
+            account_key_id: account_key_id.into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        match self.platform.load_creator_checkpoint(&checkpoint_scope) {
+            Ok(Some(pin)) if pin.account_key_id != account_key_id => {
+                return Response::err(id, ErrorCode::BadRequest, "前のアカウントの鍵の一覧です");
+            }
+            Ok(_) => {}
+            Err(err) => return platform_err(id, err),
+        }
+        let signer_ids = match self.collect_signer_ids(origin, account_id, account_key_id) {
+            Ok(ids) => ids,
+            Err(err) => return platform_err(id, err),
+        };
+        checkpoint_scope.subject = TransferSubject::CreatorKeyStates { signer_ids };
+        match self.start_local_transfer(checkpoint_scope, tag.clone(), false) {
+            Ok(offer) => Response::ok(
+                id,
+                serde_json::json!({
+                    "offer": offer,
+                    "page": format!("{origin}/setup/creator-checkpoint#request={}", offer.request.request_id),
+                }),
+            ),
+            Err(resp) => resp,
+        }
+    }
+
+    /// 記録（`:c:`）にある署名鍵 ID のうち、失効一覧に無いものを最大 32 件返す。
+    pub(super) fn collect_signer_ids(
+        &self,
+        origin: &str,
+        account_id: &str,
+        account_key_id: &str,
+    ) -> Result<Vec<String>, PlatformError> {
+        let unlock_key = self.platform.obtain_unlock_key()?;
+        let records = match self.platform.load_key_records()? {
+            Some(sealed) => sealed
+                .open(&unlock_key)
+                .map_err(|_| PlatformError::new(ErrorCode::Internal, "鍵の記録を読めません"))?,
+            None => crate::key_records::KeyRecords::default(),
+        };
+        let states = match self.platform.load_creator_key_states()? {
+            Some(sealed) => sealed
+                .open(&unlock_key)
+                .map_err(|_| PlatformError::new(ErrorCode::Internal, "署名鍵の状態を読めません"))?,
+            None => crate::creator_key_states::CreatorKeyStates::default(),
+        };
+        let mut candidates: Vec<(u64, u64, String)> = records
+            .records
+            .values()
+            .filter(|record| record.origin == origin && record.account_id == account_id)
+            .filter_map(|record| {
+                record.creator.as_ref().map(|creator| {
+                    (
+                        record.generation,
+                        record.key_epoch,
+                        creator.signing_key_id.clone(),
+                    )
+                })
+            })
+            .filter(|(_, _, id)| !states.is_revoked(origin, account_id, account_key_id, id))
+            .collect();
+        // 新しい記録の ID から順に聞き、残りは未確認のままにする（ADR 0020）。
+        candidates.sort_by(|a, b| (b.0, b.1, &b.2).cmp(&(a.0, a.1, &a.2)));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ids = Vec::new();
+        for (_, _, id) in candidates {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+                if ids.len() == serk_core::local_transfer::MAX_KEY_STATE_IDS {
+                    break;
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
     }
 
     pub(super) fn local_checkpoint_offer(
@@ -1133,8 +1330,11 @@ impl<P: Platform> Service<P> {
                 Some(*extension),
                 peer,
             ),
-            TransferSubject::CreatorCheckpoint => ConfirmText::creator_transfer(false, peer),
-            TransferSubject::CreatorRegistration { .. } => {
+            TransferSubject::CreatorCheckpoint | TransferSubject::CreatorKeyStates { .. } => {
+                ConfirmText::creator_transfer(false, peer)
+            }
+            TransferSubject::CreatorRegistration { .. }
+            | TransferSubject::CreatorRegistrationKeyStates { .. } => {
                 ConfirmText::creator_transfer(true, peer)
             }
         };
@@ -1189,6 +1389,7 @@ impl<P: Platform> Service<P> {
         let result = self.install_local_transfer(
             id,
             &scope,
+            &transfer.account_tag,
             transfer.generation,
             &pairing,
             pairing_number,
@@ -1202,45 +1403,102 @@ impl<P: Platform> Service<P> {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_local_transfer(
         &self,
         id: Option<u64>,
         scope: &Scope,
+        account_tag: &str,
         session_generation: u64,
         pairing: &PairingKey,
         pairing_number: u64,
         plaintext: &[u8],
     ) -> Response {
-        if let TransferSubject::CreatorRegistration {
-            account_tag,
-            signer_id,
-            ..
-        } = &scope.subject
-        {
-            let Ok(setup) =
-                serde_json::from_slice::<serk_core::vault_creation::CreatorSetup>(plaintext)
-            else {
-                return bad(id, "invalid creator setup");
-            };
-            if setup.account_tag != *account_tag
-                || setup.signer_id != *signer_id
-                || setup.scope.subject != TransferSubject::CreatorCheckpoint
-                || setup.scope.origin != scope.origin
-                || setup.scope.account_id != scope.account_id
-                || setup.scope.account_key_id != scope.account_key_id
-            {
-                return bad(id, "creator setup does not match the approved transfer");
+        let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
+            return bad(id, "invalid pairing scope");
+        };
+        match &scope.subject {
+            TransferSubject::CreatorKeyStates { .. } => {
+                // 確認値の登録で、今の控えと一致する応答だけから署名鍵の状態を保存する。
+                let mut checkpoint_scope = scope.clone();
+                checkpoint_scope.subject = TransferSubject::CreatorCheckpoint;
+                let current_pin = match self.platform.load_creator_checkpoint(&checkpoint_scope) {
+                    Ok(Some(pin)) => pin,
+                    Ok(None) => {
+                        return Response::err(
+                            id,
+                            ErrorCode::BadRequest,
+                            "先に署名鍵のチェックポイントを登録してください",
+                        );
+                    }
+                    Err(err) => return platform_err(id, err),
+                };
+                let Ok(response) =
+                    serk_core::local_transfer::CreatorStatesResponse::from_slice(plaintext)
+                else {
+                    return bad(id, "invalid creator key states");
+                };
+                return self.install_creator_states(
+                    id,
+                    &checkpoint_scope,
+                    scope,
+                    account_tag,
+                    session_generation,
+                    &pairing_id,
+                    pairing_number,
+                    &current_pin,
+                    &response,
+                );
             }
-            let Ok(pairing_id) = pairing.service_id(&scope.origin, &scope.account_id) else {
-                return bad(id, "invalid pairing scope");
-            };
-            return self.install_verified_creator(
-                id,
-                &setup,
-                session_generation,
-                pairing_id,
-                pairing_number,
-            );
+            TransferSubject::CreatorRegistration { .. } => {
+                let Ok(setup) =
+                    serde_json::from_slice::<serk_core::vault_creation::CreatorSetup>(plaintext)
+                else {
+                    return bad(id, "invalid creator setup");
+                };
+                return self.install_verified_creator(
+                    id,
+                    &setup,
+                    scope,
+                    session_generation,
+                    pairing_id,
+                    pairing_number,
+                    None,
+                );
+            }
+            TransferSubject::CreatorRegistrationKeyStates {
+                account_tag: expected,
+                signer_id,
+                ..
+            } => {
+                let Ok(payload) =
+                    serk_core::local_transfer::CreatorRegistrationKeyStatesPayload::from_slice(
+                        plaintext,
+                    )
+                else {
+                    return bad(id, "invalid creator registration states");
+                };
+                let setup = &payload.setup;
+                if setup.account_tag != *expected
+                    || setup.signer_id != *signer_id
+                    || setup.scope.subject != TransferSubject::CreatorCheckpoint
+                    || setup.scope.origin != scope.origin
+                    || setup.scope.account_id != scope.account_id
+                    || setup.scope.account_key_id != scope.account_key_id
+                {
+                    return bad(id, "creator setup does not match the approved transfer");
+                }
+                return self.install_verified_creator(
+                    id,
+                    setup,
+                    scope,
+                    session_generation,
+                    pairing_id,
+                    pairing_number,
+                    Some(&payload.states),
+                );
+            }
+            _ => {}
         }
         match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),

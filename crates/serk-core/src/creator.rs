@@ -479,6 +479,22 @@ pub struct VerifiedCreatorRegistry<'a> {
 }
 
 impl VerifiedCreatorRegistry<'_> {
+    /// MAC を確かめた一覧における、署名鍵 ID の状態。
+    pub fn signer_state(&self, signer_id: &str) -> crate::local_transfer::CreatorSignerState {
+        use crate::local_transfer::CreatorSignerState;
+
+        match self
+            .registry
+            .signers
+            .iter()
+            .find(|signer| signer.signer_id == signer_id)
+        {
+            Some(signer) if signer.revoked => CreatorSignerState::Revoked,
+            Some(_) => CreatorSignerState::Active,
+            None => CreatorSignerState::Absent,
+        }
+    }
+
     pub fn verify_vault_wrap(
         &self,
         account_key_id: &str,

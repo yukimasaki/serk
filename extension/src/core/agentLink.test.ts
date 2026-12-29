@@ -189,6 +189,27 @@ describe("状態と応答の形", () => {
 });
 
 describe("AgentLink", () => {
+  it("checkpoint_begin の要求を送り、登録画面の URL を検証して返す", async () => {
+    const p = manualPort();
+    const link = new AgentLink(() => p.port, { onStatus: vi.fn(), onDisconnect: vi.fn() });
+    const opened = link.open();
+    p.emit(STATUS);
+    await opened;
+    const requestId = "AAAAAAAAAAAAAAAAAAAAAA";
+    const page = `https://serk.example.com/setup/creator-checkpoint#request=${requestId}`;
+    const call = link.checkpointBegin("https://serk.example.com", PEER.accountId, "a".repeat(32));
+    expect(p.sent.at(-1)).toEqual({
+      id: 1, type: "checkpoint_begin", checkpoint_origin: "https://serk.example.com",
+      checkpoint_account_id: PEER.accountId, account_key_id: "a".repeat(32),
+    });
+    p.emit({ type: "result", id: 1, ok: true, result: { page } });
+    expect(await call).toEqual({ page });
+
+    const bad = link.checkpointBegin("https://serk.example.com", PEER.accountId, "a".repeat(32));
+    p.emit({ type: "result", id: 2, ok: true, result: { page: "https://other.example.com/setup/creator-checkpoint#request=" + requestId } });
+    await expect(bad).rejects.toBeInstanceOf(AgentError);
+  });
+
   it("最初の状態が届いたらつながったとみなし、変わるたびに知らせる", async () => {
     const p = manualPort();
     const onStatus = vi.fn();

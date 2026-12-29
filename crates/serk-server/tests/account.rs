@@ -1531,8 +1531,23 @@ async fn local_transfer_relay_limits_access_to_the_account_and_initiating_sessio
     };
     let mut checkpoint = scope.clone();
     checkpoint.subject = Subject::CreatorCheckpoint;
+    let mut key_states = scope.clone();
+    key_states.subject = Subject::CreatorKeyStates {
+        signer_ids: vec!["ab".repeat(16)],
+    };
+    let mut registration_key_states = scope.clone();
+    registration_key_states.subject = Subject::CreatorRegistrationKeyStates {
+        account_tag: "001122334455".into(),
+        signer_id: "ab".repeat(16),
+        service_id: "cd".repeat(16),
+        public_key: "A".repeat(43),
+        initialize: false,
+        signer_ids: vec!["ab".repeat(16)],
+    };
     for (scope, status) in [
         (created, StatusCode::CREATED),
+        (key_states, StatusCode::CREATED),
+        (registration_key_states, StatusCode::CREATED),
         (checkpoint, StatusCode::FORBIDDEN),
     ] {
         let offer = json!(Pending::begin(scope, &pairing, now).unwrap().offer());
@@ -1557,6 +1572,15 @@ async fn local_transfer_relay_limits_access_to_the_account_and_initiating_sessio
         )
         .await;
     assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    let capabilities = app
+        .call(
+            Method::GET,
+            "/api/v1/account/vault-creation",
+            Some(&cli),
+            None,
+        )
+        .await;
+    assert_eq!(capabilities.body["creator_key_states"], true);
     let reply = offer.respond(&pairing, &scope, now, &[42; 32]).unwrap();
     assert_eq!(
         app.call(Method::POST, &reply_url, Some(&web), Some(json!(reply)))

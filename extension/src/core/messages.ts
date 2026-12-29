@@ -95,7 +95,9 @@ export type Request =
   /** 拡張に出す Vault の変更を取りやめる（始める前でも、承認を待っているあいだでも）。 */
   | { type: "scopeChangeCancel" }
   /** サーバに届かないまま変更を取りやめたあと（`View.scopeChange` の `unsent`）、範囲を縮める要求を送り直す。 */
-  | { type: "scopeShrinkRetry" };
+  | { type: "scopeShrinkRetry" }
+  /** 常駐エージェントに、署名鍵のチェックポイントの登録の要求を始めさせる（ADR 0020 の `checkpoint_begin`）。 */
+  | { type: "checkpointBegin" };
 
 /** コピーできるログイン情報のフィールド。 */
 export type LoginField = "username" | "password";
@@ -329,6 +331,7 @@ export function parseRequest(value: unknown): Request | null {
     case "agentSwitchContinue":
     case "scopeChangeCancel":
     case "scopeShrinkRetry":
+    case "checkpointBegin":
     case "lock":
     case "sync":
     case "logout":

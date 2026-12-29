@@ -80,6 +80,12 @@ pub enum ExtensionRequest {
         origin: String,
         account_id: String,
     },
+    /// 確認値の登録の要求を始める（ADR 0020 の `checkpoint_begin`）。
+    CheckpointBegin {
+        origin: String,
+        account_id: String,
+        account_key_id: String,
+    },
     /// WebUI の確認値の受取要求（Vault Key の預託には使えない）。
     CheckpointOffer { origin: String, request_id: String },
     CheckpointFinish {
@@ -124,11 +130,15 @@ struct RawRequest {
     #[serde(default)]
     account_id: Option<String>,
     #[serde(default)]
+    account_key_id: Option<String>,
+    #[serde(default)]
     checkpoint_request_id: Option<String>,
     #[serde(default)]
     checkpoint_reply: Option<serk_core::local_transfer::Reply>,
     #[serde(default)]
     checkpoint_origin: Option<String>,
+    #[serde(default)]
+    checkpoint_account_id: Option<String>,
     #[serde(default)]
     pair_origin: Option<String>,
     #[serde(default)]
@@ -153,7 +163,9 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
         || r.account_id.is_some();
     let checkpoint_fields = r.checkpoint_request_id.is_some()
         || r.checkpoint_reply.is_some()
-        || r.checkpoint_origin.is_some();
+        || r.checkpoint_origin.is_some()
+        || r.checkpoint_account_id.is_some()
+        || r.account_key_id.is_some();
     let pair_fields = r.pair_origin.is_some()
         || r.pair_request_id.is_some()
         || r.pair_commitment.is_some()
@@ -164,7 +176,29 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
             ExtensionRequest::Status
         }
         "lock" if !unlock_fields && !checkpoint_fields && !pair_fields => ExtensionRequest::Lock,
-        "checkpoint_offer" if !unlock_fields && !pair_fields && r.checkpoint_reply.is_none() => {
+        "checkpoint_begin"
+            if !unlock_fields
+                && !pair_fields
+                && r.checkpoint_request_id.is_none()
+                && r.checkpoint_reply.is_none() =>
+        {
+            ExtensionRequest::CheckpointBegin {
+                origin: r
+                    .checkpoint_origin
+                    .ok_or("チェックポイントの送信元がありません")?,
+                account_id: r
+                    .checkpoint_account_id
+                    .ok_or("チェックポイントのアカウント ID がありません")?,
+                account_key_id: r.account_key_id.ok_or("アカウントの鍵の ID がありません")?,
+            }
+        }
+        "checkpoint_offer"
+            if !unlock_fields
+                && !pair_fields
+                && r.checkpoint_reply.is_none()
+                && r.checkpoint_account_id.is_none()
+                && r.account_key_id.is_none() =>
+        {
             ExtensionRequest::CheckpointOffer {
                 origin: r
                     .checkpoint_origin
@@ -175,7 +209,11 @@ pub fn parse_request(body: &[u8]) -> Result<(u64, ExtensionRequest), String> {
             }
         }
         "checkpoint_finish"
-            if !unlock_fields && !pair_fields && r.checkpoint_request_id.is_none() =>
+            if !unlock_fields
+                && !pair_fields
+                && r.checkpoint_request_id.is_none()
+                && r.checkpoint_account_id.is_none()
+                && r.account_key_id.is_none() =>
         {
             ExtensionRequest::CheckpointFinish {
                 origin: r
@@ -256,6 +294,14 @@ pub fn agent_line(req: &ExtensionRequest, id: u64) -> Vec<u8> {
     let body = match req {
         ExtensionRequest::Status => json!({"v": v, "id": id, "cmd": "extension_status"}),
         ExtensionRequest::Lock => json!({"v": v, "id": id, "cmd": "lock"}),
+        ExtensionRequest::CheckpointBegin {
+            origin,
+            account_id,
+            account_key_id,
+        } => json!({
+            "v": v, "id": id, "cmd": "checkpoint_begin",
+            "transfer_origin": origin, "transfer_account_id": account_id, "account_key_id": account_key_id,
+        }),
         ExtensionRequest::CheckpointOffer { origin, request_id } => json!({
             "v": v, "id": id, "cmd": "local_checkpoint_offer", "transfer_origin": origin, "request_nonce": request_id,
         }),
@@ -492,6 +538,38 @@ mod tests {
         );
         let big = json!("x".repeat(MAX_OUTGOING));
         assert!(encode_message(&big).is_err());
+    }
+
+    #[test]
+    fn checkpoint_begin_is_forwarded_and_field_isolation_is_kept() {
+        let (id, req) = parse_request(
+            br#"{"id":7,"type":"checkpoint_begin","checkpoint_origin":"https://example.com","checkpoint_account_id":"AQEBAQEBAQEBAQEBAQEBAQ","account_key_id":"00112233445566778899aabbccddeeff"}"#,
+        )
+        .unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(
+            req,
+            ExtensionRequest::CheckpointBegin {
+                origin: "https://example.com".into(),
+                account_id: "AQEBAQEBAQEBAQEBAQEBAQ".into(),
+                account_key_id: "00112233445566778899aabbccddeeff".into(),
+            }
+        );
+        let line = agent_line(&req, 7);
+        let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(v["cmd"], "checkpoint_begin");
+        assert_eq!(v["transfer_origin"], "https://example.com");
+        assert_eq!(v["transfer_account_id"], "AQEBAQEBAQEBAQEBAQEBAQ");
+        assert_eq!(v["account_key_id"], "00112233445566778899aabbccddeeff");
+        for bad in [
+            br#"{"id":7,"type":"checkpoint_begin","checkpoint_origin":"https://example.com","checkpoint_account_id":"AQEBAQEBAQEBAQEBAQEBAQ"}"#.as_slice(),
+            br#"{"id":7,"type":"checkpoint_begin","checkpoint_origin":"https://example.com","account_key_id":"00112233445566778899aabbccddeeff"}"#,
+            br#"{"id":7,"type":"checkpoint_begin","checkpoint_origin":"https://example.com","checkpoint_account_id":"AQEBAQEBAQEBAQEBAQEBAQ","account_key_id":"00112233445566778899aabbccddeeff","checkpoint_reply":{}}"#,
+            br#"{"id":7,"type":"checkpoint_offer","checkpoint_origin":"https://example.com","checkpoint_request_id":"AAAAAAAAAAAAAAAAAAAAAA","account_key_id":"00112233445566778899aabbccddeeff"}"#,
+            br#"{"id":7,"type":"status","account_key_id":"00112233445566778899aabbccddeeff"}"#,
+        ] {
+            assert!(parse_request(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

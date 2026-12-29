@@ -31,6 +31,8 @@ pub const UNLOCK_KEY_FILE: &str = "unlock-key.dpapi";
 pub const SEALED_FILE: &str = "keys.json";
 /// 預かった鍵の記録（ADR 0020 の「記録の守り方」）。アンロック鍵で封印し、`keys.json` とは分ける。
 pub const KEY_RECORDS_FILE: &str = "key-records.json";
+/// 署名鍵の失効一覧と、署名鍵 ID ごとの状態（ADR 0020 の「失効と、一覧の版の巻き戻し」）。
+pub const CREATOR_KEY_STATES_FILE: &str = "creator-key-states.json";
 /// 保存した Vault の名前（DPAPI。[`crate::vault_names`]）。
 pub const VAULT_NAMES_FILE: &str = "vault-names.dpapi";
 pub const POLICY_FILE: &str = "policy.json";
@@ -135,6 +137,7 @@ pub fn is_secret_file(name: &str) -> bool {
     name == UNLOCK_KEY_FILE
         || name == SEALED_FILE
         || name == KEY_RECORDS_FILE
+        || name == CREATOR_KEY_STATES_FILE
         || name == VAULT_NAMES_FILE
         || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
             && name.ends_with(".dpapi"))
@@ -523,6 +526,7 @@ mod tests {
         assert!(is_secret_file(UNLOCK_KEY_FILE));
         assert!(is_secret_file(SEALED_FILE));
         assert!(is_secret_file(KEY_RECORDS_FILE));
+        assert!(is_secret_file(CREATOR_KEY_STATES_FILE));
         assert!(!is_secret_file(ENROLLMENT_FILE));
         assert!(!is_secret_file(POLICY_FILE));
         assert_eq!(check_secret(&good(), SVC), Ok(()));

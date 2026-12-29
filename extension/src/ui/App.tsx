@@ -300,8 +300,12 @@ export function App({ bridge }: { bridge: Bridge }) {
       )}
     </>
   );
-  const checkpoint = view.agent === null && !busy && (
-    <CheckpointImport onError={setError} onImport={(contents) => send({ type: "trustCreatorCheckpoint", contents })} />
+  const checkpoint = !busy && (
+    view.agent === null
+      ? <CheckpointImport onError={setError} onImport={(contents) => send({ type: "trustCreatorCheckpoint", contents })} />
+      : <button type="button" className={link} onClick={() => void send({ type: "checkpointBegin" })}>
+        署名鍵のチェックポイントを登録し直す
+      </button>
   );
   const scopeProps = { busy, onCancel: () => void send({ type: "scopeChangeCancel" }) };
 

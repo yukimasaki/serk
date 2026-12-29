@@ -950,6 +950,9 @@ export class Controller {
         case "scopeShrinkRetry":
           await this.enqueue(() => this.retryShrink());
           break;
+        case "checkpointBegin":
+          await this.enqueue(() => this.checkpointBegin());
+          break;
         case "lock":
           await this.lock(null);
           // つなぐ形では、利用者のロックを常駐エージェントにも送る（ADR 0014 の 5・6）
@@ -1098,6 +1101,28 @@ export class Controller {
   }
 
   // ---- 常駐エージェント（ADR 0014 の 6） ----
+
+  /** 止めた画面から、署名鍵のチェックポイントの登録を始める（ADR 0020 の `checkpoint_begin`）。 */
+  private async checkpointBegin(): Promise<void> {
+    const account = this.account;
+    const accountId: string | null = account?.accountId ?? null;
+    if (!account?.agent || accountId === null || !this.api) {
+      throw new UserError("WebUI が登録されていません。`serk agent pair-web` を実行してください。");
+    }
+    const link = this.agentLink();
+    const status = await link?.open();
+    if (!link || !status) {
+      throw new UserError("Windows サービスに接続できません。`serk agent pair-web` を実行してください。");
+    }
+    const origin = serverOrigin(account.serverUrl);
+    if (!origin) throw new UserError("サーバの URL を確認できません。");
+    const pin = await this.api.creatorCheckpoint();
+    if (!pin || pin.account_id !== accountId) {
+      throw new UserError("署名鍵のチェックポイントを取得できません。");
+    }
+    const { page } = await link.checkpointBegin(origin, accountId, pin.account_key_id);
+    if (this.platform.openTab) await this.platform.openTab(page).catch(() => undefined);
+  }
 
   private agentLink(): AgentLink | null {
     const connect = this.platform.connectNative;

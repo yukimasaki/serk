@@ -389,6 +389,7 @@ pub async fn creation_capabilities(
     Ok(Json(serde_json::json!({
         "public_key_wrap": state.settings.public_vault_wrap,
         "receipt_public_key": key.public_key(),
+        "creator_key_states": true,
     })))
 }
 

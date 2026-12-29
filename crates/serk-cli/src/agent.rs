@@ -691,6 +691,8 @@ pub struct Link {
     scoped_key_ids: bool,
     /// `ping` の `"batch_query": true` を見たか（バッチ検索・一覧に対応するエージェントか）。
     batch_query: bool,
+    /// `ping` の `"creator_key_states": true` を見たか（署名鍵の状態を運ぶ新用途に対応するか）。
+    creator_key_states: bool,
 }
 
 struct Proc {
@@ -724,6 +726,7 @@ impl Link {
             checks_current_metadata: false,
             scoped_key_ids: false,
             batch_query: false,
+            creator_key_states: false,
         }
     }
 
@@ -995,6 +998,8 @@ impl Link {
             scoped_key_ids: bool,
             #[serde(default)]
             batch_query: bool,
+            #[serde(default)]
+            creator_key_states: bool,
         }
         let capabilities = serde_json::from_slice::<Capabilities>(&pong).ok();
         self.vault_metadata = capabilities.as_ref().is_some_and(|c| c.vault_metadata);
@@ -1002,8 +1007,14 @@ impl Link {
         self.checks_current_metadata = capabilities
             .as_ref()
             .is_some_and(|c| c.encrypt_checks_current_metadata);
-        self.batch_query = capabilities.is_some_and(|c| c.batch_query);
+        self.batch_query = capabilities.as_ref().is_some_and(|c| c.batch_query);
+        self.creator_key_states = capabilities.is_some_and(|c| c.creator_key_states);
         Ok(())
+    }
+
+    /// 常駐サービスが署名鍵の状態を運ぶ新用途に対応しているか（`ping` の応答）。
+    pub fn supports_creator_key_states(&self) -> bool {
+        self.creator_key_states
     }
 
     /// バッチ検索・一覧に対応したエージェントか。古いエージェントには N 回の承認が出る経路へ
@@ -1140,6 +1151,15 @@ impl Link {
         account_tag: &str,
     ) -> Result<serk_core::local_transfer::Offer, AgentError> {
         self.begin_local_transfer("local_transfer_begin", scope, account_tag)
+    }
+
+    /// 記録にある署名鍵 ID ごとの状態も運ぶ確認値・受取先の登録を始める。
+    pub fn begin_creator_key_states(
+        &mut self,
+        scope: &serk_core::local_transfer::Scope,
+        account_tag: &str,
+    ) -> Result<serk_core::local_transfer::Offer, AgentError> {
+        self.begin_local_transfer("local_creator_key_states_begin", scope, account_tag)
     }
 
     pub(crate) fn begin_local_vault_deposit(
@@ -3011,6 +3031,19 @@ mod tests {
         let mut link = Link::new(bridge, None, Caller::default());
         link.ping().unwrap();
         assert_eq!(lines_of(&args), [""]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ping_reports_creator_key_states_support() {
+        let dir = crate::testing::TempDir::new();
+        let (log, args) = (dir.path().join("log"), dir.path().join("args"));
+        let pong = r#"{"v":2,"id":%s,"ok":true,"result":{"pong":true,"creator_key_states":true}}"#;
+        let bridge = mode_bridge(dir.path(), &log, &args, pong, "unused");
+        let mut link = Link::service(bridge, None, Caller::default());
+        assert!(!link.supports_creator_key_states());
+        link.ping().unwrap();
+        assert!(link.supports_creator_key_states());
     }
 
     #[cfg(target_os = "linux")]
