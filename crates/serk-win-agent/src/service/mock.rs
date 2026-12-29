@@ -24,6 +24,9 @@ pub(super) struct MockState {
     pub(super) sealed: Option<SealedFile>,
     pub(super) key_records: Option<SealedRecords>,
     pub(super) creator_key_states: Option<crate::creator_key_states::SealedCreatorKeyStates>,
+    pub(super) checkpoint_sources:
+        Option<crate::creator_checkpoint_source::SealedCheckpointSources>,
+    pub(super) fail_checkpoint_sources_save: bool,
     pub(super) fail_key_states_save: bool,
     pub(super) pairing_numbers: PairingNumbers,
     pub(super) vault_names: crate::vault_names::VaultNames,
@@ -41,7 +44,7 @@ pub(super) struct MockState {
     pub(super) fail_records_load: bool,
     /// 保存に成功した順（`"keys"`・`"records"`）。
     pub(super) save_log: Vec<&'static str>,
-    /// 失効一覧・状態・控えの保存順（`"revocations"`・`"states"`・`"checkpoint"`）。
+    /// 署名鍵の状態登録に伴う保存順（`"revocations"`・`"states"`・`"checkpoint"`・`"records"`・`"keys"`）。
     pub(super) state_save_log: Vec<&'static str>,
     pub(super) on_unlock: Option<Hook>,
     pub(super) on_approve: Option<Hook>,
@@ -218,6 +221,23 @@ impl Platform for Mock {
         st.state_save_log.push("checkpoint");
         Ok(())
     }
+    fn load_creator_checkpoint_sources(
+        &self,
+    ) -> Result<Option<crate::creator_checkpoint_source::SealedCheckpointSources>, PlatformError>
+    {
+        Ok(self.st().checkpoint_sources.clone())
+    }
+    fn save_creator_checkpoint_sources(
+        &self,
+        sources: &crate::creator_checkpoint_source::SealedCheckpointSources,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        if st.fail_checkpoint_sources_save {
+            return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+        }
+        st.checkpoint_sources = Some(sources.clone());
+        Ok(())
+    }
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {
         let hook = self.st().on_approve.take();
         if let Some(h) = hook {
@@ -248,6 +268,7 @@ impl Platform for Mock {
         st.sealed = Some(file.clone());
         st.saves += 1;
         st.save_log.push("keys");
+        st.state_save_log.push("keys");
         Ok(())
     }
     fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
@@ -267,6 +288,7 @@ impl Platform for Mock {
         }
         st.key_records = Some(records.clone());
         st.save_log.push("records");
+        st.state_save_log.push("records");
         Ok(())
     }
     fn load_creator_key_states(

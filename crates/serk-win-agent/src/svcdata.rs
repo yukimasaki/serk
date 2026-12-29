@@ -8,6 +8,8 @@
 //!       unlock-key.dpapi             マジック SERKLUK2 ＋ DPAPI の出力（サービスのアカウント、エントロピーなし）
 //!       keys.json                    user モードと同じ形式（アンロック鍵で封印した鍵）
 //!       key-records.json             預かった鍵の記録（アンロック鍵で封印。`keys.json` とは分ける）
+//!       creator-key-states.json      署名鍵の失効一覧と状態（アンロック鍵で封印）
+//!       creator-checkpoint-sources.json 確認値を届けたペアリングの控え（アンロック鍵で封印）
 //!       policy.json                  user モードと同じ形式。`set_policy` で署名を確かめてから書く
 //!       policy.version               policy.json の版番号（10 進の数字と改行）。無ければ 0
 //! ```
@@ -33,6 +35,8 @@ pub const SEALED_FILE: &str = "keys.json";
 pub const KEY_RECORDS_FILE: &str = "key-records.json";
 /// 署名鍵の失効一覧と、署名鍵 ID ごとの状態（ADR 0020 の「失効と、一覧の版の巻き戻し」）。
 pub const CREATOR_KEY_STATES_FILE: &str = "creator-key-states.json";
+/// 確認値を届けたペアリングの控え（ADR 0020 の「ペアリングをやり直したとき」）。
+pub const CREATOR_CHECKPOINT_SOURCES_FILE: &str = "creator-checkpoint-sources.json";
 /// 保存した Vault の名前（DPAPI。[`crate::vault_names`]）。
 pub const VAULT_NAMES_FILE: &str = "vault-names.dpapi";
 pub const POLICY_FILE: &str = "policy.json";
@@ -138,6 +142,7 @@ pub fn is_secret_file(name: &str) -> bool {
         || name == SEALED_FILE
         || name == KEY_RECORDS_FILE
         || name == CREATOR_KEY_STATES_FILE
+        || name == CREATOR_CHECKPOINT_SOURCES_FILE
         || name == VAULT_NAMES_FILE
         || ((name.starts_with("creator-") || name.starts_with("web-pairing-"))
             && name.ends_with(".dpapi"))
@@ -527,6 +532,7 @@ mod tests {
         assert!(is_secret_file(SEALED_FILE));
         assert!(is_secret_file(KEY_RECORDS_FILE));
         assert!(is_secret_file(CREATOR_KEY_STATES_FILE));
+        assert!(is_secret_file(CREATOR_CHECKPOINT_SOURCES_FILE));
         assert!(!is_secret_file(ENROLLMENT_FILE));
         assert!(!is_secret_file(POLICY_FILE));
         assert_eq!(check_secret(&good(), SVC), Ok(()));

@@ -1193,20 +1193,56 @@ impl<P: Platform> Service<P> {
                 .map_err(|_| PlatformError::new(ErrorCode::Internal, "署名鍵の状態を読めません"))?,
             None => crate::creator_key_states::CreatorKeyStates::default(),
         };
-        let mut candidates: Vec<(u64, u64, String)> = records
+        let checkpoint_scope = Scope {
+            origin: origin.into(),
+            account_id: account_id.into(),
+            account_key_id: account_key_id.into(),
+            subject: TransferSubject::CreatorCheckpoint,
+        };
+        let pin = self
+            .platform
+            .load_creator_checkpoint(&checkpoint_scope)?
+            .unwrap_or(serk_core::creator::CreatorRegistryPin {
+                account_id: account_id.into(),
+                account_key_id: account_key_id.into(),
+                version: 0,
+                digest: String::new(),
+            });
+        // 優先順：①今の版で未確認の ID、②今の版で確認済みの ID、③CLI の extra_ids。
+        // 各グループ内では新しい記録の ID から入れる（ADR 0020）。32 件超でも再実行で残りを消化できる。
+        let mut candidates: Vec<(u8, u64, u64, String)> = records
             .records
             .values()
-            .filter(|record| record.origin == origin && record.account_id == account_id)
+            .filter(|record| {
+                record.origin == origin
+                    && record.account_id == account_id
+                    && record
+                        .creator
+                        .as_ref()
+                        .is_some_and(|c| c.account_key_id == account_key_id)
+            })
             .filter_map(|record| {
                 record.creator.as_ref().map(|creator| {
+                    let signer_id = creator.signing_key_id.as_str();
+                    let verified = !signer_id.is_empty()
+                        && states.is_active_with(
+                            &unlock_key,
+                            signer_id,
+                            &checkpoint_scope,
+                            &pin,
+                            |pid, pnum| {
+                                self.pairing_is_current_any_slot(origin, account_id, pid, pnum)
+                            },
+                        );
                     (
+                        u8::from(verified),
                         record.generation,
                         record.key_epoch,
                         creator.signing_key_id.clone(),
                     )
                 })
             })
-            .filter(|(_, _, id)| !states.is_revoked(origin, account_id, account_key_id, id))
+            .filter(|(_, _, _, id)| !states.is_revoked(origin, account_id, account_key_id, id))
             .collect();
         // 別 PC の署名鍵は記録が無い段階でもサーバの一覧から確認できるよう、CLI が読んだ ID も足す。
         // 失効一覧にある ID は聞かない（状態は WebUI が Account Key で検証した一覧から返す）。
@@ -1214,13 +1250,12 @@ impl<P: Platform> Service<P> {
             extra_ids
                 .iter()
                 .filter(|id| !states.is_revoked(origin, account_id, account_key_id, id))
-                .map(|id| (0, 0, id.clone())),
+                .map(|id| (2, 0, 0, id.clone())),
         );
-        // 新しい記録の ID から順に聞き、残りは未確認のままにする（ADR 0020）。
-        candidates.sort_by(|a, b| (b.0, b.1, &b.2).cmp(&(a.0, a.1, &a.2)));
+        candidates.sort_by(|a, b| (a.0, b.1, b.2, &b.3).cmp(&(b.0, a.1, a.2, &a.3)));
         let mut seen = std::collections::BTreeSet::new();
         let mut ids = Vec::new();
-        for (_, _, id) in candidates {
+        for (_, _, _, id) in candidates {
             if seen.insert(id.clone()) {
                 ids.push(id);
                 if ids.len() == serk_core::local_transfer::MAX_KEY_STATE_IDS {
@@ -1456,15 +1491,18 @@ impl<P: Platform> Service<P> {
                     return bad(id, "invalid creator key states");
                 };
                 // 別 PC の署名鍵が足されて版が進んだときも、この 1 回の応答で控えを進め、新しい版の状態を保存する。
-                // 巻き戻し・同じ版で別ダイジェスト・前の Account Key は断る（ADR 0020）。
-                if response.registry != current_pin
-                    && (response.registry.account_key_id != current_pin.account_key_id
-                        || response.registry.version <= current_pin.version)
-                {
-                    return bad(
-                        id,
-                        "署名鍵のチェックポイントが、このデバイスの控えと一致しません。チェックポイントを登録し直してください",
-                    );
+                // 前のペアリングの控えなら同じ版・別ダイジェストも置き換えを許す（ADR 0020 の否定テスト 44・45）。
+                let unlock_key = match self.platform.obtain_unlock_key() {
+                    Ok(key) => key,
+                    Err(err) => return platform_err(id, err),
+                };
+                if let Err(err) = self.check_checkpoint_pin(
+                    &checkpoint_scope,
+                    &current_pin,
+                    &response.registry,
+                    &unlock_key,
+                ) {
+                    return platform_err(id, err);
                 }
                 return self.install_creator_states(
                     id,
@@ -1528,7 +1566,13 @@ impl<P: Platform> Service<P> {
             }
             _ => {}
         }
-        match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
+        match self.accept_creator_checkpoint(
+            scope,
+            session_generation,
+            plaintext,
+            &pairing_id,
+            pairing_number,
+        ) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
             Err(err) => platform_err(id, err),
         }

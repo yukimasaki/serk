@@ -188,11 +188,25 @@ impl CreatorKeyStates {
         pairing_number: u64,
         pairing_is_current: bool,
     ) -> bool {
+        self.is_active_with(unlock_key, signer_id, scope, pin, |id, number| {
+            pairing_is_current && id == pairing_id && number == pairing_number
+        })
+    }
+
+    /// 今の版と、届いたペアリングが現役かどうかを判定する関数で「有効」を決める（全 `:c:` 記録の一括更新用）。
+    pub fn is_active_with<F>(
+        &self,
+        unlock_key: &UnlockKey,
+        signer_id: &str,
+        scope: &Scope,
+        pin: &CreatorRegistryPin,
+        pairing_is_current: F,
+    ) -> bool
+    where
+        F: Fn(&str, u64) -> bool,
+    {
         let mut digest = [0u8; 32];
         if B64URL.decode_slice(&pin.digest, &mut digest) != Ok(32) {
-            return false;
-        }
-        if !pairing_is_current {
             return false;
         }
         self.states.get(signer_id).is_some_and(|record| {
@@ -203,9 +217,8 @@ impl CreatorKeyStates {
                 && record.account_key_id == scope.account_key_id
                 && record.account_key_id == pin.account_key_id
                 && record.registry_version == pin.version
-                && record.registry_digest.as_slice() == digest
-                && record.pairing_id == pairing_id
-                && record.pairing_number == pairing_number
+                && record.registry_digest == digest
+                && pairing_is_current(&record.pairing_id, record.pairing_number)
         })
     }
 
