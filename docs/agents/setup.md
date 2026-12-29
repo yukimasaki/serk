@@ -187,10 +187,19 @@ Vault の鍵を WebUI から保存する前に、WebUI と Windows サービス�
   - 承認ウィンドウで［登録］を押していないなら、`--replace` を付けずに `serk agent pair-web` をもう一度実行します
   - ［登録］を押したあとなら、Windows の側だけが登録済みになっています。下の `--replace` の確認をしてから、`--replace` を付けて流します
   - 不一致が 2 回続く、または利用者が始めていない承認ウィンドウが出たなら、再試行せずに中止します。「別のアカウントやブラウザの操作が混ざっている可能性があります」と伝え、利用者が自分のブラウザと承認ウィンドウだけで操作しているかを確認してから再開します
-- `--replace` でやり直すと、同じアカウント（origin とアカウント ID の組）でそれまでに登録したすべてのブラウザのペアリングが無効になり、やり直しの番号が進みます。WebUI から保存していた Vault の鍵（`:w:`）を拡張機能で使い続けるには、WebUI から保存し直し、Vault 作成用の受取先を登録し直します。**流す前に必ず利用者の了承を得ます。** 聞く文面：「この操作は、このアカウントで登録済みのすべてのブラウザのペアリングを無効にします。WebUI から保存した Vault の鍵は、あとで保存し直す必要があります。続けますか？」。了承が無ければ流しません。流したあとは、CLI の案内の順に進めます。エージェントが、公開鍵の登録（`serk account register-vault-creator`）と、挙がった Vault の `serk agent deposit-vault <Vault ID>` を 1 つずつ流し、利用者がそれぞれを WebUI と Windows Hello で承認します
-- Windows サービスは、WebUI から保存した鍵の記録（`key-records.json`）とペアリングのやり直しの番号（`web-pairing-numbers.dpapi`）を `%ProgramData%\serk\agent\<SID>\` に保存します。移行や再インストールの際はこのフォルダを退避します（前のバージョンのサービスに戻すと、やり直し番号や記録を見ない動作に戻ります）
+- `--replace` でやり直すと、同じアカウント（origin とアカウント ID の組）でそれまでに登録したすべてのブラウザのペアリングが無効になり、やり直しの番号が進みます。WebUI から保存していた Vault の鍵（`:w:`）を拡張機能で使い続けるには、WebUI から保存し直し、Vault 作成用の受取先を登録し直します。**流す前に必ず利用者の了承を得ます。** 聞く文面：「この操作は、このアカウントで登録済みのすべてのブラウザのペアリングを無効にします。WebUI から保存した Vault の鍵は、あとで保存し直す必要があります。続けますか？」。了承が無ければ流しません。流したあとは、CLI の案内の順に進めます。エージェントが、公開鍵の登録（`serk account register-vault-creator`）と、挙がった Vault の `serk agent deposit-vault <Vault ID>` を 1 つずつ流し、利用者がそれぞれを WebUI と Windows Hello で承認します。`--replace` 前に作られた `:c:` の記録は、1 回のチェックポイント登録では `KeyRecord` のペアリング情報が更新されず拡張機能に戻らないため、対象の Vault も `serk agent deposit-vault <Vault ID>` で再投入します（ADR 0020）
+- Windows サービスは、WebUI から保存した鍵の記録（`key-records.json`）、確認値を届けたペアリングの控え（`creator-checkpoint-sources.json`）、ペアリングのやり直しの番号（`web-pairing-numbers.dpapi`）を `%ProgramData%\serk\agent\<SID>\` に保存します。移行や再インストールの際はこのフォルダを退避します（前のバージョンのサービスに戻すと、やり直し番号や記録を見ない動作に戻ります）
 - Chrome 拡張機能を使えないときだけ、`serk agent pair-web --manual` を使います。WebUI の `?pair-local=` の画面でコードを作り、CLI に打ち込む今までの形です
 - エージェントが `serk agent pair-web --json` で流すと、最後に `{"paired":true}` だけが標準出力に出ます（URL と案内は標準エラー）
+
+**署名鍵の状態が変わったとき（通常の手順）**：別のデバイスで署名鍵を登録か失効してサーバの一覧の版が進むと、Chrome 拡張機能の候補が止まります。利用者に、拡張機能の［チェックポイントを登録し直す］→ WebUI の登録と Windows Hello の承認 → ロック → ［Windows Hello でロックを解除］を進めてもらいます。`serk trust-creator-checkpoint --local` も、Vault ごとの `serk agent deposit-vault` も不要です。1 回の登録で全 `:c:` 記録が新しい版と 3 状態（`Verified` / `Revoked` / `Unverified`）へ一括更新され、失効した `:c:` 鍵だけが削除され、有効な Vault は候補に戻ります。署名鍵 ID が 32 件を超えるときは「あと N 件」が出るので、同じ操作を繰り返してもらいます（ADR 0020・ADR 0014 の 9-2）。
+
+**コマンド前提の別運用**：次は拡張機能の画面だけでは戻らないため、CLI のコマンドで進めます。
+
+- 初回の預託、および更新直後や鍵のローテーション後の `serk agent deposit-vault <Vault ID>`（[6-b](#6-b-ログインとロック解除)・[10-2](#10-2-更新のあとに-1-回だけすることwindows-hello-を使う-wsl)）
+- `serk agent pair-web --replace` 前に作られた `:c:` 記録の再投入（上の `--replace` の項目）
+- #361 の場合 2（その世代の鍵をこのデバイスに預けていない）
+- バックアップ復元でサーバの一覧の版が常駐サービスの控えより古いときの `serk account restore-vault-creators`（[creator-key-revocation.md](creator-key-revocation.md#サーバを復元したあとに失効し直す)）
 
 ### 6-d. 確認する
 
@@ -376,7 +385,7 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | `サーバの公開鍵ラップによる Vault 作成が無効です`・`Windows Hello による Vault の作成を利用できません` | サーバの `SERK_PUBLIC_VAULT_WRAP` が無効（既定）か、作成用の公開鍵の登録が無い。[7](#7-vault-を作る) のとおり、WebUI で作ってから鍵を保存する。サーバの管理者が設定を有効にすれば CLI から作れる |
 | `この Vault の操作は WebUI で行ってください` | `serk login --approval` でログインしたデバイスで、マスターパスワードが必要な操作を流した。鍵のローテーション（`serk vault rotate-key`）なら、利用者に WebUI で行ってもらい、終わったら `serk agent deposit-vault <Vault ID>` で鍵を保存し直す。Vault の作成なら、`--require-windows-hello` を付けずに流している。ふつうの Vault は [7](#7-vault-を作る) の準備を済ませて `serk vault create <名前> --require-windows-hello` を流し、高機密の Vault と、作成に対応していないサーバでは、利用者に WebUI で作ってもらう |
 | `Vault 作成用の公開鍵を serk account register-vault-creator で登録してください` | 7 の登録を行う（WebUI で承認） |
-| `Vault … を作った署名鍵を、今の署名鍵一覧で確認できません` | 別のデバイスが署名鍵を登録したか、失効させた。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認する。それでも同じ文が出たら、その Vault の署名鍵が失効している（[creator-key-revocation.md](creator-key-revocation.md)） |
+| `Vault … を作った署名鍵を、今の署名鍵一覧で確認できません` | 別のデバイスが署名鍵を登録したか、失効させた。通常は Chrome 拡張機能の［チェックポイントを登録し直す］→ 再解錠を進めてもらう（6-c の「署名鍵の状態が変わったとき」）。CLI が `serk trust-creator-checkpoint --local` を出すときは、そのコマンドを復元作業などの別運用として流す。それでも同じ文が出たら、その Vault の署名鍵が失効している（[creator-key-revocation.md](creator-key-revocation.md)） |
 | `鍵を保存するあいだに、ほかの serk がデバイスの設定を変えた` | 鍵の保存し直しと、ほかの `serk` の操作が重なった。前の状態は残っているので、ほかの操作が終わってから、同じコマンドを再実行する |
 | `このサーバのアカウントが、前にログインしたものと違います（アカウントの ID が変わりました）` | 同じメールアドレスでも、サーバの側が別のアカウントになっている。エージェントの判断でログインし直さず、まず利用者に、アカウントを作り直したかを聞く。作り直したのなら、もう一度 `serk login` する（流し方は [6-b](#6-b-ログインとロック解除)）。保存した前のアカウントの鍵は引き継がないので、使う Vault の鍵を保存し直す。心当たりが無ければ、ログインし直す前に、サーバの管理者に確認してもらう |
 | `ロックされています。serk unlock を実行してください` | ロック解除が切れた。WSL の Windows サービスはエージェントが `serk unlock`、Linux と `--no-agent` の WSL は利用者のターミナルで `serk unlock` を流してもらう |
@@ -388,10 +397,10 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | WebUI に `Chrome 拡張機能を更新してください` | Chrome 拡張機能が古い。更新してもらう |
 | WebUI に `このサーバを Chrome 拡張機能に登録してください` | Chrome 拡張機能がこのサーバの origin の権限を持っていない。Chrome 拡張機能のアイコンを開き、ログイン画面で［このサーバを許可］を押してもらう（マスターパスワードでのログインは不要。#280） |
 | `WebUI のペアリングは登録済みです` | もう登録済み。本当に更新が必要かを確認し、利用者の了承を得てから `serk agent pair-web --replace` で更新する（6-c の確認） |
-| `登録をやり直しました。続けて、次を行ってください。`（`serk agent pair-web --replace` のあと） | 案内の順に、公開鍵の登録と、挙がった Vault の鍵の保存し直しを行う。別のデバイスで作った Vault が「保存した記録の無い鍵」として挙がったときは、まず `serk trust-creator-checkpoint --local` で署名鍵のチェックポイントを登録し直してから `serk agent deposit-vault <Vault ID>` を実行する。利用者に心当たりのない登録を解除したのなら、保存し直す前に、Vault ごとに `serk agent forget --vault <Vault ID>` で鍵を削除する |
-| `別のデバイスの署名鍵をこのデバイスで確認できていないため、拡張機能では使えません` | CLI ではそのまま使える。署名鍵のチェックポイントが古いか、別のデバイスの署名鍵がまだ確認されていない。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認してから、`serk agent deposit-vault <Vault ID>` で保存し直す |
-| `別のデバイスの署名鍵が失効しているため、拡張機能では使えません` | CLI ではそのまま使えるが、その署名鍵で作った Vault は拡張機能に渡せない。失効した署名鍵の扱いは [creator-key-revocation.md](creator-key-revocation.md) に従い、有効な署名鍵で作った Vault に鍵をローテーションしてから `serk agent deposit-vault <Vault ID>` で保存し直す |
-| `署名鍵のチェックポイントが、このデバイスの控えと一致しません` | 別のデバイスが署名鍵を登録したか失効させたため、控えが古い。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認してから、`serk agent deposit-vault <Vault ID>` を再実行する |
+| `登録をやり直しました。続けて、次を行ってください。`（`serk agent pair-web --replace` のあと） | 案内の順に、公開鍵の登録と、挙がった Vault の鍵の保存し直しを行う。署名鍵の状態の更新は Chrome 拡張機能の［チェックポイントを登録し直す］→ 再解錠で 1 回で済むが、`--replace` 前に作られた `:c:` の記録は 1 回の登録ではペアリング情報が更新されないため、対象の Vault を `serk agent deposit-vault <Vault ID>` で再投入する（別運用）。利用者に心当たりのない登録を解除したのなら、保存し直す前に、Vault ごとに `serk agent forget --vault <Vault ID>` で鍵を削除する |
+| `別のデバイスの署名鍵をこのデバイスで確認できていないため、拡張機能では使えません` | CLI ではそのまま使える。Chrome 拡張機能で［チェックポイントを登録し直す］→ 再解錠を進めてもらう（6-c の「署名鍵の状態が変わったとき」）。`--replace` 前に作られた `:c:` 記録など、画面だけでは戻らないときは `serk agent deposit-vault <Vault ID>` で再投入する（別運用） |
+| `別のデバイスの署名鍵が失効しているため、拡張機能では使えません` | CLI ではそのまま使えるが、その署名鍵で作った Vault の `:c:` 鍵は 1 回のチェックポイント登録で常駐サービスから削除される。有効な署名鍵で作った Vault は Chrome 拡張機能の［チェックポイントを登録し直す］→ 再解錠で候補に戻る。失効した署名鍵の扱いは [creator-key-revocation.md](creator-key-revocation.md) に従う |
+| `署名鍵のチェックポイントが、このデバイスの控えと一致しません` | 別のデバイスが署名鍵を登録したか失効させたため、控えが古い。Chrome 拡張機能で［チェックポイントを登録し直す］→ 再解錠を進めてもらう（6-c の「署名鍵の状態が変わったとき」）。`--replace` 前に作られた `:c:` 記録は `serk agent deposit-vault <Vault ID>` で再投入する（別運用） |
 | `別の CLI の設定で保存した鍵が残っているので、拡張機能では使えません` | 同じ PC の別の状態のフォルダか、偽のペアリングで保存された鍵が残っている。CLI ではそのまま使える。利用者にその設定を使っていないか確認してから、案内の `serk agent forget <識別子>` を流す（その設定で保存した鍵はすべて消える）。それでも拡張機能で使えなければ、`serk agent deposit-vault <Vault ID>` をもう一度実行し、出た理由に従う |
 | `毎回の承認を設定している Vault なので、拡張機能では使えません` | 設定どおりの動きで、直すものは無い。CLI では、読むたびに Windows Hello で承認して使う。このために毎回の承認を外さない |
 | `この Vault の復元できない鍵が残っているので、拡張機能では使えません` | CLI ではそのまま使える。拡張機能でも使いたいときは、利用者に伝えてから、エージェントが `serk agent forget --vault <Vault ID>` でその Vault の鍵を削除し、`serk agent deposit-vault <Vault ID>` で保存し直す |
