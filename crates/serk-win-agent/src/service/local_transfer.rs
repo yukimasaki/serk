@@ -1213,7 +1213,14 @@ impl<P: Platform> Service<P> {
         let mut candidates: Vec<(u8, u64, u64, String)> = records
             .records
             .values()
-            .filter(|record| record.origin == origin && record.account_id == account_id)
+            .filter(|record| {
+                record.origin == origin
+                    && record.account_id == account_id
+                    && record
+                        .creator
+                        .as_ref()
+                        .is_some_and(|c| c.account_key_id == account_key_id)
+            })
             .filter_map(|record| {
                 record.creator.as_ref().map(|creator| {
                     let signer_id = creator.signing_key_id.as_str();

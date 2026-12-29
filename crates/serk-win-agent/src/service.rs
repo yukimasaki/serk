@@ -3161,6 +3161,13 @@ impl<P: Platform> Service<P> {
             )
         };
         for (key_id, record) in records.records.iter_mut() {
+            if !matches!(
+                record.route,
+                crate::key_records::RecordRoute::CreatorVerified
+                    | crate::key_records::RecordRoute::CreatorDeposited
+            ) {
+                continue;
+            }
             let Some(creator) = record.creator.as_mut() else {
                 continue;
             };
@@ -8643,6 +8650,88 @@ mod tests {
         assert!(!c.has_key("revoked"));
     }
 
+    /// 確認値とペアリング控えの保存途中で止まったとき、古い版の `:c:` 鍵を渡さず、同じ pin の再実行で回復する。
+    #[test]
+    fn interrupted_checkpoint_source_save_is_safe_and_recovers() {
+        use serk_core::local_transfer::CreatorSignerState;
+
+        let c = Creator::new();
+        let pin = &c.setup.checkpoint;
+        let active = "a".repeat(32);
+        let revoked = "b".repeat(32);
+        add_creator_key(&c, "active", 42, pin, &active, CreatorState::Verified);
+        add_creator_key(&c, "revoked", 42, pin, &revoked, CreatorState::Verified);
+        c.signed.send(r#"{"v":2,"cmd":"lock"}"#);
+        c.signed.unlock();
+        let mut next = pin.clone();
+        next.version += 1;
+        next.digest = URL_SAFE_NO_PAD.encode([9u8; 32]);
+        let states: [(&str, CreatorSignerState); 2] = [
+            (&active, CreatorSignerState::Active),
+            (&revoked, CreatorSignerState::Revoked),
+        ];
+        let digest: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&next.digest)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let before = c.signed.svc.core().generation(c.signed.svc.now()).unwrap();
+        c.signed.mock.st().state_save_log.clear();
+
+        // 3（確認値の控えの保存）で止まった：確認値は新版、控えと記録は旧版、世代は進まない
+        c.signed.mock.st().fail_checkpoint_sources_save = true;
+        assert_eq!(
+            code(&install_signer_states_with_pin(&c, &next, &states)),
+            "internal"
+        );
+        assert_eq!(
+            c.signed.mock.st().state_save_log,
+            ["revocations", "states", "checkpoint"]
+        );
+        assert_eq!(
+            c.signed.svc.core().generation(c.signed.svc.now()).unwrap(),
+            before
+        );
+        assert_eq!(
+            c.record("active")
+                .unwrap()
+                .creator
+                .unwrap()
+                .registry_version,
+            pin.version
+        );
+        assert!(c.has_key("revoked"));
+        c.expose(&["active", "revoked"]);
+        assert!(!c.passes_to_extension("active"));
+        assert!(!c.passes_to_extension("revoked"));
+
+        // 同じ pin の再実行で 3 の控えと 4〜6 を仕上げる
+        let before_rerun = c.signed.svc.core().generation(c.signed.svc.now()).unwrap();
+        c.signed.mock.st().fail_checkpoint_sources_save = false;
+        c.signed.mock.st().state_save_log.clear();
+        let ok = install_signer_states_with_pin(&c, &next, &states);
+        assert_eq!(ok["result"]["stored"], true, "{ok}");
+        assert_eq!(ok["result"]["remaining_unverified"], 0);
+        assert_eq!(
+            c.signed.mock.st().state_save_log,
+            ["revocations", "states", "checkpoint", "records", "keys"]
+        );
+        assert_eq!(
+            c.signed.svc.core().generation(c.signed.svc.now()).unwrap(),
+            before_rerun + 1
+        );
+        assert_eq!(
+            c.record("active").unwrap().creator.unwrap().registry_digest,
+            digest
+        );
+        assert_eq!(
+            c.record("revoked").unwrap().creator.unwrap().state,
+            CreatorState::Revoked
+        );
+        assert!(!c.has_key("revoked"));
+        assert!(c.passes_to_extension("active"));
+    }
+
     #[test]
     fn creator_key_states_interrupted_save_is_safe_and_same_pin_rerun_completes() {
         use serk_core::local_transfer::CreatorSignerState;
@@ -8787,6 +8876,36 @@ mod tests {
                 CreatorState::Unverified,
             );
         }
+        // 旧 Account Key の :c: 記録が 32 件混ざっても、現役 Account Key の未確認 ID が優先される。
+        let old_account_key_id = "33".repeat(16);
+        let old_signers: Vec<String> = (0..32).map(|i| format!("{:032x}", 1000 + i + 1)).collect();
+        {
+            let luk = &c.signed.mock.luk;
+            let mut st = c.signed.mock.st();
+            let mut records = st.key_records.clone().unwrap().open(luk).unwrap();
+            let template = records.records.values().next().unwrap().clone();
+            for (i, signer) in old_signers.iter().enumerate() {
+                let vault_id = format!("old-vault-{i}");
+                let key_id = serk_core::local_transfer::created_vault_key_id(
+                    &account_of(&c.setup.scope),
+                    &c.setup.account_tag,
+                    &vault_id,
+                    42,
+                    1,
+                );
+                let mut record = template.clone();
+                record.vault_id = vault_id.clone();
+                record.generation = 1000 + i as u64;
+                record.mac = B64.encode(crate::key_records::record_mac(
+                    luk, &key_id, &vault_id, &[7u8; 32],
+                ));
+                let creator = record.creator.as_mut().unwrap();
+                creator.account_key_id = old_account_key_id.clone();
+                creator.signing_key_id = signer.clone();
+                records.records.insert(key_id, record);
+            }
+            st.key_records = Some(records.seal(luk).unwrap());
+        }
         let collect = |c: &Creator, extra: &[String]| {
             c.signed
                 .svc
@@ -8801,6 +8920,7 @@ mod tests {
         let first = collect(&c, &[]);
         assert_eq!(first.len(), serk_core::local_transfer::MAX_KEY_STATE_IDS);
         assert_eq!(first, signers[1..].to_vec());
+        assert!(first.iter().all(|id| !old_signers.contains(id)));
 
         let mut next = pin.clone();
         next.version += 1;
@@ -8818,6 +8938,7 @@ mod tests {
         assert_eq!(second.len(), serk_core::local_transfer::MAX_KEY_STATE_IDS);
         assert_eq!(second[0], signers[0]);
         assert!(!second.contains(&"ff".repeat(16)));
+        assert!(second.iter().all(|id| !old_signers.contains(id)));
 
         assert_eq!(
             install_signer_states_with_pin(
@@ -8829,6 +8950,7 @@ mod tests {
         );
         let third = collect(&c, &[]);
         assert_eq!(third, first);
+        assert!(third.iter().all(|id| !old_signers.contains(id)));
 
         // CLI の extra_ids は記録由来の後回し。失効 ID は聞かない。
         let c2 = Creator::new();
@@ -8912,6 +9034,32 @@ mod tests {
         assert_eq!(
             c.signed.mock.load_creator_checkpoint(&c.setup.scope),
             Ok(Some(c.setup.checkpoint.clone()))
+        );
+    }
+
+    /// 受取先の登録と控えのダイジェストが食い違うときは、前のペアリング扱いにせず厳しく拒否する。
+    #[test]
+    fn register_setup_rejects_mismatched_source_digest_as_previous_pairing() {
+        use serk_core::account_encryption::AccountEncryptionSecret;
+
+        let mut c = Creator::new();
+        let forged_recipient = AccountEncryptionSecret::generate().unwrap();
+        let mut forged = c.setup.clone();
+        forged.recipient.key_id = "33".repeat(16);
+        forged.recipient.public_key = URL_SAFE_NO_PAD.encode(forged_recipient.public_key());
+
+        c.replace_pairing();
+        let source_digest = c.signed.mock.st().creator_setup_sources[0].1.setup_sha256;
+        c.signed.mock.st().creator_setup_sources[0].1.setup_sha256 = [7u8; 32];
+        assert_eq!(
+            code(&register_setup(&c.signed, &c.pairing, &forged)),
+            "bad_request"
+        );
+        // 控えと登録が合っていれば、前のペアリングとして受け入れられる
+        c.signed.mock.st().creator_setup_sources[0].1.setup_sha256 = source_digest;
+        assert_eq!(
+            register_setup(&c.signed, &c.pairing, &forged)["result"]["stored"],
+            true
         );
     }
 

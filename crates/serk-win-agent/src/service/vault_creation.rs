@@ -106,20 +106,35 @@ impl<P: Platform> Service<P> {
             return bad(id, "invalid creator setup");
         }
         let account = setup.service_account();
-        let previous_pairing = match self.platform.load_creator_setup_source(&account) {
-            Ok(Some(source)) => match self.setup_source_is_previous_pairing(&account, &source) {
-                Ok(previous) => previous,
-                Err(err) => return platform_err(id, err),
-            },
-            Ok(None) => false,
+        let old = match self.platform.load_creator_setup(&account) {
+            Ok(old) => old,
             Err(err) => return platform_err(id, err),
         };
-        match self.platform.load_creator_setup(&account) {
-            Ok(Some(old)) if is_rollback(&old, setup, previous_pairing) => {
-                return bad(id, "受取先鍵または署名鍵一覧が以前のバージョンです");
+        // 控えのダイジェストが保存済みの登録と合わないときは前のペアリング扱いにせず、厳しく判定する。
+        let previous_pairing = match &old {
+            Some(old) => {
+                let digest = match setup_digest(old) {
+                    Ok(digest) => digest,
+                    Err(err) => return platform_err(id, err),
+                };
+                match self.platform.load_creator_setup_source(&account) {
+                    Ok(Some(source)) if source.setup_sha256 == digest => {
+                        match self.setup_source_is_previous_pairing(&account, &source) {
+                            Ok(previous) => previous,
+                            Err(err) => return platform_err(id, err),
+                        }
+                    }
+                    Ok(_) => false,
+                    Err(err) => return platform_err(id, err),
+                }
             }
-            Ok(_) => {}
-            Err(err) => return platform_err(id, err),
+            None => false,
+        };
+        if old
+            .as_ref()
+            .is_some_and(|old| is_rollback(old, setup, previous_pairing))
+        {
+            return bad(id, "受取先鍵または署名鍵一覧が以前のバージョンです");
         }
         if let Err(response) = self.check_creator_checkpoint(id, setup) {
             return response;
