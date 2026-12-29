@@ -3,6 +3,8 @@
 //! ペアリング鍵は端末のセットアップで独立に照合・登録する。通常のログインと中継先には渡さない。
 //! 要求と応答を別の HMAC ドメインで認証し、応答の平文はサービスが要求のたびに生成する X25519 鍵に封じる。
 
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
@@ -25,6 +27,8 @@ const CLOCK_SKEW_MS: u64 = 10_000;
 const PAIRING_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
+/// 署名鍵の状態を 1 回の要求で運ぶ上限（ADR 0020。`MAX_SIGNERS = 256` と `MAX_PAYLOAD = 4096` の差を吸収する）。
+pub const MAX_KEY_STATE_IDS: usize = 32;
 
 const SERVICE_DOMAIN: &[u8] = b"serk/v1/web-local-service\0";
 const PAIRED_DOMAIN: &[u8] = b"serk/v1/web-local-paired\0";
@@ -128,19 +132,122 @@ pub enum Subject {
         public_key: String,
         initialize: bool,
     },
+    /// 確認値の登録で、署名鍵 ID ごとの状態（有効・失効・一覧に無い）も一緒に運ぶ（ADR 0020）。
+    /// `CreatorCheckpoint` の形は変えず、別の用途として分ける。
+    CreatorKeyStates {
+        signer_ids: Vec<String>,
+    },
+    /// 受取先の公開鍵の登録で、署名鍵 ID ごとの状態も一緒に運ぶ。
+    /// 登録で一覧の版が進んでも、ほかの記録がすべて未確認にならないようにする。
+    CreatorRegistrationKeyStates {
+        account_tag: String,
+        signer_id: String,
+        service_id: String,
+        public_key: String,
+        initialize: bool,
+        signer_ids: Vec<String>,
+    },
 }
 
 impl Subject {
     pub fn is_creator_transfer(&self) -> bool {
         matches!(
             self,
-            Self::CreatorCheckpoint | Self::CreatorRegistration { .. }
+            Self::CreatorCheckpoint
+                | Self::CreatorRegistration { .. }
+                | Self::CreatorKeyStates { .. }
+                | Self::CreatorRegistrationKeyStates { .. }
         )
+    }
+
+    /// 署名鍵の状態を運ぶ新しい用途か。新旧の組み合わせの判定に使う。
+    pub fn is_creator_key_states(&self) -> bool {
+        matches!(
+            self,
+            Self::CreatorKeyStates { .. } | Self::CreatorRegistrationKeyStates { .. }
+        )
+    }
+
+    /// 状態を運ぶ用途で要求された署名鍵 ID。
+    pub fn key_state_signer_ids(&self) -> Option<&[String]> {
+        match self {
+            Self::CreatorKeyStates { signer_ids }
+            | Self::CreatorRegistrationKeyStates { signer_ids, .. } => Some(signer_ids),
+            _ => None,
+        }
     }
 
     /// Vault の鍵の預託か。同期サーバが中継する。
     pub fn is_vault_deposit(&self) -> bool {
         matches!(self, Self::VaultKey { .. } | Self::CreatedVaultKey { .. })
+    }
+}
+
+/// 検証済みの一覧における、署名鍵 ID ごとの状態。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreatorSignerState {
+    /// 一覧に有効な署名鍵として載っている。
+    Active,
+    /// 一覧に失効済みとして載っている。
+    Revoked,
+    /// 一覧に載っていない。
+    Absent,
+}
+
+/// 確認値と、要求された署名鍵 ID ごとの状態。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatorStatesResponse {
+    pub registry: crate::creator::CreatorRegistryPin,
+    pub states: BTreeMap<String, CreatorSignerState>,
+}
+
+impl CreatorStatesResponse {
+    /// MAC を検証済みの一覧から、要求された署名鍵 ID の状態を作る。
+    pub fn for_verified(
+        verified: &crate::creator::VerifiedCreatorRegistry<'_>,
+        requested: &[String],
+    ) -> Result<Self> {
+        if requested.len() > MAX_KEY_STATE_IDS {
+            return Err(Error::MalformedPayload);
+        }
+        let mut states = BTreeMap::new();
+        for id in requested {
+            if !hex_id(id, 32) || states.contains_key(id) {
+                return Err(Error::MalformedPayload);
+            }
+            states.insert(id.clone(), verified.signer_state(id));
+        }
+        Ok(Self {
+            registry: verified.pin.clone(),
+            states,
+        })
+    }
+
+    pub fn from_slice(plaintext: &[u8]) -> Result<Self> {
+        let response: Self =
+            serde_json::from_slice(plaintext).map_err(|_| Error::MalformedPayload)?;
+        response.validate()?;
+        Ok(response)
+    }
+
+    pub fn to_vec(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        crate::json::to_vec_zeroizing(self).map_err(|_| Error::MalformedPayload)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.registry.validate()?;
+        if self.states.len() > MAX_KEY_STATE_IDS {
+            return Err(Error::MalformedPayload);
+        }
+        for (id, _) in &self.states {
+            if !hex_id(id, 32) {
+                return Err(Error::MalformedPayload);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -288,12 +395,27 @@ impl Scope {
             service_id,
             public_key,
             ..
+        }
+        | Subject::CreatorRegistrationKeyStates {
+            account_tag,
+            signer_id,
+            service_id,
+            public_key,
+            ..
         } = &self.subject
         {
             if !hex_id(account_tag, 12)
                 || !hex_id(signer_id, 32)
                 || !hex_id(service_id, 32)
                 || decode::<32>(public_key).is_err()
+            {
+                return Err(Error::MalformedPayload);
+            }
+        }
+        if let Some(ids) = self.subject.key_state_signer_ids() {
+            if ids.len() > MAX_KEY_STATE_IDS
+                || !ids.iter().all(|id| hex_id(id, 32))
+                || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
             {
                 return Err(Error::MalformedPayload);
             }
@@ -847,6 +969,162 @@ mod tests {
         }
         let expected = changed.request.scope.clone();
         assert!(changed.verify(&pairing, &expected, v::NOW).is_err());
+    }
+
+    /// 既存用途の形は 1 バイトも変えない（新しい用途を足しても古い要求と応答が通る）。
+    #[test]
+    fn existing_purposes_keep_their_wire_format() {
+        assert_eq!(
+            serde_json::to_string(&Subject::CreatorCheckpoint).unwrap(),
+            r#"{"purpose":"creator_checkpoint"}"#
+        );
+        let offer: Offer = serde_json::from_str(test_vector::OFFER).unwrap();
+        assert_eq!(offer.request.scope.subject, Subject::CreatorCheckpoint);
+        let scope = offer.request.scope.clone();
+        let pending = test_vector::pending().unwrap();
+        pending
+            .receive(
+                &PairingKey::from_slice(&test_vector::PAIRING).unwrap(),
+                &serde_json::from_str(test_vector::REPLY).unwrap(),
+                test_vector::NOW,
+            )
+            .unwrap();
+        assert_eq!(scope.subject, Subject::CreatorCheckpoint);
+        let created: Offer = serde_json::from_str(test_vector::CREATED_OFFER).unwrap();
+        assert!(created.request.scope.subject.is_vault_deposit());
+        assert!(!created.request.scope.subject.is_creator_key_states());
+    }
+
+    /// 32 件の署名鍵 ID でも応答は `MAX_PAYLOAD` に収まり、33 件目からは要求できない。
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn creator_key_states_fit_the_payload_limit() {
+        use crate::creator::{CreatorRegistry, CreatorSigner, VerifiedCreatorRegistry};
+        use crate::test_vectors::{account_key_vectors, creator as cv, decode_hex};
+
+        let account =
+            crate::keys::AccountKey::from_slice(&decode_hex(account_key_vectors::ACCOUNT_KEY_HEX))
+                .unwrap();
+        let mut ids: Vec<String> = (0..MAX_KEY_STATE_IDS)
+            .map(|i| format!("{i:032x}"))
+            .collect();
+        let mut registry: CreatorRegistry = cv::registry();
+        registry.signers.clear();
+        let revoked_key = crate::creator::CreatorSigningKey::generate().unwrap();
+        let revoked = revoked_key.signer_id();
+        registry
+            .register(CreatorSigner {
+                signer_id: revoked.clone(),
+                service_id: cv::SERVICE_ID.into(),
+                public_key: revoked_key.public_key(),
+                revoked: true,
+            })
+            .unwrap();
+        // 256 件の一覧（上限）にして、MAC を Account Key で確かめる。
+        for _ in 0..255 {
+            let key = crate::creator::CreatorSigningKey::generate().unwrap();
+            registry
+                .register(CreatorSigner {
+                    signer_id: key.signer_id(),
+                    service_id: cv::SERVICE_ID.into(),
+                    public_key: key.public_key(),
+                    revoked: false,
+                })
+                .unwrap();
+        }
+        let pin = registry.authenticate(&account).unwrap();
+        let verified: VerifiedCreatorRegistry<'_> = registry
+            .verify(
+                &account,
+                &registry.account_id,
+                &registry.account_key_id,
+                &pin,
+            )
+            .unwrap();
+        let active = registry
+            .signers
+            .iter()
+            .find(|s| !s.revoked)
+            .unwrap()
+            .signer_id
+            .clone();
+        ids[0] = active.clone();
+        ids[1] = revoked.clone();
+        let response = CreatorStatesResponse::for_verified(&verified, &ids).unwrap();
+        let payload = response.to_vec().unwrap();
+        assert!(payload.len() <= MAX_PAYLOAD, "{}", payload.len());
+        assert_eq!(response.states.len(), MAX_KEY_STATE_IDS);
+        assert_eq!(
+            response.states.get(&revoked),
+            Some(&CreatorSignerState::Revoked)
+        );
+        assert_eq!(
+            response.states.get(&active),
+            Some(&CreatorSignerState::Active)
+        );
+        assert_eq!(
+            response.states.get(&ids[2]),
+            Some(&CreatorSignerState::Absent)
+        );
+        assert_eq!(
+            CreatorStatesResponse::from_slice(&payload).unwrap(),
+            response
+        );
+
+        let mut too_many = ids.clone();
+        too_many.push(format!("{:032x}", MAX_KEY_STATE_IDS));
+        assert!(CreatorStatesResponse::for_verified(&verified, &too_many).is_err());
+    }
+
+    #[test]
+    fn creator_key_states_scopes_are_validated() {
+        let mut scope = scope();
+        scope.subject = Subject::CreatorKeyStates {
+            signer_ids: (0..MAX_KEY_STATE_IDS)
+                .map(|i| format!("{i:032x}"))
+                .collect(),
+        };
+        scope.validate().unwrap();
+        let Subject::CreatorKeyStates { signer_ids } = &scope.subject else {
+            unreachable!()
+        };
+        assert!(scope.subject.is_creator_transfer() && scope.subject.is_creator_key_states());
+        assert_eq!(
+            scope.subject.key_state_signer_ids(),
+            Some(signer_ids.as_slice())
+        );
+
+        for bad_ids in [
+            (0..MAX_KEY_STATE_IDS + 1)
+                .map(|i| format!("{i:032x}"))
+                .collect(),
+            vec!["short".into()],
+            vec!["aa".repeat(16), "aa".repeat(16)],
+        ] {
+            let mut bad = scope.clone();
+            bad.subject = Subject::CreatorKeyStates {
+                signer_ids: bad_ids,
+            };
+            assert!(bad.validate().is_err());
+        }
+
+        scope.subject = Subject::CreatorRegistrationKeyStates {
+            account_tag: "0123456789ab".into(),
+            signer_id: "ab".repeat(16),
+            service_id: "cd".repeat(16),
+            public_key: B64.encode([1; 32]),
+            initialize: false,
+            signer_ids: vec!["aa".repeat(16)],
+        };
+        scope.validate().unwrap();
+        assert!(scope.subject.is_creator_key_states());
+        let mut bad = scope.clone();
+        if let Subject::CreatorRegistrationKeyStates { initialize, .. } = &mut bad.subject {
+            *initialize = true;
+        }
+        assert!(bad.validate().is_ok());
+        let json = serde_json::to_value(&scope.subject).unwrap();
+        assert_eq!(json["purpose"], "creator_registration_key_states");
     }
 
     #[test]
