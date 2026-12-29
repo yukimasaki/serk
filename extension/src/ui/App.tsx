@@ -2,7 +2,10 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { VaultMark } from "@web/brand";
 import { ACCOUNT_CHANGED } from "@web/vault/accountRecords";
 import { KEY_SETTINGS_ROLLED_BACK } from "@web/vault/rollbackText";
-import { ROLLBACK, type AgentPasskeyPending, type LoginRequest, type Request, type Response, type View } from "../core/messages";
+import {
+  ACCOUNT_MISMATCH, AGENT_UPDATE_REQUIRED, CREATOR_ISSUE_NOTICES, ROLLBACK, VAULT_KEY_REWRAP,
+  type AgentPasskeyPending, type CreatorIssue, type LoginRequest, type Request, type Response, type View,
+} from "../core/messages";
 import { normalizeServerUrl } from "../core/serverUrl";
 import { RestoreEntry, RestoreForm, RestoredNotices } from "./ServerRestore";
 import type { Bridge } from "./bridge";
@@ -244,8 +247,17 @@ export function App({ bridge }: { bridge: Bridge }) {
         </Note>
       )}
       <RestoredNotices view={view} busy={busy} onDismiss={() => void send({ type: "dismissRestoreNotice" })} />
+      {view.creatorIssue && (
+        <CreatorIssueNotice
+          issue={view.creatorIssue}
+          busy={busy}
+          onBegin={() => void send({ type: "checkpointBegin" })}
+        />
+      )}
       {/* 古いデータの通知は、復元の確認の入口と同じことを言うので、重ねて出さない。 */}
-      {view.notices.filter((n) => !(restore && n === ROLLBACK)).map((n) => (
+      {view.notices
+        .filter((n) => !(restore && n === ROLLBACK) && !(view.creatorIssue && CREATOR_ISSUE_NOTICES.includes(n)))
+        .map((n) => (
         <Note key={n} role="status">
           {n}
         </Note>
@@ -300,7 +312,8 @@ export function App({ bridge }: { bridge: Bridge }) {
       )}
     </>
   );
-  const checkpoint = !busy && (
+  // 止まった画面では主操作を CreatorIssueNotice に一本化し、共通下部のボタンは出さない。
+  const checkpoint = !busy && !view.creatorIssue && (
     view.agent === null
       ? <CheckpointImport onError={setError} onImport={(contents) => send({ type: "trustCreatorCheckpoint", contents })} />
       : <button type="button" className={link} onClick={() => void send({ type: "checkpointBegin" })}>
@@ -481,6 +494,41 @@ export function App({ bridge }: { bridge: Bridge }) {
       onReselect={() => setReselect(true)}
       onOptions={(req) => void send(req).then(() => setRefresh((n) => n + 1))}
     />
+  );
+}
+
+/** 署名鍵の状態で止まった理由と、次に押す操作を 1 つだけ出す（ADR 0014 の 9-2、ADR 0020）。 */
+function CreatorIssueNotice(props: { issue: CreatorIssue; busy: boolean; onBegin: () => void }) {
+  const { kind, vaultIds, remainingUnverified } = props.issue;
+  if (kind === "none") return null;
+  const text =
+    kind === "registryOlder" ? "サーバの管理者に連絡してください"
+    : kind === "vaultKeyRewrap" ? VAULT_KEY_REWRAP
+    : kind === "accountMismatch" ? ACCOUNT_MISMATCH
+    : kind === "agentUpdateRequired" ? AGENT_UPDATE_REQUIRED
+    : null;
+  return (
+    <Note role="status">
+      {text && <p>{text}</p>}
+      {vaultIds.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-1">
+          {vaultIds.map((id) => (
+            <li key={id} className="flex min-h-6 items-center gap-2 text-xs">
+              <VaultMark vaultId={id} size={18} />
+              <span className="min-w-0 wrap-anywhere">{id}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {kind === "checkpointReregister" && (
+        <>
+          {remainingUnverified > 0 && <p className="mt-2 text-xs">あと {remainingUnverified} 件</p>}
+          <button type="button" className={`${link} mt-2`} disabled={props.busy} onClick={props.onBegin}>
+            チェックポイントを登録し直す
+          </button>
+        </>
+      )}
+    </Note>
   );
 }
 
