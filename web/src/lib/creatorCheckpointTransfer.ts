@@ -70,9 +70,12 @@ export function localCheckpointTransport(registration = false): {
       const result = await exchange({ type: "checkpoint_offer", requestId }) as {
         offer?: LocalTransferOffer;
       } | undefined;
+      const purposes = registration
+        ? ["creator_registration", "creator_registration_key_states"]
+        : ["creator_checkpoint", "creator_key_states"];
       if (result?.offer?.request?.request_id !== requestId
           || result.offer.request.scope?.origin !== window.location.origin
-          || result.offer.request.scope?.subject?.purpose !== (registration ? "creator_registration" : "creator_checkpoint")) {
+          || !purposes.includes(result.offer.request.scope?.subject?.purpose as string)) {
         throw new Error("Windows サービスの要求を確認できません。");
       }
       return result.offer;

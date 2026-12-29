@@ -1,4 +1,5 @@
 import type { AccountEncryptionKey, CreatorRegistry, CreatorRegistryPin } from "../api/client";
+import type { LocalTransferOffer, LocalTransferScope } from "../vault/localTransfer";
 import type { PublicVaultRecipient } from "./publicVaultWrap";
 /**
  * 鍵束（`Keyring`）を Web Worker の中に置き、画面のスレッドからは呼び出しを送るだけにする。
@@ -447,6 +448,26 @@ export class RemoteKeyring {
 
   verifyCreatorRegistry(accountId: string, registry: CreatorRegistry, pin: CreatorRegistryPin): Promise<string | null> {
     return this.call("verify_creator_registry", [accountId, registry, pin]);
+  }
+
+  /** 署名鍵 ID ごとの状態を、検証済みの一覧と確認値から返す（ADR 0020）。 */
+  sealLocalCreatorKeyStates(
+    offer: LocalTransferOffer, expected: LocalTransferScope, sealed: string,
+    registry: CreatorRegistry, pin: CreatorRegistryPin,
+  ): Promise<string> {
+    return this.call("seal_local_creator_key_states", [
+      JSON.stringify(offer), JSON.stringify(expected), sealed, registry, pin, Date.now(),
+    ]);
+  }
+
+  /** 受取先の登録と、署名鍵 ID ごとの状態を一緒に返す（ADR 0020）。 */
+  sealLocalCreatorRegistrationKeyStates(
+    offer: LocalTransferOffer, expected: LocalTransferScope, sealed: string,
+    setup: unknown, registry: CreatorRegistry, pin: CreatorRegistryPin,
+  ): Promise<string> {
+    return this.call("seal_local_creator_registration_key_states", [
+      JSON.stringify(offer), JSON.stringify(expected), sealed, setup, registry, pin, Date.now(),
+    ]);
   }
 
   /** 前に確かめた一覧の写しで失効しているのに、`registry` で失効になっていない署名鍵の ID（#401）。 */

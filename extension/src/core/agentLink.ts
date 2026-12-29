@@ -11,6 +11,8 @@
  * - 届いたメッセージの形を確かめ、合わないものは捨てる（ホストは同じユーザーのコードに差し替えられうる）
  */
 
+import { checkpointBeginMessage } from "./checkpointTransfer";
+
 /** ホストの名前（`installer/native-messaging/serk-native-host.json` の `name`）。 */
 export const NATIVE_HOST = "serk.agent";
 /** つないでから最初の状態を待つ時間。 */
@@ -19,6 +21,8 @@ export const OPEN_TIMEOUT_MS = 3000;
 export const UNLOCK_TIMEOUT_MS = 180 * 1000;
 /** ロックの応答を待つ時間。 */
 const LOCK_TIMEOUT_MS = 10 * 1000;
+/** チェックポイントの登録の要求を始める応答を待つ時間。 */
+const CHECKPOINT_BEGIN_TIMEOUT_MS = 10 * 1000;
 
 /** `chrome.runtime.Port` のうち、使うところ（テストでは差し替える）。 */
 export type NativePort = {
@@ -310,6 +314,20 @@ export class AgentLink {
     const parsed = parseUnlockResult(result, vaults, peer, v2VaultIds);
     if (!parsed) throw new AgentError("internal", "Windows サービスの応答の形が違います。");
     return parsed;
+  }
+
+  /** 署名鍵のチェックポイントの登録の要求を始め、WebUI の登録画面の URL を返す（ADR 0020）。 */
+  async checkpointBegin(origin: string, accountId: string, accountKeyId: string): Promise<{ page: string }> {
+    const result = await this.request(
+      checkpointBeginMessage(origin, accountId, accountKeyId),
+      CHECKPOINT_BEGIN_TIMEOUT_MS,
+    );
+    const page = (result as { page?: unknown } | null)?.page;
+    const prefix = `${origin}/setup/creator-checkpoint#request=`;
+    if (typeof page !== "string" || !page.startsWith(prefix) || !/^[A-Za-z0-9_-]{22}$/.test(page.slice(prefix.length))) {
+      throw new AgentError("internal", "Windows サービスの応答の形が違います。");
+    }
+    return { page };
   }
 
   /** 常駐エージェントをロックする。届かなくてもよい（拡張は先にロックしている）。 */

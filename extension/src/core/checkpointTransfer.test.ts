@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { externalRequest } from "./checkpointTransfer";
+import { checkpointBeginMessage, externalRequest } from "./checkpointTransfer";
 
 const origin = "https://example.com";
 const sender = { origin, url: origin + "/setup/creator-checkpoint", frameId: 0 };
@@ -15,6 +15,13 @@ describe("WebUI の確認値の受け渡し", () => {
     expect(externalRequest(request, { ...sender, frameId: 1 })).toBeNull();
     expect(externalRequest(request, { ...sender, url: origin + "/" })).toBeNull();
     expect(externalRequest(request, { ...sender, origin: "https://other.example.com" })).toBeNull();
+  });
+
+  it("ポップアップから確認値の登録を始める要求を作る", () => {
+    expect(checkpointBeginMessage(origin, "AQEBAQEBAQEBAQEBAQEBAQ", "a".repeat(32))).toEqual({
+      id: 1, type: "checkpoint_begin", checkpoint_origin: origin,
+      checkpoint_account_id: "AQEBAQEBAQEBAQEBAQEBAQ", account_key_id: "a".repeat(32),
+    });
   });
 
   it("確認値専用ページに通常の解錠やペアリングを許可しない", () => {

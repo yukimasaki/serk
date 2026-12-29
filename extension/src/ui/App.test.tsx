@@ -334,6 +334,14 @@ describe("App", () => {
     });
   });
 
+  it("つなぐ形の画面にもチェックポイントの再登録の導線を出す", async () => {
+    const locked = view({ status: "locked", agent: "connected" });
+    const b = bridge(() => ({ ok: true, view: locked }));
+    render(<App bridge={b} />);
+    fireEvent.click(await screen.findByRole("button", { name: "署名鍵のチェックポイントを登録し直す" }));
+    await waitFor(() => expect(b.sent).toContainEqual({ type: "checkpointBegin" }));
+  });
+
   describe("拡張に出す Vault の変更（ADR 0014 の 9-4）", () => {
     const pending = {
       pendingLoginId: "pending-1",

@@ -32,6 +32,23 @@ describe("チェックポイントの登録画面", () => {
     expect(logout).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { purpose: "creator_key_states", registration: false, call: "sendCreatorCheckpoint" },
+    { purpose: "creator_registration_key_states", registration: true, call: "registerLocalCreator" },
+  ] as const)("署名鍵の状態を運ぶ用途の要求も受け付ける（$purpose）", async ({ purpose, registration, call }) => {
+    const offer = { request: {
+      request_id: requestId,
+      scope: { origin: window.location.origin, subject: { purpose } },
+    } };
+    vi.stubGlobal("chrome", { runtime: { sendMessage: async () => ({ ok: true, result: { offer } }) } });
+    const handler = vi.fn(async () => {});
+    vi.spyOn(VaultSession, "loginWithPasskey")
+      .mockResolvedValue({ [call]: handler, logout: async () => {} } as unknown as VaultSession);
+    render(<CreatorCheckpointSetup registration={registration} requestId={requestId} />);
+    expect(await screen.findByText("登録しました。")).toBeInTheDocument();
+    expect(handler).toHaveBeenCalledExactlyOnceWith(offer);
+  });
+
   it("前のログアウトが終わるまで登録を再試行できない", async () => {
     const offer = { request: {
       request_id: requestId,

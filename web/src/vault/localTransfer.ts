@@ -6,6 +6,15 @@ export type CreatedVaultKeySubject = {
   extension: boolean;
 };
 
+/** 署名鍵 ID ごとの状態（有効・失効・一覧に無い）。 */
+export type CreatorSignerState = "active" | "revoked" | "absent";
+
+/** 確認値と、要求された署名鍵 ID の状態。 */
+export type CreatorStatesResponse = {
+  registry: import("../api/client").CreatorRegistryPin;
+  states: Record<string, CreatorSignerState>;
+};
+
 /** ローカルサービスへの登録で使う、公開の要求と用途。 */
 export type LocalTransferSubject =
   | { purpose: "vault_key"; vault_id: string; generation: number; key_epoch: number }
@@ -14,6 +23,11 @@ export type LocalTransferSubject =
   | {
     purpose: "creator_registration"; account_tag: string; signer_id: string; service_id: string;
     public_key: string; initialize: boolean;
+  }
+  | { purpose: "creator_key_states"; signer_ids: string[] }
+  | {
+    purpose: "creator_registration_key_states"; account_tag: string; signer_id: string;
+    service_id: string; public_key: string; initialize: boolean; signer_ids: string[];
   };
 
 export type LocalTransferScope = {

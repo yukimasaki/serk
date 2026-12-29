@@ -257,6 +257,22 @@ export class KeyringHost {
         const [offer, expected, sealed, checkpoint, now] = args as [string, string, string, string, number];
         return this.keyring(handle).seal_local_checkpoint(offer, expected, sealed, checkpoint, BigInt(now));
       }
+      case "seal_local_creator_key_states": {
+        const [offer, expected, sealed, registry, pin, now] = args as [
+          string, string, string, CreatorRegistry, CreatorRegistryPin, number,
+        ];
+        return this.keyring(handle).seal_local_creator_key_states(
+          offer, expected, sealed, JSON.stringify(registry), JSON.stringify(pin), BigInt(now),
+        );
+      }
+      case "seal_local_creator_registration_key_states": {
+        const [offer, expected, sealed, setup, registry, pin, now] = args as [
+          string, string, string, unknown, CreatorRegistry, CreatorRegistryPin, number,
+        ];
+        return this.keyring(handle).seal_local_creator_registration_key_states(
+          offer, expected, sealed, JSON.stringify(setup), JSON.stringify(registry), JSON.stringify(pin), BigInt(now),
+        );
+      }
       case "take_auth_key":
         return keyring.take_auth_key();
       case "open_vault": {

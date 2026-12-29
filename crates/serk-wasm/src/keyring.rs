@@ -1281,6 +1281,75 @@ impl Keyring {
             .map_err(to_js_error)?;
         serde_json::to_string(&reply).map_err(|_| malformed())
     }
+
+    /// 受取先の登録と、署名鍵 ID ごとの状態を一緒に封じて返す（ADR 0020）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_local_creator_registration_key_states(
+        &self,
+        offer_json: &str,
+        expected_json: &str,
+        sealed_pairing: &str,
+        setup_json: &str,
+        creator_registry: &str,
+        creator_pin: &str,
+        now_ms: u64,
+    ) -> Result<String, JsError> {
+        use serk_core::local_transfer::CreatorRegistrationKeyStatesPayload;
+
+        let malformed = || to_js_error(serk_core::Error::MalformedPayload);
+        let offer: Offer = serde_json::from_str(offer_json).map_err(|_| malformed())?;
+        let scope: Scope = serde_json::from_str(expected_json).map_err(|_| malformed())?;
+        let (account_tag, signer_id, initialize, requested) = match &scope.subject {
+            Subject::CreatorRegistrationKeyStates {
+                account_tag,
+                signer_id,
+                initialize,
+                signer_ids,
+                ..
+            } => (account_tag, signer_id, *initialize, signer_ids),
+            _ => return Err(JsError::new("受取先の登録の要求が必要です")),
+        };
+        if offer.request.scope != scope {
+            return Err(malformed());
+        }
+        let setup: serk_core::vault_creation::CreatorSetup =
+            serde_json::from_str(setup_json).map_err(|_| malformed())?;
+        if setup.account_tag != *account_tag
+            || setup.signer_id != *signer_id
+            || setup.scope.subject != Subject::CreatorCheckpoint
+            || setup.scope.origin != scope.origin
+            || setup.scope.account_id != scope.account_id
+            || setup.scope.account_key_id != scope.account_key_id
+            || setup.checkpoint.account_key_id != scope.account_key_id
+        {
+            return Err(malformed());
+        }
+        if initialize && setup.checkpoint.version != 1 {
+            return Err(malformed());
+        }
+        let pairing = self.local_transfer_pairing(&scope, sealed_pairing)?;
+        let registry: serk_core::creator::CreatorRegistry = serde_json::from_str(creator_registry)
+            .map_err(|_| JsError::new("署名鍵一覧の形式が不正です"))?;
+        let pin: serk_core::creator::CreatorRegistryPin = serde_json::from_str(creator_pin)
+            .map_err(|_| JsError::new("署名鍵一覧の確認済みの版が不正です"))?;
+        let (account_key_id, account) = self.account_key()?;
+        if *account_key_id != scope.account_key_id || pin != setup.checkpoint {
+            return Err(malformed());
+        }
+        let verified = registry
+            .verify(account, &scope.account_id, account_key_id, &pin)
+            .map_err(to_js_error)?;
+        let states =
+            serk_core::local_transfer::CreatorStatesResponse::for_verified(&verified, requested)
+                .map_err(to_js_error)?;
+        let payload = CreatorRegistrationKeyStatesPayload { setup, states }
+            .to_vec()
+            .map_err(to_js_error)?;
+        let reply = offer
+            .respond(&pairing, &scope, now_ms, &payload)
+            .map_err(to_js_error)?;
+        serde_json::to_string(&reply).map_err(|_| malformed())
+    }
 }
 
 impl Keyring {

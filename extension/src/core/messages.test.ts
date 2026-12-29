@@ -54,6 +54,7 @@ describe("parseRequest", () => {
     expect(parseRequest({ type: "lock", extra: 1 })).toEqual({ type: "lock" });
     expect(parseRequest({ type: "scopeChangeStart", extra: 1 })).toEqual({ type: "scopeChangeStart" });
     expect(parseRequest({ type: "scopeShrinkRetry", extra: 1 })).toEqual({ type: "scopeShrinkRetry" });
+    expect(parseRequest({ type: "checkpointBegin", extra: 1 })).toEqual({ type: "checkpointBegin" });
     expect(parseRequest({ type: "agentSwitchStart", extra: 1 })).toEqual({ type: "agentSwitchStart" });
     expect(parseRequest({ type: "agentSwitchContinue", extra: 1 })).toEqual({ type: "agentSwitchContinue" });
     expect(parseRequest({ type: "scopeChangeCancel", extra: 1 })).toEqual({ type: "scopeChangeCancel" });

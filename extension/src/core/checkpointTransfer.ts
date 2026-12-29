@@ -91,6 +91,19 @@ export function externalRequest(message: unknown, sender: chrome.runtime.Message
   return null;
 }
 
+/** 拡張のポップアップから、確認値の登録の要求を始めるホストへのメッセージ（ADR 0020 の `checkpoint_begin`）。 */
+export function checkpointBeginMessage(
+  origin: string, accountId: string, accountKeyId: string,
+): Record<string, unknown> {
+  return {
+    id: 1,
+    type: "checkpoint_begin",
+    checkpoint_origin: origin,
+    checkpoint_account_id: accountId,
+    account_key_id: accountKeyId,
+  };
+}
+
 export async function forwardToHost(origin: string, message: object): Promise<unknown> {
   if (!(await chrome.permissions.contains({ origins: [hostPermission(origin)] }))) {
     // WebUI がこの文と一致するかで、許可の案内を出し分けている（`web/src/lib/creatorCheckpointTransfer.ts`）。文だけを変えない。

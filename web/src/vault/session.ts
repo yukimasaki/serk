@@ -2805,7 +2805,9 @@ export class VaultSession {
   async registerLocalCreator(offer: LocalTransferOffer): Promise<void> {
     const { keyring, accountId, accountKeyId } = this.localTransferAccount();
     const subject = offer.request.scope.subject;
-    if (subject.purpose !== "creator_registration") throw new UserError("Vault 作成用の登録要求がありません。");
+    if (subject.purpose !== "creator_registration" && subject.purpose !== "creator_registration_key_states") {
+      throw new UserError("Vault 作成用の登録要求がありません。");
+    }
     const expected: LocalTransferScope = {
       origin: window.location.origin, account_id: accountId, account_key_id: accountKeyId, subject,
     };
@@ -2856,7 +2858,9 @@ export class VaultSession {
       signer_id: subject.signer_id,
       receipt_public_key: capabilities.receipt_public_key,
     };
-    const reply = await keyring.sealLocalCheckpoint(offerJson, scopeJson, pairing, JSON.stringify(setup));
+    const reply = subject.purpose === "creator_registration_key_states"
+      ? await keyring.sealLocalCreatorRegistrationKeyStates(offer, expected, pairing, setup, confirmed, pin)
+      : await keyring.sealLocalCheckpoint(offerJson, scopeJson, pairing, JSON.stringify(setup));
     if (keyring !== this.keyring || !sameCreatorPin(pin, browserCreatorPin(accountId, accountKeyId))) {
       throw new UserError(KEY_SETTINGS_CHANGED);
     }
@@ -2866,6 +2870,10 @@ export class VaultSession {
   async sendCreatorCheckpoint(offer: LocalTransferOffer): Promise<void> {
     const keyring = this.requireKeyring();
     const epoch = this.epoch;
+    const subject = offer.request.scope.subject;
+    if (subject.purpose !== "creator_checkpoint" && subject.purpose !== "creator_key_states") {
+      throw new UserError("署名鍵のチェックポイントの登録要求がありません。");
+    }
     const pin = await this.verifiedCreatorCheckpoint();
     const pairing = await this.currentLocalPairing(keyring, pin.account_id, pin.account_key_id);
     if (!pairing) throw new UserError("WebUI を Windows サービスに登録してください。");
@@ -2873,12 +2881,25 @@ export class VaultSession {
       origin: window.location.origin,
       account_id: pin.account_id,
       account_key_id: pin.account_key_id,
-      subject: { purpose: "creator_checkpoint" },
+      subject,
     };
+    await keyring.verifyLocalOffer(JSON.stringify(offer), JSON.stringify(expected), pairing);
     const transport = localCheckpointTransport();
-    const reply = await keyring.sealLocalCheckpoint(
-      JSON.stringify(offer), JSON.stringify(expected), pairing, JSON.stringify(pin),
-    );
+    let reply: string;
+    if (subject.purpose === "creator_key_states") {
+      const registry = await this.api.creatorRegistry();
+      const verifiedPin = registry
+        ? parseCreatorPin(await keyring.verifyCreatorRegistry(pin.account_id, registry, pin))
+        : null;
+      if (!registry || !verifiedPin || !sameCreatorPin(pin, verifiedPin)) {
+        throw new UserError("署名鍵一覧を検証できません。");
+      }
+      reply = await keyring.sealLocalCreatorKeyStates(offer, expected, pairing, registry, verifiedPin);
+    } else {
+      reply = await keyring.sealLocalCheckpoint(
+        JSON.stringify(offer), JSON.stringify(expected), pairing, JSON.stringify(pin),
+      );
+    }
     if (epoch !== this.epoch || keyring !== this.keyring || this.master.account?.id !== pin.account_key_id
         || this.master.pending || !sameCreatorPin(pin, browserCreatorPin(pin.account_id, pin.account_key_id))) {
       throw new UserError(KEY_SETTINGS_CHANGED);
