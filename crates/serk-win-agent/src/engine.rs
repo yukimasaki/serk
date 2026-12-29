@@ -5399,7 +5399,13 @@ mod tests {
             ),
             (
                 "deposit",
-                ConfirmText::vault_key_deposit(ConfirmVault::new(LOGIN, None, 64), 3, None, peer()),
+                ConfirmText::vault_key_deposit(
+                    ConfirmVault::new(LOGIN, None, 64),
+                    3,
+                    None,
+                    None,
+                    peer(),
+                ),
                 None,
             ),
             (
@@ -5408,6 +5414,24 @@ mod tests {
                     ConfirmVault::new(LOGIN, None, 64),
                     1,
                     Some(true),
+                    None,
+                    peer(),
+                ),
+                None,
+            ),
+            (
+                "created_deposit_other_device",
+                ConfirmText::vault_key_deposit(
+                    ConfirmVault::new(LOGIN, None, 64),
+                    1,
+                    Some(true),
+                    Some(crate::confirm_text::OtherDeviceInfo {
+                        signing_key_id: "TvSIukCGrF23Edqvdh9ImA".into(),
+                        state: "有効",
+                        registry_version: 2,
+                        registry_digest: "AAAAAAAAAAAA".into(),
+                        notice: None,
+                    }),
                     peer(),
                 ),
                 None,

@@ -5,8 +5,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ApiClient, type ServerVault } from "@web/api/client";
-import { jsonBytes, randomId } from "@web/lib/encoding";
+import { ApiClient, type CreatorRegistry, type CreatorRegistryPin, type ServerVault } from "@web/api/client";
+import { fromBase64Url, jsonBytes, randomId, toBase64Url, utf8 } from "@web/lib/encoding";
+import { KdfFirstStage, parse_secret_key } from "@web/wasm/pkg/serk_wasm.js";
 import { localCheckpointTransport } from "@web/lib/creatorCheckpointTransfer";
 import type { LocalTransferOffer } from "@web/vault/localTransfer";
 import { VaultSession } from "@web/vault/session";
@@ -46,7 +47,7 @@ export class World {
     readonly controller: Controller,
     private readonly email: string,
     private readonly dir: { path: string; remove(): void },
-    private readonly page: { origin: string },
+    private readonly page: { origin: string; agent?: AgentHarness },
   ) {}
 
   /** `vaults` は、対称ラップの Vault としてサーバに作っておく。 */
@@ -67,7 +68,7 @@ export class World {
   }
 
   private static async signIn(
-    server: ServerHandle, agent: AgentHarness, vaults: SeedVault[], email: string, dir: { path: string; remove(): void }, page: { origin: string },
+    server: ServerHandle, agent: AgentHarness, vaults: SeedVault[], email: string, dir: { path: string; remove(): void }, page: { origin: string; agent?: AgentHarness },
   ): Promise<World> {
     const seeded = await seedAccount(server.url, email, PASSWORD, vaults, { keyHierarchy: 2 });
     const api = new ApiClient({ baseUrl: server.url, credentials: "omit" });
@@ -80,6 +81,90 @@ export class World {
   /** 同じ端末で、同じサーバの別のアカウント（攻撃者のもの）を使う。`stop` は元のほうで呼ぶ。 */
   otherAccount(vaults: SeedVault[] = []): Promise<World> {
     return World.signIn(this.server, this.agent, vaults, `${randomId()}@example.com`, this.dir, this.page);
+  }
+
+  /**
+   * 同じサーバの同じアカウントを、別の PC（別の常駐サービス・WebUI）から開く。
+   * その PC の署名鍵を今の署名鍵一覧に追加し、WebUI のページは元の端末へ戻す。`stop` は元のほうで呼ぶ。
+   */
+  async otherDevice(): Promise<World> {
+    const agent = new AgentHarness();
+    await agent.cli("unlock");
+    this.page.agent = agent;
+    const api = new ApiClient({ baseUrl: this.server.url, credentials: "omit" });
+    const web = await VaultSession.login(
+      api, this.email, PASSWORD, this.seeded.secretKey, `WebUI-${randomId()}`, undefined, undefined, true,
+    );
+    const platform = fakePlatform();
+    platform.connectNative = agent.connect;
+    const other = new World(
+      this.server, agent, this.seeded, api, web, new Controller(platform), this.email, this.dir, this.page,
+    );
+    await other.pair();
+    await other.registerCreator(false);
+    this.page.agent = this.agent;
+    return other;
+  }
+
+  /** WebUI のページが中継する常駐サービスを切り替える（別 PC の確認値の登録など）。 */
+  bindPageAgent(agent: AgentHarness): void {
+    this.page.agent = agent;
+  }
+
+  /** 署名鍵を失効させ、一覧の版を進める（Account Key で MAC を付け、サーバの API で更新する）。 */
+  async revokeCreator(signerId: string): Promise<void> {
+    const params = await this.api.kdfParams(this.email);
+    const pw = utf8(PASSWORD);
+    const sk = parse_secret_key(this.seeded.secretKey)!;
+    const stage = KdfFirstStage.derive(
+      pw, sk, params.memory_kib, params.iterations, params.parallelism, fromBase64Url(params.salt),
+    );
+    pw.fill(0);
+    sk.fill(0);
+    const authKey = toBase64Url(stage.take_auth_key());
+    try {
+      const login = await this.api.login(this.email, authKey, "test revoke");
+      if (login.kind !== "signedIn") throw new Error("login failed");
+      const { master_kdf, wrapped_account_key, account_key_id } = await this.api.masterKdf();
+      const ring = stage.keyring_v2(
+        master_kdf!.memory_kib, master_kdf!.iterations, master_kdf!.parallelism, fromBase64Url(master_kdf!.salt),
+      );
+      ring.unlock_account_key_with_master(account_key_id!, wrapped_account_key!);
+      const current = (await this.api.creatorRegistry())!;
+      const draft: CreatorRegistry = {
+        ...current,
+        version: current.version + 1,
+        mac: "",
+        signers: current.signers.map((s) => (s.signer_id === signerId ? { ...s, revoked: true } : s)),
+      };
+      const [updated] = JSON.parse(ring.authenticate_creator_registry(JSON.stringify(draft))) as [
+        CreatorRegistry, CreatorRegistryPin,
+      ];
+      const vaults = (await this.api.sync(0)).vaults.map((v) => v.id);
+      await this.api.request("PUT", "/account/creator-keys", {
+        body: { registry: updated, current_auth_key: authKey, acknowledged_vaults: vaults },
+      });
+    } finally {
+      stage.free();
+    }
+  }
+
+  /** `serk trust-creator-checkpoint --local`：サーバの一覧の署名鍵 ID の状態をこの端末に取り込む。 */
+  async registerCheckpoint(): Promise<void> {
+    const { offer } = await this.agent.cli<{ offer: LocalTransferOffer }>("local_creator_key_states_begin", {
+      transfer_account_tag: TAG,
+      transfer_scope: {
+        origin: this.page.origin,
+        account_id: this.account.account_id,
+        account_key_id: (await this.api.masterKdf()).account_key_id,
+        subject: { purpose: "creator_checkpoint" },
+      },
+      transfer_signer_ids: (await this.api.creatorRegistry())?.signers
+        .filter((s) => !s.revoked)
+        .map((s) => s.signer_id) ?? [],
+    });
+    this.bindPageAgent(this.agent);
+    await this.web.sendCreatorCheckpoint(offer);
   }
 
   async stop(): Promise<void> {
@@ -336,7 +421,8 @@ export class World {
 }
 
 /** WebUI のページのふりをする。拡張への要求は、拡張の検査を通してホストに渡す。 */
-function stubPage(page: { origin: string }, agent: AgentHarness): void {
+function stubPage(page: { origin: string; agent?: AgentHarness }, agent: AgentHarness): void {
+  page.agent = agent;
   const stored = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (k: string) => stored.get(k) ?? null,
@@ -355,7 +441,7 @@ function stubPage(page: { origin: string }, agent: AgentHarness): void {
         const { origin } = page;
         const url = `${origin}/setup/creator-checkpoint`;
         const request = externalRequest(message, { url, origin, frameId: 0 });
-        return request ? agent.forward(request) : undefined;
+        return request ? page.agent?.forward(request) : undefined;
       },
     },
   });

@@ -1527,6 +1527,19 @@ export class Controller {
         if (r.wrapped === null) {
           stale = true;
           states.set(r.vaultId, "needsUnlock");
+          // 形 2 の実績がある Vault で、サーバの署名鍵一覧の版・ダイジェストが受け取り時と違うなら、
+          // 別 PC の署名鍵の状態が未確認・失効になった可能性が高い。チェックポイントの再登録を案内する。
+          // 一覧が変わっていないのに記録が無いなら、Vault の鍵の再保存を案内する（ADR 0014 の 9-2）。
+          const meta = this.agentV2Vaults.get(r.vaultId)?.meta;
+          if (
+            checkpoint === null ||
+            (meta !== undefined &&
+              (meta.registryVersion !== checkpoint.version || meta.registryDigest !== checkpoint.digest))
+          ) {
+            addOnce(req.guidance, CREATOR_PIN_REREGISTER);
+          } else if (v2VaultIds.includes(r.vaultId)) {
+            addOnce(req.guidance, VAULT_KEY_REWRAP);
+          }
           continue;
         }
         let name: VaultLabel | null = null;

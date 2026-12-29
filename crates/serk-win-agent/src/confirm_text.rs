@@ -489,6 +489,17 @@ pub struct ConfirmText {
     pub timed: Option<TimedText>,
 }
 
+/// 別のデバイスの署名鍵で作った Vault について、承認の画面に出す確認値（[`ConfirmText`] の項目に展開する）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherDeviceInfo {
+    pub signing_key_id: String,
+    pub state: &'static str,
+    pub registry_version: u64,
+    /// ダイジェストの先頭（等幅で出す）。
+    pub registry_digest: String,
+    pub notice: Option<String>,
+}
+
 impl ConfirmText {
     pub fn new(
         operation: ConfirmOperation,
@@ -576,10 +587,12 @@ impl ConfirmText {
     }
 
     /// WebUI から受け取った Vault の鍵の保存。`extension` は、拡張機能で使えるか（分かるとき）。
+    /// `other_device` は、別のデバイスの署名鍵で作られた Vault の確認値（ADR 0014 の 9-2）。
     pub fn vault_key_deposit(
         vault: ConfirmVault,
         key_epoch: u64,
         extension: Option<bool>,
+        other_device: Option<OtherDeviceInfo>,
         peer: Peer,
     ) -> Self {
         let mut text = Self::new(
@@ -589,6 +602,21 @@ impl ConfirmText {
         )
         .requested_by_cli(peer);
         text.vaults.push(VaultGroup::of(vec![vault]));
+        if let Some(other) = other_device {
+            text.lead_items.push(ConfirmItem::text(
+                "作成元",
+                "別のデバイスの署名鍵で作成した Vault",
+            ));
+            text.items
+                .push(ConfirmItem::mono("署名鍵 ID", other.signing_key_id));
+            text.items
+                .push(ConfirmItem::text("署名鍵の状態", other.state));
+            text.items.push(ConfirmItem::mono(
+                "一覧の版とダイジェスト",
+                format!("v{} {}", other.registry_version, other.registry_digest),
+            ));
+            text.notices.extend(other.notice);
+        }
         if let Some(usable) = extension {
             text.items.push(ConfirmItem::text(
                 "拡張機能での使用",
@@ -849,5 +877,83 @@ mod tests {
         assert!(t.check().is_ok());
         t.vaults[0].vaults[0].id = "dev（本番）".into();
         assert!(t.check().is_err());
+    }
+
+    #[test]
+    fn other_device_deposit_shows_the_signer_and_the_registry_in_the_signed_prompt() {
+        let peer = Peer::new("https://serk.example.com", "AQEBAQEBAQEBAQEBAQEBAQ");
+        let text = ConfirmText::vault_key_deposit(
+            ConfirmVault::new("Zx5g1IYGEbFNJo52OPh7YQ", Some("開発用"), 64),
+            1,
+            Some(true),
+            Some(OtherDeviceInfo {
+                signing_key_id: "TvSIukCGrF23Edqvdh9ImA".into(),
+                state: "有効",
+                registry_version: 2,
+                registry_digest: "AAAAAAAAAAAA".into(),
+                notice: None,
+            }),
+            peer,
+        );
+        assert!(text.check().is_ok());
+        assert_eq!(
+            text.lead_items,
+            vec![ConfirmItem::text(
+                "作成元",
+                "別のデバイスの署名鍵で作成した Vault"
+            )]
+        );
+        assert!(
+            text.items
+                .contains(&ConfirmItem::mono("署名鍵 ID", "TvSIukCGrF23Edqvdh9ImA"))
+        );
+        assert!(
+            text.items
+                .contains(&ConfirmItem::text("署名鍵の状態", "有効"))
+        );
+        assert!(text.items.contains(&ConfirmItem::mono(
+            "一覧の版とダイジェスト",
+            "v2 AAAAAAAAAAAA"
+        )));
+        assert!(
+            text.items
+                .contains(&ConfirmItem::text("拡張機能での使用", "可"))
+        );
+        let body = text.body();
+        assert!(body.contains("別のデバイスの署名鍵で作成した Vault"));
+        assert!(body.contains("TvSIukCGrF23Edqvdh9ImA"));
+        assert!(body.contains("v2 AAAAAAAAAAAA"));
+        assert!(body.contains("https://serk.example.com"));
+        // 構造データに足した値が、署名する JSON にも入る
+        let json = serde_json::to_string(&text).unwrap();
+        assert!(json.contains("TvSIukCGrF23Edqvdh9ImA"));
+        assert!(json.contains("別のデバイスの署名鍵で作成した Vault"));
+    }
+
+    #[test]
+    fn other_device_deposit_notices_an_unusable_signer_state() {
+        let peer = Peer::new("https://serk.example.com", "AQEBAQEBAQEBAQEBAQEBAQ");
+        let text = ConfirmText::vault_key_deposit(
+            ConfirmVault::new("Zx5g1IYGEbFNJo52OPh7YQ", None, 64),
+            1,
+            Some(false),
+            Some(OtherDeviceInfo {
+                signing_key_id: "TvSIukCGrF23Edqvdh9ImA".into(),
+                state: "失効",
+                registry_version: 2,
+                registry_digest: "AAAAAAAAAAAA".into(),
+                notice: Some("別のデバイスの署名鍵が失効しています。".into()),
+            }),
+            peer,
+        );
+        assert_eq!(text.notices, ["別のデバイスの署名鍵が失効しています。"]);
+        assert!(
+            text.items
+                .contains(&ConfirmItem::text("拡張機能での使用", "不可"))
+        );
+        assert!(
+            text.body()
+                .contains("別のデバイスの署名鍵が失効しています。")
+        );
     }
 }
