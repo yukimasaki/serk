@@ -1098,6 +1098,58 @@ mod tests {
         assert!(CreatorStatesResponse::for_verified(&verified, &too_many).is_err());
     }
 
+    /// 32 件の署名鍵 ID を運ぶ受取先登録の応答も `MAX_PAYLOAD` に収まる。
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn creator_registration_key_states_payload_fits_the_limit() {
+        use crate::creator::VerifiedCreatorRegistry;
+        use crate::test_vectors::{
+            account_encryption as ae, account_key_vectors, creator as cv, decode_hex,
+            vault_creation as vcv,
+        };
+
+        let ids: Vec<String> = (0..MAX_KEY_STATE_IDS)
+            .map(|i| format!("{i:032x}"))
+            .collect();
+        let registry = cv::registry();
+        let pin = cv::pin();
+        let account =
+            crate::keys::AccountKey::from_slice(&decode_hex(account_key_vectors::ACCOUNT_KEY_HEX))
+                .unwrap();
+        let verified: VerifiedCreatorRegistry<'_> = registry
+            .verify(
+                &account,
+                &registry.account_id,
+                &registry.account_key_id,
+                &pin,
+            )
+            .unwrap();
+        let states = CreatorStatesResponse::for_verified(&verified, &ids).unwrap();
+        let setup = crate::vault_creation::CreatorSetup {
+            scope: Scope {
+                origin: "https://serk.example.com".into(),
+                account_id: ae::ACCOUNT_ID.into(),
+                account_key_id: cv::ACCOUNT_KEY_ID.into(),
+                subject: Subject::CreatorCheckpoint,
+            },
+            account_tag: "001122334455".into(),
+            recipient: crate::vault_creation::VaultRecipient {
+                key_id: "22".repeat(16),
+                generation: 2,
+                public_key: cv::PUBLIC_KEY.into(),
+            },
+            checkpoint: pin,
+            signer_id: cv::SIGNER_ID.into(),
+            receipt_public_key: vcv::PUBLIC_KEY.into(),
+        };
+        let payload = CreatorRegistrationKeyStatesPayload { setup, states }
+            .to_vec()
+            .unwrap();
+        assert!(payload.len() <= MAX_PAYLOAD, "{}", payload.len());
+        let parsed = CreatorRegistrationKeyStatesPayload::from_slice(&payload).unwrap();
+        assert_eq!(parsed.states.states.len(), MAX_KEY_STATE_IDS);
+    }
+
     #[test]
     fn creator_key_states_scopes_are_validated() {
         let mut scope = scope();

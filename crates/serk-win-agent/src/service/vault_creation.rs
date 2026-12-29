@@ -130,7 +130,7 @@ impl<P: Platform> Service<P> {
             }
         }
         match states {
-            Some(states) => self.install_creator_states(
+            Some(states) => self.install_creator_states_locked(
                 id,
                 &setup.scope,
                 state_scope,

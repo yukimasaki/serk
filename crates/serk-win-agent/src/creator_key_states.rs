@@ -53,6 +53,7 @@ impl SignerStateRecord {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         unlock_key: &UnlockKey,
+        signer_id: &str,
         origin: &str,
         account_id: &str,
         account_key_id: &str,
@@ -76,18 +77,19 @@ impl SignerStateRecord {
             pairing_number,
             mac: String::new(),
         };
-        record.mac = B64.encode(record_mac(unlock_key, &record));
+        record.mac = B64.encode(record_mac(unlock_key, signer_id, &record));
         Ok(record)
     }
 
-    pub fn verify_mac(&self, unlock_key: &UnlockKey) -> bool {
+    /// `signer_id` は `CreatorKeyStates::states` のキー。別の ID へ記録を付け替えられないように MAC に含める。
+    pub fn verify_mac(&self, unlock_key: &UnlockKey, signer_id: &str) -> bool {
         let Ok(mac) = B64.decode(&self.mac) else {
             return false;
         };
         if mac.len() != MAC_LEN {
             return false;
         }
-        let want = record_mac(unlock_key, self);
+        let want = record_mac(unlock_key, signer_id, self);
         mac.iter()
             .zip(want.iter())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
@@ -140,6 +142,7 @@ impl CreatorKeyStates {
         for (id, state) in &response.states {
             let record = SignerStateRecord::new(
                 unlock_key,
+                id,
                 &scope.origin,
                 &scope.account_id,
                 &scope.account_key_id,
@@ -193,7 +196,7 @@ impl CreatorKeyStates {
             return false;
         }
         self.states.get(signer_id).is_some_and(|record| {
-            record.verify_mac(unlock_key)
+            record.verify_mac(unlock_key, signer_id)
                 && record.state == CreatorSignerState::Active
                 && record.origin == scope.origin
                 && record.account_id == scope.account_id
@@ -285,13 +288,14 @@ fn mac_key(unlock_key: &UnlockKey) -> Zeroizing<[u8; 32]> {
     key
 }
 
-fn mac_message(record: &SignerStateRecord) -> Zeroizing<Vec<u8>> {
+fn mac_message(signer_id: &str, record: &SignerStateRecord) -> Zeroizing<Vec<u8>> {
     let digest = record.registry_digest;
     let pairing_number = record.pairing_number.to_be_bytes();
     let state = serde_json::to_vec(&record.state).unwrap_or_default();
     let mut msg = Zeroizing::new(Vec::new());
     msg.extend_from_slice(MAC_LABEL);
     for part in [
+        signer_id.as_bytes(),
         record.origin.as_bytes(),
         record.account_id.as_bytes(),
         record.account_key_id.as_bytes(),
@@ -308,9 +312,13 @@ fn mac_message(record: &SignerStateRecord) -> Zeroizing<Vec<u8>> {
 }
 
 /// レコードの MAC（HKDF-Extract の `HMAC(salt = 鍵, ikm = 対象)`）。
-fn record_mac(unlock_key: &UnlockKey, record: &SignerStateRecord) -> [u8; MAC_LEN] {
+fn record_mac(
+    unlock_key: &UnlockKey,
+    signer_id: &str,
+    record: &SignerStateRecord,
+) -> [u8; MAC_LEN] {
     let key = mac_key(unlock_key);
-    let msg = mac_message(record);
+    let msg = mac_message(signer_id, record);
     let (prk, _) = Hkdf::<Sha256>::extract(Some(key.as_ref()), msg.as_slice());
     let mut out = [0u8; MAC_LEN];
     out.copy_from_slice(&prk);
@@ -411,6 +419,30 @@ mod tests {
         assert!(!states.is_active(&luk, &active, &scope, &pin(2), "pair-0", 2, true));
         assert!(!states.is_active(&luk, &active, &scope, &pin(2), "pair-1", 3, false));
         assert!(!states.is_active(&luk, &active, &scope, &pin(2), "pair-1", 3, false));
+    }
+
+    #[test]
+    fn mac_binds_the_signer_id_to_the_record() {
+        let luk = generate_unlock_key().unwrap();
+        let scope = scope();
+        let active = "b".repeat(32);
+        let other = "c".repeat(32);
+        let mut states = CreatorKeyStates::default();
+        states
+            .update_states(
+                &luk,
+                &scope,
+                &response(vec![(&active, CreatorSignerState::Active)], 2),
+                "pair-1",
+                3,
+            )
+            .unwrap();
+        assert!(states.is_active(&luk, &active, &scope, &pin(2), "pair-1", 3, true));
+        // 有効な記録を別の署名鍵 ID のキーへ付け替えても、「有効」にならない
+        let record = states.states[&active].clone();
+        assert!(!record.verify_mac(&luk, &other));
+        states.states.insert(other.clone(), record);
+        assert!(!states.is_active(&luk, &other, &scope, &pin(2), "pair-1", 3, true));
     }
 
     #[test]

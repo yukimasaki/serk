@@ -2832,8 +2832,37 @@ impl<P: Platform> Service<P> {
     }
 
     /// 署名鍵 ID ごとの状態の応答を、失効一覧 → 状態 → 控え の順で保存する（ADR 0020）。
+    /// `creator_lock` を取るラッパー。`install_verified_creator` などロック取得済みの経路は `_locked` を呼ぶ。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_creator_states(
+        &self,
+        id: Option<u64>,
+        checkpoint_scope: &Scope,
+        state_scope: &Scope,
+        account_tag: &str,
+        session_generation: u64,
+        pairing_id: &str,
+        pairing_number: u64,
+        expected_pin: &CreatorRegistryPin,
+        response: &serk_core::local_transfer::CreatorStatesResponse,
+    ) -> Response {
+        let _guard = lock_ignoring_poison(&self.creator_lock);
+        self.install_creator_states_locked(
+            id,
+            checkpoint_scope,
+            state_scope,
+            account_tag,
+            session_generation,
+            pairing_id,
+            pairing_number,
+            expected_pin,
+            response,
+        )
+    }
+
+    /// `creator_lock` 取得済みを前提とする本体（ADR 0020）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_creator_states_locked(
         &self,
         id: Option<u64>,
         checkpoint_scope: &Scope,
@@ -2849,7 +2878,8 @@ impl<P: Platform> Service<P> {
         let Some(requested) = state_scope.subject.key_state_signer_ids() else {
             return invalid();
         };
-        if response.registry != *expected_pin
+        if expected_pin.account_key_id != checkpoint_scope.account_key_id
+            || response.registry != *expected_pin
             || response.registry.account_id != state_scope.account_id
             || response.registry.account_key_id != state_scope.account_key_id
             || response.states.len() != requested.len()
@@ -2859,9 +2889,15 @@ impl<P: Platform> Service<P> {
         {
             return invalid();
         }
-        let _guard = lock_ignoring_poison(&self.creator_lock);
         if self.core().generation(self.now()).ok() != Some(session_generation) {
             return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
+        }
+        match self.platform.load_creator_checkpoint(checkpoint_scope) {
+            Ok(Some(old)) if old.account_key_id != expected_pin.account_key_id => {
+                return Response::err(id, ErrorCode::BadRequest, "前のアカウントの鍵の一覧です");
+            }
+            Ok(_) => {}
+            Err(err) => return platform_err(id, err),
         }
         if !self.pairing_is_current(
             &state_scope.origin,
@@ -6498,6 +6534,156 @@ mod tests {
             signed.approved(&finish.to_string(), key(), CHOICE_ONCE)["result"]["stored"],
             true
         );
+    }
+
+    /// `CreatorRegistrationKeyStates` の受取先登録が `creator_lock` を二重取得せずに終わり、
+    /// 失効一覧 → 状態 → チェックポイント控え の順に保存される（レビューのデッドロックの回帰）。
+    #[test]
+    fn creator_registration_key_states_finish_saves_states_without_deadlock() {
+        use serk_core::local_transfer::{
+            CreatorRegistrationKeyStatesPayload, CreatorSignerState, CreatorStatesResponse, Offer,
+            PairingKey,
+        };
+        use serk_core::vault_creation::{VaultReceiptKey, VaultRecipient};
+
+        let signed = Signed::new();
+        signed.unlock();
+        let origin = "https://example.com";
+        let account_id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let tag = "001122334455";
+        let account_key_id = "a".repeat(32);
+        let pairing = PairingKey::generate().unwrap();
+        let pair = json!({
+            "v": 2, "cmd": "local_pair", "transfer_origin": origin,
+            "transfer_account_id": account_id, "transfer_account_tag": tag,
+            "material": B64.encode(pairing.as_bytes()),
+        });
+        assert_eq!(
+            signed.approved(&pair.to_string(), key(), CHOICE_ONCE)["ok"],
+            true
+        );
+        let enrolled = signed
+            .mock
+            .creator_enrollment(account_id, &[0; 32], true)
+            .unwrap();
+        let checkpoint = CreatorRegistryPin {
+            account_id: account_id.into(),
+            account_key_id: account_key_id.clone(),
+            version: 2,
+            digest: URL_SAFE_NO_PAD.encode([7u8; 32]),
+        };
+        let recipient = serk_core::account_encryption::AccountEncryptionSecret::generate().unwrap();
+        let setup = CreatorSetup {
+            scope: Scope {
+                origin: origin.into(),
+                account_id: account_id.into(),
+                account_key_id: account_key_id.clone(),
+                subject: TransferSubject::CreatorCheckpoint,
+            },
+            account_tag: tag.into(),
+            recipient: VaultRecipient {
+                key_id: "22".repeat(16),
+                generation: 2,
+                public_key: URL_SAFE_NO_PAD.encode(recipient.public_key()),
+            },
+            checkpoint: checkpoint.clone(),
+            signer_id: enrolled.signer_id.clone(),
+            receipt_public_key: VaultReceiptKey::derive(&[9; 32]).unwrap().public_key(),
+        };
+        let active = "b".repeat(32);
+        let revoked = "c".repeat(32);
+        let state_scope = Scope {
+            origin: origin.into(),
+            account_id: account_id.into(),
+            account_key_id: account_key_id.clone(),
+            subject: TransferSubject::CreatorRegistrationKeyStates {
+                account_tag: tag.into(),
+                signer_id: enrolled.signer_id.clone(),
+                service_id: enrolled.service_id,
+                public_key: enrolled.public_key,
+                initialize: true,
+                signer_ids: vec![active.clone(), revoked.clone()],
+            },
+        };
+        let begun = signed.send(
+            &json!({
+                "v": 2, "cmd": "local_transfer_begin", "transfer_scope": state_scope,
+                "transfer_account_tag": tag,
+            })
+            .to_string(),
+        );
+        assert_eq!(begun["ok"], true, "{begun}");
+        let offer: Offer = serde_json::from_value(begun["result"]["offer"].clone()).unwrap();
+        let states = CreatorStatesResponse {
+            registry: checkpoint.clone(),
+            states: BTreeMap::from([
+                (active.clone(), CreatorSignerState::Active),
+                (revoked.clone(), CreatorSignerState::Revoked),
+            ]),
+        };
+        let payload = CreatorRegistrationKeyStatesPayload { setup, states };
+        let reply = offer
+            .respond(
+                &pairing,
+                &offer.request.scope,
+                offer.request.expires_at_ms - 1,
+                &payload.to_vec().unwrap(),
+            )
+            .unwrap();
+        let finish = json!({
+            "v": 2, "cmd": "local_transfer_finish", "transfer_reply": reply,
+        });
+        let result = signed.approved(&finish.to_string(), key(), CHOICE_ONCE);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["result"]["stored"], true, "{result}");
+        assert_eq!(
+            signed.mock.st().state_save_log,
+            ["revocations", "states", "checkpoint"]
+        );
+        let identity = (
+            origin.to_owned(),
+            account_id.to_owned(),
+            account_key_id.clone(),
+        );
+        assert_eq!(
+            signed.mock.st().checkpoints.get(&identity),
+            Some(&checkpoint)
+        );
+        let unlock_key = signed.mock.luk.clone();
+        let pairing_id = pairing.service_id(origin, account_id).unwrap();
+        let slot = serk_core::local_transfer::pairing_slot(origin, account_id).unwrap();
+        let pairing_number = signed.mock.st().pairing_numbers.current(&slot);
+        let saved = signed
+            .mock
+            .st()
+            .creator_key_states
+            .clone()
+            .unwrap()
+            .open(&unlock_key)
+            .unwrap();
+        assert!(saved.is_revoked(origin, account_id, &account_key_id, &revoked));
+        let checkpoint_scope = Scope {
+            subject: TransferSubject::CreatorCheckpoint,
+            ..state_scope.clone()
+        };
+        assert!(saved.is_active(
+            &unlock_key,
+            &active,
+            &checkpoint_scope,
+            &checkpoint,
+            &pairing_id,
+            pairing_number,
+            true
+        ));
+        assert!(!saved.is_active(
+            &unlock_key,
+            &revoked,
+            &checkpoint_scope,
+            &checkpoint,
+            &pairing_id,
+            pairing_number,
+            true
+        ));
     }
 
     #[test]
