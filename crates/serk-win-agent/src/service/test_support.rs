@@ -209,9 +209,14 @@ impl Harness {
         };
         let id = pairing.service_id(origin, account_id).map_err(invalid)?;
         let number = self.mock.load_pairing_numbers()?.current(&scope);
-        self.svc.save_registration(setup, id, number)?;
-        self.mock
-            .save_creator_checkpoint(&setup.scope, &setup.checkpoint)
+        self.svc.save_registration(setup, id.clone(), number)?;
+        self.svc.save_creator_checkpoint_with_source(
+            &setup.scope,
+            &setup.checkpoint,
+            &id,
+            number,
+            None,
+        )
     }
 
     /// 利用者が承認したポリシーを、版 `version` で適用した状態にする（サービスモード）。

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{dpapi, svcdir};
+use crate::creator_checkpoint_source::SealedCheckpointSources;
 use crate::creator_key_states::SealedCreatorKeyStates;
 use crate::engine::PromptText;
 use crate::key_records::{CreatorSetupSource, SealedRecords};
@@ -21,9 +22,9 @@ use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::VAULT_NAMES_FILE;
 use crate::svcdata::{
-    CREATOR_KEY_STATES_FILE, KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE,
-    UNLOCK_KEY_FILE, decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
-    unlock_key_unavailable_guide,
+    CREATOR_CHECKPOINT_SOURCES_FILE, CREATOR_KEY_STATES_FILE, KEY_RECORDS_FILE, POLICY_FILE,
+    POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE, decode_service_unlock_key,
+    encode_policy_version, encode_service_unlock_key, unlock_key_unavailable_guide,
 };
 use crate::vault_names::VaultNames;
 use serk_core::creator::CreatorRegistryPin;
@@ -207,6 +208,27 @@ impl Platform for ServicePlatform {
     ) -> Result<(), PlatformError> {
         let body = serde_json::to_vec(pin).map_err(|err| internal(err.to_string()))?;
         self.write(&checkpoint_file(scope)?, &body)
+    }
+
+    fn load_creator_checkpoint_sources(
+        &self,
+    ) -> Result<Option<SealedCheckpointSources>, PlatformError> {
+        match self.read(CREATOR_CHECKPOINT_SOURCES_FILE)? {
+            Some(bytes) => SealedCheckpointSources::from_json(&bytes)
+                .map(Some)
+                .map_err(|e| internal(format!("{CREATOR_CHECKPOINT_SOURCES_FILE}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn save_creator_checkpoint_sources(
+        &self,
+        sources: &SealedCheckpointSources,
+    ) -> Result<(), PlatformError> {
+        let bytes = sources
+            .to_json()
+            .map_err(|e| internal(format!("{CREATOR_CHECKPOINT_SOURCES_FILE}: {e}")))?;
+        self.write(CREATOR_CHECKPOINT_SOURCES_FILE, &bytes)
     }
 
     /// 署名を確かめたあとに呼ばれる。画面は出さない。

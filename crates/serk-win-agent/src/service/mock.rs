@@ -24,6 +24,9 @@ pub(super) struct MockState {
     pub(super) sealed: Option<SealedFile>,
     pub(super) key_records: Option<SealedRecords>,
     pub(super) creator_key_states: Option<crate::creator_key_states::SealedCreatorKeyStates>,
+    pub(super) checkpoint_sources:
+        Option<crate::creator_checkpoint_source::SealedCheckpointSources>,
+    pub(super) fail_checkpoint_sources_save: bool,
     pub(super) fail_key_states_save: bool,
     pub(super) pairing_numbers: PairingNumbers,
     pub(super) vault_names: crate::vault_names::VaultNames,
@@ -216,6 +219,23 @@ impl Platform for Mock {
         let mut st = self.st();
         st.checkpoints.insert(identity, pin.clone());
         st.state_save_log.push("checkpoint");
+        Ok(())
+    }
+    fn load_creator_checkpoint_sources(
+        &self,
+    ) -> Result<Option<crate::creator_checkpoint_source::SealedCheckpointSources>, PlatformError>
+    {
+        Ok(self.st().checkpoint_sources.clone())
+    }
+    fn save_creator_checkpoint_sources(
+        &self,
+        sources: &crate::creator_checkpoint_source::SealedCheckpointSources,
+    ) -> Result<(), PlatformError> {
+        let mut st = self.st();
+        if st.fail_checkpoint_sources_save {
+            return Err(PlatformError::new(ErrorCode::Internal, "disk full"));
+        }
+        st.checkpoint_sources = Some(sources.clone());
         Ok(())
     }
     fn approve(&self, prompt: &PromptText) -> Result<Approval, PlatformError> {

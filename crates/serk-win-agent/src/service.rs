@@ -56,6 +56,9 @@ use crate::approval::{
 };
 use crate::approver::MAX_REQUEST_LEN;
 use crate::confirm_text::ConfirmVault;
+use crate::creator_checkpoint_source::{
+    CreatorCheckpointSource, CreatorCheckpointSources, SealedCheckpointSources, scope_key,
+};
 use crate::creator_key_states::{CreatorKeyStates, SealedCreatorKeyStates};
 use crate::engine::{
     AccessRequest, Action, AgentCore, Allowed, BatchBind, ConfirmText, DEVICE_ITEM_VAULT_NAMES,
@@ -204,6 +207,23 @@ pub trait Platform: Send + Sync {
         Err(PlatformError::new(
             ErrorCode::Unsupported,
             "チェックポイントの登録はサービスモードで行います",
+        ))
+    }
+
+    /// 確認値を届けたペアリングの控え（ADR 0020）。無ければ `None`。
+    fn load_creator_checkpoint_sources(
+        &self,
+    ) -> Result<Option<SealedCheckpointSources>, PlatformError> {
+        Ok(None)
+    }
+    /// 確認値を届けたペアリングの控えを書く（置き換える）。
+    fn save_creator_checkpoint_sources(
+        &self,
+        _sources: &SealedCheckpointSources,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::new(
+            ErrorCode::Unsupported,
+            "サービスモードが必要です",
         ))
     }
 
@@ -2802,12 +2822,121 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    /// 保存済みの確認値が、前のペアリングで届いたものか（ADR 0020 の「ペアリングをやり直したとき」）。
+    /// 前のペアリングの値は、版の下限だけに使い、中身（ダイジェスト）は縛らない。
+    fn checkpoint_source_is_previous_pairing(
+        &self,
+        scope: &Scope,
+        old: &CreatorRegistryPin,
+        unlock_key: &UnlockKey,
+    ) -> Result<bool, PlatformError> {
+        let Some(sealed) = self.platform.load_creator_checkpoint_sources()? else {
+            return Ok(false);
+        };
+        let sources = sealed
+            .open(unlock_key)
+            .map_err(|_| PlatformError::new(ErrorCode::Internal, "確認値の控えを読めません"))?;
+        let key = scope_key(&scope.origin, &scope.account_id, &scope.account_key_id);
+        let Some(source) = sources.entries.get(&key) else {
+            return Ok(false);
+        };
+        let mut digest = [0u8; 32];
+        if source.version != old.version
+            || base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode_slice(&old.digest, &mut digest)
+                != Ok(32)
+            || source.digest != digest
+        {
+            return Ok(false);
+        }
+        let Ok(slot) = serk_core::local_transfer::pairing_slot(&scope.origin, &scope.account_id)
+        else {
+            return Ok(false);
+        };
+        Ok(self.platform.load_pairing_numbers()?.current(&slot) > source.pairing_number)
+    }
+
+    /// 新しい確認値が巻き戻しでないか検査する（ADR 0020 の否定テスト 44・45）。
+    /// 前のペアリング由来の控えなら同じ版・別ダイジェストを許し、大きい版は今のペアリングからでも拒否する。
+    fn check_checkpoint_pin(
+        &self,
+        scope: &Scope,
+        old: &CreatorRegistryPin,
+        new: &CreatorRegistryPin,
+        unlock_key: &UnlockKey,
+    ) -> Result<(), PlatformError> {
+        if old.account_key_id != new.account_key_id {
+            return Err(PlatformError::new(
+                ErrorCode::BadRequest,
+                "前のアカウントの鍵の一覧です",
+            ));
+        }
+        if old == new {
+            return Ok(());
+        }
+        let previous = self.checkpoint_source_is_previous_pairing(scope, old, unlock_key)?;
+        if old.version > new.version || (old.version == new.version && !previous) {
+            return Err(PlatformError::new(
+                ErrorCode::BadRequest,
+                "署名鍵一覧のチェックポイントが巻き戻されています",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 確認値と、それを届けたペアリングの控えをこの順に保存する（ADR 0020）。
+    /// 途中で止まって控えが無いときは厳しく判定する（安全側）。
+    fn save_creator_checkpoint_with_source(
+        &self,
+        scope: &Scope,
+        pin: &CreatorRegistryPin,
+        pairing_id: &str,
+        pairing_number: u64,
+        unlock_key: Option<&UnlockKey>,
+    ) -> Result<(), PlatformError> {
+        self.platform.save_creator_checkpoint(scope, pin)?;
+        let unlock_key = match unlock_key {
+            Some(key) => key.clone(),
+            None => self.platform.obtain_unlock_key()?,
+        };
+        let mut digest = [0u8; 32];
+        if base64::engine::general_purpose::URL_SAFE_NO_PAD.decode_slice(&pin.digest, &mut digest)
+            != Ok(32)
+        {
+            return Err(PlatformError::new(
+                ErrorCode::BadRequest,
+                "署名鍵一覧のチェックポイントが不正です",
+            ));
+        }
+        let mut sources = match self.platform.load_creator_checkpoint_sources()? {
+            Some(sealed) => sealed
+                .open(&unlock_key)
+                .map_err(|_| PlatformError::new(ErrorCode::Internal, "確認値の控えを読めません"))?,
+            None => CreatorCheckpointSources::default(),
+        };
+        sources.entries.insert(
+            scope_key(&scope.origin, &scope.account_id, &scope.account_key_id),
+            CreatorCheckpointSource {
+                version: pin.version,
+                digest,
+                pairing_id: pairing_id.into(),
+                pairing_number,
+            },
+        );
+        let sealed = sources
+            .seal(&unlock_key)
+            .map_err(|e| PlatformError::new(ErrorCode::Internal, e.to_string()))?;
+        self.platform.save_creator_checkpoint_sources(&sealed)
+    }
+
     /// 呼び出し元は、専用の要求を Windows Hello で承認し、応答を認証して使い切る。
     fn accept_creator_checkpoint(
         &self,
         scope: &Scope,
         session_generation: u64,
         payload: &[u8],
+        pairing_id: &str,
+        pairing_number: u64,
     ) -> Result<(), PlatformError> {
         let invalid = || {
             PlatformError::new(
@@ -2829,14 +2958,23 @@ impl<P: Platform> Service<P> {
             return Err(invalid());
         }
         let _guard = lock_ignoring_poison(&self.creator_lock);
-        self.accept_creator_checkpoint_locked(scope, session_generation, &pin)
+        self.accept_creator_checkpoint_locked(
+            scope,
+            session_generation,
+            &pin,
+            pairing_id,
+            pairing_number,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn accept_creator_checkpoint_locked(
         &self,
         scope: &Scope,
         session_generation: u64,
         pin: &CreatorRegistryPin,
+        pairing_id: &str,
+        pairing_number: u64,
     ) -> Result<(), PlatformError> {
         let mut core = self.core();
         if core.generation(self.now()).ok() != Some(session_generation) {
@@ -2845,24 +2983,18 @@ impl<P: Platform> Service<P> {
                 "承認中にロックされました",
             ));
         }
+        drop(core);
+        let unlock_key = self.platform.obtain_unlock_key()?;
         if let Some(old) = self.platform.load_creator_checkpoint(scope)? {
-            if old.account_key_id != pin.account_key_id {
-                return Err(PlatformError::new(
-                    ErrorCode::BadRequest,
-                    "前のアカウントの鍵の一覧です",
-                ));
-            }
-            if old == *pin {
-                return Ok(());
-            }
-            if old.version >= pin.version {
-                return Err(PlatformError::new(
-                    ErrorCode::BadRequest,
-                    "署名鍵一覧のチェックポイントが巻き戻されています",
-                ));
-            }
+            self.check_checkpoint_pin(scope, &old, pin, &unlock_key)?;
         }
-        self.platform.save_creator_checkpoint(scope, pin)
+        self.save_creator_checkpoint_with_source(
+            scope,
+            pin,
+            pairing_id,
+            pairing_number,
+            Some(&unlock_key),
+        )
     }
 
     /// 署名鍵 ID ごとの状態の応答を、失効一覧 → 状態 → 控え の順で保存する（ADR 0020）。
@@ -2926,13 +3058,6 @@ impl<P: Platform> Service<P> {
         if self.core().generation(self.now()).ok() != Some(session_generation) {
             return Response::err(id, ErrorCode::Locked, "承認中にロックされました");
         }
-        match self.platform.load_creator_checkpoint(checkpoint_scope) {
-            Ok(Some(old)) if old.account_key_id != expected_pin.account_key_id => {
-                return Response::err(id, ErrorCode::BadRequest, "前のアカウントの鍵の一覧です");
-            }
-            Ok(_) => {}
-            Err(err) => return platform_err(id, err),
-        }
         if !self.pairing_is_current(
             &state_scope.origin,
             &state_scope.account_id,
@@ -2946,6 +3071,17 @@ impl<P: Platform> Service<P> {
             Ok(key) => key,
             Err(err) => return platform_err(id, err),
         };
+        match self.platform.load_creator_checkpoint(checkpoint_scope) {
+            Ok(Some(old)) => {
+                if let Err(err) =
+                    self.check_checkpoint_pin(checkpoint_scope, &old, expected_pin, &unlock_key)
+                {
+                    return platform_err(id, err);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => return platform_err(id, err),
+        }
         let mut states = match self.platform.load_creator_key_states() {
             Ok(None) => CreatorKeyStates::default(),
             Ok(Some(sealed)) => match sealed.open(&unlock_key) {
@@ -2987,10 +3123,13 @@ impl<P: Platform> Service<P> {
         if let Err(err) = self.platform.save_creator_key_states(&sealed) {
             return platform_err(id, err);
         }
-        if let Err(err) = self
-            .platform
-            .save_creator_checkpoint(checkpoint_scope, expected_pin)
-        {
+        if let Err(err) = self.save_creator_checkpoint_with_source(
+            checkpoint_scope,
+            expected_pin,
+            pairing_id,
+            pairing_number,
+            Some(&unlock_key),
+        ) {
             return platform_err(id, err);
         }
         // 4. 全 :c: 記録（CreatorMetadata）を新しい控えと 3 状態へ一括更新する（ADR 0020）。
@@ -6450,6 +6589,8 @@ mod tests {
                 &checkpoint_scope,
                 generation,
                 &serde_json::to_vec(&pin).unwrap(),
+                "",
+                0,
             )
             .unwrap();
         signed.mock.st().state_save_log.clear();
@@ -6991,6 +7132,8 @@ mod tests {
                 scope,
                 generation,
                 &serde_json::to_vec(pin).unwrap(),
+                "",
+                0,
             )
         };
         install(&scope, &pin).unwrap();
@@ -8712,6 +8855,103 @@ mod tests {
         let mut want = vec![active, extra[0].clone(), extra[1].clone()];
         want.sort();
         assert_eq!(collect(&c2, &extra), want);
+    }
+
+    /// ADR 0020 の否定テスト 44：前のペアリングの「同じ世代・違う公開鍵」「同じ版・違うダイジェスト」は
+    /// 下限だけに使い、今のペアリングの正しい登録で置き換える。同じペアリング内では従来どおり断る。
+    #[test]
+    fn pairing_replace_accepts_correct_registration_over_forged_previous_pairing() {
+        use serk_core::account_encryption::AccountEncryptionSecret;
+
+        let mut c = Creator::new();
+        let forged_recipient = AccountEncryptionSecret::generate().unwrap();
+        let mut forged = c.setup.clone();
+        forged.recipient.key_id = "33".repeat(16);
+        forged.recipient.public_key = URL_SAFE_NO_PAD.encode(forged_recipient.public_key());
+        forged.checkpoint.digest = URL_SAFE_NO_PAD.encode([6u8; 32]);
+
+        // 前のペアリングで、同じ世代・違う公開鍵の受取先と同じ版・違うダイジェストの控えが入る
+        c.replace_pairing();
+        assert_eq!(
+            register_setup(&c.signed, &c.pairing, &forged)["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            c.signed.mock.load_creator_checkpoint(&c.setup.scope),
+            Ok(Some(forged.checkpoint.clone()))
+        );
+
+        // さらに --replace して、今のペアリングから正しい登録を届ける
+        c.replace_pairing();
+        assert_eq!(c.register()["result"]["stored"], true);
+        assert_eq!(
+            install_signer_states_with_pin(&c, &c.setup.checkpoint, &[])["result"]["stored"],
+            true
+        );
+        assert_eq!(
+            c.signed.mock.load_creator_checkpoint(&c.setup.scope),
+            Ok(Some(c.setup.checkpoint.clone()))
+        );
+        assert_eq!(
+            c.signed
+                .mock
+                .load_creator_setup(&c.setup.service_account())
+                .unwrap(),
+            Some(c.setup.clone())
+        );
+
+        // 同じペアリング内では、同じ世代・違う公開鍵と同じ版・違うダイジェストを断る
+        assert_eq!(
+            code(&register_setup(&c.signed, &c.pairing, &forged)),
+            "bad_request"
+        );
+        assert_eq!(
+            code(&install_signer_states_with_pin(&c, &forged.checkpoint, &[])),
+            "bad_request"
+        );
+        assert_eq!(
+            c.signed.mock.load_creator_checkpoint(&c.setup.scope),
+            Ok(Some(c.setup.checkpoint.clone()))
+        );
+    }
+
+    /// ADR 0020 の否定テスト 45：前のペアリングで大きい版・世代が入っていれば、今のペアリングからでも小さい値を断る。
+    #[test]
+    fn pairing_replace_still_rejects_smaller_generation_and_version() {
+        use serk_core::account_encryption::AccountEncryptionSecret;
+
+        let mut c = Creator::new();
+        let forged_recipient = AccountEncryptionSecret::generate().unwrap();
+        let mut forged = c.setup.clone();
+        forged.recipient.key_id = "33".repeat(16);
+        forged.recipient.public_key = URL_SAFE_NO_PAD.encode(forged_recipient.public_key());
+        forged.recipient.generation += 1;
+        forged.checkpoint.version += 1;
+        forged.checkpoint.digest = URL_SAFE_NO_PAD.encode([6u8; 32]);
+
+        c.replace_pairing();
+        assert_eq!(
+            register_setup(&c.signed, &c.pairing, &forged)["result"]["stored"],
+            true
+        );
+        c.replace_pairing();
+        assert_eq!(
+            code(&register_setup(&c.signed, &c.pairing, &c.setup)),
+            "bad_request"
+        );
+        assert_eq!(
+            code(&install_signer_states_with_pin(
+                &c,
+                &c.setup.checkpoint,
+                &[]
+            )),
+            "bad_request"
+        );
+        // 偽の大きい値は下限として残る
+        assert_eq!(
+            c.signed.mock.load_creator_checkpoint(&c.setup.scope),
+            Ok(Some(forged.checkpoint.clone()))
+        );
     }
 
     #[test]

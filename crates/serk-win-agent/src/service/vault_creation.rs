@@ -105,8 +105,17 @@ impl<P: Platform> Service<P> {
         if recipient(setup).is_none() {
             return bad(id, "invalid creator setup");
         }
-        match self.platform.load_creator_setup(&setup.service_account()) {
-            Ok(Some(old)) if is_rollback(&old, setup) => {
+        let account = setup.service_account();
+        let previous_pairing = match self.platform.load_creator_setup_source(&account) {
+            Ok(Some(source)) => match self.setup_source_is_previous_pairing(&account, &source) {
+                Ok(previous) => previous,
+                Err(err) => return platform_err(id, err),
+            },
+            Ok(None) => false,
+            Err(err) => return platform_err(id, err),
+        };
+        match self.platform.load_creator_setup(&account) {
+            Ok(Some(old)) if is_rollback(&old, setup, previous_pairing) => {
                 return bad(id, "受取先鍵または署名鍵一覧が以前のバージョンです");
             }
             Ok(_) => {}
@@ -146,6 +155,8 @@ impl<P: Platform> Service<P> {
                     &setup.scope,
                     generation,
                     &setup.checkpoint,
+                    &pairing_id,
+                    pairing_number,
                 ) {
                     Ok(()) => Response::ok(id, json!({"stored": true})),
                     Err(err) => platform_err(id, err),
@@ -528,6 +539,17 @@ impl<P: Platform> Service<P> {
         }
     }
 
+    /// 受取先の登録が、前のペアリングのものか（やり直しの番号だけを比べる。ADR 0020）。
+    fn setup_source_is_previous_pairing(
+        &self,
+        account: &CreatorServiceAccount,
+        source: &CreatorSetupSource,
+    ) -> Result<bool, PlatformError> {
+        let slot = pairing_slot(&account.origin, &account.account_id)
+            .map_err(|_| PlatformError::new(ErrorCode::BadRequest, "invalid pairing scope"))?;
+        Ok(self.platform.load_pairing_numbers()?.current(&slot) > source.pairing_number)
+    }
+
     fn check_registered_creator(
         &self,
         id: Option<u64>,
@@ -551,18 +573,19 @@ impl<P: Platform> Service<P> {
         id: Option<u64>,
         setup: &CreatorSetup,
     ) -> Result<(), Response> {
-        let local = self
+        let Some(pin) = self
             .platform
             .load_creator_checkpoint(&setup.scope)
+            .map_err(|err| platform_err(id, err))?
+        else {
+            return Ok(());
+        };
+        let unlock_key = self
+            .platform
+            .obtain_unlock_key()
             .map_err(|err| platform_err(id, err))?;
-        if let Some(pin) = local {
-            if pin.version > setup.checkpoint.version
-                || (pin.version == setup.checkpoint.version && pin != setup.checkpoint)
-            {
-                return Err(bad(id, "サービスで確認済みの署名鍵一覧と一致しません"));
-            }
-        }
-        Ok(())
+        self.check_checkpoint_pin(&setup.scope, &pin, &setup.checkpoint, &unlock_key)
+            .map_err(|_| bad(id, "サービスで確認済みの署名鍵一覧と一致しません"))
     }
 
     fn approve_vault_creation(
@@ -697,12 +720,21 @@ fn recipient(setup: &CreatorSetup) -> Option<[u8; 32]> {
     is_usable_recipient(&public).then_some(public)
 }
 
-fn is_rollback(old: &CreatorSetup, new: &CreatorSetup) -> bool {
-    old.recipient.generation > new.recipient.generation
-        || (old.recipient.generation == new.recipient.generation
-            && (old.recipient != new.recipient || old.scope != new.scope))
-        || (old.scope == new.scope
-            && (old.checkpoint.version > new.checkpoint.version
-                || (old.checkpoint.version == new.checkpoint.version
-                    && old.checkpoint != new.checkpoint)))
+/// 受取先の登録が巻き戻しか（ADR 0020 の否定テスト 44・45）。
+///
+/// 前のペアリングで届いた登録は、世代と版の下限だけに使い、公開鍵やダイジェストは縛らない。
+/// 同じペアリング内では、同じ世代・違う公開鍵と同じ版・違うダイジェストを従来どおり拒否する。
+fn is_rollback(old: &CreatorSetup, new: &CreatorSetup, previous_pairing: bool) -> bool {
+    if previous_pairing {
+        old.recipient.generation > new.recipient.generation
+            || old.checkpoint.version > new.checkpoint.version
+    } else {
+        old.recipient.generation > new.recipient.generation
+            || (old.recipient.generation == new.recipient.generation
+                && (old.recipient != new.recipient || old.scope != new.scope))
+            || (old.scope == new.scope
+                && (old.checkpoint.version > new.checkpoint.version
+                    || (old.checkpoint.version == new.checkpoint.version
+                        && old.checkpoint != new.checkpoint)))
+    }
 }

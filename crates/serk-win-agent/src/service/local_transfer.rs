@@ -1484,15 +1484,18 @@ impl<P: Platform> Service<P> {
                     return bad(id, "invalid creator key states");
                 };
                 // 別 PC の署名鍵が足されて版が進んだときも、この 1 回の応答で控えを進め、新しい版の状態を保存する。
-                // 巻き戻し・同じ版で別ダイジェスト・前の Account Key は断る（ADR 0020）。
-                if response.registry != current_pin
-                    && (response.registry.account_key_id != current_pin.account_key_id
-                        || response.registry.version <= current_pin.version)
-                {
-                    return bad(
-                        id,
-                        "署名鍵のチェックポイントが、このデバイスの控えと一致しません。チェックポイントを登録し直してください",
-                    );
+                // 前のペアリングの控えなら同じ版・別ダイジェストも置き換えを許す（ADR 0020 の否定テスト 44・45）。
+                let unlock_key = match self.platform.obtain_unlock_key() {
+                    Ok(key) => key,
+                    Err(err) => return platform_err(id, err),
+                };
+                if let Err(err) = self.check_checkpoint_pin(
+                    &checkpoint_scope,
+                    &current_pin,
+                    &response.registry,
+                    &unlock_key,
+                ) {
+                    return platform_err(id, err);
                 }
                 return self.install_creator_states(
                     id,
@@ -1556,7 +1559,13 @@ impl<P: Platform> Service<P> {
             }
             _ => {}
         }
-        match self.accept_creator_checkpoint(scope, session_generation, plaintext) {
+        match self.accept_creator_checkpoint(
+            scope,
+            session_generation,
+            plaintext,
+            &pairing_id,
+            pairing_number,
+        ) {
             Ok(()) => Response::ok(id, serde_json::json!({"stored": true})),
             Err(err) => platform_err(id, err),
         }
