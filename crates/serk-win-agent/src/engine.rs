@@ -1164,6 +1164,12 @@ impl AgentCore {
             .collect())
     }
 
+    /// 復元できていない鍵（`unrestored`）の ID。失効鍵の削除で触らないために使う。
+    pub fn unrestored_key_ids(&mut self, now: Instant) -> Result<Vec<String>, EngineError> {
+        let session = self.active(now).ok_or(EngineError::Locked)?;
+        Ok(session.unrestored.keys().cloned().collect())
+    }
+
     /// 同じ Vault・作成世代・鍵の世代の鍵に、復元できていないものがあるか（識別子と種別は問わない）。
     pub fn has_unrestored_key(
         &mut self,

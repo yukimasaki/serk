@@ -41,7 +41,7 @@ pub(super) struct MockState {
     pub(super) fail_records_load: bool,
     /// 保存に成功した順（`"keys"`・`"records"`）。
     pub(super) save_log: Vec<&'static str>,
-    /// 失効一覧・状態・控えの保存順（`"revocations"`・`"states"`・`"checkpoint"`）。
+    /// 署名鍵の状態登録に伴う保存順（`"revocations"`・`"states"`・`"checkpoint"`・`"records"`・`"keys"`）。
     pub(super) state_save_log: Vec<&'static str>,
     pub(super) on_unlock: Option<Hook>,
     pub(super) on_approve: Option<Hook>,
@@ -248,6 +248,7 @@ impl Platform for Mock {
         st.sealed = Some(file.clone());
         st.saves += 1;
         st.save_log.push("keys");
+        st.state_save_log.push("keys");
         Ok(())
     }
     fn load_key_records(&self) -> Result<Option<SealedRecords>, PlatformError> {
@@ -267,6 +268,7 @@ impl Platform for Mock {
         }
         st.key_records = Some(records.clone());
         st.save_log.push("records");
+        st.state_save_log.push("records");
         Ok(())
     }
     fn load_creator_key_states(
