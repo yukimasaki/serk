@@ -83,6 +83,15 @@ afterEach(() => {
 const loginVault = () => seeded.vaults[0]!;
 const secretVault = () => seeded.vaults[1]!;
 
+/** 案内から `View.creatorIssue.kind` への対応。 */
+const ISSUE_KIND: Record<string, string> = {
+  [CREATOR_PIN_REREGISTER]: "checkpointReregister",
+  [CREATOR_REGISTRY_OLDER]: "registryOlder",
+  [VAULT_KEY_REWRAP]: "vaultKeyRewrap",
+  [ACCOUNT_MISMATCH]: "accountMismatch",
+  [AGENT_UPDATE_REQUIRED]: "agentUpdateRequired",
+};
+
 async function call(c: Controller, req: Request): Promise<Response> {
   return c.handle(req);
 }
@@ -1949,6 +1958,11 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(c.holdsVaultKey(loginVault().id), key).toBe(false);
       expect(rejected.view.vaults.find((v) => v.id === loginVault().id)?.state, key).toBe("needsUnlock");
       expect(rejected.view.notices, key).toContain(notice[key]);
+      expect(rejected.view.creatorIssue, key).toMatchObject({
+        kind: ISSUE_KIND[notice[key]],
+        vaultIds: [loginVault().id],
+        remainingUnverified: 0,
+      });
       expect(c.holdsVaultKey(secretVault().id), key).toBe(true);
     }
     agent.tamper = null;
@@ -1970,6 +1984,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(missing.ok).toBe(false);
     expect(missing.view.notices).toContain(VAULT_KEY_REWRAP);
     expect(missing.view.notices).toContain(AGENT_KEY_STALE);
+    expect(missing.view.creatorIssue).toMatchObject({ kind: "vaultKeyRewrap", vaultIds: [loginVault().id] });
 
     // 一覧の版が進んで署名鍵の状態を確認し直す必要があるときは、チェックポイントの再登録を案内する
     const pin = server.creatorCheckpoints.get(EMAIL)!;
@@ -1981,6 +1996,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(older.ok).toBe(false);
     expect(older.view.notices).toContain(CREATOR_PIN_REREGISTER);
     expect(older.view.notices).not.toContain(VAULT_KEY_REWRAP);
+    expect(older.view.creatorIssue).toMatchObject({ kind: "checkpointReregister", vaultIds: [loginVault().id] });
   });
 
   it("形 2 の AAD には、常駐側の応答値ではなく拡張が独立に得た値を渡す（F1）", async () => {
@@ -2038,6 +2054,10 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
       expect(res, String(version)).toMatchObject({ ok: false, error: NO_VAULT });
       expect(res.view.notices, String(version)).toContain(shown);
       expect(res.view.notices, String(version)).not.toContain(hidden);
+      expect(res.view.creatorIssue, String(version)).toMatchObject({
+        kind: ISSUE_KIND[shown],
+        vaultIds: [loginVault().id],
+      });
       expect(c.holdsVaultKey(loginVault().id), String(version)).toBe(false);
     }
   });
@@ -2055,6 +2075,8 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(agent.received.filter((m) => m.type === "unlock").at(-1)!.v2_vault_ids).toBeUndefined();
     expect(res.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
     expect(res.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(res.view.creatorIssue).toMatchObject({ kind: "checkpointReregister" });
+    expect(res.view.creatorIssue?.vaultIds).toContain(loginVault().id);
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
   });
 
@@ -2069,6 +2091,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error).toBe(NO_VAULT);
     expect(res.view.notices).toContain(VAULT_KEY_REWRAP);
+    expect(res.view.creatorIssue).toMatchObject({ kind: "vaultKeyRewrap", vaultIds: [loginVault().id] });
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
   });
 
@@ -2129,6 +2152,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(changed.view.items.filter((i) => i.vaultId === loginVault().id)).toEqual([]);
     expect(changed.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(changed.view.creatorIssue).toMatchObject({ kind: "checkpointReregister", vaultIds: [loginVault().id] });
     // 形 2 でない Vault の鍵は残す。
     expect(changed.view.vaults.find((v) => v.id === secretVault().id)?.state).toBe("ok");
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
@@ -2141,6 +2165,7 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(older.view.notices).toContain(CREATOR_REGISTRY_OLDER);
     expect(older.view.notices).not.toContain(CREATOR_PIN_REREGISTER);
+    expect(older.view.creatorIssue).toMatchObject({ kind: "registryOlder", vaultIds: [loginVault().id] });
 
     // 確認値を戻して開き直したあと、確認値が取れなくなった（同期で行を消した）。
     server.creatorCheckpoints.set(EMAIL, pin);
@@ -2151,7 +2176,105 @@ describe("常駐エージェントにつなぐ形（ADR 0014 の 6）", () => {
     expect(missing.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("needsUnlock");
     expect(c.holdsVaultKey(loginVault().id)).toBe(false);
     expect(missing.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(missing.view.creatorIssue).toMatchObject({ kind: "checkpointReregister", vaultIds: [loginVault().id] });
     expect(c.holdsVaultKey(secretVault().id)).toBe(true);
+  });
+
+  it("checkpointBegin から checkpointCompleted で案内を消し、再解錠へ導く（自動では解錠しない）", async () => {
+    server.accountApi = true;
+    const agent = agentForV2([loginVault().id]);
+    const page = `${BASE}/setup/creator-checkpoint#request=AAAAAAAAAAAAAAAAAAAAAA`;
+    const sent: unknown[] = [];
+    const orig = platform.connectNative!;
+    platform.connectNative = () => {
+      const port = orig();
+      const extra: ((m: unknown) => void)[] = [];
+      return {
+        postMessage: (m) => {
+          sent.push(m);
+          const msg = m as { type?: string; id?: number };
+          if (msg.type === "checkpoint_begin") {
+            queueMicrotask(() => extra.forEach((f) => f({ type: "result", id: msg.id, ok: true, result: { page } })));
+          } else port.postMessage(m);
+        },
+        onMessage: (f) => { extra.push(f); port.onMessage(f); },
+        onDisconnect: (f) => port.onDisconnect(f),
+        disconnect: () => port.disconnect(),
+      };
+    };
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(server, EMAIL, loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: pin.version + 1, digest: toBase64Url(randomBytes(32)) });
+    const stopped = await call(c, { type: "sync" });
+    expect(stopped.view.creatorIssue).toMatchObject({ kind: "checkpointReregister", vaultIds: [loginVault().id] });
+
+    expect((await call(c, { type: "checkpointBegin" })).ok).toBe(true);
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: "checkpoint_begin", checkpoint_origin: BASE,
+      checkpoint_account_id: server.user(EMAIL).accountId,
+      account_key_id: pin.account_key_id,
+    }));
+    const unlocksBefore = agent.received.filter((m) => m.type === "unlock").length;
+    await c.checkpointCompleted(true, 0);
+    expect(c.view()).toMatchObject({ status: "locked", agent: "connected", notices: [], creatorIssue: null });
+    expect(agent.received.filter((m) => m.type === "unlock")).toHaveLength(unlocksBefore);
+
+    const reopened = await call(c, { type: "unlockAgent" });
+    expect(reopened.ok).toBe(true);
+    expect(reopened.view.vaults.find((v) => v.id === loginVault().id)?.state).toBe("ok");
+    expect(reopened.view.creatorIssue).toBeNull();
+  });
+
+  it("CREATOR_REGISTRY_OLDER では再登録を案内しない", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(server, EMAIL, loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: 3 });
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: 2, digest: toBase64Url(randomBytes(32)) });
+    const older = await call(c, { type: "sync" });
+    expect(older.view.notices).toContain(CREATOR_REGISTRY_OLDER);
+    expect(older.view.notices).not.toContain(CREATOR_PIN_REREGISTER);
+    expect(older.view.creatorIssue).toMatchObject({ kind: "registryOlder", vaultIds: [loginVault().id] });
+  });
+
+  it("32 件超で未消化が残ったら remainingUnverified を保持して再登録を案内する", async () => {
+    server.accountApi = true;
+    agentForV2([loginVault().id]);
+    const c = new Controller(platform);
+    await agentLogin(c);
+    makePublicWrap(server, EMAIL, loginVault().id);
+    expect((await call(c, { type: "unlockAgent" })).ok).toBe(true);
+    const pin = server.creatorCheckpoints.get(EMAIL)!;
+    server.creatorCheckpoints.set(EMAIL, { ...pin, version: pin.version + 1, digest: toBase64Url(randomBytes(32)) });
+    expect((await call(c, { type: "sync" })).view.creatorIssue).toMatchObject({
+      kind: "checkpointReregister",
+      remainingUnverified: 0,
+    });
+    await c.checkpointCompleted(true, 1);
+    expect(c.view()).toMatchObject({ status: "locked", notices: [], creatorIssue: null });
+
+    const handle = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (!url.endsWith("/account/creator-keys/checkpoint")) return handle(url, init);
+      const next = { ...pin, version: pin.version + 2, digest: toBase64Url(randomBytes(32)) };
+      return new Response(JSON.stringify(next), { headers: { "content-type": "application/json" } });
+    });
+    const reopened = await call(c, { type: "unlockAgent" });
+    vi.unstubAllGlobals();
+    expect(reopened.view.notices).toContain(CREATOR_PIN_REREGISTER);
+    expect(reopened.view.creatorIssue).toMatchObject({
+      kind: "checkpointReregister",
+      vaultIds: [loginVault().id],
+      remainingUnverified: 1,
+    });
   });
 
   it("非同期の照合の最中にロックされたら、受け取った鍵束を残さない（F3）", async () => {

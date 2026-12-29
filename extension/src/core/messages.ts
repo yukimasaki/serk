@@ -17,6 +17,20 @@ import { parseDigest, type ClipboardDigest } from "./clipboardDigest";
 /** 確認済みの基準より古い Vault かアイテムが届いた（通知）。 */
 export const ROLLBACK = "サーバが古いデータを返しました。";
 
+/** 常駐サービスが形 3（`:c:` の Vault では形 2）に対応していない（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
+export const AGENT_UPDATE_REQUIRED = "Windows サービスを更新してください。";
+/** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
+export const CREATOR_PIN_REREGISTER = "署名鍵のチェックポイントを登録し直してください。";
+/** サーバの一覧が、常駐サービスの控えより古い。登録し直しても常駐サービスが断るので、案内しない（#361）。 */
+export const CREATOR_REGISTRY_OLDER = "サーバの署名鍵の一覧が古くなっています。サーバの管理者に連絡してください。";
+/** Vault の鍵情報（Account Key・受取先の鍵・署名の鍵・ラップのダイジェスト）が合わない（ADR 0014 の 9-2）。 */
+export const VAULT_KEY_REWRAP = "Vault の鍵を保存し直してください。";
+/** アカウントかサーバの origin が合わない（ADR 0014 の 9-2）。 */
+export const ACCOUNT_MISMATCH = "アカウントの登録を確認してください。";
+
+/** `creatorIssue` の案内と重ねて出さない通知。 */
+export const CREATOR_ISSUE_NOTICES = [CREATOR_PIN_REREGISTER, CREATOR_REGISTRY_OLDER, VAULT_KEY_REWRAP, ACCOUNT_MISMATCH, AGENT_UPDATE_REQUIRED];
+
 export type LoginRequest = {
   type: "login";
   serverUrl: string;
@@ -180,6 +194,23 @@ export type AgentPasskeyPending = {
   scopeChange?: true;
 };
 
+/** 拡張の候補が止まった理由（ADR 0014 の 9-2、ADR 0020）。 */
+export type CreatorIssueKind =
+  | "checkpointReregister"
+  | "registryOlder"
+  | "vaultKeyRewrap"
+  | "accountMismatch"
+  | "agentUpdateRequired"
+  | "none";
+
+export type CreatorIssue = {
+  kind: CreatorIssueKind;
+  /** 対象の Vault ID。 */
+  vaultIds: string[];
+  /** チェックポイントの登録でまだ確認できなかった件数。 */
+  remainingUnverified: number;
+};
+
 export type View = {
   status: Status;
   /**
@@ -200,6 +231,8 @@ export type View = {
   vaults: VaultView[];
   items: ItemView[];
   notices: string[];
+  /** 署名鍵の状態で止まっているときの理由と主操作。`notices` は表示互換のため残す。 */
+  creatorIssue: CreatorIssue | null;
   recoveryNotice: { id: string; text: string } | null;
   syncing: boolean;
   /** 最後に求めたタブの候補。 */

@@ -19,6 +19,7 @@ function view(patch: Partial<View>): View {
     vaults: [],
     items: [],
     notices: [],
+    creatorIssue: null,
     recoveryNotice: null,
     syncing: false,
     matches: [],

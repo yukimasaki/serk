@@ -110,7 +110,12 @@ import { Autofill, type FillableItem, type ItemSource, type Pages } from "./auto
 import { ClipboardClearer, type ClipboardPlatform } from "./clipboard";
 import { loginFields, loginValues } from "./autofill/match";
 import { ChromeKnownStorage, WriteQueue } from "./knownStore";
-import { ROLLBACK, type AgentPasskeyPending, type CandidateView, type ConfirmRestoreRequest, type ItemView, type LoginRequest, type Request, type Response, type Status, type VaultView, type View } from "./messages";
+import {
+  ACCOUNT_MISMATCH, AGENT_UPDATE_REQUIRED, CREATOR_PIN_REREGISTER, CREATOR_REGISTRY_OLDER, ROLLBACK, VAULT_KEY_REWRAP,
+  type AgentPasskeyPending, type CandidateView, type ConfirmRestoreRequest, type CreatorIssue, type CreatorIssueKind,
+  type ItemView, type LoginRequest, type Request, type Response, type Status, type VaultView, type View,
+} from "./messages";
+export { ACCOUNT_MISMATCH, AGENT_UPDATE_REQUIRED, CREATOR_PIN_REREGISTER, CREATOR_REGISTRY_OLDER, VAULT_KEY_REWRAP };
 import { openSymmetricVault, restoreKeyring } from "./restoreKeyring";
 import { agentScopeOf, hasDropped, sameIds, scopeChangeNeeded, scopeMissing } from "./scopeChange";
 import { isApprovalPage, normalizeServerUrl } from "./serverUrl";
@@ -318,16 +323,6 @@ export const SHRINK_RETRY_FAILED = "再試行に失敗しました。";
 export const AGENT_SLOW = "Windows サービスの応答がタイムアウトしました。もう一度ログインしてください。";
 /** ログインするサーバとアカウントに許可した Vault が無い（更新の直後は、許可し直すまで必ずこうなる。#368）。 */
 export const AGENT_NO_VAULT = "拡張機能で使う Vault がありません。serk agent extension-vaults --add <Vault> で追加してください。";
-/** 常駐サービスが形 3（`:c:` の Vault では形 2）に対応していない（ADR 0014 の 9-2 の「版の組み合わせ」）。 */
-export const AGENT_UPDATE_REQUIRED = "Windows サービスを更新してください。";
-/** 署名の鍵の一覧の確認値が取れない・合わない（ADR 0014 の 9-2）。 */
-export const CREATOR_PIN_REREGISTER = "署名鍵のチェックポイントを登録し直してください。";
-/** サーバの一覧が、常駐サービスの控えより古い。登録し直しても常駐サービスが断るので、案内しない（#361）。 */
-export const CREATOR_REGISTRY_OLDER = "サーバの署名鍵の一覧が古くなっています。サーバの管理者に連絡してください。";
-/** Vault の鍵情報（Account Key・受取先の鍵・署名の鍵・ラップのダイジェスト）が合わない（ADR 0014 の 9-2）。 */
-export const VAULT_KEY_REWRAP = "Vault の鍵を保存し直してください。";
-/** アカウントかサーバの origin が合わない（ADR 0014 の 9-2）。 */
-export const ACCOUNT_MISMATCH = "アカウントの登録を確認してください。";
 /** この版より前にログインし、サーバが `account_id` を返す版になった（ADR 0016 の 3-3）。 */
 export const RELOGIN_FOR_ACCOUNT_ID = "ログインし直してください。";
 
@@ -508,6 +503,8 @@ type AgentKeyRequest = {
   notFound: string[];
   /** 求められない・照合に外れたときの利用者への案内（ADR 0014 の 9-2）。同じ案内は 1 回だけ積む。 */
   guidance: string[];
+  /** 停止理由の対象になった Vault ID。 */
+  issueVaults: string[];
   /** 鍵を使う相手（ログイン中のアカウントの値）。応答の値は使わない。 */
   peer: AgentPeer;
   checkpoint: CreatorRegistryPin | null;
@@ -650,6 +647,10 @@ export class Controller {
   /** 承認でのログインと範囲の変更（ADR 0014 の 9-4）で、まだ済んでいない要求（session にも置く）。 */
   private agentApproval: StoredAgentApproval | null = null;
   private notices: string[] = [];
+  /** 署名鍵の状態で止まった理由。画面の主操作と対象 Vault を決める（`View.creatorIssue`）。 */
+  private creatorIssue: CreatorIssue | null = null;
+  /** チェックポイント登録で未確認だった `:c:` 記録の件数。再解錠後の案内に残す。 */
+  private remainingUnverified = 0;
   /** 止まったログインかロックの解除。通るまで（か、ほかのログインを始めるまで）持つ。 */
   private restoreOffer: RestoreOffer | null = null;
   /**
@@ -1124,6 +1125,23 @@ export class Controller {
     if (this.platform.openTab) await this.platform.openTab(page).catch(() => undefined);
   }
 
+  /**
+   * WebUI でのチェックポイント登録の完了を受け取る（`background.ts` の中継から呼ぶ）。
+   * 成功したら案内を消し、常駐サービスが解錠の世代を進めたあとのロック画面へ導く。
+   * 再解錠は利用者の操作として出し、ここで `unlockAgent` は呼ばない（ADR 0020）。
+   */
+  async checkpointCompleted(stored: boolean, remainingUnverified = 0): Promise<void> {
+    if (!stored) {
+      this.addNotice("署名鍵のチェックポイントを登録できませんでした。");
+      return;
+    }
+    this.remainingUnverified =
+      Number.isSafeInteger(remainingUnverified) && remainingUnverified >= 0 ? remainingUnverified : 0;
+    this.creatorIssue = null;
+    // ロックして鍵束と案内を捨て、［Windows Hello でロックを解除］へ導く。
+    await this.lock(null);
+  }
+
   private agentLink(): AgentLink | null {
     const connect = this.platform.connectNative;
     if (!connect) return null;
@@ -1287,6 +1305,7 @@ export class Controller {
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
+    this.creatorIssue = null;
     // 控えのセッションの失効を、新しい記録の保存より先に記録する（あいだで止まっても控えを残さない）。
     await this.discardHeld(prev);
     const tokens = { accessToken: issued.access_token, refreshToken: issued.refresh_token };
@@ -1353,6 +1372,7 @@ export class Controller {
     await this.readAgentCheckpoint(api, req, epoch);
     if (req.refs.length === 0) {
       this.notices = agentKeyNotices(req, false);
+      this.setCreatorIssueFrom(req);
       offerRestore();
       throw new UserError(NO_VAULT);
     }
@@ -1364,6 +1384,7 @@ export class Controller {
       if (epochs.size === 0) {
         // 1 つも開けなくても、何をすればよいかの案内は返す
         this.notices = agentKeyNotices(req, stale);
+        this.setCreatorIssueFrom(req);
         offerRestore();
         throw new UserError(stale ? AGENT_KEY_STALE : NO_VAULT);
       }
@@ -1401,6 +1422,7 @@ export class Controller {
       throw new UserError(reason);
     }
     this.notices = agentKeyNotices(req, received.stale);
+    this.setCreatorIssueFrom(req);
     await this.touch();
   }
 
@@ -1428,6 +1450,7 @@ export class Controller {
     const states = new Map<string, VaultView["state"]>();
     const servers = new Map<string, ServerVault>();
     const guidance: string[] = [];
+    const issueVaults: string[] = [];
     const refs: AgentVaultRef[] = [];
     const v2VaultIds: string[] = [];
     const notFound: string[] = [];
@@ -1449,6 +1472,7 @@ export class Controller {
       if (publicWrap && !supportsTransferV2(status)) {
         states.set(id, "needsUnlock");
         addOnce(guidance, AGENT_UPDATE_REQUIRED);
+        issueVaults.push(id);
         continue;
       }
       if (known !== null && isKeyRollback(known, v)) {
@@ -1459,7 +1483,7 @@ export class Controller {
       servers.set(id, v);
       refs.push({ vaultId: id, generation: v.generation, keyEpoch: v.key_epoch });
     }
-    return { states, servers, refs, v2VaultIds, notFound, guidance, peer, checkpoint: null };
+    return { states, servers, refs, v2VaultIds, notFound, guidance, issueVaults, peer, checkpoint: null };
   }
 
   /**
@@ -1486,6 +1510,7 @@ export class Controller {
       for (const id of skipped) {
         req.states.set(id, "needsUnlock");
         req.servers.delete(id);
+        req.issueVaults.push(id);
       }
       req.v2VaultIds.length = 0;
       req.refs = req.refs.filter((r) => !skipped.has(r.vaultId));
@@ -1540,6 +1565,7 @@ export class Controller {
           } else if (v2VaultIds.includes(r.vaultId)) {
             addOnce(req.guidance, VAULT_KEY_REWRAP);
           }
+          req.issueVaults.push(r.vaultId);
           continue;
         }
         let name: VaultLabel | null = null;
@@ -1547,6 +1573,7 @@ export class Controller {
           // 形 2 で求めた Vault だけを、9-2 の照合がすべて合うときだけ開く（形 3 では開かない。9-5 #18）。
           if (!r.v2 || !v2VaultIds.includes(r.vaultId) || checkpoint === null) {
             states.set(r.vaultId, "needsUnlock");
+            req.issueVaults.push(r.vaultId);
             continue;
           }
           const match = await v2Matches(v, r.v2, checkpoint, origin, accountId);
@@ -1554,6 +1581,7 @@ export class Controller {
             // どの項目が違ったかで、利用者にすることが変わる（ADR 0014 の 9-2）
             addOnce(req.guidance, v2MatchNotice(match));
             states.set(r.vaultId, "needsUnlock");
+            req.issueVaults.push(r.vaultId);
             continue;
           }
           // AAD には常駐側の応答値（r.v2）ではなく、拡張が独立に得た値（サーバの行・ラップ・確認値）を渡す。
@@ -2576,6 +2604,7 @@ export class Controller {
     this.platform.clearLockSchedule();
     await this.platform.session.remove([SESSION_UNLOCK, SESSION_LAST_ACTIVE]);
     this.notices = [];
+    this.creatorIssue = null;
     // 確定しない承認が続いて控えが深くなりすぎたら、外す段の失効を、新しい記録の保存より先に記録する。
     for (const old of this.account ? limitHeld(this.account).dropped : []) {
       if (old.refreshToken !== null && !old.unconfirmed?.scopeChange) {
@@ -2905,6 +2934,7 @@ export class Controller {
       vaults,
       items,
       notices: [...new Set([...this.notices, ...(this.agentSwitchTrial?.notices ?? [])])],
+      creatorIssue: this.creatorIssue,
       recoveryNotice: recovery ? { id: recoveryId(recovery), text: recoveryNotice(recovery.event) } : null,
       syncing: this.pendingSyncs > 0,
       matches: this.keyring ? this.autofill.matches() : [],
@@ -3900,6 +3930,7 @@ export class Controller {
       this.vaultStates.set(id, "ok");
     }
     this.notices = [];
+    this.creatorIssue = null;
     this.adoptAccount(account, sel.known, tokens, recovery);
     // 別のアカウントに切り替えた。古いアカウントの拡張用のセッションは、そのアカウントで失効させる。
     if (switched) await this.discardSession(prev.serverUrl, prevApi, prev.refreshToken ? { accessToken: "", refreshToken: prev.refreshToken } : null, true, false);
@@ -4230,11 +4261,17 @@ export class Controller {
         pin = null;
       }
       this.check(epoch);
+      const dropped: string[] = [];
+      let kind: CreatorIssueKind | null = null;
       for (const [id, entry] of [...this.agentV2Vaults]) {
         if (pin !== null && entry.meta.registryVersion === pin.version && entry.meta.registryDigest === pin.digest) continue;
         this.dropVault(id, "needsUnlock", this.items);
-        this.addNotice(pin !== null && registryIsOlder(pin, entry.meta) ? CREATOR_REGISTRY_OLDER : CREATOR_PIN_REREGISTER);
+        const older = pin !== null && registryIsOlder(pin, entry.meta);
+        this.addNotice(older ? CREATOR_REGISTRY_OLDER : CREATOR_PIN_REREGISTER);
+        dropped.push(id);
+        if (kind === null || !older) kind = older ? "registryOlder" : "checkpointReregister";
       }
+      if (kind !== null) this.setCreatorIssue(kind, dropped);
     }
     // 前に届かなかった失効の要求を、同期の前に送り直す（待たない。届かない宛先で同期を止めない）。
     void this.retryRevocations();
@@ -4421,6 +4458,7 @@ export class Controller {
   }
 
   private resetUnlocked(): void {
+    this.creatorIssue = null;
     this.autofill.clear();
     void this.clipboard?.expire().catch(() => undefined);
     if (this.keyring) {
@@ -4858,6 +4896,24 @@ export class Controller {
   private addNotice(text: string): void {
     if (!this.notices.includes(text)) this.notices.push(text);
   }
+
+  private setCreatorIssue(kind: CreatorIssueKind, vaultIds: string[] = []): void {
+    if (kind === "none") {
+      this.creatorIssue = null;
+      return;
+    }
+    this.creatorIssue = { kind, vaultIds: [...new Set(vaultIds)], remainingUnverified: this.remainingUnverified };
+  }
+
+  private setCreatorIssueFrom(req: AgentKeyRequest): void {
+    const kind = issueKindFor(req.guidance);
+    const ids =
+      kind === "checkpointReregister" || kind === "registryOlder"
+        ? [...req.issueVaults, ...[...req.states].filter(([, s]) => s === "needsUnlock").map(([id]) => id)]
+        : req.issueVaults;
+    this.setCreatorIssue(kind, ids);
+    if (kind === "none") this.remainingUnverified = 0;
+  }
 }
 
 /**
@@ -5121,6 +5177,16 @@ function v2MatchNotice(match: Exclude<V2Match, "ok">): string {
   if (match === "vaultMismatch") return VAULT_KEY_REWRAP;
   if (match === "checkpointOlder") return CREATOR_REGISTRY_OLDER;
   return CREATOR_PIN_REREGISTER;
+}
+
+/** 案内から、止まった理由の種類を決める。 */
+function issueKindFor(guidance: string[]): CreatorIssueKind {
+  if (guidance.includes(CREATOR_PIN_REREGISTER)) return "checkpointReregister";
+  if (guidance.includes(CREATOR_REGISTRY_OLDER)) return "registryOlder";
+  if (guidance.includes(VAULT_KEY_REWRAP)) return "vaultKeyRewrap";
+  if (guidance.includes(ACCOUNT_MISMATCH)) return "accountMismatch";
+  if (guidance.includes(AGENT_UPDATE_REQUIRED)) return "agentUpdateRequired";
+  return "none";
 }
 
 /**

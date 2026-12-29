@@ -362,7 +362,8 @@ export class AgentLink {
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        port.postMessage({ id, ...message });
+        // 要求の組み立て側が固定の `id` を持っていても、この要求の番号で応答を受け取る
+        port.postMessage({ ...message, id });
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
