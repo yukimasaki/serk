@@ -345,7 +345,7 @@ serk は、利用者が設定したセルフホストのサーバへ暗号文を
 - **Reviewers（レビュー者）**：リポジトリの `maintainers` / `owners` 権限を持つメンバー。外部からの変更（pull request など）は、必ずチームメンバーのレビューを経てから取り込みます
 - **Approvers（承認者）**：リポジトリの `owners` 権限を持つメンバー。各署名リクエストが対象のリリースに相当することを確認し、手動で承認または却下します
 
-Members / role references: [Maintainers](https://github.com/yukimasaki/serk/people?query=role%3Amaintain), [Owners](https://github.com/yukimasaki/serk/people?query=role%3Aowner)
+Members / role references: [Repository owner (`@yukimasaki`)](https://github.com/yukimasaki)（単独保守者のため Authors・Reviewers・Approvers を兼ねます）
 
 ## ライセンス
 
