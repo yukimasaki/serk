@@ -388,6 +388,18 @@ pub enum Command {
         account_tag: String,
         vault_deposit: bool,
     },
+    /// 確認値または受取先の登録で、署名鍵 ID ごとの状態も運ぶ要求を始める（CLI 用）。
+    /// サービスが記録から署名鍵 ID を埋めてから要求を作る。
+    BeginCreatorKeyStates {
+        scope: serk_core::local_transfer::Scope,
+        account_tag: String,
+    },
+    /// 拡張の止めた画面から、確認値の登録の要求を始める（ADR 0020 の `checkpoint_begin`）。
+    CheckpointBegin {
+        origin: String,
+        account_id: String,
+        account_key_id: String,
+    },
     LocalTransferFinish {
         reply: serk_core::local_transfer::Reply,
         checkpoint_origin: Option<String>,
@@ -705,6 +717,8 @@ struct RawRequest<'a> {
     cmd: String,
     #[serde(default)]
     account_id: Option<String>,
+    #[serde(default)]
+    account_key_id: Option<String>,
     #[serde(default)]
     creator_account: Option<serk_core::vault_creation::CreatorServiceAccount>,
     #[serde(default, borrow)]
@@ -1509,6 +1523,15 @@ impl Command {
                 account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
                 vault_deposit: r.cmd == "local_vault_deposit_begin",
             },
+            "local_creator_key_states_begin" => Command::BeginCreatorKeyStates {
+                scope: required(r.transfer_scope, "transfer_scope")?,
+                account_tag: required(r.transfer_account_tag, "transfer_account_tag")?,
+            },
+            "checkpoint_begin" => Command::CheckpointBegin {
+                origin: required(r.transfer_origin, "transfer_origin")?,
+                account_id: required(r.transfer_account_id, "transfer_account_id")?,
+                account_key_id: required(r.account_key_id, "account_key_id")?,
+            },
             "local_transfer_finish" => Command::LocalTransferFinish {
                 reply: required(r.transfer_reply, "transfer_reply")?,
                 checkpoint_origin: None,
@@ -1797,9 +1820,28 @@ impl Command {
             Command::LocalPairStatus { request_id } => check_pair_request_id(request_id),
             Command::LocalTransferBegin {
                 scope, account_tag, ..
+            }
+            | Command::BeginCreatorKeyStates {
+                scope, account_tag, ..
             } => {
                 scope.validate().map_err(|_| "invalid transfer scope")?;
                 check_transfer_tag(account_tag)?;
+                Ok(())
+            }
+            Command::CheckpointBegin {
+                origin,
+                account_id,
+                account_key_id,
+            } => {
+                if account_key_id.len() != 32
+                    || !account_key_id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err("invalid account key ID".into());
+                }
+                serk_core::local_transfer::pairing_slot(origin, account_id)
+                    .map_err(|_| "invalid pairing scope")?;
                 Ok(())
             }
             Command::LocalTransferCommit { request_id } => check_id("request_nonce", request_id),
@@ -3036,6 +3078,59 @@ mod tests {
             too_many.as_str(),
         ] {
             let e = parse_request(bad.as_bytes()).unwrap_err();
+            assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_checkpoint_begin_and_creator_key_states_begin() {
+        let v = SERVICE_PROTOCOL_VERSION;
+        let account = "AQEBAQEBAQEBAQEBAQEBAQ";
+        let scope = serde_json::json!({
+            "origin": "https://example.com",
+            "account_id": account,
+            "account_key_id": "a".repeat(32),
+            "subject": {"purpose": "creator_checkpoint"}
+        });
+        let begin = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"local_creator_key_states_begin","transfer_scope":{scope},"transfer_account_tag":"001122334455"}}"#
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert!(matches!(
+            begin.command,
+            Command::BeginCreatorKeyStates { .. }
+        ));
+        let checkpoint = parse_request_version(
+            format!(
+                r#"{{"v":2,"cmd":"checkpoint_begin","transfer_origin":"https://example.com","transfer_account_id":"{account}","account_key_id":"{}"}}"#,
+                "a".repeat(32)
+            )
+            .as_bytes(),
+            v,
+        )
+        .unwrap();
+        assert_eq!(
+            checkpoint.command,
+            Command::CheckpointBegin {
+                origin: "https://example.com".into(),
+                account_id: account.into(),
+                account_key_id: "a".repeat(32),
+            }
+        );
+        for bad in [
+            format!(
+                r#"{{"v":2,"cmd":"checkpoint_begin","transfer_origin":"https://example.com","transfer_account_id":"{account}","account_key_id":"short"}}"#
+            ),
+            format!(
+                r#"{{"v":2,"cmd":"checkpoint_begin","transfer_origin":"http://example.com","transfer_account_id":"{account}","account_key_id":"{}"}}"#,
+                "a".repeat(32)
+            ),
+        ] {
+            let e = parse_request_version(bad.as_bytes(), v).unwrap_err();
             assert_eq!(e.error_code(), Some(ErrorCode::BadRequest), "{bad}");
         }
     }

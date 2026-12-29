@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{dpapi, svcdir};
+use crate::creator_key_states::SealedCreatorKeyStates;
 use crate::engine::PromptText;
 use crate::key_records::{CreatorSetupSource, SealedRecords};
 use crate::pairing_numbers::PairingNumbers;
@@ -20,8 +21,8 @@ use crate::sealed::{SealedFile, UnlockKey, generate_unlock_key, unlock_key_from_
 use crate::service::{Approval, CreatorEnrollment, Platform, PlatformError};
 use crate::svcdata::VAULT_NAMES_FILE;
 use crate::svcdata::{
-    KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE, UNLOCK_KEY_FILE,
-    decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
+    CREATOR_KEY_STATES_FILE, KEY_RECORDS_FILE, POLICY_FILE, POLICY_VERSION_FILE, SEALED_FILE,
+    UNLOCK_KEY_FILE, decode_service_unlock_key, encode_policy_version, encode_service_unlock_key,
     unlock_key_unavailable_guide,
 };
 use crate::vault_names::VaultNames;
@@ -297,6 +298,32 @@ impl Platform for ServicePlatform {
             .to_json()
             .map_err(|e| internal(format!("{KEY_RECORDS_FILE}: {e}")))?;
         self.write(KEY_RECORDS_FILE, &bytes)
+    }
+
+    fn load_creator_key_states(&self) -> Result<Option<SealedCreatorKeyStates>, PlatformError> {
+        match self.read(CREATOR_KEY_STATES_FILE)? {
+            Some(bytes) => SealedCreatorKeyStates::from_json(&bytes)
+                .map(Some)
+                .map_err(|e| internal(format!("{CREATOR_KEY_STATES_FILE}: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    fn save_creator_revocations(
+        &self,
+        states: &SealedCreatorKeyStates,
+    ) -> Result<(), PlatformError> {
+        let bytes = states
+            .to_json()
+            .map_err(|e| internal(format!("{CREATOR_KEY_STATES_FILE}: {e}")))?;
+        self.write(CREATOR_KEY_STATES_FILE, &bytes)
+    }
+
+    fn save_creator_key_states(
+        &self,
+        states: &SealedCreatorKeyStates,
+    ) -> Result<(), PlatformError> {
+        self.save_creator_revocations(states)
     }
 
     fn load_web_pairing(

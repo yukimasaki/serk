@@ -259,16 +259,54 @@ fn transfer_creator(ctx: &Ctx, initialize: Option<bool>) -> anyhow::Result<()> {
     } else {
         Subject::CreatorCheckpoint
     };
-    let scope = Scope {
+    let mut scope = Scope {
         origin: origin.to_owned(),
         account_id: account_id.into(),
         account_key_id,
         subject,
     };
     scope.validate()?;
-    let offer = link.begin_creator_checkpoint(&scope, &account.tag)?;
+    // 常駐サービスとサーバ（WebUI）の両方が新用途に対応するときだけ、署名鍵の状態も運ぶ（ADR 0020）。
+    let key_states_supported = link.supports_creator_key_states()
+        && session::with_api(&ctx.home, &account, |api| api.vault_creation_capabilities())
+            .map(|c| c.creator_key_states)
+            .unwrap_or(false);
+    let offer = if key_states_supported {
+        link.begin_creator_key_states(&scope, &account.tag)?
+    } else {
+        link.begin_creator_checkpoint(&scope, &account.tag)?
+    };
     let now = u64::try_from(crate::api::now_ms())?;
     offer.request.validate(now)?;
+    if key_states_supported {
+        // 署名鍵 ID の一覧はサービスが記録から埋める。それ以外が頼んだものと完全一致することを確かめる。
+        let signer_ids = offer
+            .request
+            .scope
+            .subject
+            .key_state_signer_ids()
+            .context("Windows サービスの要求が一致しません")?
+            .to_vec();
+        scope.subject = match scope.subject {
+            Subject::CreatorCheckpoint => Subject::CreatorKeyStates { signer_ids },
+            Subject::CreatorRegistration {
+                account_tag,
+                signer_id,
+                service_id,
+                public_key,
+                initialize,
+            } => Subject::CreatorRegistrationKeyStates {
+                account_tag,
+                signer_id,
+                service_id,
+                public_key,
+                initialize,
+                signer_ids,
+            },
+            other => anyhow::bail!("Windows サービスの要求が一致しません: {other:?}"),
+        };
+        scope.validate()?;
+    }
     anyhow::ensure!(
         offer.request.scope == scope,
         "Windows サービスの要求が一致しません"

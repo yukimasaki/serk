@@ -89,13 +89,17 @@ impl<P: Platform> Service<P> {
     }
 
     /// WebUI の応答として認証した登録を保存する。`pairing_id`・`pairing_number` は、認証に使ったペアリング。
+    /// `states` があるときは、失効一覧 → 状態 → 控え の順で保存する（ADR 0020）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn install_verified_creator(
         &self,
         id: Option<u64>,
         setup: &CreatorSetup,
+        state_scope: &Scope,
         generation: u64,
         pairing_id: String,
         pairing_number: u64,
+        states: Option<&serk_core::local_transfer::CreatorStatesResponse>,
     ) -> Response {
         let _serial = lock_ignoring_poison(&self.creator_lock);
         if recipient(setup).is_none() {
@@ -121,13 +125,32 @@ impl<P: Platform> Service<P> {
             if core.generation(self.now()).ok() != Some(generation) {
                 return engine_err(id, &EngineError::SessionChanged);
             }
-            if let Err(err) = self.save_registration(setup, pairing_id, pairing_number) {
+            if let Err(err) = self.save_registration(setup, pairing_id.clone(), pairing_number) {
                 return platform_err(id, err);
             }
         }
-        match self.accept_creator_checkpoint_locked(&setup.scope, generation, &setup.checkpoint) {
-            Ok(()) => Response::ok(id, json!({"stored": true})),
-            Err(err) => platform_err(id, err),
+        match states {
+            Some(states) => self.install_creator_states(
+                id,
+                &setup.scope,
+                state_scope,
+                &setup.account_tag,
+                generation,
+                &pairing_id,
+                pairing_number,
+                &setup.checkpoint,
+                states,
+            ),
+            None => {
+                match self.accept_creator_checkpoint_locked(
+                    &setup.scope,
+                    generation,
+                    &setup.checkpoint,
+                ) {
+                    Ok(()) => Response::ok(id, json!({"stored": true})),
+                    Err(err) => platform_err(id, err),
+                }
+            }
         }
     }
 

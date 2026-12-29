@@ -44,7 +44,7 @@ pub async fn start(
 ) -> ApiResult<StatusCode> {
     super::passkeys::require_full_session(&user)?;
     let request = &offer.request;
-    if !request.scope.subject.is_vault_deposit() {
+    if !request.scope.subject.is_vault_deposit() && !request.scope.subject.is_creator_key_states() {
         return Err(ApiError::Forbidden("out_of_scope"));
     }
     let now = now_ms().max(0) as u64;

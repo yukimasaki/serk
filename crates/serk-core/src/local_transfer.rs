@@ -203,6 +203,28 @@ pub struct CreatorStatesResponse {
     pub states: BTreeMap<String, CreatorSignerState>,
 }
 
+/// `CreatorRegistrationKeyStates` の応答：受取先の登録と、署名鍵 ID ごとの状態を一緒に運ぶ。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatorRegistrationKeyStatesPayload {
+    pub setup: crate::vault_creation::CreatorSetup,
+    pub states: CreatorStatesResponse,
+}
+
+impl CreatorRegistrationKeyStatesPayload {
+    pub fn from_slice(plaintext: &[u8]) -> Result<Self> {
+        let payload: Self =
+            serde_json::from_slice(plaintext).map_err(|_| Error::MalformedPayload)?;
+        payload.states.validate()?;
+        Ok(payload)
+    }
+
+    pub fn to_vec(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.states.validate()?;
+        crate::json::to_vec_zeroizing(self).map_err(|_| Error::MalformedPayload)
+    }
+}
+
 impl CreatorStatesResponse {
     /// MAC を検証済みの一覧から、要求された署名鍵 ID の状態を作る。
     pub fn for_verified(
@@ -242,7 +264,7 @@ impl CreatorStatesResponse {
         if self.states.len() > MAX_KEY_STATE_IDS {
             return Err(Error::MalformedPayload);
         }
-        for (id, _) in &self.states {
+        for id in self.states.keys() {
             if !hex_id(id, 32) {
                 return Err(Error::MalformedPayload);
             }
