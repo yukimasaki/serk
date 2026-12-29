@@ -388,8 +388,10 @@ Linux と、`--no-agent` の WSL では、することはありません。
 | WebUI に `Chrome 拡張機能を更新してください` | Chrome 拡張機能が古い。更新してもらう |
 | WebUI に `このサーバを Chrome 拡張機能に登録してください` | Chrome 拡張機能がこのサーバの origin の権限を持っていない。Chrome 拡張機能のアイコンを開き、ログイン画面で［このサーバを許可］を押してもらう（マスターパスワードでのログインは不要。#280） |
 | `WebUI のペアリングは登録済みです` | もう登録済み。本当に更新が必要かを確認し、利用者の了承を得てから `serk agent pair-web --replace` で更新する（6-c の確認） |
-| `登録をやり直しました。続けて、次を行ってください。`（`serk agent pair-web --replace` のあと） | 案内の順に、公開鍵の登録と、挙がった Vault の鍵の保存し直しを行う。利用者に心当たりのない登録を解除したのなら、保存し直す前に、Vault ごとに `serk agent forget --vault <Vault ID>` で鍵を削除する |
-| `別のデバイスで作った Vault なので、拡張機能では使えません` | CLI ではそのまま使える。拡張機能でも使いたいときは、利用者に WebUI で鍵をローテーションしてもらい、`serk agent deposit-vault <Vault ID>` で保存し直す |
+| `登録をやり直しました。続けて、次を行ってください。`（`serk agent pair-web --replace` のあと） | 案内の順に、公開鍵の登録と、挙がった Vault の鍵の保存し直しを行う。別のデバイスで作った Vault が「保存した記録の無い鍵」として挙がったときは、まず `serk trust-creator-checkpoint --local` で署名鍵のチェックポイントを登録し直してから `serk agent deposit-vault <Vault ID>` を実行する。利用者に心当たりのない登録を解除したのなら、保存し直す前に、Vault ごとに `serk agent forget --vault <Vault ID>` で鍵を削除する |
+| `別のデバイスの署名鍵をこのデバイスで確認できていないため、拡張機能では使えません` | CLI ではそのまま使える。署名鍵のチェックポイントが古いか、別のデバイスの署名鍵がまだ確認されていない。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認してから、`serk agent deposit-vault <Vault ID>` で保存し直す |
+| `別のデバイスの署名鍵が失効しているため、拡張機能では使えません` | CLI ではそのまま使えるが、その署名鍵で作った Vault は拡張機能に渡せない。失効した署名鍵の扱いは [creator-key-revocation.md](creator-key-revocation.md) に従い、有効な署名鍵で作った Vault に鍵をローテーションしてから `serk agent deposit-vault <Vault ID>` で保存し直す |
+| `署名鍵のチェックポイントが、このデバイスの控えと一致しません` | 別のデバイスが署名鍵を登録したか失効させたため、控えが古い。エージェントが `serk trust-creator-checkpoint --local` を流し、利用者が WebUI と Windows Hello で承認してから、`serk agent deposit-vault <Vault ID>` を再実行する |
 | `別の CLI の設定で保存した鍵が残っているので、拡張機能では使えません` | 同じ PC の別の状態のフォルダか、偽のペアリングで保存された鍵が残っている。CLI ではそのまま使える。利用者にその設定を使っていないか確認してから、案内の `serk agent forget <識別子>` を流す（その設定で保存した鍵はすべて消える）。それでも拡張機能で使えなければ、`serk agent deposit-vault <Vault ID>` をもう一度実行し、出た理由に従う |
 | `毎回の承認を設定している Vault なので、拡張機能では使えません` | 設定どおりの動きで、直すものは無い。CLI では、読むたびに Windows Hello で承認して使う。このために毎回の承認を外さない |
 | `この Vault の復元できない鍵が残っているので、拡張機能では使えません` | CLI ではそのまま使える。拡張機能でも使いたいときは、利用者に伝えてから、エージェントが `serk agent forget --vault <Vault ID>` でその Vault の鍵を削除し、`serk agent deposit-vault <Vault ID>` で保存し直す |
