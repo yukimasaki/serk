@@ -16,7 +16,7 @@ import { startSerkServer, tempDir, type ServerHandle } from "../e2e/harness";
 import { externalRequest } from "../src/core/checkpointTransfer";
 import { Controller } from "../src/core/controller";
 import type { Request, Response } from "../src/core/messages";
-import { fakePlatform } from "../src/test/fakeChrome";
+import { fakePlatform, type FakePlatform } from "../src/test/fakeChrome";
 import { loginPayload, seedAccount, type SeedVault, type Seeded } from "../src/test/seed";
 import { AgentHarness } from "./harness";
 
@@ -45,6 +45,7 @@ export class World {
     readonly api: ApiClient,
     readonly web: VaultSession,
     readonly controller: Controller,
+    private readonly platform: FakePlatform,
     private readonly email: string,
     private readonly dir: { path: string; remove(): void },
     private readonly page: { origin: string; agent?: AgentHarness },
@@ -75,7 +76,7 @@ export class World {
     const web = await VaultSession.login(api, email, PASSWORD, seeded.secretKey, "WebUI", undefined, undefined, true);
     const platform = fakePlatform();
     platform.connectNative = agent.connect;
-    return new World(server, agent, seeded, api, web, new Controller(platform), email, dir, page);
+    return new World(server, agent, seeded, api, web, new Controller(platform), platform, email, dir, page);
   }
 
   /** 同じ端末で、同じサーバの別のアカウント（攻撃者のもの）を使う。`stop` は元のほうで呼ぶ。 */
@@ -98,7 +99,7 @@ export class World {
     const platform = fakePlatform();
     platform.connectNative = agent.connect;
     const other = new World(
-      this.server, agent, this.seeded, api, web, new Controller(platform), this.email, this.dir, this.page,
+      this.server, agent, this.seeded, api, web, new Controller(platform), platform, this.email, this.dir, this.page,
     );
     await other.pair();
     await other.registerCreator(false);
@@ -165,6 +166,37 @@ export class World {
     });
     this.bindPageAgent(this.agent);
     await this.web.sendCreatorCheckpoint(offer);
+  }
+
+  /**
+   * 拡張の `checkpointBegin` から、開いた WebUI の登録、`checkpointCompleted` までを進める
+   * （`background.ts` の中継と同じ順）。
+   */
+  async checkpointFromExtension(): Promise<Response> {
+    const opened: string[] = [];
+    this.platform.openTab = async (url) => { opened.push(url); };
+    const forward = this.agent.forward.bind(this.agent);
+    this.agent.forward = async (message: object) => {
+      const reply = await forward(message);
+      const result = reply as { ok?: boolean; result?: { stored?: boolean; remaining_unverified?: number } } | undefined;
+      if (result?.ok === true && result.result?.stored === true) {
+        await this.controller.checkpointCompleted(true, result.result.remaining_unverified ?? 0);
+      }
+      return reply;
+    };
+    try {
+      const begun = await this.call({ type: "checkpointBegin" });
+      if (!begun.ok) return begun;
+      const hash = new URL(opened.at(-1)!).hash;
+      const requestId = new URLSearchParams(hash.slice(1)).get("request");
+      if (!requestId) throw new Error("登録画面の要求 ID がありません");
+      const offer = await localCheckpointTransport().offer(requestId);
+      await this.web.sendCreatorCheckpoint(offer);
+      return this.call({ type: "getState" });
+    } finally {
+      this.agent.forward = forward;
+      this.platform.openTab = undefined;
+    }
   }
 
   async stop(): Promise<void> {
